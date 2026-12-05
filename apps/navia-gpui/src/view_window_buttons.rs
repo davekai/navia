@@ -59,6 +59,10 @@ impl Shell {
         !self.side_buttons(side).is_empty()
     }
 
+    pub fn nav_in_sidebar(&self) -> bool {
+        !self.has_window_buttons(Side::Left)
+    }
+
     /// in tokens, for reserving room around them.
     pub fn window_buttons_width(&self, side: Side) -> f32 {
         let l = look(self.button_style);
@@ -76,7 +80,7 @@ impl Shell {
         let l = look(self.button_style);
         let breeze = self.button_style == ButtonStyle::Breeze;
         let glyph_color: Hsla = if on_art { t.t_on_art() } else { gpui::rgba(crate::theme::WINDOW_BUTTON_INK).into() };
-        let mut row = div().flex().flex_row().items_center().flex_none().gap(t.s(l.gap)).occlude();
+        let mut row = div().relative().flex().flex_row().items_center().flex_none().gap(t.s(l.gap)).occlude().child(crate::ui::tip_avoid());
         for button in buttons {
             let glyph = match button {
                 WindowButton::Close => "nv-win-close",

@@ -1,4 +1,3 @@
-//! the desktop's accent colour, for the System accent choice; None where it can't be read.
 
 use futures::channel::mpsc::UnboundedSender;
 
@@ -7,7 +6,6 @@ pub fn read() -> Option<u32> {
     imp::read()
 }
 
-/// sends the colour again whenever the desktop says it changed.
 pub fn watch(tx: UnboundedSender<Option<u32>>) {
     imp::watch(tx);
 }
@@ -18,10 +16,10 @@ mod tests {
     #[test]
     fn the_portal_answer_is_read_through_its_variant() {
         use zbus::zvariant::{OwnedValue, Value};
-        let colour = Value::from((0.353f64, 0.357f64, 0.2f64));
-        let wrapped = OwnedValue::try_from(Value::Value(Box::new(colour.try_clone().unwrap()))).unwrap();
+        let color = Value::from((0.353f64, 0.357f64, 0.2f64));
+        let wrapped = OwnedValue::try_from(Value::Value(Box::new(color.try_clone().unwrap()))).unwrap();
         assert_eq!(super::imp::from_portal(wrapped), Some(0x5a5b33));
-        assert_eq!(super::imp::from_portal(OwnedValue::try_from(colour).unwrap()), Some(0x5a5b33));
+        assert_eq!(super::imp::from_portal(OwnedValue::try_from(color).unwrap()), Some(0x5a5b33));
         assert_eq!(super::imp::from_portal(OwnedValue::try_from(Value::from((-1.0f64, -1.0f64, -1.0f64))).unwrap()), None);
     }
 }

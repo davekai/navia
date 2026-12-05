@@ -25,6 +25,11 @@ impl Shell {
             let (x0, y0) = (f32::from(controls_b.origin.x - root_b.origin.x) * s, f32::from(controls_b.origin.y - root_b.origin.y) * s);
             glow_scrim_alpha(grid.max_in(x0, y0, x0 + f32::from(controls_b.size.width) * s, y0 + f32::from(controls_b.size.height) * s), tint)
         });
+        let head_extra = self.expanded_peaks.as_ref().filter(|_| backdrop_ready(&self.expanded_bg, &song.album_id)).map_or(0.0, |grid| {
+            let s = layout.scale;
+            let peak = grid.max_in(0.0, 0.0, f32::from(layout.viewport.width) * s, f32::from(t.s(TOPBAR_H)) * s);
+            crate::color::head_shade_alpha(peak, fg, 0.0)
+        });
         let backdrop = self.expanded_bg.clone().filter(|(album, _, _, _)| *album == song.album_id).map(|(_, _, _, image)| image);
         // CSS vw units inside the page zoom, as a fraction of the real window width in tokens.
         let vw = f32::from(layout.viewport.width);
@@ -33,7 +38,7 @@ impl Shell {
         let view = self.shown_view();
         let solo = view == DockView::Artwork;
         if solo {
-            crate::ui::swap("expanded-view", &None::<DockView>, crate::theme::motion::VIEW_FADE);
+            crate::ui::view_swap("expanded-view", &None::<DockView>);
         }
 
         let col_w = if solo { 420.0 } else { 412.0 };
@@ -96,27 +101,26 @@ impl Shell {
                 }
             };
             // coming from the artwork alone the layout changes instead, so there's nothing to cross-fade from.
-            let (swap, swap_ticker) = crate::ui::swap("expanded-view", &Some(view), crate::theme::motion::VIEW_FADE);
+            let (swap, swap_ticker) = crate::ui::view_swap("expanded-view", &Some(view));
             let (shown, leaving) = match swap.leaving {
                 Some(Some(old)) => (swap.shown, Some(old)),
                 _ => (1.0, None),
             };
-            let rise = t.s(crate::theme::motion::VIEW_RISE);
             let mut panel = div().relative().size_full().child(swap_ticker);
             if let Some(old) = leaving {
-                panel = panel.child(crate::ui::swap_layer(panel_of(self, old), shown, rise, false));
+                panel = panel.child(crate::ui::swap_layer(panel_of(self, old), shown, crate::theme::motion::VIEW_ZOOM, false));
             }
-            let panel = panel.child(crate::ui::swap_layer(panel_of(self, view), shown, rise, true));
+            let panel = panel.child(crate::ui::swap_layer(panel_of(self, view), shown, crate::theme::motion::VIEW_ZOOM, true));
             let area = if stacked {
-                // The switcher heads the panel here, leaving the top-right corner for the account button and Collapse.
-                let switcher = self.render_view_switcher(50.0, fg, cx);
+                let switcher = self.render_view_switcher(SWITCHER_CELL_W, fg, cx);
+                let switcher = self.with_lyric_layer_button(switcher, cx);
                 div()
                     .relative()
                     .w_full()
                     .h(t.s((vh_tokens * 0.42).max(160.0)))
                     .flex()
                     .flex_col()
-                    .child(div().flex().flex_row().justify_center().mb(t.s(10.0)).child(div().occlude().child(switcher)))
+                    .child(div().flex().flex_row().justify_center().mb(t.s(10.0)).child(switcher))
                     .child(div().relative().flex_1().min_h(px(0.0)).child(panel))
             } else {
                 div().relative().flex_1().min_w(px(0.0)).h_full().pt(t.s(EXPANDED_PANEL_TOP)).pb(t.s(EXPANDED_EDGE)).child(panel)
@@ -131,32 +135,38 @@ impl Shell {
                 cx.notify();
             }));
 
-        let switcher = if stacked {
-            div()
-        } else if solo {
-            let switcher_inner = self.render_view_switcher(50.0, fg, cx);
-            div().absolute().top(t.s(24.0)).left(px(0.0)).right(px(0.0)).flex().justify_center().child(div().occlude().child(switcher_inner))
-        } else {
-            let switcher_inner = self.render_view_switcher(50.0, fg, cx);
-            // Over the panel. Its top is 178 tokens down and the switcher sits 26 above that.
-            let panel_left = (layout.tokens_w - 412.0 - gap - side_pad * 2.0).max(0.0);
-            div().absolute().top(t.s(24.0)).right(t.s(side_pad)).w(t.s(panel_left)).flex().justify_center().child(div().occlude().child(switcher_inner))
-        };
-        // Window buttons sit in the desktop's corner, beside Collapse on the right. There's no account button here, but
-        // Ctrl+, still opens Settings.
-        let top_right = div().absolute().top(t.s(24.0)).right(t.s(32.0)).flex().flex_row().items_center().gap(t.s(12.0)).child(close).child(self.render_window_buttons(Side::Right, true));
-        let top_left = div().absolute().top(t.s(24.0)).left(t.s(32.0)).flex().flex_row().items_center().child(self.render_window_buttons(Side::Left, true));
-        let top_strip = div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(t.s(76.0)).map(|d| Shell::drag_area(d, cx));
+        let switcher = (!stacked).then(|| {
+            let switcher = self.render_view_switcher(SWITCHER_CELL_W, fg, cx);
+            let switcher = if solo { div().occlude().child(switcher) } else { self.with_lyric_layer_button(switcher, cx) };
+            div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(t.s(TOPBAR_H)).flex().flex_row().justify_center().items_center().child(switcher)
+        });
+        let right_edge = if self.has_window_buttons(Side::Right) { WINDOW_CORNER_GAP } else { 32.0 };
+        let top_right = div()
+            .absolute()
+            .top(px(0.0))
+            .h(t.s(TOPBAR_H))
+            .right(t.s(right_edge))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.s(12.0))
+            .child(close)
+            .child(self.render_window_buttons(Side::Right, true));
+        let top_left = div().absolute().top(px(0.0)).h(t.s(TOPBAR_H)).left(t.s(WINDOW_CORNER_GAP)).flex().flex_row().items_center().child(self.render_window_buttons(Side::Left, true));
+        let top_strip = div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(t.s(TOPBAR_H)).map(|d| Shell::drag_area(d, cx));
 
         let corners = self.edge.corners;
+        let wash = self.render_duet_wash(false, layout.viewport, corners);
         crate::chrome::round_corners(div().id("expanded-player").absolute().inset_0().occlude().flex().flex_col().bg(gpui::rgb(crate::theme::EXPANDED_BG)).child(bounds_slot(self.expanded_controls.clone(), 0)), corners)
             .when_some(backdrop, |d, image| {
                 d.child(crate::chrome::round_corners(crate::ui::image(image).absolute().inset_0().size_full(), corners))
             })
+            .children(wash)
             .child(layout_row)
+            .when(head_extra > 0.0, |d| d.child(crate::ui::head_shade(&t, None, head_extra)))
             .child(top_strip)
-            .child(switcher)
             .child(top_left)
+            .children(switcher)
             .child(top_right)
             .into_any_element()
     }
@@ -180,4 +190,12 @@ fn bounds_slot(store: std::rc::Rc<std::cell::RefCell<[gpui::Bounds<gpui::Pixels>
     )
     .absolute()
     .inset_0()
+}
+
+impl Shell {
+    fn with_lyric_layer_button(&mut self, switcher: AnyElement, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let button = self.render_lyric_layer_button(true, cx);
+        div().relative().occlude().child(switcher).children(button.map(|b| div().absolute().top(px(0.0)).right(t.s(-(SWITCHER_H + SWITCHER_SIDE_GAP))).child(b)))
+    }
 }

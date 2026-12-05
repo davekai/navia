@@ -219,6 +219,17 @@ impl Shell {
         }
     }
 
+    pub fn edit_restart(&mut self) {
+        if self.controls.text.is_some() {
+            return;
+        }
+        let len = self.page_field_value().len();
+        let mut edit = self.controls.edit.borrow_mut();
+        edit.collapse(len);
+        edit.scroll = px(0.0);
+        edit.history.clear();
+    }
+
     pub fn focus_field(&mut self, target: TextTarget, cx: &mut Context<Self>) {
         match target {
             TextTarget::Page => {

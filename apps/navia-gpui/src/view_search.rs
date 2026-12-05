@@ -1,10 +1,9 @@
-//! Search results: a top result card, songs, artists and albums.
 
 use crate::ui::FullTextTip;
 use crate::i18n::{tr, trf};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, div, relative};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, relative};
 
 use crate::model::Artist;
 use crate::pages::{Block, CardItem, PageMetrics, Route};
@@ -27,15 +26,19 @@ pub enum SearchScope {
     Artists,
     Albums,
     Songs,
+    Playlists,
 }
 
 impl SearchScope {
+    pub const ALL: [SearchScope; 5] = [SearchScope::All, SearchScope::Artists, SearchScope::Albums, SearchScope::Songs, SearchScope::Playlists];
+
     pub fn label(self) -> &'static str {
         match self {
             SearchScope::All => tr("All Results"),
             SearchScope::Artists => tr("Artists"),
             SearchScope::Albums => tr("Albums"),
             SearchScope::Songs => tr("Songs"),
+            SearchScope::Playlists => tr("Playlists"),
         }
     }
 }
@@ -48,28 +51,45 @@ struct CoreSearch {
     artists: Vec<u32>,
     albums: Vec<u32>,
     songs: Vec<u32>,
-    /// An artist is the best match overall, so it becomes the top result.
+    playlists: Vec<u32>,
     artist_leads: bool,
+    full: [bool; 4],
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Grown {
+    under: String,
+    pages: usize,
+    online: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GrowPart {
+    Library,
+    Online,
 }
 
 pub struct SearchView {
     pub sort: SearchSort,
+    pub descending: bool,
     pub favorites: bool,
     pub scope: SearchScope,
+    pub scope_row: bool,
+    pub grown: Grown,
 }
 
 impl Default for SearchView {
     fn default() -> Self {
-        Self { sort: SearchSort::Relevance, favorites: false, scope: SearchScope::All }
+        Self { sort: SearchSort::Relevance, descending: false, favorites: false, scope: SearchScope::All, scope_row: false, grown: Grown::default() }
     }
 }
 
 impl Shell {
-    /// The core's ranked search as rows of this shell's lists. Artists and albums the shell doesn't list are left out.
-    /// None without a library.
-    fn core_search(&self, query: &str) -> Option<CoreSearch> {
+    fn core_search(&self, query: &str, limit: u32) -> Option<CoreSearch> {
         let core = self.core.as_ref()?;
-        let found = core.lib.db.search(query, SEARCH_LIMIT, None).unwrap_or_default();
+        let found = core.lib.db.search(query, limit, None).unwrap_or_default();
+        let at_limit = |n: usize| n >= limit as usize;
+        let full = [at_limit(found.artists.len()), at_limit(found.albums.len()), at_limit(found.songs.len()), at_limit(found.playlists.len())];
         let index_of = |ids: Vec<&str>, all: &[(&str, u32)]| -> Vec<u32> {
             let map: std::collections::HashMap<&str, u32> = all.iter().copied().collect();
             ids.into_iter().filter_map(|id| map.get(id).copied()).collect()
@@ -81,22 +101,77 @@ impl Shell {
             artists: index_of(found.artists.iter().map(|a| a.id.as_str()).collect(), &artist_ids),
             albums: index_of(found.albums.iter().map(|a| a.id.as_str()).collect(), &album_ids),
             songs: core.lib.db.song_rowids(&song_ids).unwrap_or_default(),
+            playlists: found.playlists.iter().filter_map(|p| self.playlists_full.iter().position(|q| q.id.as_ref() == p.id).map(|i| i as u32)).collect(),
             artist_leads: found.best == Some(navia_core::library::SearchKind::Artist),
+            full,
         })
+    }
+
+    pub fn search_artists(&self, query: &str) -> Vec<u32> {
+        self.core_search(query, SEARCH_LIMIT).map(|found| found.artists).unwrap_or_default()
+    }
+
+    fn pick_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        self.search_view.scope = scope;
+        self.page.state.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: gpui::px(0.0) });
+        self.invalidate_page();
+        cx.notify();
+    }
+
+    fn search_grown(&self, under: &str) -> Grown {
+        match &self.search_view.grown {
+            g if g.under == under => g.clone(),
+            _ => Grown { under: under.to_string(), pages: 1, online: 1 },
+        }
+    }
+
+    fn grow_block(part: GrowPart, from: Grown) -> Block {
+        Shell::plain_block(move |_, _, window, cx| {
+            let from = from.clone();
+            cx.defer_in(window, move |this, _, cx| {
+                let mut next = this.search_grown(&from.under);
+                if next != from {
+                    return;
+                }
+                match part {
+                    GrowPart::Library => next.pages += 1,
+                    GrowPart::Online => next.online += 1,
+                }
+                this.search_view.grown = next;
+                this.invalidate_page();
+                cx.notify();
+            });
+            div().into_any_element()
+        })
+    }
+
+    fn scope_shelf(&mut self, scope: SearchScope, items: Vec<CardItem>, sub_lines: u32) -> Vec<Block> {
+        let mut blocks = self.shelf_block(scope.label(), None, items, false, sub_lines);
+        if let Some(Block::Shelf(shelf)) = blocks.first_mut()
+            && let Some(shelf) = std::rc::Rc::get_mut(shelf)
+        {
+            shelf.pick = Some(std::rc::Rc::new(move |this, cx| this.pick_search_scope(scope, cx)));
+        }
+        blocks
     }
 
     pub fn build_search(&mut self, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
         let needle = self.search_query.trim().to_lowercase();
         let v = &self.search_view;
-        let (scope, fav_only, sort) = (v.scope, v.favorites, v.sort);
-        let show = |what: SearchScope| scope == SearchScope::All || scope == what;
+        let (scope, fav_only, sort, descending) = (v.scope, v.favorites, v.sort, v.descending);
+        let all = scope == SearchScope::All;
+        self.search_view.scope_row = false;
         if needle.is_empty() {
-            return vec![Shell::plain_block(|this, _, _, _| this.empty_state("magnifying-glass-regular", tr("Search your library"), tr("Try an artist, album or song name."), false).into_any_element())];
+            return vec![Shell::plain_block(|this, _, _, _| this.empty_state("magnifying-glass-regular", tr("Search the library"), "", false).into_any_element())];
         }
+        let grown = self.search_grown(&format!("{needle}\u{1}{scope:?}\u{1}{fav_only}"));
+        let limit = if all { SEARCH_LIMIT } else { (SEARCH_SCOPE_PAGE * grown.pages) as u32 };
         let artists_data = self.artists.clone();
         let albums_data = self.albums.clone();
-        let core = self.core_search(&self.search_query);
+        let core = self.core_search(&self.search_query, limit);
+        let full = core.as_ref().map_or([false; 4], |found| found.full);
+        let core_playlists = core.as_ref().map(|found| found.playlists.clone()).unwrap_or_default();
         let (artists, mut albums, artist_leads): (Vec<u32>, Vec<u32>, bool) = match &core {
             Some(found) => (found.artists.clone(), found.albums.clone(), found.artist_leads),
             None => (
@@ -112,14 +187,17 @@ impl Shell {
             SearchSort::Year => albums.sort_by_key(|i| std::cmp::Reverse(albums_data[*i as usize].year)),
             SearchSort::Relevance => {}
         }
-        albums.truncate(20);
-        // The top result is an artist only when one is the best match. "weekend" leads with a song called Weekend, not
-        // The Weeknd.
+        if sort != SearchSort::Relevance && descending != (sort == SearchSort::Year) {
+            albums.reverse();
+        }
+        if all {
+            albums.truncate(20);
+        }
         let top = artists.first().copied().filter(|_| artist_leads);
-        let top_tracks: Vec<u32> = top.map(|i| self.top_songs(&artists_data[i as usize].id)).unwrap_or_default();
-        let top_in_card: std::collections::HashSet<u32> = if show(SearchScope::Artists) { top_tracks.iter().filter(|s| !fav_only || self.is_starred(**s)).take(6).copied().collect() } else { Default::default() };
-        // Without a library, title matches come first so a matching artist's songs can't push them out. The core's
-        // search already ranks titles over artists.
+        let show_top = top.is_some() && all;
+        let top_tracks: Vec<u32> = top.filter(|_| show_top).map(|i| self.top_songs(&artists_data[i as usize].id)).unwrap_or_default();
+        let top_card: Vec<u32> = top_tracks.iter().filter(|s| !fav_only || self.is_starred(**s)).take(6).copied().collect();
+        let top_in_card: std::collections::HashSet<u32> = top_card.iter().copied().collect();
         let (matches, title_hits): (Vec<u32>, std::collections::HashSet<u32>) = if let Some(found) = core {
             (found.songs.clone(), found.songs.into_iter().collect())
         } else {
@@ -128,42 +206,145 @@ impl Shell {
             let hits = rows.iter().copied().filter(|i| songs[*i as usize].title.to_lowercase().contains(&needle)).collect();
             (rows, hits)
         };
+        let any_songs = matches.iter().any(|i| !fav_only || self.is_starred(*i));
         let matches: Vec<u32> = matches.into_iter().filter(|i| !top_in_card.contains(i)).filter(|i| !fav_only || self.is_starred(*i)).collect();
         let mut title_first: Vec<u32> = matches.iter().copied().filter(|i| title_hits.contains(i)).collect();
         title_first.extend(matches.iter().copied().filter(|i| !title_hits.contains(i)));
-        title_first.truncate(12);
-        let show_top = top.is_some() && show(SearchScope::Artists);
+        if all {
+            title_first.truncate(12);
+        }
+        let upcoming = if fav_only { Vec::new() } else { self.upcoming_search_cards(&needle) };
+        let online_pages = if all { 1 } else { grown.online };
+        let mut online_more = false;
+        let online: Option<Vec<CardItem>> = self.core.as_ref().map(|c| c.lib.clone()).filter(|_| !fav_only && self.spotify_connected()).map(|lib| {
+            lib.search_spotify_playlists(&self.search_query, online_pages);
+            online_more = !all && lib.spotify_playlists_more(&self.search_query, online_pages);
+            let Some(found) = lib.spotify_playlists_found(&self.search_query) else {
+                let waiting = lib.spotify_playlists_pending(&self.search_query);
+                return if waiting { vec![CardItem::Placeholder; LATE_SHELF_PLACEHOLDERS] } else { Vec::new() };
+            };
+            let shown = if all { navia_core::playlist_import::public::SEARCH_PAGE } else { found.len() };
+            found.into_iter().take(shown).map(|p| CardItem::SpotifyPlaylist(std::rc::Rc::new(p))).collect()
+        });
+        let online_waiting = online.as_ref().is_some_and(|cards| cards.iter().any(|c| matches!(c, CardItem::Placeholder)));
+        let has_online = !online_waiting && online.as_ref().is_some_and(|found| !found.is_empty());
+        let has = |s: SearchScope| match s {
+            SearchScope::All => true,
+            SearchScope::Artists => !artists.is_empty(),
+            SearchScope::Albums => !albums.is_empty() || !upcoming.is_empty(),
+            SearchScope::Songs => any_songs,
+            SearchScope::Playlists => !fav_only && (!core_playlists.is_empty() || has_online),
+        };
+        let listed: Vec<SearchScope> = SearchScope::ALL.into_iter().filter(|s| *s == scope || has(*s)).collect();
         let mut sections: Vec<Vec<Block>> = Vec::new();
         if let Some(i) = top.filter(|_| show_top) {
             let artist = artists_data[i as usize].clone();
-            let songs: Vec<u32> = top_tracks.iter().filter(|s| !fav_only || self.is_starred(**s)).take(6).copied().collect();
-            let list = self.add_list(songs);
+            let list = self.add_list(top_card);
             self.page_mini_artist = false;
             sections.push(vec![Shell::plain_block(move |this, layout, _, cx| this.render_top_result(&artist, list, layout, cx))]);
         }
-        if show(SearchScope::Songs) && !title_first.is_empty() {
-            self.page_mini_artist = false;
-            let mut block = Vec::new();
-            if show_top {
-                block.push(Self::section_heading(tr("Songs").into()));
+        let (columns, _) = crate::pages::grid_fit(self.grid_width(layout), m.grid_card, m.card_gap);
+        let online_note = || -> SharedString { tr("Only the songs in the library play").into() };
+        if all {
+            if !title_first.is_empty() {
+                self.page_mini_artist = false;
+                let mut block = Vec::new();
+                if show_top {
+                    block.push(Shell::plain_block(|this, layout, _, cx| {
+                        let t = this.theme;
+                        let m = PageMetrics::of(layout);
+                        let heading = this.section_title_pick(SearchScope::Songs.label().into(), std::rc::Rc::new(|this, cx| this.pick_search_scope(SearchScope::Songs, cx)), cx);
+                        div().px(t.s(m.gutter)).pb(t.s(SHELF_HEAD_GAP)).child(heading).into_any_element()
+                    }));
+                }
+                block.extend(self.mini_blocks(title_first, layout, false, None));
+                sections.push(block);
             }
-            block.extend(self.mini_blocks(title_first, layout, false, None));
-            sections.push(block);
-        }
-        if show(SearchScope::Artists) && !artists.is_empty() {
-            let cards: Vec<CardItem> = artists.into_iter().map(CardItem::Artist).collect();
-            sections.push(self.shelf_block(tr("Artists"), Some(Route::Artists), cards, false, 0));
-        }
-        let upcoming = if fav_only { Vec::new() } else { self.upcoming_search_cards(&needle) };
-        if show(SearchScope::Albums) && (!albums.is_empty() || !upcoming.is_empty()) {
-            let mut cards: Vec<CardItem> = albums.into_iter().map(|index| CardItem::Album { index, by_artist: false }).collect();
-            cards.extend(upcoming);
-            sections.push(self.shelf_block(tr("Albums"), Some(Route::Albums(crate::pages::AlbumScope::All)), cards, false, 2));
+            if !artists.is_empty() {
+                sections.push(self.scope_shelf(SearchScope::Artists, artists.into_iter().map(CardItem::Artist).collect(), 0));
+            }
+            if !albums.is_empty() || !upcoming.is_empty() {
+                let mut cards: Vec<CardItem> = albums.into_iter().map(|index| CardItem::Album { index, by_artist: false, released: false }).collect();
+                cards.extend(upcoming);
+                sections.push(self.scope_shelf(SearchScope::Albums, cards, 2));
+            }
+            if !fav_only {
+                sections.push(self.scope_shelf(SearchScope::Playlists, core_playlists.into_iter().map(CardItem::Playlist).collect(), 1));
+                if let Some(found) = online {
+                    let mut shelf = self.shelf_block(tr("Playlists on Spotify"), None, found, false, 1);
+                    if let Some(Block::Shelf(shelf)) = shelf.first_mut()
+                        && let Some(shelf) = std::rc::Rc::get_mut(shelf)
+                    {
+                        shelf.note = Some(online_note());
+                        shelf.pick = Some(std::rc::Rc::new(|this, cx| this.pick_search_scope(SearchScope::Playlists, cx)));
+                    }
+                    sections.push(shelf);
+                }
+            }
+        } else {
+            let grow = |more: bool, part: GrowPart, blocks: &mut Vec<Block>| {
+                if more {
+                    blocks.push(Shell::grow_block(part, grown.clone()));
+                }
+            };
+            if scope == SearchScope::Songs && !title_first.is_empty() {
+                self.page_mini_artist = false;
+                let mut block = self.mini_blocks(title_first, layout, false, None);
+                grow(full[2], GrowPart::Library, &mut block);
+                sections.push(block);
+            }
+            if scope == SearchScope::Artists && !artists.is_empty() {
+                let mut block = crate::view_albums::grid_blocks(artists.into_iter().map(CardItem::Artist).collect(), columns);
+                grow(full[0], GrowPart::Library, &mut block);
+                sections.push(block);
+            }
+            if scope == SearchScope::Albums && (!albums.is_empty() || !upcoming.is_empty()) {
+                let mut cards: Vec<CardItem> = albums.into_iter().map(|index| CardItem::Album { index, by_artist: false, released: false }).collect();
+                cards.extend(upcoming);
+                let mut block = crate::view_albums::grid_blocks(cards, columns);
+                grow(full[1], GrowPart::Library, &mut block);
+                sections.push(block);
+            }
+            if scope == SearchScope::Playlists && !fav_only {
+                if !core_playlists.is_empty() {
+                    let mut block = if online.as_ref().is_some_and(|found| !found.is_empty()) { vec![Self::section_heading(tr("Playlists").into())] } else { Vec::new() };
+                    block.extend(crate::view_albums::grid_blocks(core_playlists.into_iter().map(CardItem::Playlist).collect(), columns));
+                    grow(full[3], GrowPart::Library, &mut block);
+                    sections.push(block);
+                }
+                if let Some(found) = online.filter(|found| !found.is_empty()) {
+                    let mut block = vec![Self::section_heading_with_note(tr("Playlists on Spotify").into(), online_note())];
+                    block.extend(crate::view_albums::grid_blocks(found, columns));
+                    grow(online_more, GrowPart::Online, &mut block);
+                    sections.push(block);
+                }
+            }
         }
         let page = Shell::sections(m.section_gap, sections);
+        let mut row = Vec::new();
+        if listed.len() > 1 {
+            self.search_view.scope_row = true;
+            row.push(Shell::plain_block(move |this, layout, window, cx| {
+                let chosen = listed.iter().position(|s| *s == this.search_view.scope);
+                let picked = listed.clone();
+                let pick: crate::view_filters::ChoicePick = std::rc::Rc::new(move |this, i, cx| this.pick_search_scope(picked[i], cx));
+                this.render_choice_row("search-scope", listed.iter().map(|s| s.label()).collect(), chosen, pick, layout, window, cx).into_any_element()
+            }));
+            row.push(Block::Spacer(FILTER_ROW_GAP));
+        }
+        row.extend(self.search_body(page, scope, fav_only));
+        row
+    }
+
+    fn search_body(&mut self, page: Vec<Block>, scope: SearchScope, fav_only: bool) -> Vec<Block> {
+        let show = |what: SearchScope| scope == SearchScope::All || scope == what;
+        let asking = show(SearchScope::Playlists) && !fav_only && self.spotify_connected() && self.core.as_ref().is_some_and(|c| c.lib.spotify_playlists_pending(&self.search_query));
+        if page.is_empty() && asking {
+            return vec![Shell::plain_block(|this, _, _, _| this.loading_state(false))];
+        }
         if page.is_empty() {
             let (scope_word, q) = (scope, self.search_query.clone());
-            return vec![Shell::plain_block(move |this, _, _, _| {
+            return vec![Shell::plain_block(move |this, _, _, cx| {
                 let title = match (scope_word, fav_only) {
                     (SearchScope::Artists, false) => tr("No artists"),
                     (SearchScope::Artists, true) => tr("No favorite artists"),
@@ -171,10 +352,27 @@ impl Shell {
                     (SearchScope::Albums, true) => tr("No favorite albums"),
                     (SearchScope::Songs, false) => tr("No songs"),
                     (SearchScope::Songs, true) => tr("No favorite songs"),
+                    (SearchScope::Playlists, _) => tr("No playlists"),
                     (SearchScope::All, false) => tr("No results"),
                     (SearchScope::All, true) => tr("No favorite results"),
                 };
-                this.empty_state("magnifying-glass-regular", title, trf("Nothing matches \u{201c}{q}\u{201d}. Check the spelling, or try an artist or album name.", &[("q", &q)]), false).into_any_element()
+                let narrowed = scope_word != SearchScope::All || fav_only;
+                let hint = if narrowed {
+                    trf("Nothing here for \u{201c}{query}\u{201d}. Try a wider filter.", &[("query", &q)])
+                } else {
+                    trf("Nothing matches \u{201c}{query}\u{201d}. Check the spelling, or try an artist or album name.", &[("query", &q)])
+                };
+                let t = this.theme;
+                this.empty_state("magnifying-glass-regular", title, hint, false)
+                    .when(narrowed, |d| {
+                        d.child(crate::ui_controls::empty_action(&t, "search-show-all").child(tr("Show All Results")).stop(&t).on_click(cx.listener(|this, _, _, cx| {
+                            this.search_view.scope = SearchScope::All;
+                            this.search_view.favorites = false;
+                            this.invalidate_page();
+                            cx.notify();
+                        })))
+                    })
+                    .into_any_element()
             })];
         }
         page
@@ -185,7 +383,8 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let photo = self.artwork(artist.image.as_ref(), "user-fill", 54.0, ArtShape::Circle, layout);
         let id = artist.id.clone();
-        let id2 = artist.id.clone();
+        let (id2, menu_id) = (artist.id.clone(), artist.id.clone());
+        let name2 = artist.name.clone();
         let count = self.page.lists.get(list).map_or(0, |l| l.len());
         let has_play = !self.artist_playable(&artist.id).is_empty();
         let header = div()
@@ -202,9 +401,13 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(t.s(14.0))
-                    .text_size(t.text(24.0))
+                    .text_size(t.text(TOP_RESULT_NAME))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Artist(id.clone()), cx)))
+                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                        this.opened_from_search(navia_core::library::search_history::OpenedKind::Artist, &id, cx);
+                        this.navigate(Route::Artist(id.clone()), cx)
+                    }))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_artist_menu(menu_id.clone(), event.position, cx)))
                     .child(photo)
                     .child(div().id("name").truncate().child(artist.name.clone()).full_text_tip(&t, artist.name.clone())),
             )
@@ -244,6 +447,7 @@ impl Shell {
                         } else {
                             MenuRow::item(tr("Artist Radio"), "radio-regular", move |this, cx| this.start_artist_radio(&radio_id, cx))
                         });
+                        rows.extend(this.not_recommended_artist_row(go_info.clone(), name2.clone()));
                         rows.push(this.share_row(navia_core::shares::ShareKind::Artist, go_info.clone()));
                         rows.push(this.info_row(crate::view_info::InfoTarget::Artist(go_info.clone())));
                         this.open_toolbar_menu(rows, event, cx);

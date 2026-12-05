@@ -7,12 +7,20 @@ use gpui::{Hsla, Pixels, Rgba, px, rgb, rgba};
 
 use crate::color::{Srgb, apca_lc};
 
-/// Screen pixels per token unit at 100% interface size.
-pub const BASE_SCALE: f32 = 0.875;
+pub const BASE_SCALE: f32 = 0.875 * 0.95;
+
+pub const fn text_style(points: f32) -> f32 {
+    points / BASE_SCALE
+}
+
+pub const fn display_text(token: f32) -> f32 {
+    ((token * BASE_SCALE + 0.5) as i32) as f32 / BASE_SCALE
+}
 
 // Colors that are the same in every theme.
 pub const BG: u32 = 0x171718;
 pub const PANEL: u32 = 0x1f1f21;
+pub const DIALOG_FILL: u32 = PANEL;
 pub const PANEL_2: u32 = 0x2a2a2d;
 /// `--active-fill`: behind a held player control (`Theme::active_fill`).
 pub const ACTIVE_FILL: u32 = 0x00000038;
@@ -29,12 +37,14 @@ pub const PLAYER_SHADE_START: u32 = 0x081018;
 pub const PLAYER_SHADE_END: u32 = 0x060a14;
 /// How much of the tint stays where the dock, mini player and expanded player darken toward a shade.
 pub const PLAYER_SHADE_MIX: f32 = 0.72;
-/// `--accent-wheel-check-shadow`: lifts the check off the System swatch's colour wheel; its colour and blur.
 pub const ACCENT_WHEEL_CHECK_SHADOW: u32 = 0x000000d9;
 pub const ACCENT_WHEEL_CHECK_BLUR: f32 = 2.0;
 /// `--glass-edge`: the inset 1px ring and the faint top highlight of every glass surface.
+pub const GLASS_ALPHA: f32 = 0.34;
 pub const GLASS_EDGE: u32 = 0xffffff29;
 pub const GLASS_EDGE_TOP: u32 = 0xffffff0f;
+pub const SCROLL_ARROW_FILL: u32 = 0x2d2e328c;
+pub const SCROLL_ARROW_SOLID: u32 = 0x333438fa;
 /// `--menu-edge-color`: menus and popovers take a fainter ring than other glass, with the same top highlight.
 pub const MENU_EDGE: u32 = 0xffffff14;
 /// `--button-edge`: a filled button's light hairline.
@@ -69,7 +79,11 @@ pub const DANGER_INK_MIX: f32 = 0.7;
 pub const BRAND_TOP: u32 = 0x3a3a40;
 pub const BRAND_BOTTOM: u32 = 0x0b0b0d;
 
-/// A problem's fill.
+pub const SPOTIFY_FILL: u32 = 0x1ed760;
+pub const SPOTIFY_FILL_HOVER: u32 = 0x3be477;
+pub const SPOTIFY_INK: u32 = 0x000000;
+pub const MARK_DEEZER: u32 = 0xa238ff;
+
 pub fn danger_fill() -> Hsla {
     Hsla::from(rgb(DANGER)).alpha(DANGER_FILL_ALPHA)
 }
@@ -84,20 +98,30 @@ pub const SCROLL_THUMB_HOVER: f32 = 0.5;
 /// `--explicit-fill`, `--explicit-ink`: the explicit "E" mark.
 pub const EXPLICIT_FILL: u32 = 0xffffff73;
 pub const EXPLICIT_INK: u32 = 0x000000d1;
+pub const TITLE_MARK_RATIO: f32 = 0.4;
+pub const TITLE_MARK_MIN: f32 = display_text(13.0);
 
-/// Page alpha over the blurred desktop when translucency is on. Secondary text still has 4.5:1
-/// contrast over a pure white wallpaper.
-pub const BG_WINDOW_ALPHA: f32 = 0.82;
+pub const BG_WINDOW_ALPHA: f32 = 0.91;
+pub const SIDEBAR_WINDOW_ALPHA: f32 = 0.90;
+pub const SIDEBAR_WINDOW_LIFT: f32 = 0.045;
+pub const SIDEBAR_FILL_ALPHA: f32 = 0.28;
 
 pub mod size {
-    pub const TEXT_XS: f32 = 14.0;
-    pub const TEXT_SM: f32 = 15.0;
-    pub const TEXT_MD: f32 = 16.0;
-    pub const TEXT_LG: f32 = 18.0;
-    pub const TEXT_SECTION: f32 = 25.0;
-    pub const TEXT_FEATURE: f32 = 21.0;
-    pub const TEXT_SUBTITLE: f32 = 23.0;
-    pub const TEXT_TITLE: f32 = 42.0;
+    use super::{display_text, text_style};
+
+    pub const TEXT_XS: f32 = text_style(11.0);
+    pub const TEXT_SM: f32 = text_style(12.0);
+    pub const TEXT_MD: f32 = text_style(13.0);
+    pub const TEXT_LG: f32 = text_style(15.0);
+    pub const TEXT_SECTION: f32 = display_text(25.0);
+    pub const TEXT_FEATURE: f32 = text_style(17.0);
+    pub const TEXT_SUBTITLE: f32 = display_text(23.0);
+    pub const TEXT_TITLE: f32 = display_text(42.0);
+    pub const BADGE_TEXT: f32 = display_text(12.0);
+    pub const QUALITY_TEXT: f32 = display_text(12.0);
+    pub const QUALITY_BAR_TEXT: f32 = display_text(11.5);
+    pub const MODE_BADGE_TEXT: f32 = display_text(9.5);
+    pub const TOP_RESULT_NAME: f32 = display_text(24.0);
 
     pub const R_XS: f32 = 6.0;
     pub const R_SM: f32 = 8.0;
@@ -123,6 +147,10 @@ pub mod size {
     pub const CHIP_GAP: f32 = 6.0;
     pub const FILTER_ROW_GAP: f32 = 16.0;
     pub const CHIP_VALUE_MAX_W: f32 = 180.0;
+    pub const RECENT_CHIP_GAP: f32 = 8.0;
+    pub const RECENT_QUERIES_SHOWN: usize = 8;
+    pub const RECENT_OPENED_SHOWN: usize = 6;
+    pub const SEARCH_SCOPE_PAGE: usize = 120;
     pub const FILTER_POP_W: f32 = 300.0;
     pub const FILTER_LIST_MAX_H: f32 = 300.0;
     pub const NUMBER_FIELD_W: f32 = 76.0;
@@ -146,9 +174,7 @@ pub mod size {
     /// shown without an avatar.
     pub const FRIEND_MARK: f32 = 13.0;
     pub const FRIEND_MARK_GLYPH: f32 = 8.0;
-    pub const FRIEND_INITIALS: f32 = 11.0;
-    /// A toast's height and side padding. One with an action keeps the height, with its small
-    /// button inset evenly at the right end.
+    pub const FRIEND_INITIALS: f32 = display_text(11.0);
     pub const TOAST_H: f32 = 42.0;
     pub const TOAST_PAD: f32 = 18.0;
     /// How long a toast stays. One with an action stays longer, and hovering keeps it.
@@ -156,7 +182,9 @@ pub mod size {
     pub const TOAST_ACTION_MS: u64 = 5000;
     /// The space above each of the queue's section headings.
     pub const QUEUE_SECTION_GAP: f32 = 14.0;
-    /// Placeholder rows under the Autoplay heading while its songs are being found.
+    pub const QUEUE_LINE_INK: f32 = 0.7;
+    pub const QUEUE_TIME_INK: f32 = 0.65;
+    pub const QUEUE_AUTO_DIM: f32 = 0.6;
     pub const QUEUE_FINDING_ROWS: usize = 3;
     /// A placeholder row's two text lines as quiet blocks. Their height, the gap between them and
     /// their widths as fractions of the row.
@@ -164,19 +192,17 @@ pub mod size {
     pub const ROW_PLACEHOLDER_GAP: f32 = 8.0;
     pub const ROW_PLACEHOLDER_TITLE_W: f32 = 0.55;
     pub const ROW_PLACEHOLDER_ARTIST_W: f32 = 0.35;
-    /// The glyph size and gap of the queue headings' icon buttons, Clear and Shuffle.
+    pub const LATE_SHELF_PLACEHOLDERS: usize = 6;
+    pub const CARD_LINE_HEIGHT: f32 = 1.3;
     pub const QUEUE_HEAD_ICON: f32 = 18.0;
     pub const QUEUE_HEAD_GAP: f32 = 8.0;
     /// The square X button that removes a queue row.
     pub const QUEUE_REMOVE_W: f32 = 28.0;
-    /// Songs dragged out of their list. The card that follows the pointer at a
-    /// `DRAG_OUT_OFFSET_X/Y` offset, the dimming of rows left behind, the drop target's ring, and how
-    /// far a card's drop highlight spreads past its edges.
+    pub const QUEUE_ROW_GLYPH: f32 = 13.0;
     pub const DRAG_OUT_CARD_W: f32 = 280.0;
     pub const DRAG_OUT_OFFSET_X: f32 = 14.0;
     pub const DRAG_OUT_OFFSET_Y: f32 = 12.0;
     pub const DRAG_OUT_DIM: f32 = 0.4;
-    pub const DROP_RING: f32 = 2.0;
     pub const DROP_PAD_CARD: f32 = 8.0;
     /// `--dialog-*`, `--field-pad`, `--cover-pick-*`.
     pub const COVER_PICK_SIZE: f32 = 200.0;
@@ -198,11 +224,12 @@ pub mod size {
     pub const DIALOG_ACTIONS_TOP: f32 = 4.0;
     /// `--menu-*`: every menu, select list and submenu. one text size (`--text-sm`, 13 px at the base scale, as the
     /// platforms' own menus); `--menu-detail-text` for a row's second line, counts and the account's host.
-    pub const MENU_TEXT: f32 = TEXT_SM;
+    pub const MENU_TEXT: f32 = TEXT_MD;
     pub const MENU_DETAIL_TEXT: f32 = TEXT_XS;
-    pub const MENU_MIN_W: f32 = 236.0;
+    pub const MENU_MIN_W: f32 = 100.0;
+    pub const SELECT_MIN_W: f32 = 236.0;
     pub const MENU_MAX_W: f32 = 380.0;
-    pub const MENU_HEADER_W: f32 = 285.0;
+    pub const MENU_HEADER_W: f32 = 260.0 / super::BASE_SCALE;
     pub const MENU_PAD: f32 = 6.0;
     pub const MENU_ROW_H: f32 = 28.0;
     pub const MENU_ROW_PAD_X: f32 = 16.0;
@@ -212,26 +239,26 @@ pub mod size {
     pub const MENU_ICON: f32 = 16.0;
     pub const MENU_END_GAP: f32 = 18.0;
     pub const MENU_CARET: f32 = 13.0;
-    pub const MENU_CHECK: f32 = 7.0;
+    pub const MENU_CHECK: f32 = 12.0;
+    pub const MENU_CHECK_PAD: f32 = 8.0;
     pub const MENU_SPINNER: f32 = 15.0;
     pub const MENU_RULE_INSET: f32 = 13.0;
     pub const MENU_RULE_GAP: f32 = 6.0;
     pub const MENU_EMPTY_PAD_Y: f32 = 10.0;
     pub const MENU_AVATAR: f32 = 34.0;
     pub const MENU_HEADER_PAD_Y: f32 = 8.0;
-    /// `--menu-find-*`: the filter field at the top of a floating list.
-    pub const MENU_FIND_H: f32 = 34.0;
-    pub const MENU_FIND_GAP: f32 = 4.0;
-    pub const MENU_FIND_PAD: f32 = 11.0;
-    pub const MENU_FIND_GLYPH_GAP: f32 = 8.0;
-    pub const MENU_FIND_ICON: f32 = 15.0;
+    pub const MENU_FIND_H: f32 = 24.0 / super::BASE_SCALE;
+    pub const MENU_FIND_SPACE: f32 = 4.0;
+    pub const MENU_FIND_PAD: f32 = 8.0 / super::BASE_SCALE;
+    pub const MENU_FIND_GAP: f32 = 6.0 / super::BASE_SCALE;
+    pub const MENU_FIND_GLYPH: f32 = 15.0;
     /// `--menu-heading-h`, `--menu-heading-icon`, `--menu-heading-gap`.
     pub const MENU_HEADING_H: f32 = 30.0;
     pub const MENU_HEADING_ICON: f32 = 15.0;
     pub const MENU_HEADING_GAP: f32 = 7.0;
     /// `--menu-quick-size`: a song menu's square quick action buttons.
-    pub const MENU_QUICK_SIZE: f32 = 42.0;
-    pub const MENU_QUICK_ICON: f32 = 20.0;
+    pub const MENU_QUICK_SIZE: f32 = 34.0 / super::BASE_SCALE;
+    pub const MENU_QUICK_ICON: f32 = MENU_QUICK_SIZE * 20.0 / 42.0;
     /// `--pin-box-w`, `--pin-box-h`, `--pin-gap`, `--pin-text`.
     pub const PIN_BOX_W: f32 = 54.0;
     pub const PIN_BOX_H: f32 = 62.0;
@@ -245,7 +272,6 @@ pub mod size {
     pub const OUTPUT_BADGE_MAX_W: f32 = 200.0;
     pub const OUTPUT_BADGE_NARROW: f32 = 960.0;
     /// `--quality-glyph`, `--quality-glyph-twin-gap`: the quality badge's lossless wave, as parts of
-    /// the badge text; hi-res stacks the same wave twice, centre to centre this far apart; under the
     /// bar width `QUALITY_BADGE_NARROW` the badge keeps the wave and drops its words.
     pub const QUALITY_GLYPH: f32 = 0.905;
     pub const QUALITY_GLYPH_TWIN_GAP: f32 = 0.419;
@@ -263,11 +289,23 @@ pub mod size {
     pub const SEARCH_FIELD_W: f32 = 384.0;
     pub const SEARCH_FIELD_W_MID: f32 = 260.0;
     pub const SEARCH_FIELD_MAX_SHARE: f32 = 0.42;
-    /// the page width under which the Search page's field gives way to its tools, and how narrow it goes.
-    pub const SEARCH_FIELD_CROWDED: f32 = 1040.0;
     pub const SEARCH_FIELD_MIN_W: f32 = 120.0;
+    pub const GLASS_PILL_PAD: f32 = 3.0;
+    pub const GLASS_DIVIDER_GAP: f32 = 3.0;
+    pub const TOPBAR_GAP: f32 = 12.0;
+    pub const BAR_TOOL_GAP: f32 = 10.0;
     /// `--quality-pop-*`: the quality popover's widest, padding, column and row gaps, its gap above
     /// the badge and its distance from the window's edge.
+    pub const PLAYER_BADGE_GLYPH: f32 = 14.0;
+    pub const PLAYER_BADGE_GAP: f32 = 4.0;
+    pub const PLAYER_BADGE_REST: f32 = 0.8;
+    pub const SLEEP_BADGE_H: f32 = 18.0;
+    pub const SLEEP_BADGE_PAD: f32 = 4.0;
+    pub const MODE_DOT: f32 = 4.0;
+    pub const SMART_SPARKLE: f32 = 0.5;
+    pub const SMART_SPARKLE_OUT: f32 = 0.22;
+    pub const RECOMMENDED_GLYPH: f32 = 11.0;
+    pub const RECOMMENDED_GAP: f32 = 3.0;
     pub const QUALITY_POP_MAX_W: f32 = 400.0;
     pub const QUALITY_POP_PAD_TOP: f32 = 10.0;
     pub const QUALITY_POP_PAD_X: f32 = 14.0;
@@ -276,6 +314,15 @@ pub mod size {
     pub const QUALITY_POP_ROW_GAP: f32 = 7.0;
     pub const QUALITY_POP_GAP: f32 = 8.0;
     pub const QUALITY_POP_EDGE: f32 = 10.0;
+    pub const UPDATE_GLYPH: f32 = 20.0;
+    pub const UPDATE_GLYPH_ARROW: f32 = 12.0;
+    pub const UPDATE_POP_W: f32 = 500.0;
+    pub const UPDATE_POP_PAD: f32 = 22.0;
+    pub const UPDATE_POP_ICON: f32 = 55.0;
+    pub const UPDATE_POP_GAP: f32 = 18.0;
+    pub const UPDATE_POP_HEAD_GAP: f32 = 15.0;
+    pub const UPDATE_POP_OFFSET: f32 = 6.0;
+    pub const UPDATE_POP_EDGE: f32 = 10.0;
     /// the busy glyph's turn, in milliseconds.
     pub const SPIN_PERIOD: u64 = 900;
     /// `--button-small-h`, `--button-small-pad`.
@@ -331,6 +378,30 @@ pub mod size {
     pub const SHEET_COVER_FADE_FROM: f32 = 0.45;
     pub const SHEET_SECTION_GAP: f32 = 22.0;
     pub const SHEET_LABEL_GAP: f32 = 8.0;
+    pub const IMPORT_STATUS_GAP: f32 = 8.0;
+    pub const IMPORT_TOOLS_GAP: f32 = 12.0;
+    pub const IMPORT_ROW_GAP: f32 = 12.0;
+    pub const IMPORT_MODE_W: f32 = 150.0;
+    pub const IMPORT_SPINNER: f32 = 15.0;
+    pub const SPINNER_BUTTON: f32 = 16.0;
+    pub const PAGE_SPINNER: f32 = 28.0;
+    pub const SERVICE_MARK: f32 = 21.0;
+    pub const SERVICE_MARK_GAP: f32 = 8.0;
+    pub const SERVICE_BUTTON_PAD_START: f32 = 12.0;
+    pub const SYNC_BADGE_GAP: f32 = 4.0;
+    pub const SYNC_BADGE_PAD_X: f32 = 8.0;
+    pub const SYNC_BADGE_PAD_Y: f32 = 2.0;
+    pub const SYNC_BADGE_GLYPH: f32 = 10.0;
+    pub const SYNC_OFF_OPACITY: f32 = 0.4;
+    pub const SYNC_MARK: f32 = 14.0;
+    pub const SYNC_STATE_GLYPH: f32 = 16.0;
+    pub const MISSING_TAG_GAP: f32 = 10.0;
+    pub const CHECKBOX_SIZE: f32 = 20.0;
+    pub const CHECKBOX_R: f32 = R_XS;
+    pub const CHECKBOX_GLYPH: f32 = 13.0;
+    pub const SIDEBAR_HEADING_ADD_RIGHT: f32 = 26.0;
+    pub const SIDEBAR_HEADING_ADD_GLYPH: f32 = 13.0;
+    pub const SIDEBAR_HEADING_ADD_BOX: f32 = 22.0;
     /// a hovered link's underline, in device pixels.
     pub const LINK_UNDERLINE: f32 = 1.0;
     /// `--download-mark`, `--download-glyph`, `--download-mark-gap`.
@@ -392,26 +463,31 @@ pub mod size {
     pub const DOCK_MAX_W: f32 = 640.0;
     /// the grab strip on the dock's left edge, `--sidebar-grab-w`'s twin.
     pub const DOCK_GRAB_W: f32 = SIDEBAR_GRAB_W;
-    /// the sidebar's backdrop blur and saturation.
-    pub const SIDEBAR_BLUR: f32 = 38.0;
-    pub const SIDEBAR_SATURATION: f32 = 1.6;
     pub const GLASS_BLUR: f32 = 24.0;
     pub const GLASS_SATURATION: f32 = 1.5;
     /// The backdrop blur of menus, popovers, dialogs and toasts.
     pub const FLOAT_BLUR: f32 = 30.0;
+    pub const FLOAT_CHIP_PAD_X: f32 = 8.0;
+    pub const FLOAT_CHIP_PAD_Y: f32 = 3.0;
+    pub const FLOAT_CHIP_LINE: f32 = 1.2;
     pub const FLOAT_SATURATION: f32 = 1.6;
-    /// `--menu-blur`: the float blur with more colour kept, so the frost reads as what's beneath it.
     pub const MENU_BLUR: f32 = FLOAT_BLUR;
     pub const MENU_SATURATION: f32 = 1.8;
     /// `--bar-blur`.
     pub const BAR_BLUR: f32 = 44.0;
     pub const BAR_SATURATION: f32 = 1.6;
-    /// The expanded player's text scrim. Wide, soft and light so it never reads as a box.
+    pub const SIDEBAR_BLUR: f32 = 14.0;
+    pub const SIDEBAR_UNDER_BLUR: f32 = 30.0;
+    pub const SIDEBAR_BLUR_WIDE: f32 = 57.0;
+    pub const SIDEBAR_NEAR_SHARE: f32 = 0.3;
+    pub const SIDEBAR_WIDE_SHARE: f32 = 0.4;
+    pub const SIDEBAR_BLEED: f32 = 3.0 * SIDEBAR_BLUR_WIDE;
     pub const GLOW_SCRIM_REACH: f32 = 96.0;
     pub const GLOW_SCRIM_BLUR: f32 = 64.0;
     pub const GLOW_SCRIM_MAX: f32 = 0.32;
-    /// A synced lyric line's opacity by distance from the current line. Near, minus a step per line,
-    /// never below the minimum.
+    pub const HEAD_SHADE_H: f32 = 100.0;
+    pub const HEAD_SHADE_HOLD: f32 = 0.5;
+    pub const HEAD_SHADE_MAX: f32 = 0.5;
     pub const LYRIC_DIM_NEAR: f32 = 0.46;
     pub const LYRIC_DIM_STEP: f32 = 0.07;
     pub const LYRIC_DIM_MIN: f32 = 0.14;
@@ -423,6 +499,7 @@ pub mod size {
     pub const LYRIC_BLUR_NEAR: f32 = 1.2;
     pub const LYRIC_BLUR_STEP: f32 = 0.9;
     pub const LYRIC_BLUR_MAX: f32 = 5.5;
+    pub const LYRIC_LIVE_BLUR_MIN: f32 = 0.02;
     /// a lyric line's height as a share of its type size; `--lyric-glow` measures from it.
     pub const LYRIC_LINE_HEIGHT: f32 = 1.22;
     /// `--lyric-glow`: radii are shares of the line height.
@@ -434,11 +511,15 @@ pub mod size {
     pub const LYRIC_FILL_PACE: f32 = 14.0;
     pub const LYRIC_HOLD_MIN: f32 = 0.5;
     pub const LYRIC_GLOW_FADE: f32 = 0.3;
+    pub const LYRIC_LINE_MAX: f32 = 6.0;
     /// `--lyric-peek`, `--lyric-top-clear`: shares of the type size.
     pub const LYRIC_PEEK: f32 = 1.0;
     pub const LYRIC_TOP_CLEAR: f32 = 0.1;
     /// `--lyric-backing-scale`.
     pub const LYRIC_BACKING_SCALE: f32 = 0.62;
+    pub const LYRIC_SECOND_SCALE: f32 = 0.62;
+    pub const LYRIC_SECOND_INK: f32 = 0.62;
+    pub const LYRIC_SECOND_GAP: f32 = 5.0;
     /// `--lyric-gap-*`: sizes are shares of the type size, times in seconds.
     pub const LYRIC_GAP_MIN: f32 = 5.0;
     pub const LYRIC_GAP_BARS: usize = 4;
@@ -450,6 +531,10 @@ pub mod size {
     pub const LYRIC_GAP_POP: f32 = 0.14;
     /// `--lyric-gap-swell-grow`, `--lyric-gap-pop-lead` (seconds).
     pub const LYRIC_GAP_SWELL_GROW: f32 = 0.35;
+    pub const LYRIC_GAP_UNLIT: f32 = 0.24;
+    pub const LYRIC_GAP_GLOW: f32 = 2.5;
+    pub const LYRIC_GAP_SWELL_GLOW: f32 = 0.6;
+    pub const LYRIC_GAP_GLOW_ROOM: f32 = 3.0;
     pub const LYRIC_GAP_POP_LEAD: f32 = 0.05;
     /// `--lyric-gap-bounce-*`: bar i loops at `rate + i * spread` radians a second, offset by `i * phase`.
     pub const LYRIC_GAP_BOUNCE_RATE: f32 = 2.1;
@@ -460,11 +545,23 @@ pub mod size {
     /// `--lyric-plain`, `--lyric-plain-gap`: unsynced lyrics' ink, and the full screen player's gap between their lines.
     pub const LYRIC_PLAIN: f32 = 0.85;
     pub const LYRIC_PLAIN_GAP: f32 = 18.0;
-    /// `--bar-glow-strength`.
-    pub const BAR_GLOW_ALPHA: f32 = 0.24;
-    /// The mini player. Its compact and large sizes, corners, padding and gaps, the compact one's
-    /// buttons and window controls, how solid its tinted glass is, the large one's scrim, and how far
-    /// from a screen corner it first opens.
+    pub const BAR_GLOW_STRENGTH: f32 = 0.36;
+    pub const BAR_GLOW_RISE: f32 = 125.0;
+    pub const BAR_GLOW_SIDE: f32 = 160.0;
+    pub const BAR_GLOW_SPILL: f32 = 80.0;
+    pub const BAR_GLOW_FALLOFF: f32 = 1.5;
+    pub const BAR_GLOW_MASK_STEP: f32 = 4.0;
+    pub const BAR_GLOW_SPREAD_START: f32 = 0.3;
+    pub const BAR_GLOW_SPREAD: f32 = 0.4;
+    pub const BAR_GLOW_DRIFT_PERIOD: f32 = 18.0;
+    pub const BAR_GLOW_DRIFT_REACH: f32 = 0.1;
+    pub const BAR_GLOW_DRIFT_PHASE: f32 = 2.1;
+    pub const BAR_GLOW_DRIFT_RATE: f32 = 30.0;
+    pub const BAR_GLOW_DRIFT_STEPS: u32 = 72;
+    pub const BAR_UNDER_BLUR: f32 = 10.0;
+    pub const BAR_UNDER_BLUR_UNDER: f32 = R_LG;
+    pub const BAR_UNDER_BLUR_FADE: f32 = 8.0;
+    pub const BAR_UNDER_BLUR_SPILL: f32 = 28.0;
     pub const MINI_W: f32 = 366.0;
     pub const MINI_H: f32 = 100.0;
     pub const MINI_LARGE: f32 = 366.0; // the large one is a square.
@@ -535,10 +632,12 @@ pub mod size {
     /// A disabled mode button, like Shuffle during a station.
     pub const MODE_DISABLED: f32 = 0.35;
     pub const SWITCHER_REST: f32 = 0.85;
-    /// The player switcher's height, a 40-token segment inside 4 tokens of padding.
-    pub const SWITCHER_H: f32 = 48.0;
-    /// Blurs for soft copies of artwork. The dock's reflection, Discover's hero wash, the page glow
-    /// and the expanded backdrop. The art bakes blur small copies, so their sigmas approximate these.
+    pub const SWITCHER_CELL_W: f32 = 50.0;
+    pub const SWITCHER_CELL_MIN_W: f32 = 30.0;
+    pub const SWITCHER_CELL_H: f32 = 40.0;
+    pub const SWITCHER_INSET: f32 = 4.0;
+    pub const SWITCHER_H: f32 = SWITCHER_CELL_H + 2.0 * SWITCHER_INSET;
+    pub const SWITCHER_SIDE_GAP: f32 = 10.0;
     pub const REFLECT_BLUR: f32 = 32.0;
     pub const REFLECT_SATURATION: f32 = 1.2;
     /// The dock reflection's opacity.
@@ -551,7 +650,34 @@ pub mod size {
     pub const ARTIST_COLUMNS_GAP: f32 = 44.0;
     pub const ARTIST_COLUMNS_STACK_GAP: f32 = 24.0;
     pub const PAGE_GLOW_SATURATION: f32 = 1.2;
-    /// The strength of Discover's hero wash, the page glow and the expanded player's backdrop glow.
+    pub const PAGE_GLOW_STEP: f32 = 0.02;
+    pub const PAGE_GLOW_CELLS: u32 = 8;
+    pub const PAGE_TONE_L: f32 = 0.32;
+    pub const PAGE_TONE_FLOOR_L: f32 = 0.18;
+    pub const PAGE_TONE_STEP: f32 = 0.01;
+    pub const PAGE_TONE_CONTRAST: f32 = 4.5;
+    pub const PAGE_GLASS_LIGHT: f32 = 0.12;
+    pub const GAMUT_FIT_MIN_C: f32 = 0.02;
+    pub const GAMUT_FIT_STEP: f32 = 0.005;
+    pub const PAGE_TONE_CHROMA_GAIN: f32 = 1.2;
+    pub const PAGE_TONE_CHROMA_MAX: f32 = 0.105;
+    pub const PAGE_LIFT_L: f32 = 0.045;
+    pub const PAGE_LIFT_C: f32 = 1.08;
+    pub const PAGE_GLASS_L: f32 = 0.1;
+    pub const PAGE_GLASS_TINT: f32 = 0.38;
+    pub const PAGE_INK_T3: (f32, f32, f32) = (0.78, 0.7, 0.05);
+    pub const PAGE_INK_T2: (f32, f32, f32) = (0.86, 0.6, 0.045);
+    pub const PAGE_INK_LINE: (f32, f32, f32) = (0.86, 0.6, 0.13);
+    pub const PAGE_INK_ROW: (f32, f32, f32) = (0.9, 0.5, 0.08);
+    pub const PAGE_TONE_SOLID: f32 = 0.28;
+    pub const PAGE_TONE_FADE: f32 = 0.62;
+    pub const PAGE_TONE_FADE_OPACITY: f32 = 0.55;
+    pub const PAGE_TONE_REACH: f32 = 1100.0;
+    pub const PAGE_TONE_REACH_WINDOW: f32 = 1.25;
+    pub const PAGE_TINT_H: f32 = 460.0;
+    pub const PAGE_TINT_TOP: f32 = 0.56;
+    pub const PAGE_TINT_MID: f32 = 0.34;
+    pub const PAGE_TINT_MID_AT: f32 = 0.62;
     pub const HERO_GLOW_OPACITY: f32 = 0.6;
     pub const PAGE_GLOW_OPACITY: f32 = 0.72;
     pub const PLAYER_GLOW_OPACITY: f32 = 0.55;
@@ -561,18 +687,29 @@ pub mod size {
     pub const PLAYER_GLOW_SATURATION: f32 = 1.3;
     /// The expanded backdrop glow's deviation, in CSS pixels.
     pub const PLAYER_GLOW_BLUR: f32 = 110.0;
+    pub const DUET_INK_L: f32 = 0.86;
+    pub const DUET_INK_C: f32 = 0.14;
+    pub const DUET_GLOW_TINT: f32 = 0.35;
+    pub const DUET_LIGHT: f32 = 0.26;
+    pub const DUET_LIGHT_DOCK_SHARE: f32 = 0.5;
+    pub const DUET_LIGHT_SPOT: (f32, f32) = (0.7, 0.35);
+    pub const DUET_LIGHT_REACH: f32 = 0.55;
+    pub const DUET_LIGHT_FAR: f32 = 0.35;
+    pub const DUET_LIGHT_PLAIN: f32 = 0.32;
     pub const EDGE_BLUR: f32 = 24.0;
     pub const EDGE_SATURATION: f32 = 1.4;
     /// The lower part of the top edge that fades out.
     pub const EDGE_FADE: f32 = 0.45;
     /// A slight page-color dimming so controls read over the blur.
     pub const EDGE_TINT: f32 = 0.62;
-    /// The margin the sidebar, dock and bottom bar keep from the window's edges.
-    pub const WINDOW_INSET: f32 = 10.0;
-    /// The window's own corner radius, 10px at 100% on every desktop.
-    pub const WINDOW_RADIUS: f32 = 10.0 / 0.875;
-    /// The window's outline and shadow, in real pixels outside the interface scale. Only for Linux
-    /// client-side decorations, since Windows and macOS draw their own.
+    pub const PANEL_GAP: f32 = 6.0;
+    pub const SIDEBAR_ROW_INSET: f32 = 12.0;
+    pub const WINDOW_MIN_W: f32 = 620.0;
+    pub const WINDOW_MIN_H: f32 = 480.0;
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub const WINDOW_RADIUS: f32 = 16.0;
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const WINDOW_RADIUS_WINDOWS: f32 = 8.0;
     pub const FRAME_OUTLINE_WIDTH: f32 = 1.0;
     pub const FRAME_OUTLINE_ALPHA: f32 = 0.11;
     pub const FRAME_SHADOW_BLUR: f32 = 20.0;
@@ -595,6 +732,9 @@ pub mod size {
     pub const TOPBAR_H: f32 = 76.0;
     pub const PILL_H: f32 = 56.0;
     pub const CONTROL_H: f32 = 40.0;
+    pub const SCROLL_ARROW_W: f32 = 34.0;
+    pub const SCROLL_ARROW_H: f32 = 62.0;
+    pub const SCROLL_ARROW_GLYPH: f32 = 31.0;
     /// `--segmented-*`: `GLASS` is the larger page size, a full pill.
     pub const SEGMENTED_H: f32 = 28.0;
     pub const SEGMENTED_R: f32 = R_XS;
@@ -604,6 +744,7 @@ pub mod size {
     pub const SEGMENTED_DIVIDER_INSET: f32 = 6.0;
     pub const ICON_W: f32 = 38.0;
     pub const ICON_BUTTON_H: f32 = 34.0;
+    pub const ICON_BUTTON_GLYPH: f32 = 20.0;
     /// `--bar-art`, `--bar-art-inset`, `--bar-line-gap`.
     pub const BAR_ART: f32 = 38.0;
     pub const BAR_ART_INSET: f32 = 11.0;
@@ -611,11 +752,11 @@ pub mod size {
     /// `--bar-art-grow`, `--bar-art-expand`.
     pub const BAR_ART_EXPAND: f32 = 22.0;
     pub const BAR_ART_GROW: f32 = 1.08;
-    /// `--bar-scrub-rest`, `--bar-scrub-hover`, `--bar-scrub-rise`, `--bar-scrub-reach`, `--bar-rows-dim`.
     pub const BAR_SCRUB_REST: f32 = 2.0;
     pub const BAR_SCRUB_HOVER: f32 = 5.0;
     pub const BAR_SCRUB_RISE: f32 = 6.0;
     pub const BAR_SCRUB_REACH: f32 = 8.0;
+    pub const BAR_ROWS_BLUR: f32 = 5.0;
     pub const BAR_ROWS_DIM: f32 = 0.45;
     /// `--active-fill-size`: a multiple of the glyph.
     pub const ACTIVE_FILL_SIZE: f32 = 1.7;
@@ -657,6 +798,7 @@ pub mod size {
     pub const SECTION_GAP: f32 = 42.0;
     /// A section heading's gap above its rows or cards, and to a button at its right.
     pub const SHELF_HEAD_GAP: f32 = 16.0;
+    pub const TOP_ROW_GAP: f32 = 24.0;
     /// `--shelf-fade` and `--shelf-gap` with the dock fully in: a shelf fades out over the first and stops the second short of the dock.
     pub const SHELF_FADE: f32 = 130.0;
     pub const SHELF_GAP: f32 = 4.0;
@@ -678,7 +820,16 @@ pub mod size {
     pub const NARROW_HERO_ART: f32 = 180.0;
     /// Compact two-line rows, such as album tracks and genre rows.
     pub const MINI_ROW_H: f32 = 65.0;
-    /// Genre tiles' width over height, and the genre rows' minimum width.
+    pub const HEAD_META_GAP: f32 = 14.0;
+    pub const HEAD_ACTIONS_GAP: f32 = 28.0;
+    pub const ACTION_ROW_GAP: f32 = 8.0;
+    pub const ACTIONS_LIST_GAP: f32 = 32.0;
+    pub const WIDE_ROW_MIN_W: f32 = 225.0;
+    pub const WIDE_ROW_ROWS: usize = 3;
+    pub const WIDE_ROW_H: f32 = 64.0;
+    pub const WIDE_ROW_GAP: f32 = 10.0;
+    pub const WIDE_ROW_PAD: f32 = 8.0;
+    pub const WIDE_ROW_THUMB: f32 = 48.0;
     pub const GENRE_TILE_RATIO: f32 = 4.0 / 3.0;
     pub const GENRE_CHIP_W: f32 = 250.0;
     /// The name's inset from a genre tile's top and left, as fractions of the tile's width.
@@ -697,10 +848,12 @@ pub mod size {
     pub const GENRE_FAN: [FanCard; 3] = [FanCard { x: 0.0, y: 0.0, deg: 10.0 }, FanCard { x: -0.30, y: 0.0, deg: -2.0 }, FanCard { x: -0.56, y: 0.0, deg: -14.0 }];
     pub const GENRE_FAN_HOVER: [FanCard; 3] = [FanCard { x: 0.0, y: -0.03, deg: 13.0 }, FanCard { x: -0.34, y: -0.02, deg: -3.0 }, FanCard { x: -0.64, y: 0.0, deg: -18.0 }];
     pub const GENRE_FAN_SINGLE: FanCard = FanCard { x: 0.0, y: 0.0, deg: 6.0 };
-    /// A tinted tile's gradient angle and how much the far end darkens.
+    pub const GENRE_FAN_STEPS: u32 = 4;
     pub const TILE_FILL_ANGLE: f32 = 150.0;
     pub const TILE_FILL_SHADE: f32 = 0.7;
-    /// The maximum lightness a tint background may have under light text.
+    pub const TILE_INK_L: f32 = 0.86;
+    pub const TILE_INK_CHROMA: f32 = 0.11;
+    pub const TILE_INK_BOOST: f32 = 1.6;
     pub const TINT_TEXT_SAFE_L: f32 = 0.47;
     /// `--album-*`.
     pub const ALBUM_HEAD_GAP: f32 = 25.0;
@@ -714,7 +867,7 @@ pub mod size {
     pub const COUNTDOWN_PAD_Y: f32 = 14.0;
     pub const COUNTDOWN_PAD_X: f32 = 28.0;
     pub const COUNTDOWN_CELL_W: f32 = 92.0;
-    pub const COUNTDOWN_NUMBER: f32 = 34.0;
+    pub const COUNTDOWN_NUMBER: f32 = display_text(34.0);
     pub const COUNTDOWN_LABEL: f32 = TEXT_XS;
     pub const COUNTDOWN_LABEL_GAP: f32 = 4.0;
     /// `--row-unavailable-opacity`.
@@ -728,6 +881,9 @@ pub mod size {
     pub const COVER_MARK_TEXT: f32 = 0.052;
     pub const COVER_MARK_GLYPH: f32 = 0.076;
     pub const COVER_MARK_GAP: f32 = 0.029;
+    pub const COVER_BRAND_LOCKUP: f32 = 0.055;
+    pub const COVER_BRAND_TOP: f32 = 0.04;
+    pub const COVER_BRAND_END: f32 = 0.045;
     /// `--art-glyph`: the stand-in glyph's icon box as a share of its artwork's size.
     pub const ART_GLYPH: f32 = 0.406;
     /// `--card-text-gap`.
@@ -740,13 +896,26 @@ pub mod size {
     pub const STATION_FACE: f32 = 0.133;
     pub const STATION_FACE_GAP: f32 = 0.019;
     pub const STATION_FACES_BOTTOM: f32 = 0.19;
-    pub const STATION_RING: f32 = 0.007;
     pub const STATION_INSET: f32 = 0.029;
     pub const STATION_FACE_HOVER: f32 = 1.12;
     pub const STATION_FACE_SPREAD: f32 = 0.014;
     pub const STATION_SHADE: f32 = 0.88;
     pub const STATION_SHADE_END: f32 = 0.55;
     pub const STATION_MARK_SHADE_END: f32 = 0.34;
+    pub const MIX_TILE_PAD: f32 = STATION_PAD;
+    pub const MIX_WASH_CONTRAST: f32 = 1.1;
+    pub const MIX_WASH_TINT: f32 = 0.25;
+    pub const MIX_WASH_SHADE_END: f32 = 0.4;
+    pub const MIX_FAN_SIZE: f32 = 0.40;
+    pub const MIX_FAN_MID: f32 = 0.48;
+    pub const MIX_FAN: [FanCard; 3] = [FanCard { x: -0.125, y: 0.013, deg: -12.0 }, FanCard { x: 0.0, y: 0.0, deg: 0.0 }, FanCard { x: 0.125, y: 0.013, deg: 12.0 }];
+    pub const MIX_FAN_HOVER: [FanCard; 3] = [FanCard { x: -0.165, y: 0.023, deg: -16.0 }, FanCard { x: 0.0, y: -0.02, deg: 0.0 }, FanCard { x: 0.165, y: 0.023, deg: 16.0 }];
+    pub const MIX_FAN_SINGLE: FanCard = FanCard { x: 0.0, y: 0.0, deg: 0.0 };
+    pub const VIVID_BOTTOM_L: (f32, f32) = (0.56, 0.64);
+    pub const VIVID_BOOST: f32 = 4.0;
+    pub const VIVID_CHROMA: (f32, f32) = (0.05, 0.22);
+    pub const VIVID_TOP_L: f32 = 0.55;
+    pub const VIVID_TOP_C: f32 = 0.5;
     /// `--shadow-art` as (color, y offset, blur, spread).
     pub const SHADOW_ART: (u32, f32, f32, f32) = (0x000000b3, 20.0, 48.0, -20.0);
     /// The floating panel shadow as (color, y offset, blur, spread).
@@ -764,9 +933,193 @@ pub mod size {
     pub const SIDEBAR_MIN_WINDOW: f32 = 860.0;
     /// The narrow-window width, where the sidebar becomes a drawer.
     pub const NARROW_WINDOW: f32 = SIDEBAR_MIN_WINDOW;
-    /// The narrowest page beside the dock, at the narrowest window that can dock with the sidebar
-    /// open and the dock at its default width.
-    pub const DOCK_MIN_CONTENT: f32 = DOCK_MIN_WINDOW - SIDEBAR_W - WINDOW_INSET * 2.0 - DOCK_W;
+    pub const DOCK_MIN_CONTENT: f32 = DOCK_MIN_WINDOW - SIDEBAR_W - DOCK_W;
+
+    pub const FLOW_BASE_L: f32 = 0.60;
+    pub const FLOW_BLOB_L: [f32; 4] = [0.68, 0.55, 0.64, 0.50];
+    pub const FLOW_CHROMA: f32 = 0.21;
+    pub const FLOW_HUE_STEPS: [f32; 4] = [0.0, -35.0, 30.0, 0.0];
+    pub const FLOW_MUDDY: (f32, f32) = (70.0, 135.0);
+    pub const FLOW_BLOB: (f32, f32) = (1.3, 0.9);
+    pub const FLOW_STOPS: [(f32, f32); 5] = [(0.0, 0.8), (0.25, 0.6), (0.55, 0.36), (0.8, 0.14), (1.0, 0.0)];
+    pub const FLOW_SHADE: f32 = 0.38;
+    pub const FLOW_SHADE_REACH: f32 = 0.5;
+    pub const PICK_PHOTO: f32 = 132.0;
+    pub const PICK_GAP: f32 = 22.0;
+    pub const PICK_CARD_PAD: f32 = 26.0;
+    pub const PICK_HEAD_MIN: f32 = 360.0;
+    pub const PICK_RING: f32 = 3.5;
+    pub const PICK_RING_GAP: f32 = 3.0;
+    pub const PICK_CHECK: f32 = 30.0;
+    pub const PICK_CHECK_GLYPH: f32 = 13.5;
+    pub const PICK_CHECK_INSET: f32 = 0.04;
+    pub const PICK_PAGE: usize = 24;
+    pub const PICK_SUGGEST: usize = 3;
+    pub const PICK_OFFER_MAX: usize = 240;
+    pub const ROUNDUP_BANNER_H: f32 = 230.0;
+    pub const ROUNDUP_BANNER_PAD_X: f32 = 40.0;
+    pub const ROUNDUP_BANNER_TITLE: f32 = display_text(54.0);
+    pub const ROUNDUP_BANNER_TITLE_W: f32 = 600.0;
+    pub const ROUNDUP_BANNER_YEAR: f32 = display_text(170.0);
+    pub const ROUNDUP_BANNER_YEAR_PAD: f32 = 36.0;
+    pub const ROUNDUP_BANNER_YEAR_GAP: f32 = 32.0;
+    pub const ROUNDUP_BANNER_YEAR_MIN_W: f32 = 220.0;
+    pub const ROUNDUP_BANNER_YEAR_FADE: f32 = 0.15;
+    pub const ROUNDUP_BANNER_YEAR_ALPHA: f32 = 0.55;
+    pub const ROUNDUP_BANNER_YEAR_DOT: f32 = 0.76;
+    pub const ROUNDUP_BANNER_REGION: f32 = 1.0;
+    pub const ROUNDUP_BANNER_SCAN_DEPTH: f32 = 0.72;
+    pub const ROUNDUP_BANNER_QUIET: [f32; 4] = [0.0, 0.1, 0.6, 0.9];
+    pub const ROUNDUP_BANNER_SCRIM: [(f32, f32); 3] = [(0.7, 0.0), (0.35, 0.45), (0.0, 0.75)];
+    pub const ROUNDUP_BANNER_GAP: f32 = 8.0;
+    pub const ROUNDUP_BANNER_BUTTON_GAP: f32 = 10.0;
+    pub const ROUNDUP_BANNER_TITLE_MIN: f32 = 0.5;
+    pub const ROUNDUP_SLIDE: (f32, f32) = (1400.0 / super::BASE_SCALE, 875.0 / super::BASE_SCALE);
+    pub const ROUNDUP_MAX_W: f32 = 760.0 / super::BASE_SCALE;
+    pub const ROUNDUP_ROW: f32 = 72.0;
+    pub const ROUNDUP_NUMBER: f32 = display_text(190.0);
+    pub const ROUNDUP_HERO: f32 = display_text(104.0);
+    pub const ROUNDUP_NAME: f32 = display_text(120.0);
+    pub const ROUNDUP_HEAD: f32 = display_text(64.0);
+    pub const ROUNDUP_RANK: f32 = display_text(44.0);
+    pub const ROUNDUP_RANK_LEAD: f32 = display_text(46.0);
+    pub const ROUNDUP_STAT: f32 = display_text(46.0);
+    pub const ROUNDUP_ROW_NAME: f32 = display_text(40.0);
+    pub const ROUNDUP_LEAD_LINE: f32 = display_text(36.0);
+    pub const ROUNDUP_SMALL_NAME: f32 = display_text(28.0);
+    pub const ROUNDUP_GENRE_TITLE: f32 = display_text(84.0);
+    pub const ROUNDUP_NUMBER_LABEL: f32 = display_text(48.0);
+    pub const ROUNDUP_LEAD: f32 = display_text(30.0);
+    pub const ROUNDUP_FACT: f32 = display_text(24.0);
+    pub const ROUNDUP_MARK: f32 = 56.0 / super::BASE_SCALE;
+    pub const ROUNDUP_GENRE_BARS: f32 = 1.6;
+    pub const ROUNDUP_RULE: f32 = 0.3;
+    pub const ROUNDUP_LABEL: f32 = text_style(11.0);
+    pub const ROUNDUP_WIDE: f32 = 1100.0 / super::BASE_SCALE;
+    pub const ROUNDUP_COLUMN: f32 = 540.0 / super::BASE_SCALE;
+    pub const ROUNDUP_LIST_NAME: f32 = 440.0 / super::BASE_SCALE;
+    pub const ROUNDUP_GAP: f32 = 70.0 / super::BASE_SCALE;
+    pub const ROUNDUP_ART: f32 = 400.0 / super::BASE_SCALE;
+    pub const ROUNDUP_FAN_ART: f32 = 300.0 / super::BASE_SCALE;
+    pub const ROUNDUP_FACE_ART: f32 = 150.0 / super::BASE_SCALE;
+    pub const ROUNDUP_PLAY_ART: f32 = 170.0 / super::BASE_SCALE;
+    pub const ROUNDUP_DAY_ART: f32 = 120.0 / super::BASE_SCALE;
+    pub const ROUNDUP_MONTH_ART: (f32, f32) = (232.0 / super::BASE_SCALE, 120.0 / super::BASE_SCALE);
+    pub const ROUNDUP_BAR_H: f32 = 3.0 / super::BASE_SCALE;
+    pub const ROUNDUP_BAR_GAP: f32 = 6.0;
+    pub const ROUNDUP_BUTTON_H: f32 = 50.0;
+    pub const ROUNDUP_BUTTON_PAD: f32 = 30.0;
+    pub const ROUNDUP_BOTTOM: f32 = 34.0;
+    pub const ROUNDUP_EVERY: f32 = 9.0;
+    pub const ROUNDUP_RISE: f32 = 26.0 / super::BASE_SCALE;
+    pub const ROUNDUP_REVEAL: f32 = 0.6;
+    pub const ROUNDUP_REVEAL_REDUCED: f32 = 0.4;
+    pub const ROUNDUP_ARRIVE_SCALE: f32 = 0.94;
+    pub const ROUNDUP_ARRIVE_RISE: f32 = 18.0 / super::BASE_SCALE;
+    pub const ROUNDUP_ARRIVE: f32 = 0.8;
+    pub const ROUNDUP_TEASER_IN: f32 = 0.2;
+    pub const ROUNDUP_TEASER_OUT: f32 = 1.9;
+    pub const ROUNDUP_RESULT: f32 = 2.3;
+    pub const ROUNDUP_STEP: f32 = 0.6;
+    pub const ROUNDUP_RANK_FIRST: f32 = 1.0;
+    pub const ROUNDUP_RANK_GAP: f32 = 0.55;
+    pub const ROUNDUP_RANK_OPEN: f32 = 0.5;
+    pub const ROUNDUP_RANK_LAND: f32 = 1.0;
+    pub const ROUNDUP_COUNT: f32 = 1.2;
+    pub const ROUNDUP_COUNT_LONG: f32 = 2.4;
+    pub const ROUNDUP_MONTH_FIRST: f32 = 0.9;
+    pub const ROUNDUP_MONTH_GAP: f32 = 0.28;
+    pub const ROUNDUP_BUILD_END: f32 = 7.0;
+    pub const ROUNDUP_BEAT: f32 = 0.35;
+    pub const ROUNDUP_FADE: f32 = 0.45;
+    pub const ROUNDUP_TRANSITION: f32 = 1.2;
+    pub const ROUNDUP_TRANSITION_REDUCED: f32 = 0.35;
+    pub const ROUNDUP_BUILD_AFTER: f32 = 0.85;
+    pub const ROUNDUP_FLY_FLASH: f32 = 0.06;
+    pub const ROUNDUP_FLY_GROW: f32 = 0.25;
+    pub const ROUNDUP_COLOR_SHIFT: f32 = 1.5;
+    pub const ROUNDUP_COLOR_K: usize = 5;
+    pub const ROUNDUP_COLOR_SIDE: u32 = 40;
+    pub const ROUNDUP_COLOR_CHROMA: (f32, f32) = (0.07, 0.2);
+    pub const ROUNDUP_COLOR_BOOST: f32 = 1.4;
+    pub const ROUNDUP_WARM_HUE: f32 = 62.0;
+    pub const ROUNDUP_COLOR_L: [f32; 5] = [0.32, 0.42, 0.27, 0.38, 0.23];
+    pub const ROUNDUP_RANK_L: f32 = 0.84;
+    pub const ROUNDUP_ART_WAIT: f32 = 3.0;
+    pub const ROUNDUP_HUES: [f32; 16] = [295.0, 245.0, 0.0, 160.0, 215.0, 215.0, 27.0, 300.0, 335.0, 27.0, 265.0, 160.0, 0.0, 160.0, 230.0, 245.0];
+    pub const ROUNDUP_LANDED_HUE: f32 = 230.0;
+    pub const ROUNDUP_FIELD_BASE: u32 = 0x121214;
+    pub const ROUNDUP_RING: [(f32, f32, f32); 4] = [(0.86, 0.09, 0.0), (0.66, 0.17, 0.0), (0.58, 0.19, -30.0), (0.72, 0.15, 28.0)];
+    pub const ROUNDUP_FIELD_DOWN: f32 = 4.0;
+    pub const ROUNDUP_DOT_PITCH: f32 = 3.0;
+    pub const ROUNDUP_SCAN_DEPTH: f32 = 0.36;
+    pub const ROUNDUP_STARS: f32 = 1.3;
+    pub const ROUNDUP_FIELD_STILL: f32 = 40.0;
+    pub const ROUNDUP_SLIDE_EXPORT_SCALE: f32 = 2.0;
+    pub const ROUNDUP_QUIET: [f32; 4] = [0.14, 0.2, 0.86, 0.82];
+    pub const ROUNDUP_QUIET_TITLE: [f32; 4] = [0.14, 0.36, 0.86, 0.7];
+    pub const ROUNDUP_INK_CHROMA: f32 = 0.14;
+    pub const ROUNDUP_INK_FROM: f32 = 0.78;
+    pub const ROUNDUP_INK_CONTRAST: f32 = 3.0;
+    pub const ROUNDUP_UNDER_TEXT: f32 = 0.45;
+    pub const ROUNDUP_BODY_INK: (f32, f32, f32) = (0.9, 0.035, 6.0);
+    pub const ROUNDUP_DIM_INK: (f32, f32, f32) = (0.78, 0.05, 4.5);
+    pub const ROUNDUP_PICTURE_CHROMA: f32 = 0.035;
+    pub const ROUNDUP_PICTURE_HUE_GAP: f32 = 25.0;
+    pub const ROUNDUP_LINE_GAP: f32 = 0.12;
+    pub const ROUNDUP_GLOW: [(f32, f32); 2] = [(3.0, 0.8), (8.0, 0.35)];
+    pub const ROUNDUP_GLOW_WARM: f32 = 1.0;
+    pub const ROUNDUP_GLOW_FADE: f32 = 0.8;
+    pub const ROUNDUP_SNIPPET_AT: f32 = 0.3;
+    pub const ROUNDUP_SNIPPET_FADE: f32 = 0.8;
+    pub const ROUNDUP_ISS_ORBIT: f32 = 92.7;
+    pub const ROUNDUP_FACE_INK: u32 = 0x121217;
+    pub const ROUNDUP_RUNNERS_UP: usize = 4;
+    pub const ROUNDUP_LAPS_ART: f32 = 340.0 / super::BASE_SCALE;
+    pub const ROUNDUP_LAPS_GLOBE: f32 = 0.56;
+    pub const ROUNDUP_LAPS_STATION: f32 = 0.17;
+    pub const ROUNDUP_LAPS_STATION_AT: (f32, f32) = (0.44, -0.28);
+    pub const ROUNDUP_TITLE_ROOM: f32 = 160.0;
+    pub const ROUNDUP_FIT_MIN: f32 = 0.3;
+    pub const ROUNDUP_SONG_TURN: f32 = -3.0;
+    pub const ROUNDUP_YEAR_TILE: f32 = display_text(64.0);
+    pub const ROUNDUP_EXPORT_PX: (u32, u32) = (1080, 1920);
+    pub const ROUNDUP_EXPORT_POINTS: (f32, f32) = (810.0, 1440.0);
+    pub const ROUNDUP_EXPORT_MARK: f32 = 26.0;
+    pub const ROUNDUP_EXPORT_EDGE: f32 = 56.0;
+    pub const ROUNDUP_SUMMARY_BELOW: f32 = 120.0;
+    pub const ROUNDUP_SUMMARY_GAP: f32 = 18.0;
+    pub const ROUNDUP_SUMMARY_MIN: f32 = 0.2;
+    pub const ROUNDUP_TOOL_LEAD: f32 = 4.0;
+    pub const ROUNDUP_TOOL_GAP: f32 = 6.0;
+    pub const ROUNDUP_TOOL_PAD: f32 = 12.0;
+    pub const ROUNDUP_TOOL_GLYPH: f32 = 16.0;
+    pub const ROUNDUP_TOOL_CARET: f32 = 9.0;
+    pub const ROUNDUP_TOOL_POP_PAD: f32 = 14.0;
+    pub const ROUNDUP_TOOL_POP_GAP: f32 = 10.0;
+    pub const ROUNDUP_HEAD_GAP: f32 = 14.0;
+    pub const ROUNDUP_BELOW_BARS: f32 = 24.0;
+    pub const ROUNDUP_FACE_EDGE: f32 = 64.0;
+    pub const ROUNDUP_FACE_HERO_TOP: f32 = 90.0;
+    pub const ROUNDUP_FACE_HERO_H: f32 = 620.0;
+    pub const ROUNDUP_FACE_ART_R: f32 = 26.0;
+    pub const ROUNDUP_FACE_LABEL: f32 = 23.0;
+    pub const ROUNDUP_FACE_ROW: f32 = 28.0;
+    pub const ROUNDUP_FACE_STAT: f32 = 66.0;
+    pub const ROUNDUP_FACE_FOOT: f32 = 26.0;
+    pub const ROUNDUP_FACE_MARK: f32 = 30.0;
+    pub const ROUNDUP_FACE_LIGHT: u32 = 0xf9f7fa;
+    pub const ROUNDUP_FACE_DARK: u32 = 0x121214;
+    pub const ROUNDUP_POSTER_PAPER: u32 = 0xeceae5;
+    pub const ROUNDUP_POSTER_NIGHT: u32 = 0x151517;
+    pub const ROUNDUP_POSTER_EDGE: f32 = 52.0;
+    pub const ROUNDUP_POSTER_TITLE: f32 = 112.0;
+    pub const ROUNDUP_POSTER_ROW: f32 = 30.0;
+    pub const ROUNDUP_POSTER_SMALL: f32 = 23.0;
+    pub const ROUNDUP_POSTER_MARK: f32 = 22.0;
+    pub const ROUNDUP_POSTER_WIDTH: f32 = 75.0;
+    pub const ROUNDUP_ART_SHADOW: (u32, f32, f32) = (0x00000059, 60.0, 16.0);
+    pub const ROUNDUP_LIGHT_SHADOW: (u32, f32, f32) = (0x0000002e, 36.0, 10.0);
 }
 
 /// Animation lengths in seconds and the Reduce Motion switch. `progress` and `follow` finish at
@@ -794,10 +1147,14 @@ pub mod motion {
     pub const HEAT_FLASH_END: f32 = 0.12;
     /// `--toggle-fade`.
     pub const TOGGLE_FADE: f32 = 0.2;
+    pub const MENU_HOLD: f32 = 0.4;
     /// `--lyric-move`, `--lyric-ease`, `--lyric-stagger`.
     pub const LYRIC_MOVE: f32 = 0.62;
+    pub const DUET_LIGHT_MOVE: f32 = 0.9;
     /// `--lyric-move-lead`: so the line is in place before it's sung.
     pub const LYRIC_MOVE_LEAD: f32 = LYRIC_MOVE;
+    pub const LYRIC_FRAME: f32 = 1.0 / 60.0;
+    pub const LYRIC_OVERLAP_MIN: f32 = LYRIC_MOVE;
     pub const LYRIC_EASE: [f32; 4] = [0.3, 1.18, 0.4, 1.0];
     /// `--lyric-bounce`.
     pub const LYRIC_BOUNCE: f32 = 0.35;
@@ -816,9 +1173,11 @@ pub mod motion {
     pub const LYRIC_WAVE_OUT: f32 = 0.45;
     pub const EASE_IN_OUT: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
     pub const EASE_OUT: [f32; 4] = [0.0, 0.0, 0.58, 1.0];
-    /// an even speed, for a turning glyph.
-    pub const LINEAR: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    pub const SHELF_SCROLL: f32 = 0.3;
     pub const LYRIC_STAGGER: f32 = 0.03;
+    pub const LYRIC_MOVE_SETTLE: f32 = 1.4;
+    pub const LYRIC_MOVE_DELAY_MIN: f32 = 1.0 / 120.0;
+    pub const LYRIC_STAGGER_LINES: usize = 8;
     /// `--cover-pause`.
     pub const COVER_PAUSE: f32 = 0.5;
     /// seconds per `PressPhase` step: `--press-in` going down, `--press-out` going up; `--press-swap`.
@@ -839,20 +1198,32 @@ pub mod motion {
     pub const REVEAL_GRACE: f32 = 0.3;
     /// Rows sliding apart and closing up during a drag.
     pub const DRAG_SLIDE: f32 = 0.17;
-    /// A page's tint fading to another.
+    pub const DRAG_READ_WAIT: f32 = 0.4;
     pub const TINT_FADE: f32 = 0.32;
     /// Art fading in over its placeholder.
     pub const ART_FADE: f32 = 0.18;
     /// `--panel-slide`: the sidebar, side player and bar sliding in and out while the page resizes with them.
     pub const PANEL_SLIDE: f32 = 0.3;
+    pub const PILL_SLIDE: f32 = 0.5;
+    pub const PILL_EASE: [f32; 4] = LYRIC_EASE;
+    pub const PILL_STRETCH: f32 = 1.14;
+    pub const PILL_STRETCH_Y: f32 = 0.94;
+    pub const PILL_STRETCH_PEAK: f32 = 0.2;
+    pub const PILL_PRESS: f32 = 0.92;
+    pub const PILL_LEAVE_SCALE: f32 = 0.8;
+    pub const PILL_FADE: f32 = FAST;
     /// `--song-fade`: the player's artwork and title cross-fading on a song change.
     pub const SONG_FADE: f32 = 0.25;
-    /// `--view-fade`, `--view-rise` (tokens): the player's views cross-fading, the incoming one rising.
-    pub const VIEW_FADE: f32 = 0.22;
-    pub const VIEW_RISE: f32 = 8.0;
+    pub const VIEW_FADE: f32 = 0.26;
+    pub const VIEW_ZOOM: f32 = 0.97;
+    pub const SWITCH_DIP: f32 = 0.96;
+    pub const SWITCH_DIP_IN: f32 = 0.09;
+    pub const SWITCH_DIP_BACK: f32 = 0.24;
     /// `--page-fade`, `--page-rise` (tokens): a new page fading in rising, or falling after Back.
     pub const PAGE_FADE: f32 = 0.15;
     pub const PAGE_RISE: f32 = 6.0;
+    pub const SCROLL_RESTORE_WAIT: f32 = 2.0;
+    pub const PAGE_SPINNER_DELAY: f32 = 0.3;
     /// `--land-fade`, `--land-stagger`: a page's sections fading in as their content arrives, one after another.
     pub const LAND_FADE: f32 = 0.24;
     pub const LAND_STAGGER: f32 = 0.04;
@@ -866,10 +1237,6 @@ pub mod motion {
     pub const ROW_FLASH: f32 = 0.35;
     /// An overlay scrollbar fading out once scrolling stops.
     pub const SCROLLBAR_FADE: f32 = 0.2;
-    /// a time constant.
-    pub const LYRIC_DIM: f32 = 0.11;
-    /// Sync progress. Without a total, a segment `SYNC_SWEEP_SPAN` of the bar wide sweeps across every
-    /// `SYNC_SWEEP` seconds. A later sync shows only once it has run `SYNC_SHOW_AFTER`.
     pub const SYNC_SWEEP: f32 = 1.4;
     pub const SYNC_SWEEP_SPAN: f32 = 0.3;
     pub const SYNC_SHOW_AFTER: f32 = 10.0;
@@ -920,13 +1287,6 @@ pub mod motion {
         if reduced() || secs <= 0.0 { 1.0 } else { (elapsed / secs).clamp(0.0, 1.0) }
     }
 
-    /// The fraction of the remaining distance a value following its goal with time constant `secs`
-    /// covers in `dt`.
-    pub fn follow(dt: f32, secs: f32) -> f32 {
-        if reduced() || secs <= 0.0 { 1.0 } else { 1.0 - (-dt / secs).exp() }
-    }
-
-    /// `HOVER_EASE` at linear progress `p`, solving the cubic-bezier for x with Newton's method.
     pub fn hover_ease(p: f32) -> f32 {
         cubic_bezier(HOVER_EASE, p)
     }
@@ -997,6 +1357,9 @@ pub struct Theme {
     pub accent_soft: Srgb,
     /// The window is translucent, so the page and sidebar let the blurred desktop through.
     pub translucent: bool,
+    pub covered: bool,
+    pub dim_chrome: bool,
+    pub ink: Option<crate::page_tone::PageInk>,
 }
 
 const ON_ACCENT_DARK: u32 = 0x0b1220;
@@ -1004,7 +1367,7 @@ const ON_ACCENT_DARK: u32 = 0x0b1220;
 impl Theme {
     pub fn new(accent_rgb: u32, zoom: f32, translucent: bool) -> Self {
         let accent = Srgb::hex(accent_rgb);
-        Self { zoom, accent, on_accent: Self::contrast_text(accent), accent_soft: accent.mix(Srgb::hex(0xffffff), 0.55), translucent }
+        Self { zoom, accent, on_accent: Self::contrast_text(accent), accent_soft: accent.mix(Srgb::hex(0xffffff), 0.55), translucent, covered: false, dim_chrome: false, ink: None }
     }
 
     /// White or the dark ink, whichever has more APCA contrast on the accent.
@@ -1045,10 +1408,10 @@ impl Theme {
         rgba(0xffffffe6)
     }
     pub fn t2(&self) -> Rgba {
-        rgba(0xffffffad)
+        self.ink.map_or(rgba(0xffffffad), |i| i.t2)
     }
     pub fn t3(&self) -> Rgba {
-        rgba(0xffffff91)
+        self.ink.map_or(rgba(0xffffff91), |i| i.t3)
     }
     /// Pure white, for page and item titles and selected items.
     pub fn t_em(&self) -> Rgba {
@@ -1062,6 +1425,24 @@ impl Theme {
     pub fn t_nav_section(&self) -> Rgba {
         self.t_em()
     }
+    pub fn t_inactive(&self) -> Rgba {
+        rgba(0xffffff5c)
+    }
+    pub fn t_inactive_glyph(&self) -> Rgba {
+        rgba(0xffffff3d)
+    }
+    pub fn selected_inactive(&self) -> Rgba {
+        self.row()
+    }
+    pub fn chrome_ink(&self, ink: impl Into<Hsla>) -> Hsla {
+        if self.dim_chrome { self.t_inactive().into() } else { ink.into() }
+    }
+    pub fn chrome_glyph(&self, ink: impl Into<Hsla>) -> Hsla {
+        if self.dim_chrome { self.t_inactive_glyph().into() } else { ink.into() }
+    }
+    pub fn chrome_selected(&self) -> Rgba {
+        if self.dim_chrome { self.selected_inactive() } else { self.hover() }
+    }
     /// `--cover-mark-ink`.
     pub fn cover_mark_ink(&self) -> Rgba {
         rgba(0xffffffbf)
@@ -1072,10 +1453,6 @@ impl Theme {
     }
     pub fn essentials_paper(&self) -> Srgb {
         Srgb::hex(0xc9c9c9)
-    }
-    /// `--station-ring-ink`.
-    pub fn station_ring_ink(&self) -> Rgba {
-        rgba(0xffffffb3)
     }
     /// `--t-on-art`, `--knob`, `--on-danger`.
     pub fn t_on_art(&self) -> Hsla {
@@ -1109,7 +1486,7 @@ impl Theme {
         rgba(0xffffff1f)
     }
     pub fn row(&self) -> Rgba {
-        rgba(0xffffff12)
+        self.ink.map_or(rgba(0xffffff12), |i| i.row)
     }
     pub fn hover(&self) -> Rgba {
         rgba(0xffffff1a)
@@ -1146,7 +1523,7 @@ impl Theme {
         self.t3()
     }
     pub fn line(&self) -> Rgba {
-        rgba(0xffffff14)
+        self.ink.map_or(rgba(0xffffff14), |i| i.line)
     }
     /// `--active-fill`.
     pub fn active_fill(&self) -> Rgba {
@@ -1193,12 +1570,11 @@ impl Theme {
     pub fn menu_glass(&self) -> Rgba {
         rgba(0x5f5f6469)
     }
-    /// `--dialog-glass`; `dialog_fill` without blur.
     pub fn dialog_glass(&self) -> Rgba {
         rgba(0x26262ae0)
     }
     pub fn dialog_fill(&self) -> Rgba {
-        rgba(0x26262afa)
+        rgb(DIALOG_FILL)
     }
     /// The scrim behind a dialog and the sidebar drawer.
     pub fn scrim(&self) -> Rgba {
@@ -1212,9 +1588,11 @@ impl Theme {
     pub fn countdown_divider(&self) -> Rgba {
         self.glass_divider()
     }
-    /// `--row-selected`.
     pub fn row_selected(&self) -> Hsla {
-        self.accent.hsla(0.3)
+        if self.covered { self.row_selected_muted().into() } else { self.accent.hsla(0.3) }
+    }
+    pub fn row_selected_muted(&self) -> Rgba {
+        rgba(0xffffff29)
     }
     /// `--row-flash-fill`.
     pub fn row_flash_fill(&self) -> Hsla {
@@ -1241,10 +1619,7 @@ impl Theme {
     }
     /// A drop target under dragged songs, filled with the accent at 24% and ringed in the accent.
     pub fn drop_target(&self) -> Hsla {
-        self.accent.hsla(0.24)
-    }
-    pub fn drop_target_edge(&self) -> Hsla {
-        self.accent_hsla()
+        self.accent.mix(crate::color::Srgb::hex(0xffffff), 0.5).hsla(0.16)
     }
     /// A queue row hovered or selected over the tinted player.
     pub fn on_art_hover(&self) -> Rgba {
@@ -1264,24 +1639,41 @@ impl Theme {
     pub fn switcher_edge(&self) -> Rgba {
         rgba(0xffffff38)
     }
-    /// The panel glass of the sidebar and the Settings and Equalizer cards, so page tints reach
-    /// behind it without a hard edge. When translucent it's a white overlay letting through as much
-    /// of the blurred desktop as the page.
-    pub fn panel_glass(&self) -> Rgba {
-        if self.translucent { rgba(0xffffff07) } else { rgba(0x1f1f21b3) }
+    /// the drawer's solid color, or the docked sidebar's fill over the page and `sidebar_underlay` beneath it,
+    /// so a plain page keeps the solid lift and a toned one shows through at `1 - SIDEBAR_FILL_ALPHA`.
+    pub fn sidebar_material(&self, opaque: bool) -> Rgba {
+        let lift = rgba(0xffffff14);
+        let bg = rgb(BG);
+        let lifted = |lift: f32| {
+            let mix = |c: f32| c + (1.0 - c) * lift;
+            Rgba { r: mix(bg.r), g: mix(bg.g), b: mix(bg.b), a: 1.0 }
+        };
+        if opaque {
+            return lifted(lift.a);
+        }
+        let (alpha, target) = if self.translucent { (SIDEBAR_WINDOW_ALPHA, lifted(SIDEBAR_WINDOW_LIFT)) } else { (1.0, lifted(lift.a)) };
+        let under = self.sidebar_underlay().a;
+        let fill = |want: f32, back: f32| ((want * alpha - (1.0 - SIDEBAR_FILL_ALPHA) * under * back) / SIDEBAR_FILL_ALPHA).clamp(0.0, 1.0);
+        Rgba { r: fill(target.r, bg.r), g: fill(target.g, bg.g), b: fill(target.b, bg.b), a: SIDEBAR_FILL_ALPHA }
     }
-    /// The panel glass for pages whose tint or glow reaches behind the sidebar. A white lift over a
-    /// bright photo washes out the text, so these always get the dark glass.
-    pub fn sidebar_glass(&self) -> Rgba {
-        rgba(0x1f1f21b3)
+    /// the window's background beneath the page's tone, thinned in a translucent window so the sidebar keeps `SIDEBAR_WINDOW_ALPHA`.
+    pub fn sidebar_underlay(&self) -> Rgba {
+        let alpha = if self.translucent { SIDEBAR_WINDOW_ALPHA } else { 1.0 };
+        Rgba { a: (alpha - SIDEBAR_FILL_ALPHA) / (1.0 - SIDEBAR_FILL_ALPHA), ..rgb(BG) }
+    }
+    pub fn sidebar_seam(&self) -> Rgba {
+        rgba(0xffffff1f)
+    }
+    pub fn panel_gap(&self) -> Pixels {
+        px(size::PANEL_GAP)
     }
     /// `--glass` over `--bg`, nearly opaque so scrolled rows stay unreadable behind pills.
     pub fn glass_fill(&self) -> Rgba {
-        rgba(0x27272afa)
+        self.ink.map_or(rgba(0x27272afa), |i| i.glass_fill)
     }
     /// `--glass`, for pills that frost what passes under them.
     pub fn glass(&self) -> Rgba {
-        rgba(0x3a3a3e75)
+        self.ink.map_or(Rgba { a: GLASS_ALPHA, ..rgb(0x3a3a3e) }, |i| i.glass)
     }
     /// The bar glass over the page, for renderers without backdrop blur.
     pub fn bar_fill(&self) -> Rgba {
@@ -1318,5 +1710,44 @@ impl Theme {
     }
     pub fn popularity_heat_top(&self) -> Hsla {
         gpui::white()
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+    use crate::color::Srgb;
+    use crate::page_tone::contrast;
+
+    fn over(top: Rgba, under: Srgb) -> Srgb {
+        let mix = |a: f32, b: f32| a * top.a + b * (1.0 - top.a);
+        Srgb { r: mix(top.r, under.r), g: mix(top.g, under.g), b: mix(top.b, under.b) }
+    }
+
+    #[test]
+    fn docked_sidebar_matches_the_solid_one_over_a_plain_page() {
+        let t = Theme::new(crate::color::DEFAULT_ACCENT, 1.0, false);
+        let solid = t.sidebar_material(true);
+        let docked = over(t.sidebar_material(false), over(t.sidebar_underlay(), Srgb::hex(BG)));
+        for (a, b) in [(docked.r, solid.r), (docked.g, solid.g), (docked.b, solid.b)] {
+            assert!((a - b).abs() < 0.5 / 255.0, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn labels_keep_contrast_over_a_bright_page() {
+        let t = Theme::new(crate::color::DEFAULT_ACCENT, 1.0, false);
+        let half_white = Srgb { r: 0.5, g: 0.5, b: 0.5 };
+        assert!(contrast(Srgb { r: 1.0, g: 1.0, b: 1.0 }, over(t.sidebar_material(false), half_white)) >= 4.5);
+    }
+
+    #[test]
+    fn translucent_labels_keep_contrast_over_a_white_desktop() {
+        let t = Theme::new(crate::color::DEFAULT_ACCENT, 1.0, true);
+        let (under, fill) = (t.sidebar_underlay(), t.sidebar_material(false));
+        assert!((fill.a + (1.0 - fill.a) * under.a - SIDEBAR_WINDOW_ALPHA).abs() < 1e-4);
+        let lit = |c: f32, u: f32| fill.a * c + (1.0 - fill.a) * under.a * u + (1.0 - SIDEBAR_WINDOW_ALPHA);
+        let shown = Srgb { r: lit(fill.r, under.r), g: lit(fill.g, under.g), b: lit(fill.b, under.b) };
+        assert!(contrast(Srgb { r: 1.0, g: 1.0, b: 1.0 }, shown) >= 4.5);
     }
 }

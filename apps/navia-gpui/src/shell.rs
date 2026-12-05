@@ -32,9 +32,21 @@ use crate::selection::Selection;
 use crate::testing::{self, FrameClock, Sample, ScriptAction};
 use crate::theme::size::*;
 use crate::theme::{BASE_SCALE, Theme, motion};
-use crate::thumb_cache::ThumbCache;
+use crate::thumb_cache::{ThumbCache, ThumbKey};
 
-actions!(navia, [ZoomIn, ZoomOut, ZoomReset, Dismiss, FocusSearch, PlaySelected, OpenSettings, GetInfo, ToggleMiniPlayer, CheckForUpdates, Quit]);
+actions!(
+    navia,
+    [
+        ZoomIn, ZoomOut, ZoomReset, Dismiss, FocusSearch, PlaySelected, OpenSettings, GetInfo, GoBack, GoForward, ToggleMiniPlayer, CheckForUpdates, ImportPlaylists, Quit, PlayPause, NextSong, PreviousSong,
+        ToggleShuffle, RepeatOff, RepeatAll, RepeatOne, VolumeUp, VolumeDown, ToggleSidebar, ToggleLyrics, ToggleQueue, ToggleFullScreenPlayer
+    ]
+);
+
+pub const VOLUME_STEP: f32 = 5.0;
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = navia, no_json)]
+pub struct GoToPage(pub usize);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -47,6 +59,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-i", GetInfo, None),
         KeyBinding::new("enter", PlaySelected, None),
+        KeyBinding::new("alt-left", GoBack, None),
+        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("space", PlayPause, None),
+        KeyBinding::new("ctrl-right", NextSong, None),
+        KeyBinding::new("ctrl-left", PreviousSong, None),
+        KeyBinding::new("ctrl-up", VolumeUp, None),
+        KeyBinding::new("ctrl-down", VolumeDown, None),
+        KeyBinding::new("f9", ToggleSidebar, None),
+        KeyBinding::new("ctrl-shift-f", ToggleFullScreenPlayer, None),
+        KeyBinding::new("ctrl-alt-m", ToggleMiniPlayer, None),
     ]);
 }
 
@@ -127,6 +149,7 @@ pub struct Player {
     pub queue_pos: usize,
     pub song_ix: Option<usize>,
     pub position: f32,
+    pub reported: Option<(f32, std::time::Instant)>,
     pub playing: bool,
     /// Off, all, or one. With one the song repeats at its end, but Next and Previous still move.
     pub repeat: navia_core::audio::player::Repeat,
@@ -153,6 +176,9 @@ pub struct Player {
     pub device_volume: Option<f32>,
     /// the output device's own rate while it's known (not through the Linux sound server)
     pub device_rate: Option<u32>,
+    pub smart: bool,
+    pub recommended: Vec<bool>,
+    pub sleep: Option<navia_core::audio::sleep::SleepTimer>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -278,7 +304,9 @@ pub struct Shell {
     pub airplay_ui: crate::view_airplay::AirPlayUi,
     pub edit_playlist: Option<crate::view_edit_playlist::EditPlaylist>,
     pub public_pending: crate::view_edit_playlist::PublicPending,
-    /// Share links, with the list and the Share or Edit Link dialog.
+    pub import: Option<crate::view_playlist_import::ImportDialog>,
+    pub source_watch: crate::view_playlist_import::SourceWatch,
+    pub spotify_ui: crate::view_spotify_account::SpotifyUi,
     pub shares: crate::view_shares::SharesState,
     pub genres: Arc<Vec<crate::model::Genre>>,
     pub artist_index: HashMap<SharedString, u32>,
@@ -296,6 +324,8 @@ pub struct Shell {
     pub autoplay_ready: bool,
     /// Autoplay has new seeds to ask the server about once the queue shows.
     pub autoplay_wants_fetch: bool,
+    pub autoplay_stale: bool,
+    pub autoplay_refreshed_from: Option<u32>,
     /// songs the server answered with no similar songs for, so Song Radio can hide.
     pub no_song_radio: HashSet<SharedString>,
     /// The source of the next list played, set by whoever starts it, such as a radio. Otherwise the page's.
@@ -317,6 +347,7 @@ pub struct Shell {
     pub sync_meter_now: std::cell::Cell<bool>,
     pub sync_meter_last: std::cell::Cell<bool>,
     pub page: crate::pages::Page,
+    pub home_told: Option<(usize, bool)>,
     pub page_data: u64,
     pub shelf_counter: usize,
     pub page_numbers: Rc<Vec<Option<u32>>>,
@@ -327,10 +358,14 @@ pub struct Shell {
     pub page_mini_artist: bool,
     /// For You as last built, which its mix cards and the mix page read.
     pub for_you: std::sync::Arc<crate::model::ForYouPage>,
-    /// The mix page's column sort. Mixes otherwise keep their own order.
+    pub top_range: Option<crate::model::TopRange>,
+    pub roundup: crate::view_roundup::RoundupUi,
+    pub artist_pick: crate::view_artist_pick::ArtistPickUi,
     pub mix_sort: Option<crate::view_rows::ColumnSort>,
     /// Save as Playlist is in progress.
     pub saving_mix: bool,
+    pub spotify_saving: Option<(String, String)>,
+    pub spotify_generation: u64,
     pub window_scale: f32,
     pub albums_view: crate::view_albums::AlbumsView,
     pub album_detail: crate::view_album::AlbumDetail,
@@ -356,12 +391,15 @@ pub struct Shell {
     /// The Get Info sheet, while open.
     pub info: Option<crate::view_info::InfoSheet>,
     pub about: Option<crate::view_about::AboutSheet>,
+    pub not_recommended: Vec<navia_core::library::not_recommended::NotRecommendedEntry>,
+    pub not_recommended_open: bool,
     /// Get Info's link and button keys this frame, and the copy button last pressed.
     pub info_links: usize,
     pub info_copied: Option<(SharedString, Instant)>,
     /// The password couldn't be saved, so Settings says it will be asked for again.
     pub keyring_note: bool,
-    /// This account's Deezer choice.
+    pub spotify_ask_open: bool,
+    pub spotify_ask_shown: Option<crate::core_library::spotify_connect::SpotifySignIn>,
     pub deezer: crate::deezer_choice::DeezerChoice,
     /// This account's Autoplay mode, read when the account attaches.
     pub autoplay_mode: navia_core::engine::AutoplayMode,
@@ -393,13 +431,15 @@ pub struct Shell {
     pub format_check_started: bool,
     pub sample_mode: bool,
     pub quality_pop: crate::quality_badge::QualityPopover,
-    /// The playlist table's Remove from This Playlist state, when its rows can be removed.
+    pub sleep_badge_gen: u64,
     pub playlist_remove: Option<crate::view_playlist::PlaylistRemove>,
     pub layout_override: Option<Pixels>,
     pub hero_bakes: crate::shell_data::BakeCache,
     bench_route: Option<Route>,
     pub history: Vec<Route>,
     pub history_pos: usize,
+    pub page_steps: HashMap<usize, crate::view_topbar::PageStep>,
+    pub scroll_restore: Option<(gpui::ListOffset, std::time::Instant)>,
     /// counts page changes, and which way the last one went (1 forward, -1 Back), for the page's entrance.
     pub page_entry: (u64, f32),
     /// songs just queued or added to a playlist, and when, so their rows light and fade back (`ROW_FLASH`).
@@ -428,6 +468,10 @@ pub struct Shell {
     /// How many dock bakes were requested, for the scripted drag check.
     dock_bake_requests: u64,
     pub tints: HashMap<SharedString, Srgb>,
+    pub artless: HashSet<SharedString>,
+    pub palettes: HashMap<SharedString, std::sync::Arc<[Srgb]>>,
+    pub page_tone: Option<crate::page_tone::PageTone>,
+    pub duet_light: crate::view_duet::DuetLight,
     pub playlist_tints: crate::shell_data::PlaylistTints,
     pub lyrics: Vec<LyricLine>,
     /// the current song's lines as the server sent them, for preparing again when the backing line switch changes.
@@ -440,27 +484,29 @@ pub struct Shell {
     pub song_filters: crate::view_filters::LibraryFilters,
     /// The Artists page's filters.
     pub artist_filters: crate::view_filters::LibraryFilters,
-    /// Save as Smart Playlist's rules, and a note on what didn't carry over, for the editor it opens.
+    pub album_filters: crate::view_filters::LibraryFilters,
     pub smart_prefill: Option<(String, Option<String>)>,
     pub lyrics_view: LyricsState,
+    pub lyrics_parked: LyricsState,
     pub lyric_raster: LyricRaster,
     /// The user scrolled the lyrics. Following resumes at the next line.
     pub lyrics_user_scrolled: bool,
     /// Something in the lyrics is still easing, so another frame is needed.
     pub lyrics_animating: bool,
+    pub lyric_layer_press: (u64, bool),
     /// the player's scrolling names, one view each (`marquee`).
     pub marquees: crate::marquee::Marquees,
     pub queue_list: gpui::ListState,
-    pub(crate) queue_key: (usize, usize, usize, bool, bool, usize),
+    pub(crate) queue_key: (usize, usize, usize, usize, bool, usize),
     pub(crate) lyrics_song: Option<SharedString>,
+    pub(crate) lyrics_revision: u32,
     pub expanded_bg: Option<(SharedString, u32, u32, Arc<RenderImage>)>,
     /// The expanded backdrop's brightness grid, for the text scrim.
     pub expanded_peaks: Option<Arc<crate::art::PeakGrid>>,
     /// The player root and the controls, as drawn last frame.
     pub expanded_controls: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     pub expanded_requested: Option<(SharedString, u32, u32)>,
-    pub bar_glow: Option<(SharedString, u32, u32, Arc<RenderImage>)>,
-    pub bar_glow_requested: Option<(SharedString, u32, u32)>,
+    pub bar_glow: Option<gpui::Entity<crate::bar_glow::BarGlow>>,
     pub list_scroll: UniformListScrollHandle,
     pub featured_scroll: gpui::ScrollHandle,
     pub dock_art_scroll: gpui::ScrollHandle,
@@ -486,14 +532,16 @@ pub struct Shell {
     pub row_drag_seq: u64,
     /// A link in a song row took this press, so the row ignores it.
     pub link_pressed: Option<Instant>,
+    pub hovered_link: Option<(gpui::ElementId, std::ops::Range<usize>)>,
     /// A lifted row's list is scrolling at its edge, or its rows are still sliding to open the gap.
     pub rows_autoscrolling: bool,
     /// The queue list item of the first Up Next row, set as the queue renders.
     pub queue_rows_first: usize,
     /// The page song list whose rows can be dragged now, set by the playlist page.
     pub reorder_list: Option<usize>,
-    /// This visit's Recommended section on a playlist page, and its rows' page list.
+    pub insert_list: Option<usize>,
     pub recommended: Option<crate::view_recommended::Recommended>,
+    pub keeping: Vec<(String, u64)>,
     pub recommended_list: Option<usize>,
     /// A playlist order shown while its save is in flight, by playlist.
     pub playlist_order_override: HashMap<SharedString, Vec<u32>>,
@@ -521,7 +569,6 @@ pub struct Shell {
     /// The desktop blurs behind windows, so Translucency defaults on and its hint follows. The
     /// switch works either way.
     pub blur_detected: bool,
-    /// the desktop's accent colour, followed live for the System accent choice.
     pub system_accent: Option<u32>,
     /// the desktop can draw the title bar (`xdg-decoration`), so Navia's own frame is a choice in Settings.
     pub system_frame_available: bool,
@@ -538,23 +585,24 @@ pub struct Shell {
     pub button_style: ButtonStyle,
     pub window_controls: WindowControls,
     pub maximized: bool,
-    /// The window's edge this frame, with shadow margin and corners per side. None when tiled.
+    pub window_active: bool,
     pub edge: chrome::Frame,
     /// The main window's input region as last set.
     input_region: Option<Option<gpui::Bounds<Pixels>>>,
     /// The main window's observers for button layout, activation and visibility. Recreated each
     /// time the window opens.
     _window_subs: Vec<Subscription>,
-    pending_scroll: Option<f32>,
-    /// The tray icon, whose commands arrive on the shell's own task.
+    pub(crate) pending_scroll: Option<f32>,
     pub tray: Option<crate::tray::AppTray>,
     #[cfg(target_os = "linux")]
     pub app_menu: Option<crate::app_menu::AppMenu>,
     pub app_menu_state: Option<crate::app_menu::MenuState>,
+    pub app_menu_click: bool,
     /// Settings > Open at login, as the desktop has it (`autostart.rs`).
     pub open_at_login: crate::autostart::OpenAtLogin,
     /// The last update check's outcome.
     pub update_status: crate::updates::UpdateStatus,
+    pub update_notice: crate::updates::UpdateNotice,
     /// The main window's size when it was last closed to the tray, so it comes back the same.
     pub closed_size: Option<gpui::Size<Pixels>>,
     /// Whether a tray host was present when last checked, and when. For Settings' hint.
@@ -572,16 +620,22 @@ impl Shell {
         })
     }
 
-    /// Connects a newly opened main window. Sets up observers, focus, the close button's tray or
-    /// quit choice, and a scripted run's steps the first time.
+    pub fn chrome_theme(&self) -> Theme {
+        Theme { dim_chrome: !self.window_active, ..self.theme }
+    }
+
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let button_layout_changed = cx.observe_button_layout_changed(window, |this, _, cx| {
             this.button_layout = chrome::current_layout(cx);
             cx.notify();
         });
-        // The window shadow is lighter when the window isn't active.
-        let activation_changed = cx.observe_window_activation(window, |this, _, cx| {
+        let activation_changed = cx.observe_window_activation(window, |this, window, cx| {
             this.marquees_refresh(cx);
+            if window.is_window_active()
+                && let Some(core) = this.core.as_ref()
+            {
+                core.lib.refresh_linked_playlists();
+            }
             cx.notify()
         });
         let visibility_changed = cx.observe_window_visibility(window, |this, visibility, window, cx| this.window_visibility_changed(visibility.is_visible(), window, cx));
@@ -749,6 +803,9 @@ impl Shell {
             airplay_ui: Default::default(),
             edit_playlist: None,
             public_pending: Default::default(),
+            import: None,
+            source_watch: Default::default(),
+            spotify_ui: Default::default(),
             shares: Default::default(),
             genres: Arc::default(),
             artist_index: HashMap::new(),
@@ -760,6 +817,8 @@ impl Shell {
             autoplay_context: 0,
             autoplay_ready: false,
             autoplay_wants_fetch: false,
+            autoplay_stale: false,
+            autoplay_refreshed_from: None,
             no_song_radio: HashSet::new(),
             plays: 0,
             play_source: None,
@@ -773,6 +832,7 @@ impl Shell {
             sync_meter_now: Default::default(),
             sync_meter_last: Default::default(),
             page: crate::pages::Page::default(),
+            home_told: None,
             page_data: 0,
             shelf_counter: 0,
             page_numbers: Rc::default(),
@@ -781,8 +841,13 @@ impl Shell {
             page_heat: Default::default(),
             page_mini_artist: false,
             for_you: Default::default(),
+            top_range: None,
+            roundup: Default::default(),
+            artist_pick: Default::default(),
             mix_sort: None,
             saving_mix: false,
+            spotify_saving: None,
+            spotify_generation: 0,
             window_scale: 1.0,
             albums_view: Default::default(),
             album_detail: Default::default(),
@@ -802,9 +867,13 @@ impl Shell {
             confirm: None,
             info: None,
             about: None,
+            not_recommended: Vec::new(),
+            not_recommended_open: false,
             info_links: 0,
             info_copied: None,
             keyring_note: false,
+            spotify_ask_open: false,
+            spotify_ask_shown: None,
             deezer: Default::default(),
             autoplay_mode: Default::default(),
             downloads_view: Default::default(),
@@ -829,11 +898,14 @@ impl Shell {
             sample_mode: std::env::var_os("NAVIA_SAMPLE").is_some(),
             playlist_remove: None,
             quality_pop: Default::default(),
+            sleep_badge_gen: 0,
             layout_override: None,
             hero_bakes: Default::default(),
             bench_route: None,
             history: vec![Route::Home],
             history_pos: 0,
+            page_steps: HashMap::new(),
+            scroll_restore: None,
             page_entry: (0, 1.0),
             row_flash: None,
             page_land: None,
@@ -843,7 +915,7 @@ impl Shell {
             selection_list: ListId::Songs,
             bar_volume: Default::default(),
             bar_raise: Default::default(),
-            player: Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None },
+            player: Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None },
             dragging: None,
             seek_bounds: Rc::new(RefCell::new(Bounds::default())),
             volume_bounds: Rc::new(RefCell::new(Bounds::default())),
@@ -857,6 +929,10 @@ impl Shell {
             dock_generation: 0,
             dock_bake_requests: 0,
             tints: HashMap::new(),
+            artless: HashSet::new(),
+            palettes: HashMap::new(),
+            page_tone: None,
+            duet_light: Default::default(),
             playlist_tints: Default::default(),
             lyrics: Vec::new(),
             lyrics_written: Vec::new(),
@@ -865,21 +941,24 @@ impl Shell {
             tint_requested: HashSet::new(),
             song_filters: Default::default(),
             artist_filters: Default::default(),
+            album_filters: Default::default(),
             smart_prefill: None,
             lyrics_view: LyricsState::default(),
+            lyrics_parked: LyricsState::for_full_player(),
             lyric_raster,
             lyrics_user_scrolled: false,
             lyrics_animating: false,
+            lyric_layer_press: (0, false),
             marquees: Default::default(),
             queue_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.0)),
-            queue_key: (usize::MAX, usize::MAX, usize::MAX, false, false, 0),
+            queue_key: (usize::MAX, usize::MAX, usize::MAX, 0, false, 0),
             lyrics_song: None,
+            lyrics_revision: 0,
             expanded_bg: None,
             expanded_peaks: None,
             expanded_controls: Rc::new(RefCell::new([Bounds::default(); 2])),
             expanded_requested: None,
             bar_glow: None,
-            bar_glow_requested: None,
             list_scroll: UniformListScrollHandle::new(),
             featured_scroll: gpui::ScrollHandle::new(),
             dock_art_scroll: gpui::ScrollHandle::new(),
@@ -899,10 +978,13 @@ impl Shell {
             drop_marks: Default::default(),
             row_drag_seq: 0,
             link_pressed: None,
+            hovered_link: None,
             rows_autoscrolling: false,
             queue_rows_first: 0,
             reorder_list: None,
+            insert_list: None,
             recommended: None,
+            keeping: Vec::new(),
             recommended_list: None,
             playlist_order_override: HashMap::new(),
             slots: crate::slots::Slots::new(cx),
@@ -929,6 +1011,7 @@ impl Shell {
             button_style: ButtonStyle::detect(),
             window_controls: WindowControls::default(),
             maximized: false,
+            window_active: true,
             edge: chrome::Frame::default(),
             input_region: None,
             _window_subs: Vec::new(),
@@ -936,11 +1019,13 @@ impl Shell {
             tray,
             open_at_login: crate::autostart::current(),
             update_status: crate::updates::UpdateStatus::Idle,
+            update_notice: Default::default(),
             closed_size: None,
             tray_host: (true, None),
             #[cfg(target_os = "linux")]
             app_menu,
             app_menu_state: None,
+            app_menu_click: false,
             script_attached: false,
         }
     }
@@ -1025,6 +1110,8 @@ impl Shell {
         self.autoplay_rows.clear();
         self.autoplay_context = 0;
         self.autoplay_ready = false;
+        self.autoplay_stale = false;
+        self.autoplay_refreshed_from = None;
         self.autoplay_generation += 1;
         self.no_song_radio.clear();
         self.download_progress.clear();
@@ -1050,17 +1137,21 @@ impl Shell {
         self.hero_bakes = Default::default();
         self.history = vec![Route::Home];
         self.history_pos = 0;
+        self.page_steps.clear();
+        self.scroll_restore = None;
         self.expanded = false;
         self.selection = Selection::default();
-        self.player = Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None };
+        self.player = Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None };
         self.dock_bake = None;
         self.dock_requested = None;
         self.expanded_bg = None;
         self.expanded_peaks = None;
         self.expanded_requested = None;
         self.bar_glow = None;
-        self.bar_glow_requested = None;
         self.tints.clear();
+        self.palettes.clear();
+        self.artless.clear();
+        self.page_tone = None;
         self.playlist_tints = Default::default();
         self.tint_requested.clear();
         self.lyrics.clear();
@@ -1069,7 +1160,9 @@ impl Shell {
         self.lyrics_loading = false;
         self.song_filters = Default::default();
         self.artist_filters = Default::default();
-        self.queue_key = (usize::MAX, usize::MAX, usize::MAX, false, false, 0);
+        self.album_filters = Default::default();
+        self.artist_pick = Default::default();
+        self.queue_key = (usize::MAX, usize::MAX, usize::MAX, 0, false, 0);
         self.downloads_view = Default::default();
         self.prefs.save();
         cx.notify();
@@ -1111,7 +1204,7 @@ impl Shell {
                 order.sort_by_key(|i| std::cmp::Reverse(added.get(songs[*i as usize].album_id.as_ref()).copied()));
             }
         }
-        if self.sort_desc && matches!(self.sort, SortKey::Title | SortKey::Artist | SortKey::Album | SortKey::Length | SortKey::MostPlayed) {
+        if self.sort_desc && matches!(self.sort, SortKey::Title | SortKey::Artist | SortKey::Album | SortKey::Length | SortKey::MostPlayed | SortKey::Year) {
             order.reverse();
         }
         if self.sort == SortKey::Added && self.songs_added_head && !self.sort_desc {
@@ -1260,13 +1353,29 @@ impl Shell {
                 let id = song.id.clone();
                 cx.spawn(async move |this, cx| {
                     let song_id = id.clone();
-                    let (lines, writers) = cx.background_spawn(async move { (library.lyrics(&id), library.lyrics_writers(&id)) }).await;
+                    let (lines, writers) = cx.background_spawn({
+                        let (library, id) = (library.clone(), id.clone());
+                        async move { (library.lyrics(&id), library.lyrics_writers(&id)) }
+                    })
+                    .await;
                     this.update(cx, |shell, cx| {
                         shell.on_lyrics_loaded(&song_id, !lines.is_empty());
                         shell.lyrics_by = (!writers.is_empty()).then(|| writers.join(", ").into());
                         shell.lyrics_written = lines.clone();
-                        shell.lyrics = crate::lyrics::prepare(lines, shell.prefs.backing_vocals_line);
+                        shell.lyrics = crate::lyrics::prepare(lines, shell.prefs.backing_vocals_line, shell.prefs.sweeps_untimed());
                         shell.lyrics_loading = false;
+                        cx.notify();
+                    })
+                    .ok();
+                    let Some(lines) = cx.background_spawn(async move { library.refreshed_lyrics(&id) }).await else { return };
+                    this.update(cx, |shell, cx| {
+                        if shell.lyrics_song.as_ref() != Some(&song_id) {
+                            return;
+                        }
+                        shell.on_lyrics_loaded(&song_id, !lines.is_empty());
+                        shell.lyrics_written = lines.clone();
+                        shell.lyrics = crate::lyrics::prepare(lines, shell.prefs.backing_vocals_line, shell.prefs.sweeps_untimed());
+                        shell.lyrics_revision = shell.lyrics_revision.wrapping_add(1);
                         cx.notify();
                     })
                     .ok();
@@ -1292,9 +1401,21 @@ impl Shell {
     }
 
     pub fn thumb(&mut self, album_id: &SharedString, size: u32) -> Option<Arc<RenderImage>> {
+        let key = self.thumb_shown(album_id, size)?;
+        self.thumbs.get_mut(&key).and_then(|e| e.image.clone())
+    }
+
+    pub fn thumb_settled(&mut self, album_id: &SharedString, size: u32) -> bool {
+        let _ = self.thumb(album_id, size);
+        let key = (album_id.clone(), crate::thumb_cache::size_bucket(size));
+        self.thumbs.get_mut(&key).is_none_or(|e| e.image.is_some() || !e.loading)
+    }
+
+    fn thumb_shown(&mut self, album_id: &SharedString, size: u32) -> Option<ThumbKey> {
         if album_id.is_empty() {
             return None; // A song row that hasn't loaded yet.
         }
+        let size = crate::thumb_cache::size_bucket(size);
         let key = (album_id.clone(), size);
         let frame = self.frame;
         let mut retrying = false;
@@ -1303,7 +1424,7 @@ impl Shell {
             if let Some(due) = entry.retry_at.filter(|_| !entry.loading) {
                 if Instant::now() < due {
                     self.next_thumb_retry = Some(self.next_thumb_retry.map_or(due, |at: Instant| at.min(due)));
-                    return None;
+                    return self.thumbs.stand_in(album_id, size, frame);
                 }
                 entry.retry_at = None;
                 entry.loading = true;
@@ -1312,33 +1433,41 @@ impl Shell {
                 // a placeholder that expired: keep showing it while the server is asked again.
                 entry.expires_at = None;
                 entry.loading = true;
-                let shown = entry.image.clone();
                 if let Some(Job::Thumb { album_id, size }) = self.art.request(Job::Thumb { album_id: album_id.clone(), size }) {
                     self.thumbs.remove(&(album_id, size));
+                    return self.thumbs.stand_in(&key.0, key.1, frame);
                 }
-                return shown;
+                return Some(key);
+            } else if entry.image.is_some() {
+                self.thumbs.retire_other_sizes(album_id, size, frame);
+                return Some(key);
             } else {
-                return entry.image.clone();
+                return self.thumbs.stand_in(album_id, size, frame);
             }
         }
         if !retrying {
-            self.thumbs.insert_loading(key, frame);
+            self.thumbs.insert_loading(key.clone(), frame);
+        }
+        let shown = self.thumbs.stand_in(album_id, size, frame);
+        if shown.is_some()
+            && let Some(entry) = self.thumbs.get_mut(&key)
+        {
+            entry.stood_in = true;
         }
         if let Some(Job::Thumb { album_id, size }) = self.art.request(Job::Thumb { album_id: album_id.clone(), size }) {
             // Dropped from the queue after scrolling past, so forget it and let a later frame ask again.
             self.thumbs.remove(&(album_id, size));
         }
-        None
+        shown
     }
 
     /// A cached image and how far it has faded in, so art never pops onto the page.
     pub fn thumb_faded(&mut self, album_id: &SharedString, size: u32) -> Option<(Arc<RenderImage>, f32)> {
-        let image = self.thumb(album_id, size)?;
-        let key = (album_id.clone(), size);
+        let key = self.thumb_shown(album_id, size)?;
+        let entry = self.thumbs.get_mut(&key)?;
+        let image = entry.image.clone()?;
         let mut opacity = 1.0;
-        if let Some(entry) = self.thumbs.get_mut(&key)
-            && let Some(arrived) = entry.arrived
-        {
+        if let Some(arrived) = entry.arrived {
             opacity = crate::theme::motion::progress(arrived.elapsed().as_secs_f32(), crate::theme::motion::ART_FADE);
             if opacity >= 1.0 {
                 opacity = 1.0;
@@ -1358,8 +1487,18 @@ impl Shell {
             ArtEvent::Dock { album_id, bake } => {
                 self.dock_bake = Some((album_id, bake));
             }
-            ArtEvent::Tint { album_id, tint } => {
-                self.tints.insert(album_id, tint);
+            ArtEvent::Tint { album_id, tint, palette } => {
+                self.palettes.insert(album_id.clone(), palette.into());
+                match tint {
+                    Some(tint) => {
+                        self.artless.remove(&album_id);
+                        self.tints.insert(album_id, tint);
+                    }
+                    None => {
+                        self.artless.insert(album_id.clone());
+                        self.tints.insert(album_id, Srgb::hex(crate::theme::TINT_FALLBACK));
+                    }
+                }
             }
             ArtEvent::PlaylistTint { key, generation, tint } => {
                 self.apply_playlist_tint(key, generation, tint);
@@ -1367,9 +1506,6 @@ impl Shell {
             ArtEvent::Expanded { album_id, width, height, image, peaks } => {
                 self.expanded_bg = Some((album_id, width, height, image));
                 self.expanded_peaks = Some(peaks);
-            }
-            ArtEvent::BarGlow { album_id, width, height, image } => {
-                self.bar_glow = Some((album_id, width, height, image));
             }
             ArtEvent::Bake { kind, id, width, height, image } => self.apply_bake(kind, id, width, height, image),
             ArtEvent::LyricLayout { key, layout } => self.apply_lyric_layout(key, layout),
@@ -1429,17 +1565,6 @@ impl Shell {
                 self.art.request(Job::Expanded { album_id: want.0, width: want.1, height: want.2, blur_px });
             }
         }
-        if layout.mode == PlayerMode::Bar && !self.expanded {
-            let t = self.theme;
-            let gw = (f32::from(layout.main_width + layout.dock_room) * layout.scale) as u32;
-            let gh = (f32::from(t.s(150.0)) * layout.scale) as u32;
-            let want = (song.album_id.clone(), gw.max(1), gh.max(1));
-            let have = self.bar_glow.as_ref().map(|(a, w, h, _)| (a.clone(), *w, *h));
-            if have.as_ref() != Some(&want) && self.bar_glow_requested.as_ref() != Some(&want) {
-                self.bar_glow_requested = Some(want.clone());
-                self.art.request(Job::BarGlow { album_id: want.0, width: want.1, height: want.2 });
-            }
-        }
         let _ = cx;
     }
 
@@ -1448,8 +1573,7 @@ impl Shell {
         let scale = layout.scale;
         let dp = |p: Pixels| (f32::from(p) * scale).round() as u32;
         let width = dp(layout.dock_width);
-        let height = dp(layout.viewport.height - t.s(WINDOW_INSET) * 2.0);
-        // The dock's art is min(502, 56% of the window's height), in token units.
+        let height = dp(layout.viewport.height - t.panel_gap() * 2.0);
         let art_h = dp(t.s(502.0_f32.min(f32::from(layout.viewport.height) * 0.56)));
         let reflect_h = dp(t.s(240.0));
         let reflect_top = art_h.saturating_sub(dp(t.s(95.0)));
@@ -1469,17 +1593,17 @@ impl Shell {
         let sidebar_w = t.s(sidebar_tokens);
         let in_flow = sidebar_fits && self.prefs.sidebar_open;
         let dock_w = t.s(self.prefs.dock_width.clamp(DOCK_MIN_W, self.dock_max_tokens(tokens_w, if in_flow { Some(sidebar_tokens) } else { None })));
-        let inset = t.s(WINDOW_INSET);
+        let gap = t.panel_gap();
         let slide = |key: &'static str, on: bool| crate::ui::eased(key, on, motion::PANEL_SLIDE, motion::EASE);
         let (sidebar_shown, sidebar_moving) = slide("panel-sidebar", in_flow);
         // by mode alone, so a player appearing (a session restored at launch) is just there.
         let (dock_shown, dock_moving) = slide("panel-dock", mode == PlayerMode::Dock);
         let (bar_shown, bar_moving) = slide("panel-bar", mode == PlayerMode::Bar);
         let sidebar_visible = if sidebar_fits { sidebar_shown > 0.0 } else { self.sidebar_drawer };
-        let sidebar_room = if sidebar_fits { (sidebar_w + inset) * sidebar_shown } else { px(0.0) };
-        let dock_room = if player { (dock_w + inset) * dock_shown } else { px(0.0) };
+        let sidebar_room = if sidebar_fits { sidebar_w * sidebar_shown } else { px(0.0) };
+        let dock_room = if player { (dock_w + gap) * dock_shown } else { px(0.0) };
         let main_w = viewport.width - sidebar_room - dock_room;
-        let settled_w = viewport.width - if in_flow { sidebar_w + inset } else { px(0.0) } - if docked { dock_w + inset } else { px(0.0) };
+        let settled_w = viewport.width - if in_flow { sidebar_w } else { px(0.0) } - if docked { dock_w + gap } else { px(0.0) };
         Layout {
             viewport,
             scale,
@@ -1506,14 +1630,16 @@ impl Shell {
     /// The sidebar's width in tokens. The user's, within its min and max, narrowed when the window
     /// wouldn't otherwise leave the page `DOCK_MIN_CONTENT` beside a narrowest dock.
     fn sidebar_tokens(&self, tokens_w: f32, docked: bool) -> f32 {
-        self.prefs.sidebar_width.clamp(SIDEBAR_W_MIN, Self::sidebar_room(tokens_w, docked))
+        self.prefs.sidebar_width.clamp(SIDEBAR_W_MIN, self.sidebar_room(tokens_w, docked))
     }
 
-    /// The widest the sidebar can be while the page keeps `DOCK_MIN_CONTENT`, beside a narrowest dock
-    /// when docked.
-    fn sidebar_room(tokens_w: f32, docked: bool) -> f32 {
-        let dock = if docked { DOCK_MIN_W } else { 0.0 };
-        (tokens_w - dock - 2.0 * WINDOW_INSET - DOCK_MIN_CONTENT).clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX)
+    fn sidebar_room(&self, tokens_w: f32, docked: bool) -> f32 {
+        let dock = if docked { DOCK_MIN_W + self.panel_gap_tokens() } else { 0.0 };
+        (tokens_w - dock - DOCK_MIN_CONTENT).clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX)
+    }
+
+    fn panel_gap_tokens(&self) -> f32 {
+        PANEL_GAP / self.theme.token_scale()
     }
 
     pub fn sidebar_resizing(&self) -> bool {
@@ -1524,7 +1650,7 @@ impl Shell {
     pub fn set_sidebar_width(&mut self, tokens: f32, viewport: gpui::Size<Pixels>, scale: f32, cx: &mut Context<Self>) {
         let layout = self.layout(viewport, scale);
         let docked = layout.mode == PlayerMode::Dock && layout.player;
-        self.prefs.sidebar_width = tokens.clamp(SIDEBAR_W_MIN, Self::sidebar_room(layout.tokens_w, docked));
+        self.prefs.sidebar_width = tokens.clamp(SIDEBAR_W_MIN, self.sidebar_room(layout.tokens_w, docked));
         cx.notify();
     }
 
@@ -1536,15 +1662,13 @@ impl Shell {
 
     pub fn begin_sidebar_drag(&mut self, mouse_x: Pixels, viewport: gpui::Size<Pixels>, scale: f32) {
         let layout = self.layout(viewport, scale);
-        let right = self.theme.s(WINDOW_INSET) + layout.sidebar_width;
-        self.dragging = Some(Drag::SidebarWidth { grab_offset: mouse_x - right });
+        self.dragging = Some(Drag::SidebarWidth { grab_offset: mouse_x - layout.sidebar_width });
     }
 
     /// The widest the dock can be now, keeping at least `DOCK_MIN_CONTENT` for the page. `sidebar` is
     /// the sidebar's width in tokens when it takes room in the row.
     fn dock_max_tokens(&self, tokens_w: f32, sidebar: Option<f32>) -> f32 {
-        let sidebar = sidebar.map_or(0.0, |w| w + WINDOW_INSET);
-        (tokens_w - sidebar - WINDOW_INSET - DOCK_MIN_CONTENT).clamp(DOCK_MIN_W, DOCK_MAX_W)
+        (tokens_w - sidebar.unwrap_or(0.0) - self.panel_gap_tokens() - DOCK_MIN_CONTENT).clamp(DOCK_MIN_W, DOCK_MAX_W)
     }
 
     pub fn dock_resizing(&self) -> bool {
@@ -1568,7 +1692,7 @@ impl Shell {
 
     pub fn begin_dock_drag(&mut self, mouse_x: Pixels, viewport: gpui::Size<Pixels>, scale: f32) {
         let layout = self.layout(viewport, scale);
-        let left = viewport.width - self.theme.s(WINDOW_INSET) - layout.dock_width;
+        let left = viewport.width - self.theme.panel_gap() - layout.dock_width;
         self.dragging = Some(Drag::DockWidth { grab_offset: mouse_x - left });
     }
 
@@ -1732,13 +1856,17 @@ impl Shell {
                 ScriptAction::DockReset => self.reset_dock_width(cx),
                 ScriptAction::Hidden(hidden) => self.window_visibility_changed(!hidden, window, cx),
                 ScriptAction::Reduce(on) => crate::theme::motion::set_reduced(cx, on),
+                ScriptAction::LowPower(value) => {
+                    crate::low_power::force(cx, &value);
+                    cx.notify();
+                }
                 ScriptAction::DockDrag(true) => self.dragging = Some(Drag::DockWidth { grab_offset: px(0.0) }),
                 ScriptAction::DockDrag(false) => self.end_drag(cx),
                 ScriptAction::Report => {
                     let layout = self.layout(self.edge.content_size(window.viewport_size()), window.scale_factor());
                     let (page, _) = crate::ui::swap("page-entry", &self.page_entry.0, motion::PAGE_FADE);
                     eprintln!(
-                        "navia: report land={:?} blocks={} page={:.3}:{} {:.0} ms window={:.0} tokens_w={:.0} mode={:?} saved_dock={:.1} dock={:.1} main={:.1} bakes={} shown sidebar={:.3} dock={:.3} bar={:.3}",
+                        "navia: report land={:?} blocks={} page={:.3}:{} {:.0} ms window={:.0} tokens_w={:.0} mode={:?} saved_dock={:.1} dock={:.1} main={:.1} bakes={} shown sidebar={:.3} dock={:.3} bar={:.3} low_power={} moving_covers={}",
                         self.page_land.map(|t| t.elapsed().as_millis()),
                         self.page.blocks.len(),
                         page.shown,
@@ -1753,7 +1881,9 @@ impl Shell {
                         self.dock_bake_requests,
                         layout.sidebar_shown,
                         layout.dock_shown,
-                        layout.bar_shown
+                        layout.bar_shown,
+                        crate::low_power::on(),
+                        self.anim.moving()
                     );
                 }
                 ScriptAction::Maximize => window.zoom_window(),
@@ -1764,6 +1894,7 @@ impl Shell {
                     }
                 }
                 ScriptAction::Core(op) => self.core_script(&op, cx),
+                ScriptAction::ConnectStep(which) => self.script_connect_step(&which, cx),
                 ScriptAction::Play(i) => self.play_row(i, cx),
                 ScriptAction::Query(q) => {
                     self.query = q;
@@ -1779,6 +1910,15 @@ impl Shell {
                 ScriptAction::Toggle("view-artwork") => self.set_view(DockView::Artwork, cx),
                 ScriptAction::Toggle("quality") => self.pin_quality_popover(cx),
                 ScriptAction::Toggle("account") => self.open_account_menu(crate::view_account::AccountPlace::TopBar, cx),
+                ScriptAction::Toggle("update") => self.open_update_notice(cx),
+                ScriptAction::Toggle("update-later") => self.put_off_update(cx),
+                ScriptAction::Toggle("roundup") => self.open_roundup(cx),
+                ScriptAction::Toggle("roundup-next") => self.roundup_step(true, cx),
+                ScriptAction::Toggle("roundup-pause") => {
+                    self.roundup_key("space", cx);
+                }
+                ScriptAction::Toggle("roundup-save") => self.save_roundup(true, cx),
+                ScriptAction::Toggle("check-updates") => self.check_for_updates_from_menu(cx),
                 ScriptAction::Toggle("refresh") => {
                     let started = self.core.as_ref().is_some_and(|c| c.lib.refresh_now());
                     eprintln!("navia: refresh asked, started={started}");
@@ -1897,9 +2037,10 @@ use crate::core_library::open_library;
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::testing::frame_begin();
+        self.theme.covered = self.dialog_open();
         self.sync_meter_last.set(self.sync_meter_now.replace(false));
         self.advance_bench(window, cx);
-        self.app_menu_sync(cx);
+        self.app_menu_sync(window, cx);
         // A lifted row: scroll near the list's edges and find the gap from the last layout.
         self.row_drag_frame();
         if let Some(y) = self.pending_scroll.take() {
@@ -1925,6 +2066,7 @@ impl Render for Shell {
         // `appears_transparent`, and reports server decorations since Windows draws the edge.
         self.csd = cfg!(target_os = "windows") || matches!(decorations, Decorations::Client { .. });
         self.maximized = window.is_maximized();
+        self.window_active = window.is_window_active();
         self.window_controls = window.window_controls();
         // Square with no margin on any side that's tiled or against the screen edge.
         let tiling = match decorations {
@@ -1932,7 +2074,7 @@ impl Render for Shell {
             Decorations::Server => None,
         };
         let t = self.theme;
-        self.edge = chrome::Frame::new(tiling, self.maximized, window.is_fullscreen(), t.s(WINDOW_RADIUS));
+        self.edge = chrome::Frame::new(tiling, self.maximized, window.is_fullscreen(), chrome::window_corner_radius(window));
         window.set_client_inset(self.edge.inset);
         // The blur region is cut to the window's shape, inside the shadow margin.
         window.set_client_corner_radii(self.edge.corners);
@@ -1946,6 +2088,7 @@ impl Render for Shell {
 
         let surface = window.viewport_size();
         let viewport = self.edge.content_size(surface);
+        crate::ui::tip_room(window, gpui::Bounds::new(point(self.edge.left, self.edge.top), viewport));
         let layout = self.layout(viewport, window.scale_factor());
         // Only frames where the shell itself changed count. Cached parts are still the ones drawn then,
         // so per-frame tracking stays correct.
@@ -1953,20 +2096,26 @@ impl Render for Shell {
             self.frame += 1;
         }
         self.ensure_backdrops(&layout, cx);
+        self.advance_page_tone();
         self.evict_thumbs(window, cx);
         self.drop_lyric_garbage(window);
         self.scrollbar_animating = false;
         self.thumbs_fading = false;
-        focus::begin_frame(self.frame, self.confirm.is_some() || self.new_playlist.is_some() || self.airplay_dialog_open() || self.info.is_some() || self.about.is_some() || self.shares.dialog.is_some(), cx);
+        focus::begin_frame(self.frame, self.dialog_open(), cx);
         self.sync_focus(window, cx);
+        let signing_in = self.connect.is_some();
+        let (entered, enter_ticker) = crate::ui::ease_to("player-enter", self.expanded && layout.player, motion::PLAYER_ENTER, motion::HOVER_EASE);
+        let covered = (self.expanded && layout.player && entered >= 1.0) || signing_in;
+        if !signing_in && (covered || !self.expanded && entered <= 0.0) {
+            self.settle_lyric_hosts(covered);
+        }
         let mut root = div()
             .id("navia-root")
             .relative()
             .size_full()
             .flex()
             .flex_row()
-            .bg(t.bg())
-            // Keeps tall lists out of the shadow margin, which the surface edge doesn't clip.
+            .when(!t.translucent || covered, |d| d.bg(t.bg()))
             .overflow_hidden()
             .text_color(t.t1())
             .font_family(FONT_FAMILY)
@@ -1979,13 +2128,49 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_zoom(100, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(cx.listener(|this, _: &GetInfo, _, cx| this.info_shortcut(cx)))
-            .on_action(cx.listener(|this, _: &ToggleMiniPlayer, _, cx| this.toggle_mini_player(cx)))
-            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
-                this.open_settings(cx);
-                this.check_for_updates(cx);
+            .on_action(cx.listener(|this, _: &ImportPlaylists, _, cx| {
+                if !this.dialog_open() && this.connect.is_none() {
+                    this.open_import(cx);
+                }
             }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.history_shortcut(false, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.history_shortcut(true, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMiniPlayer, _, cx| {
+                // in a field or on the sign-in screen the keys stay the field's, where Ctrl+Alt types a letter on some layouts.
+                if !this.app_menu_click && (this.focused_target().is_some() || this.connect.is_some()) {
+                    cx.propagate();
+                    return;
+                }
+                this.toggle_mini_player(cx)
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates_from_menu(cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss_top(cx)))
+            .on_action(cx.listener(|this, _: &PlayPause, window, cx| this.menu_play_pause(window, cx)))
+            .on_action(cx.listener(|this, _: &NextSong, window, cx| {
+                if !this.roundup_takeover(&navia_integrations::PlayerCommand::Next, cx) {
+                    this.menu_command(window, cx, crate::app_menu::MenuState::next_enabled, |this, _, cx| this.next(cx))
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PreviousSong, window, cx| {
+                if !this.roundup_takeover(&navia_integrations::PlayerCommand::Previous, cx) {
+                    this.menu_command(window, cx, crate::app_menu::MenuState::next_enabled, |this, _, cx| this.previous(cx))
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShuffle, window, cx| this.menu_command(window, cx, crate::app_menu::MenuState::modes_enabled, |this, _, cx| this.toggle_shuffle(cx))))
+            .on_action(cx.listener(|this, _: &RepeatOff, window, cx| this.menu_command(window, cx, crate::app_menu::MenuState::modes_enabled, |this, _, cx| this.set_repeat(navia_core::audio::player::Repeat::Off, cx))))
+            .on_action(cx.listener(|this, _: &RepeatAll, window, cx| this.menu_command(window, cx, crate::app_menu::MenuState::modes_enabled, |this, _, cx| this.set_repeat(navia_core::audio::player::Repeat::All, cx))))
+            .on_action(cx.listener(|this, _: &RepeatOne, window, cx| this.menu_command(window, cx, crate::app_menu::MenuState::modes_enabled, |this, _, cx| this.set_repeat(navia_core::audio::player::Repeat::One, cx))))
+            .on_action(cx.listener(|this, _: &VolumeUp, window, cx| this.menu_command(window, cx, |_| true, |this, _, cx| this.change_volume(VOLUME_STEP, cx))))
+            .on_action(cx.listener(|this, _: &VolumeDown, window, cx| this.menu_command(window, cx, |_| true, |this, _, cx| this.change_volume(-VOLUME_STEP, cx))))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.menu_command(window, cx, |_| true, |this, window, cx| this.toggle_sidebar(this.window_tokens_w(window), cx))))
+            .on_action(cx.listener(|this, _: &ToggleLyrics, window, cx| this.menu_command(window, cx, crate::app_menu::MenuState::lyrics_enabled, |this, window, cx| this.toggle_player_view(DockView::Lyrics, window, cx))))
+            .on_action(cx.listener(|this, _: &ToggleQueue, window, cx| this.menu_command(window, cx, |s| s.has_song, |this, window, cx| this.toggle_player_view(DockView::Queue, window, cx))))
+            .on_action(cx.listener(|this, _: &ToggleFullScreenPlayer, window, cx| this.menu_command(window, cx, |s| s.has_song, |this, _, cx| this.toggle_full_screen_player(cx))))
+            .on_action(cx.listener(|this, page: &GoToPage, window, cx| {
+                let ix = page.0;
+                this.menu_command(window, cx, |_| true, move |this, _, cx| this.go_to_page(ix, cx))
+            }))
             .on_action(cx.listener(|this, _: &PlaySelected, window, cx| {
                 // A control reached by keyboard handles Enter itself, as a click.
                 if focus::keyboard() && this.menu.is_none() && this.controls.select.is_none() && this.focused_target().is_none() && focus::focused_kind(window, cx).is_some_and(|k| k != focus::StopKind::Field) {
@@ -1995,6 +2180,9 @@ impl Render for Shell {
                 if this.menu.is_some() {
                     this.menu_activate(cx);
                 } else if !this.controls_enter(cx) && this.connect.is_none() {
+                    if this.route == Route::Search && this.focused_target() == Some(crate::ui_controls::TextTarget::Page) {
+                        this.remember_search(cx);
+                    }
                     this.play_selected(cx);
                 }
             }))
@@ -2013,12 +2201,6 @@ impl Render for Shell {
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.end_drag(cx);
             }));
-        // The expanded player covers the window, so what's under it isn't built. It can't take the
-        // keyboard or show focus rings, and each frame does less.
-        let signing_in = self.connect.is_some();
-        // the expanded player comes in from the player's side and goes back there; what's under it is built until covered.
-        let (entered, enter_ticker) = crate::ui::ease_to("player-enter", self.expanded && layout.player, motion::PLAYER_ENTER, motion::HOVER_EASE);
-        let covered = (self.expanded && layout.player && entered >= 1.0) || signing_in;
         if !covered {
             root = root.child(self.render_page_backdrop(&layout, cx));
             if self.csd {
@@ -2064,6 +2246,9 @@ impl Render for Shell {
             self.marquees_follow_offset(from, cx);
             root = root.child(div().absolute().inset_0().paint_offset(from).child(enter_ticker).child(self.slots.expanded_view()).children(self.marquee_overlays(crate::marquee::Host::Expanded)));
         }
+        if let Some(story) = self.render_roundup(&layout, window, cx) {
+            root = root.child(story);
+        }
         if let Some(confirm) = self.render_confirm(cx) {
             root = root.child(confirm);
         }
@@ -2076,6 +2261,9 @@ impl Render for Shell {
         if let Some(dialog) = self.render_edit_playlist(cx) {
             root = root.child(dialog);
         }
+        if let Some(dialog) = self.render_import(&layout, window, cx) {
+            root = root.child(dialog);
+        }
         if let Some(dialog) = self.render_share_dialog(&layout, cx) {
             root = root.child(dialog);
         }
@@ -2086,10 +2274,19 @@ impl Render for Shell {
         if let Some(sheet) = self.render_about(&layout, window, cx) {
             root = root.child(sheet);
         }
+        if let Some(sheet) = self.render_not_recommended(window, cx) {
+            root = root.child(sheet);
+        }
+        if let Some(dialog) = self.render_spotify_ask(&layout, cx) {
+            root = root.child(dialog);
+        }
         if let Some(toast) = self.render_toast(&layout, cx) {
             root = root.child(toast);
         }
         if let Some(pop) = self.render_quality_popover(window, cx) {
+            root = root.child(pop);
+        }
+        if let Some(pop) = self.render_update_popover(cx) {
             root = root.child(pop);
         }
         if let Some(pop) = self.render_filter_pop(window, cx) {
@@ -2202,13 +2399,14 @@ impl Shell {
         }
         self.mini_main_shown(shown, cx);
         self.mini_on_minimize(shown, cx);
+        self.roundup_window_shown(shown);
         if std::env::var_os("NAVIA_FRAME_LOG").is_some() {
             eprintln!("navia: window {} at {:.1} s", if shown { "shown" } else { "hidden" }, crate::testing::since_start_ms() / 1000.0);
         }
         // Coming back, draw one frame with everything current. Lyrics jump to the current line instead
         // of gliding from where they were.
         if shown {
-            self.lyrics_view.restart_clock();
+            self.restart_lyric_clocks();
             cx.notify();
         }
     }
@@ -2234,10 +2432,16 @@ impl Shell {
             self.close_menu(cx);
             return;
         }
+        if self.close_roundup(cx) {
+            return;
+        }
         if self.close_filter_pop(cx) {
             return;
         }
         if self.quality_pop_pinned() && self.close_quality_popover(cx) {
+            return;
+        }
+        if self.close_update_notice(cx) {
             return;
         }
         if self.controls_dismiss(cx) {
@@ -2247,7 +2451,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.close_info(cx) || self.close_about(cx) {
+        if self.close_info(cx) || self.close_about(cx) || self.close_not_recommended(cx) {
             return;
         }
         if self.connect.is_some() {
@@ -2265,9 +2469,19 @@ impl Shell {
         if self.close_edit_playlist(cx) {
             return;
         }
+        if self.import_busy() {
+            return;
+        }
+        if self.close_import(cx) {
+            return;
+        }
         if self.expanded {
             self.expanded = false;
             cx.notify();
+            return;
+        }
+        if self.search_active && self.page_has_field() && !self.page_field_value().is_empty() {
+            self.clear_field(crate::ui_controls::TextTarget::Page, cx);
             return;
         }
         if std::mem::take(&mut self.search_active) {
@@ -2310,9 +2524,7 @@ impl Shell {
     fn on_key_capture(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        // The mini player's shortcut, outside text fields and the sign-in screen.
-        if Self::is_mini_shortcut(&event.keystroke) && self.focused_target().is_none() && self.connect.is_none() {
-            self.toggle_mini_player(cx);
+        if !mods.control && !mods.alt && !mods.platform && self.roundup_key(key, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2335,15 +2547,21 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
-        // Menus and selects have their own keys, and fields type a space.
-        if self.menu.is_some() || self.controls.select.is_some() || self.focused_target().is_some() {
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.confirm.is_some() || self.new_playlist.is_some() || self.airplay_dialog_open() || self.edit_playlist.is_some() || self.info.is_some() || self.about.is_some() || self.not_recommended_open || self.shares.dialog.is_some() || self.roundup_open() || self.import.is_some() || self.spotify_ask_open
+    }
+
+    fn history_shortcut(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.dialog_open() || self.menu.is_some() || self.connect.is_some() {
             return;
         }
-        if focus::keyboard() && focus::focused_kind(window, cx) == Some(focus::StopKind::Button) {
-            return;
+        if forward {
+            self.go_forward(cx);
+        } else {
+            self.go_back(cx);
         }
-        self.toggle_play(cx);
-        cx.stop_propagation();
     }
 
     /// Tab and Shift+Tab. A menu or select closes instead. Dialogs and the expanded player keep
@@ -2383,7 +2601,7 @@ impl Shell {
     /// Keeps window focus valid, on stops that still exist, and moves it when a modal layer opens
     /// or closes.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let modal = self.confirm.is_some() || self.new_playlist.is_some() || self.airplay_dialog_open() || self.info.is_some() || self.about.is_some() || self.shares.dialog.is_some() || self.expanded;
+        let modal = self.dialog_open() || self.expanded;
         if modal != self.modal_was {
             self.modal_was = modal;
             if modal {
@@ -2422,9 +2640,7 @@ impl Shell {
         } else {
             return;
         };
-        // The sidebar scrolls on its own. Everything else in the main column is the page list or the
-        // song table.
-        let sidebar_right = self.edge.left + self.theme.s(WINDOW_INSET + self.prefs.sidebar_width.clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX));
+        let sidebar_right = self.edge.left + self.theme.s(self.prefs.sidebar_width.clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX));
         if self.prefs.sidebar_open && bounds.origin.x < sidebar_right {
             let offset = self.sidebar_scroll.offset();
             self.sidebar_scroll.set_offset(point(offset.x, offset.y - delta));
@@ -2439,8 +2655,11 @@ impl Shell {
 
     /// Sees every press first, wherever it lands, so fields lose focus like in a browser.
     fn press_watcher(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let on_press = cx.listener(|this: &mut Self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-            // The pointer took over, so hide the ring and let Space toggle playback again.
+        let on_press = cx.listener(|this: &mut Self, event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if let gpui::MouseButton::Navigate(direction) = event.button {
+                this.history_shortcut(direction == gpui::NavigationDirection::Forward, cx);
+                return;
+            }
             focus::set_keyboard(false);
             this.controls_outside_press(cx)
         });
@@ -2476,6 +2695,12 @@ impl Shell {
         }
     }
 
+    pub fn set_repeat(&mut self, repeat: navia_core::audio::player::Repeat, cx: &mut Context<Self>) {
+        self.player.repeat = repeat;
+        self.core_apply_modes(cx);
+        cx.notify();
+    }
+
     pub fn change_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.set_volume_percent(self.volume_percent() + delta);
         self.prefs.save();
@@ -2502,13 +2727,12 @@ impl Shell {
     /// Cycles repeat through off, all and one.
     pub fn toggle_repeat(&mut self, cx: &mut Context<Self>) {
         use navia_core::audio::player::Repeat;
-        self.player.repeat = match self.player.repeat {
+        let next = match self.player.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
         };
-        self.core_apply_modes(cx);
-        cx.notify();
+        self.set_repeat(next, cx);
     }
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
@@ -2637,14 +2861,13 @@ impl Shell {
         match self.dragging {
             Some(Drag::DockWidth { grab_offset }) => {
                 let viewport = self.edge.content_size(window.viewport_size());
-                let right = viewport.width - self.theme.s(WINDOW_INSET);
+                let right = viewport.width - self.theme.panel_gap();
                 let tokens = f32::from(right - (position.x - self.edge.left - grab_offset)) / self.theme.token_scale();
                 self.set_dock_width(tokens, viewport, window.scale_factor(), cx);
             }
             Some(Drag::SidebarWidth { grab_offset }) => {
                 let viewport = self.edge.content_size(window.viewport_size());
-                let left = self.theme.s(WINDOW_INSET);
-                let tokens = f32::from(position.x - self.edge.left - grab_offset - left) / self.theme.token_scale();
+                let tokens = f32::from(position.x - self.edge.left - grab_offset) / self.theme.token_scale();
                 self.set_sidebar_width(tokens, viewport, window.scale_factor(), cx);
             }
             Some(Drag::Scroll { id, grab }) => self.scrollbar_drag(id, grab, position, cx),

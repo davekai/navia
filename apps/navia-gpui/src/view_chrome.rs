@@ -3,15 +3,21 @@
 use crate::i18n::tr;
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px};
+use gpui::{AnyElement, Context, SharedString, div, px};
 
 use crate::pages::{AlbumScope, DiscoverTab, Route};
 use crate::shell::Shell;
+use crate::theme::motion;
 use crate::theme::size::*;
-use crate::ui::{divider, glass_pill, icon, icon_button};
+use crate::ui::{divider, glass_pill, icon_button};
 use crate::ui_controls::TextTarget;
 use crate::view_menu::MenuRow;
-use crate::view_search::{SearchScope, SearchSort};
+use crate::view_search::SearchSort;
+
+pub struct SearchBarFit {
+    pub field: f32,
+    pub tools: f32,
+}
 
 impl Shell {
     pub fn page_title(&self) -> Option<SharedString> {
@@ -39,68 +45,64 @@ impl Shell {
         }
     }
 
-    /// the Search page with its tools and too little room for both at full width: the field takes what the tools leave.
-    pub fn search_crowded(&self, main_tokens: f32) -> bool {
-        self.route == Route::Search && main_tokens <= SEARCH_FIELD_CROWDED
+    pub fn search_bar_fit(&self, content: f32, own: f32, left: f32, fixed: f32) -> SearchBarFit {
+        let tools = self.search_tools_width();
+        let need = left.max(tools + BAR_TOOL_GAP + fixed);
+        SearchBarFit { field: (content - 2.0 * (need + TOPBAR_GAP)).min(own).max(SEARCH_FIELD_MIN_W), tools }
     }
 
-    pub fn render_page_center(&mut self, main_tokens: f32, tokens_w: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        match self.route.clone() {
-            Route::Discover(tab) => Some(self.render_discover_tabs(tab, main_tokens, cx)),
-            Route::Browse | Route::Search => Some(self.render_search_field(main_tokens, tokens_w, cx)),
-            Route::Albums(_) | Route::Artists | Route::Playlists | Route::Genres | Route::Equalizer | Route::Downloads | Route::CachedSongs | Route::Shares | Route::SmartEditor(_) => None,
-            _ => Some(self.render_icon_nav_public(main_tokens, cx)),
-        }
+    fn search_tools_width(&self) -> f32 {
+        2.0 * GLASS_PILL_PAD + 2.0 * ICON_W + 2.0 * GLASS_DIVIDER_GAP + 1.0 / self.theme.token_scale()
     }
 
-    fn render_discover_tabs(&mut self, active: DiscoverTab, main_tokens: f32, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let pad = if main_tokens <= 620.0 {
-            10.0
-        } else if main_tokens <= 900.0 {
-            14.0
-        } else {
-            24.0
-        };
-        let tabs = [(DiscoverTab::ForYou, tr("For You")), (DiscoverTab::New, tr("New")), (DiscoverTab::Charts, tr("Charts")), (DiscoverTab::Radio, tr("Radio"))];
-        let mut pill = div().flex().flex_row().items_center().flex_none().h(t.s(53.0)).p(t.s(4.0)).rounded_full().map(|d| crate::ui::glass_layers(d, &t, t.s(53.0 / 2.0), GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), crate::ui::edge_and(crate::ui::shadow_pill(&t)))).occlude();
-        for (i, (tab, label)) in tabs.into_iter().enumerate() {
-            let (segment, ink) = crate::ui::segment(&t, ("tab", i), tab == active, t.t2());
-            pill = pill.child(
-                segment
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(t.s(44.0))
-                    .px(t.s(pad))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink)
-                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Discover(tab), cx)))
-                    .child(label),
-            );
-        }
-        pill.into_any_element()
-    }
-
-    fn render_search_field(&mut self, main_tokens: f32, tokens_w: f32, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let width = if self.search_crowded(main_tokens) {
-            let max = if main_tokens <= 620.0 { SEARCH_FIELD_W_MID } else { tokens_w * SEARCH_FIELD_MAX_SHARE };
-            crate::ui::SearchWidth::Fill { min: SEARCH_FIELD_MIN_W, max }
-        } else if main_tokens <= 620.0 {
-            crate::ui::SearchWidth::Fixed(SEARCH_FIELD_W_MID.min(main_tokens * 0.45))
+    pub fn search_field_own(main_tokens: f32, tokens_w: f32) -> f32 {
+        if main_tokens <= 620.0 {
+            SEARCH_FIELD_W_MID.min(main_tokens * 0.45)
         } else if main_tokens <= 1000.0 {
-            crate::ui::SearchWidth::Fixed(SEARCH_FIELD_W_MID)
+            SEARCH_FIELD_W_MID
         } else {
-            crate::ui::SearchWidth::Fixed(SEARCH_FIELD_W.min(tokens_w * SEARCH_FIELD_MAX_SHARE))
+            SEARCH_FIELD_W.min(tokens_w * SEARCH_FIELD_MAX_SHARE)
+        }
+    }
+
+    pub fn render_page_center(&mut self, main_tokens: f32, tokens_w: f32, search_w: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = match self.route {
+            Route::Browse | Route::Search => 1u8,
+            Route::Albums(_) | Route::Artists | Route::Playlists | Route::Genres | Route::Equalizer | Route::Downloads | Route::CachedSongs | Route::Shares | Route::SmartEditor(_) | Route::Songs | Route::Settings => 0,
+            _ => 2,
         };
+        let (fade, ticker) = crate::ui::swap("bar-center", &kind, crate::theme::motion::PAGE_FADE);
+        if kind != 2 {
+            crate::ui::glide_away(crate::view_topbar::NAV_GLIDE);
+        }
+        let pill_on = self.prefs.top_nav.pill_shown(self.sidebar_shown(tokens_w));
+        let (pill, pill_ticker) = crate::ui::ease_to("bar-pill-shown", pill_on, motion::PANEL_SLIDE, motion::EASE);
+        let center = match kind {
+            0 => return None,
+            1 => self.render_search_field(search_w, cx),
+            _ if pill <= 0.0 && !pill_on => return None,
+            _ => self.render_icon_nav_public(main_tokens, cx),
+        };
+        let pill = if kind == 2 { pill } else { 1.0 };
+        let shown = fade.shown * pill;
+        Some(
+            center
+                .child(div().absolute().child(ticker).child(pill_ticker))
+                .when(shown < 1.0, |d| d.opacity(shown))
+                .when(pill < 1.0, |d| d.paint_scale(motion::PILL_LEAVE_SCALE + (1.0 - motion::PILL_LEAVE_SCALE) * pill))
+                .into_any_element(),
+        )
+    }
+
+    fn render_search_field(&mut self, width: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        let width = crate::ui::SearchWidth::Fixed(width);
         let query = self.search_query.clone();
         let active = self.search_active;
         let text = self.field_line(&TextTarget::Page, &query, tr("Search..."), "search-query", t.text(TEXT_LG));
         let clear = self.search_clear(TextTarget::Page, "search-field-clear", &query, crate::ui::SearchSize::Large.clear(), cx);
         crate::ui::search_field(&t, "search-field", crate::ui::SearchSize::Large, width, active, text, clear)
             .on_click(cx.listener(|this, _, _, cx| this.focus_field(TextTarget::Page, cx)))
-            .into_any_element()
     }
 
     pub fn render_page_tools(&mut self, main_tokens: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -113,13 +115,9 @@ impl Shell {
                     let rows = this.albums_sort_rows();
                     this.open_toolbar_menu(rows, event, cx);
                 }));
-                let filter = icon_button(&t, "albums-filter", tr("Filter"), "funnel-simple-regular", self.albums_view.genre.is_some()).stop(&t).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                    let rows = this.albums_filter_rows();
-                    this.open_toolbar_menu(rows, event, cx);
-                }));
                 let views = self.layout_toggle(crate::view_split::SplitPage::Albums, cx);
                 let search = self.toolbar_search(tr("Search Albums"), query, search_w, cx);
-                self.toolbar(vec![glass_pill(&t).occlude().child(sort).child(divider(&t)).child(filter).into_any_element(), views, search])
+                self.toolbar(vec![glass_pill(&t).occlude().child(sort).into_any_element(), views, search])
             }
             Route::Playlists => {
                 let query = self.playlists_view.query.clone();
@@ -149,57 +147,6 @@ impl Shell {
                 }));
                 self.toolbar(vec![new_button.into_any_element(), glass_pill(&t).occlude().child(sort).child(divider(&t)).child(filter).into_any_element(), glass_pill(&t).occlude().child(list_btn).child(grid_btn).into_any_element(), search])
             }
-            Route::Search => {
-                let v = &self.search_view;
-                let (sort, favorites, scope) = (v.sort, v.favorites, v.scope);
-                let sort_btn = icon_button(&t, "search-sort", tr("Sort"), "arrows-down-up-regular", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let rows = [(SearchSort::Relevance, tr("Relevance")), (SearchSort::Name, tr("Name")), (SearchSort::Year, tr("Year"))]
-                        .into_iter()
-                        .map(|(s, label)| MenuRow::check(label, sort == s, move |this, cx| {
-                            this.search_view.sort = s;
-                            this.invalidate_page();
-                            cx.notify();
-                        }))
-                        .collect();
-                    this.open_toolbar_menu(rows, event, cx);
-                }));
-                let filter_btn = icon_button(&t, "search-filter", tr("Filter"), "funnel-simple-regular", favorites).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let rows = [(false, tr("Everything")), (true, tr("Favorites"))]
-                        .into_iter()
-                        .map(|(f, label)| MenuRow::check(label, favorites == f, move |this, cx| {
-                            this.search_view.favorites = f;
-                            this.invalidate_page();
-                            cx.notify();
-                        }))
-                        .collect();
-                    this.open_toolbar_menu(rows, event, cx);
-                }));
-                let scope_btn = div()
-                    .id("search-scope")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(t.s(8.0))
-                    .h(t.s(34.0))
-                    .px(t.s(12.0))
-                    .rounded_full()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(crate::ui::hover_pill(&t))
-                    .child(scope.label())
-                    .child(icon(&t, "caret-up-down-bold", 15.0, t.t1()))
-                    .stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        let rows = [SearchScope::All, SearchScope::Artists, SearchScope::Albums, SearchScope::Songs]
-                            .into_iter()
-                            .map(|s| MenuRow::check(s.label(), scope == s, move |this, cx| {
-                                this.search_view.scope = s;
-                                this.invalidate_page();
-                                cx.notify();
-                            }))
-                            .collect();
-                        this.open_toolbar_menu(rows, event, cx);
-                    }));
-                self.toolbar(vec![glass_pill(&t).occlude().child(sort_btn).child(divider(&t)).child(filter_btn).into_any_element(), glass_pill(&t).occlude().child(scope_btn).into_any_element()])
-            }
             Route::Artists if !self.artists.is_empty() => {
                 let query = self.artists_view.query.clone();
                 let views = self.layout_toggle(crate::view_split::SplitPage::Artists, cx);
@@ -219,15 +166,53 @@ impl Shell {
         }
     }
 
-    /// the page's refresh, after its other controls: on library pages it runs the library sync now and turns with
-    /// any sync; on Home, New, Charts and Radio it reloads their rows and turns until they're in.
+    pub fn render_search_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let v = &self.search_view;
+        let (sort, favorites) = (v.sort, v.favorites);
+        let sort_btn = icon_button(&t, "search-sort", tr("Sort"), "arrows-down-up-regular", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            let mut rows: Vec<MenuRow> = [(SearchSort::Relevance, tr("Relevance")), (SearchSort::Name, tr("Name")), (SearchSort::Year, tr("Year"))]
+                .into_iter()
+                .map(|(s, label)| MenuRow::check(label, sort == s, move |this, cx| {
+                    if this.search_view.sort != s {
+                        this.search_view.sort = s;
+                        this.search_view.descending = s == SearchSort::Year;
+                    }
+                    this.invalidate_page();
+                    cx.notify();
+                }))
+                .collect();
+            if sort != SearchSort::Relevance {
+                rows.extend(MenuRow::directions(this.search_view.descending, |this, descending, cx| {
+                    this.search_view.descending = descending;
+                    this.invalidate_page();
+                    cx.notify();
+                }));
+            }
+            this.open_toolbar_menu(rows, event, cx);
+        }));
+        let filter_btn = icon_button(&t, "search-filter", tr("Filter"), "funnel-simple-regular", favorites).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            let rows: Vec<MenuRow> = [(false, tr("Everything")), (true, tr("Favorites"))]
+                .into_iter()
+                .map(|(f, label)| MenuRow::check(label, favorites == f, move |this, cx| {
+                    this.search_view.favorites = f;
+                    this.invalidate_page();
+                    cx.notify();
+                }))
+                .collect();
+            this.open_toolbar_menu(rows, event, cx);
+        }));
+        let pill = glass_pill(&t).occlude().child(sort_btn).child(divider(&t)).child(filter_btn).into_any_element();
+        self.toolbar(vec![pill])
+    }
+
     pub fn render_refresh(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let library_page = match self.route {
             Route::Genres | Route::Albums(_) | Route::Artists | Route::Songs => true,
-            Route::Home | Route::Discover(DiscoverTab::New | DiscoverTab::Charts | DiscoverTab::Radio) => false,
+            Route::Home | Route::Discover(DiscoverTab::New | DiscoverTab::Radio) => false,
             _ => return None,
         };
-        let t = self.theme;
+        let t = self.chrome_theme();
         let busy = self.core.as_ref().is_some_and(|c| c.lib.is_refreshing(library_page));
         let refresh = crate::ui::refresh_button(&t, busy, cx.listener(|this, _, _, cx| {
             if let Some(core) = this.core.as_ref() {
@@ -240,7 +225,7 @@ impl Shell {
 
     fn toolbar(&mut self, children: Vec<AnyElement>) -> AnyElement {
         let t = self.theme;
-        div().flex().flex_row().items_center().flex_shrink(1.0).gap(t.s(10.0)).children(children).into_any_element()
+        div().flex().flex_row().items_center().justify_end().flex_shrink(1.0).min_w(px(0.0)).gap(t.s(BAR_TOOL_GAP)).children(children).into_any_element()
     }
 
     fn toolbar_search(&mut self, placeholder: &'static str, query: String, step: f32, cx: &mut Context<Self>) -> AnyElement {

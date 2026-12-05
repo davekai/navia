@@ -180,7 +180,7 @@ impl Shell {
         let t = self.theme;
         let info = self.quality_info()?;
         let transcoded = info.transcode().is_some();
-        let text = if bar { 11.5 } else { 12.0 };
+        let text = if bar { QUALITY_BAR_TEXT } else { QUALITY_TEXT };
         let waves = match info.facts.tier() {
             _ if transcoded => 0,
             Tier::HiRes => 2,

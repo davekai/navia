@@ -105,6 +105,9 @@ impl Render for MiniView {
         let focus = self.focus.clone();
         self.shell.update(cx, |shell, cx| {
             use crate::marquee::Host;
+            let room = shell.mini_room();
+            let surface = window.viewport_size();
+            crate::ui::tip_room(window, gpui::Bounds::new(gpui::point(room, room), gpui::size(surface.width - room * 2.0, surface.height - room * 2.0)));
             shell.marquees_begin(Host::Mini);
             let mini = shell.render_mini(&focus, window, cx);
             shell.marquees_end(Host::Mini, cx);
@@ -355,6 +358,8 @@ impl Shell {
             window_background: background,
             app_id: Some(navia_core::client::APP_ID.into()),
             window_decorations: Some(gpui::WindowDecorations::Client),
+            icon: crate::desktop::window_icon(),
+            session_name: (kind == MiniKind::Window).then(|| crate::desktop::MINI_PLAYER.to_string()),
             ..Default::default()
         };
         match kind {
@@ -406,7 +411,7 @@ impl Shell {
                     true
                 });
                 #[cfg(target_os = "windows")]
-                round_window_corners(window);
+                crate::chrome::request_round_corners(window);
                 view
             });
             shell.update(cx, |shell, cx| shell.mini_window_opened(kind, opened, cx));
@@ -740,19 +745,5 @@ impl Shell {
         self.prefs.save();
         self.resize_mini_surface(window);
         cx.notify();
-    }
-}
-
-/// Windows 11 rounds ordinary windows but not pop-ups unless asked, so this asks DWM for
-/// rounded corners and a border. Older Windows ignores it.
-#[cfg(target_os = "windows")]
-fn round_window_corners(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
-    let preference = DWMWCP_ROUND;
-    unsafe {
-        DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &preference as *const _ as *const _, std::mem::size_of_val(&preference) as u32);
     }
 }

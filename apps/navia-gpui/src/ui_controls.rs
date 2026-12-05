@@ -34,6 +34,10 @@ pub enum TextTarget {
     /// The Edit Details dialog's name and description.
     PlaylistName,
     PlaylistDescription,
+    ImportLink,
+    ImportName,
+    ImportDescription,
+    ImportFind,
     /// The share dialog's description and custom date.
     ShareDescription,
     ShareDate,
@@ -52,6 +56,7 @@ pub enum TextTarget {
     FilterFind,
     FilterFrom,
     FilterTo,
+    ArtistPick,
 }
 
 pub struct PointerDrag {
@@ -108,6 +113,7 @@ pub struct ControlState {
     pub text: Option<TextTarget>,
     pub select: Option<SelectState>,
     pub pointer: Option<PointerDrag>,
+    pub held_slider: Option<(String, f32)>,
     pub hex_text: String,
     pub edit: Rc<RefCell<crate::text_field::FieldEdit>>,
 }
@@ -135,11 +141,12 @@ pub struct SliderSpec {
     pub on_change: SliderChange,
     /// Runs when the drag ends, to save the value.
     pub on_end: Option<Rc<dyn Fn(&mut Shell, &mut Context<Shell>)>>,
+    pub on_release: bool,
 }
 
 impl SliderSpec {
     pub fn new(key: impl Into<String>, value: f32, min: f32, max: f32, on_change: impl Fn(&mut Shell, f32, &mut Context<Shell>) + 'static) -> Self {
-        Self { key: key.into(), value, min, max, step: 1.0, origin: min, look: SliderLook::Accent, width: Some(200.0), enabled: true, on_change: Rc::new(on_change), on_end: None }
+        Self { key: key.into(), value, min, max, step: 1.0, origin: min, look: SliderLook::Accent, width: Some(200.0), enabled: true, on_change: Rc::new(on_change), on_end: None, on_release: false }
     }
 
     pub fn step(mut self, step: f32) -> Self {
@@ -169,6 +176,11 @@ impl SliderSpec {
 
     pub fn on_end(mut self, f: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> Self {
         self.on_end = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_release(mut self) -> Self {
+        self.on_release = true;
         self
     }
 }
@@ -225,12 +237,11 @@ pub fn with_invalid_ring(mut base: Vec<BoxShadow>) -> Vec<BoxShadow> {
 /// A glass pill of mutually exclusive choices.
 pub fn segmented_glass<T: Copy + PartialEq + 'static>(t: &Theme, id: &'static str, value: T, options: &[(T, &'static str)], cx: &mut Context<Shell>, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static) -> gpui::Div {
     let options: Vec<_> = options.iter().map(|&(option, label)| (option, label, None)).collect();
-    segmented(t, SegmentedLook::Glass, id, value, &options, cx, handler)
+    segmented(t, SegmentedLook::Glass, id, value, &options, true, cx, handler)
 }
 
-/// an option with a reason is disabled and says why.
-pub fn segmented_settings<T: Copy + PartialEq + 'static>(t: &Theme, id: &'static str, value: T, options: &[(T, &'static str, Option<&'static str>)], cx: &mut Context<Shell>, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static) -> gpui::Div {
-    segmented(t, SegmentedLook::Settings, id, value, options, cx, handler)
+pub fn segmented_settings<T: Copy + PartialEq + 'static>(t: &Theme, id: &'static str, value: T, options: &[(T, &'static str, Option<&'static str>)], enabled: bool, cx: &mut Context<Shell>, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static) -> gpui::Div {
+    segmented(t, SegmentedLook::Settings, id, value, options, enabled, cx, handler)
 }
 
 /// `Glass`: page toolbars, the larger size.
@@ -241,14 +252,15 @@ enum SegmentedLook {
 }
 
 /// equal segments, with a divider between two that aren't selected.
-fn segmented<T: Copy + PartialEq + 'static>(t: &Theme, look: SegmentedLook, id: &'static str, value: T, options: &[(T, &'static str, Option<&'static str>)], cx: &mut Context<Shell>, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static) -> gpui::Div {
+#[allow(clippy::too_many_arguments)]
+fn segmented<T: Copy + PartialEq + 'static>(t: &Theme, look: SegmentedLook, id: &'static str, value: T, options: &[(T, &'static str, Option<&'static str>)], enabled: bool, cx: &mut Context<Shell>, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static) -> gpui::Div {
     let (h, radius) = match look {
         SegmentedLook::Settings => (t.s(SEGMENTED_H), t.s(SEGMENTED_R)),
         SegmentedLook::Glass => (t.s(SEGMENTED_GLASS_H), t.s(SEGMENTED_GLASS_H) / 2.0),
     };
     let eased: Vec<(f32, AnyElement)> = options.iter().enumerate().map(|(i, (option, ..))| crate::ui::toggle_ease((id, i), *option == value)).collect();
     let shown: Vec<f32> = eased.iter().map(|(shown, _)| *shown).collect();
-    let mut group = div().grid().grid_cols_min_content(options.len() as u16).flex_none().h(h).rounded(radius).bg(t.segmented_track());
+    let mut group = div().grid().grid_cols_min_content(options.len() as u16).flex_none().h(h).rounded(radius).bg(t.segmented_track()).when(!enabled, |d| d.opacity(DISABLED_OPACITY));
     for ((i, (option, label, reason)), (_, ticker)) in options.iter().enumerate().zip(eased) {
         let on = *option == value;
         let (option, handler, reason) = (*option, handler.clone(), *reason);
@@ -265,8 +277,9 @@ fn segmented<T: Copy + PartialEq + 'static>(t: &Theme, look: SegmentedLook, id: 
                 .opacity(1.0 - shown[i].max(shown[i - 1]))
         });
         let segment = div().id((id, i)).relative().child(ticker).children(divider);
+        let live = enabled && reason.is_none();
         group = group.child(
-            if reason.is_none() { crate::ui::pressable(segment, (id, i)) } else { segment }
+            if live { crate::ui::pressable(segment, (id, i)) } else { segment }
                 .flex()
                 .items_center()
                 .justify_center()
@@ -277,15 +290,25 @@ fn segmented<T: Copy + PartialEq + 'static>(t: &Theme, look: SegmentedLook, id: 
                 .text_size(t.text(TEXT_SM))
                 .text_color(crate::ui::mix_hsla(rest, t.on_accent.hsla(1.0), shown[i]))
                 .when(shown[i] > 0.0, |d| d.bg(t.accent_hsla().opacity(shown[i])))
-                .when(reason.is_none() && !on, |d| d.opacity(ink.opacity(1.0)))
-                .stop(&t).on_click(cx.listener(move |this, _, _, cx| match reason {
-                    Some(r) => this.show_toast(r, cx),
-                    None => handler(this, option, cx),
-                }))
+                .when(live && !on, |d| d.opacity(ink.opacity(1.0)))
+                .when(enabled, |d| {
+                    d.stop(&t).on_click(cx.listener(move |this, _, _, cx| match reason {
+                        Some(r) => this.show_toast(r, cx),
+                        None => handler(this, option, cx),
+                    }))
+                })
                 .child(*label),
         );
     }
     group
+}
+
+pub fn scroll_arrow(t: &Theme, id: impl Into<gpui::ElementId>, label: impl Into<gpui::SharedString>, dir: f32) -> gpui::Stateful<gpui::Div> {
+    let button = div().id(id).tooltip(crate::ui::tip(t, label)).flex().items_center().justify_center().flex_none().w(t.s(SCROLL_ARROW_W)).h(t.s(SCROLL_ARROW_H)).rounded_full();
+    let (fill, solid) = (gpui::rgba(crate::theme::SCROLL_ARROW_FILL), gpui::rgba(crate::theme::SCROLL_ARROW_SOLID));
+    crate::ui::glass_layers(button, t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, fill, solid, Vec::new())
+        .child(crate::ui::hover_fill(crate::ui::HoverShape::Pill, t.hover(), t.press()))
+        .child(icon(t, if dir < 0.0 { "nv-scroll-left" } else { "nv-scroll-right" }, SCROLL_ARROW_GLYPH, t.t1()))
 }
 
 pub fn round_button(t: &Theme, id: impl Into<gpui::ElementId>, label: impl Into<gpui::SharedString>, name: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -317,8 +340,10 @@ pub fn small_glass_action(t: &Theme, id: impl Into<gpui::ElementId>) -> gpui::St
     small_action(t, glass_action(t, id))
 }
 
-/// A filled action, such as a dialog's primary or danger button. When disabled the fill stays
-/// faintly visible under a legible secondary-text label.
+pub fn primary_action_colored(t: &Theme, id: impl Into<gpui::ElementId>, fill: Srgb, ink: Hsla) -> gpui::Stateful<gpui::Div> {
+    filled_action(t, id, true, fill, ink)
+}
+
 fn filled_action(t: &Theme, id: impl Into<gpui::ElementId>, enabled: bool, fill: Srgb, ink: Hsla) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     let button = div()
@@ -336,6 +361,31 @@ fn filled_action(t: &Theme, id: impl Into<gpui::ElementId>, enabled: bool, fill:
         .shadow(crate::ui::button_edge())
         .text_color(if enabled { ink } else { t.t2().into() });
     if enabled { crate::ui::pressable(button, id) } else { button }
+}
+
+pub fn service_action(t: &Theme, id: impl Into<gpui::ElementId>, enabled: bool, fill: Srgb, hover: Srgb, ink: Hsla) -> gpui::Stateful<gpui::Div> {
+    filled_action(t, id, enabled, fill, ink).pl(t.s(crate::theme::size::SERVICE_BUTTON_PAD_START)).gap(t.s(crate::theme::size::SERVICE_MARK_GAP)).font_weight(FontWeight::BOLD).when(enabled, |d| d.hover(move |s| s.bg(hover.hsla(1.0))))
+}
+
+pub fn checkbox(t: &Theme, id: impl Into<gpui::ElementId>, on: bool, mixed: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
+    use crate::theme::size::{CHECKBOX_GLYPH, CHECKBOX_R, CHECKBOX_SIZE};
+    let lit = on || mixed;
+    let ink = t.on_accent.hsla(1.0);
+    let id = id.into();
+    let box_ = div()
+        .id(id.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(t.s(CHECKBOX_SIZE))
+        .rounded(t.s(CHECKBOX_R))
+        .when(lit, |d| d.bg(t.accent.hsla(1.0)).shadow(crate::ui::button_edge()))
+        .when(!lit, |d| d.bg(t.glass_fill()).shadow(glass_edge()))
+        .when(mixed && !on, |d| d.child(icon(t, "minus-regular", CHECKBOX_GLYPH, ink)))
+        .when(on, |d| d.child(icon(t, "check-bold", CHECKBOX_GLYPH, ink)))
+        .when(!enabled, |d| d.opacity(DISABLED_OPACITY));
+    if enabled { crate::ui::pressable(box_, id) } else { box_ }
 }
 
 pub fn danger_action(t: &Theme, id: impl Into<gpui::ElementId>, enabled: bool) -> gpui::Stateful<gpui::Div> {
@@ -388,7 +438,7 @@ impl Shell {
         let store = self.bounds_store(&spec.key);
         let span = (spec.max - spec.min).max(f32::EPSILON);
         let fraction = |v: f32| ((v - spec.min) / span).clamp(0.0, 1.0);
-        let (now, origin) = (fraction(spec.value), fraction(spec.origin));
+        let (now, origin) = (fraction(self.held_slider(&spec.key).unwrap_or(spec.value)), fraction(spec.origin));
         let (from, to) = (now.min(origin), now.max(origin));
         let (track_h, track_top) = if spec.look == SliderLook::Hue { (6.0, 5.0) } else { (4.0, 6.0) };
         let mut track = div().absolute().left(px(0.0)).right(px(0.0)).top(t.s(track_top)).h(t.s(track_h)).rounded(t.s(track_h / 2.0)).overflow_hidden().bg(t.panel_2());
@@ -407,6 +457,7 @@ impl Shell {
             .bg(if spec.look == SliderLook::Hue { t.knob() } else { t.t1().into() })
             .shadow(vec![crate::ui::shadow_knob(&t)]);
         let (min, max, step, on_change, on_end) = (spec.min, spec.max, spec.step, spec.on_change.clone(), spec.on_end.clone());
+        let held = spec.on_release.then(|| spec.key.clone());
         let thumb_w = t.s(14.0);
         let press_store = store.clone();
         let mut el = div().id(gpui::ElementId::Name(SharedString::from(spec.key.clone()))).relative().h(t.s(16.0)).flex_none();
@@ -423,22 +474,47 @@ impl Shell {
                 d.on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.controls.text = None;
-                    let (on_change, press_store) = (on_change.clone(), press_store.clone());
+                    let (on_change, press_store, held) = (on_change.clone(), press_store.clone(), held.clone());
+                    let (held_key, change) = (held.clone(), on_change.clone());
                     let apply = Rc::new(move |this: &mut Shell, position: Point<Pixels>, cx: &mut Context<Shell>| {
                         let b = *press_store.borrow();
                         let room = f32::from(b.size.width - thumb_w).max(1.0);
                         let frac = (f32::from(position.x - b.origin.x - thumb_w / 2.0) / room).clamp(0.0, 1.0);
                         let raw = min + frac * (max - min);
-                        let snapped = ((raw - min) / step).round() * step + min;
-                        on_change(this, snapped.clamp(min, max), cx);
+                        let snapped = (((raw - min) / step).round() * step + min).clamp(min, max);
+                        match &held_key {
+                            Some(key) => {
+                                this.controls.held_slider = Some((key.clone(), snapped));
+                                cx.notify();
+                            }
+                            None => change(this, snapped, cx),
+                        }
                     });
                     apply(this, event.position, cx);
-                    this.controls.pointer = Some(PointerDrag { on_move: apply, on_end: on_end.clone() });
+                    let on_end: Option<Rc<dyn Fn(&mut Shell, &mut Context<Shell>)>> = match held {
+                        Some(_) => {
+                            let (on_change, on_end) = (on_change.clone(), on_end.clone());
+                            Some(Rc::new(move |this: &mut Shell, cx: &mut Context<Shell>| {
+                                if let Some((_, value)) = this.controls.held_slider.take() {
+                                    on_change(this, value, cx);
+                                }
+                                if let Some(on_end) = &on_end {
+                                    on_end(this, cx);
+                                }
+                            }))
+                        }
+                        None => on_end.clone(),
+                    };
+                    this.controls.pointer = Some(PointerDrag { on_move: apply, on_end });
                     this.dragging = Some(Drag::Pointer);
                     cx.notify();
                 }))
             })
             .into_any_element()
+    }
+
+    pub fn held_slider(&self, key: &str) -> Option<f32> {
+        self.controls.held_slider.as_ref().filter(|(k, _)| k == key).map(|(_, v)| *v)
     }
 
     pub fn pointer_drag_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -462,6 +538,28 @@ impl Shell {
     /// `select_pill` with any width mode, including one sized to its text.
     #[allow(clippy::too_many_arguments)]
     pub fn select_pill_sized(&mut self, key: &str, value: impl Into<SharedString>, options: Rc<Vec<SelectOption>>, placeholder: &'static str, width: PillWidth, on_change: impl Fn(&mut Shell, SharedString, &mut Context<Shell>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        self.select_pill_at(key, value, options, placeholder, width, CONTROL_H, on_change, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn segmented_glass_or_select<T: Copy + PartialEq + 'static>(&mut self, id: &'static str, value: T, options: &[(T, &'static str)], room: Pixels, handler: impl Fn(&mut Shell, T, &mut Context<Shell>) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let widest = options.iter().map(|(_, label)| crate::ui::text_width_app(cx, label, t.text(TEXT_SM), FontWeight::NORMAL)).fold(px(0.0), |a, b| a.max(b));
+        if (widest + t.s(SEGMENTED_PAD_X * 2.0)) * options.len() as f32 <= room {
+            return segmented_glass(&t, id, value, options, cx, handler).into_any_element();
+        }
+        let values: Vec<T> = options.iter().map(|(option, _)| *option).collect();
+        let choices: Vec<SelectOption> = options.iter().enumerate().map(|(i, (_, label))| SelectOption::new(i.to_string(), *label)).collect();
+        let current = options.iter().position(|(option, _)| *option == value).unwrap_or(0).to_string();
+        self.select_pill_at(id, current, Rc::new(choices), "", PillWidth::Fit, SEGMENTED_GLASS_H, move |this, picked, cx| {
+            if let Some(&option) = picked.parse::<usize>().ok().and_then(|i| values.get(i)) {
+                handler(this, option, cx);
+            }
+        }, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_pill_at(&mut self, key: &str, value: impl Into<SharedString>, options: Rc<Vec<SelectOption>>, placeholder: &'static str, width: PillWidth, height: f32, on_change: impl Fn(&mut Shell, SharedString, &mut Context<Shell>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let value: SharedString = value.into();
         let store = self.bounds_store(key);
@@ -483,7 +581,7 @@ impl Shell {
             .justify_between()
             .gap(t.s(6.0))
             .min_w(px(0.0))
-            .h(t.s(CONTROL_H))
+            .h(t.s(height))
             .pl(t.s(16.0))
             .pr(t.s(12.0))
             .rounded_full()
@@ -624,7 +722,7 @@ impl Shell {
         let scroll = state.scroll.clone();
         let query = state.query.clone();
         let row_h = f32::from(t.s(MENU_ROW_H));
-        let filter_h = if filtering { f32::from(t.s(MENU_FIND_H + MENU_FIND_GAP)) } else { 0.0 };
+        let filter_h = if filtering { f32::from(t.s(MENU_FIND_H + MENU_FIND_SPACE)) } else { 0.0 };
         let padding = f32::from(t.s(MENU_PAD * 2.0));
         let rows_h = rows.len().max(1) as f32 * row_h;
         let natural = rows_h + filter_h + padding;
@@ -639,7 +737,7 @@ impl Shell {
         let max_h = (if flip { above } else { below }).max(160.0);
         let height = natural.min(max_h);
         let y = if flip { (top - gap - height).max(top_limit) } else { bottom + gap };
-        let width = f32::from(anchor.size.width).max(f32::from(t.s(MENU_MIN_W))).min(f32::from(t.s(MENU_MAX_W)));
+        let width = f32::from(anchor.size.width).max(f32::from(t.s(SELECT_MIN_W))).min(f32::from(t.s(MENU_MAX_W)));
         let left_limit = f32::from(self.edge.left) + 10.0;
         let right_limit = f32::from(viewport.width - self.edge.right) - 10.0;
         let x = f32::from(anchor.origin.x).min(right_limit - width).max(left_limit);
@@ -664,13 +762,14 @@ impl Shell {
                             .items_center()
                             .gap(t.s(MENU_GAP))
                             .h(px(row_h))
-                            .px(t.s(MENU_ROW_PAD_X))
+                            .pl(t.s(MENU_CHECK_PAD))
+                            .pr(t.s(MENU_ROW_PAD_X))
                             .rounded(t.s(MENU_ROW_R))
                             .when(is_active, |d| d.bg(t.hover()))
                             .on_click(cx.listener(move |this, _, _, cx| this.select_choose(index, cx)))
                             .when(option.unavailable.is_some(), |d| d.text_color(t.t3()))
+                            .child(div().flex_none().size(t.s(MENU_CHECK)).flex().items_center().justify_center().when(option.value == value, |d| d.child(icon(&t, "check-bold", MENU_CHECK, if option.unavailable.is_some() { t.t3() } else { t.t1() }))))
                             .child(div().flex_1().min_w(px(0.0)).truncate().child(option.label.clone()))
-                            .when(option.value == value, |d| d.child(icon(&t, "check-bold", MENU_ICON, t.accent_hsla())))
                             .into_any_element()
                     }
                 })
@@ -695,7 +794,7 @@ impl Shell {
             .inset_0()
             .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_select(cx)))
-            .on_scroll_wheel(cx.listener(|this, _: &gpui::ScrollWheelEvent, _, cx| this.close_select(cx)))
+            .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| this.close_select(cx)))
             .child(anchored().position(point(px(x), px(y))).snap_to_window_with_margin(self.float_margin()).child(menu));
         Some(deferred(scrim).with_priority(10).into_any_element())
     }
@@ -749,6 +848,7 @@ impl Shell {
             TextTarget::NewPlaylistName => self.new_playlist.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
             TextTarget::NewPlaylistDescription => self.new_playlist.as_ref().map(|d| d.description.clone()).unwrap_or_default(),
             TextTarget::ShareDescription | TextTarget::ShareDate => self.share_text(target),
+            TextTarget::ImportLink | TextTarget::ImportName | TextTarget::ImportDescription | TextTarget::ImportFind => self.import_text(target),
             TextTarget::PlaylistName | TextTarget::PlaylistDescription => self.edit_playlist_text(target),
             TextTarget::SmartLimit => self.smart.state.limit.clone(),
             TextTarget::SmartValue { row, side } => self.smart_value_text(*row, *side),
@@ -758,6 +858,7 @@ impl Shell {
             TextTarget::MenuFind => self.menu_find_text(),
             TextTarget::AirPlayPin => self.airplay_pin_text(),
             TextTarget::FilterFind | TextTarget::FilterFrom | TextTarget::FilterTo => self.filter_text(target),
+            TextTarget::ArtistPick => self.artist_pick.query.clone(),
         }
     }
 
@@ -794,6 +895,7 @@ impl Shell {
                 }
             }
             TextTarget::ShareDescription | TextTarget::ShareDate => self.set_share_text(target, value, cx),
+            TextTarget::ImportLink | TextTarget::ImportName | TextTarget::ImportDescription | TextTarget::ImportFind => self.set_import_text(target, value, cx),
             TextTarget::PlaylistName | TextTarget::PlaylistDescription => self.set_edit_playlist_text(target, value, cx),
             TextTarget::SmartName => {
                 self.smart.name = value;
@@ -818,6 +920,11 @@ impl Shell {
             TextTarget::MenuFind => self.set_menu_find_text(value, cx),
             TextTarget::AirPlayPin => self.airplay_pin_typed(value, cx),
             TextTarget::FilterFind | TextTarget::FilterFrom | TextTarget::FilterTo => self.filter_text_typed(target, value, cx),
+            TextTarget::ArtistPick => {
+                self.artist_pick.query = value;
+                self.invalidate_page();
+                cx.notify();
+            }
         }
     }
 
@@ -851,6 +958,10 @@ impl Shell {
             }
             Some(TextTarget::AirPlayPin) => {
                 self.airplay_pin_submit(cx);
+                true
+            }
+            Some(TextTarget::ImportLink | TextTarget::ImportName | TextTarget::ImportDescription) => {
+                self.import_enter(cx);
                 true
             }
             Some(TextTarget::ShareDescription | TextTarget::ShareDate) => {

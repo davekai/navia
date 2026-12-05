@@ -42,7 +42,7 @@ impl Shell {
     }
 
     pub fn render_account_button(&mut self, place: AccountPlace, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
+        let t = self.chrome_theme();
         let name = self.account_identity().map(|(n, _)| n).unwrap_or_default();
         let open = self.account_menu_open == Some(place) && self.menu.is_some();
         let bounds = self.bounds_store(place.key());
@@ -55,13 +55,13 @@ impl Shell {
             .flex_none()
             .size(t.s(CONTROL_H))
             .rounded_full()
-            .map(|d| crate::ui::glass_layers(d, &t, t.s(CONTROL_H / 2.0), GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), glass_edge()))
+            .map(|d| crate::ui::glass_layers(d, &t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), glass_edge()))
             .when(open, |d| d.child(div().absolute().inset_0().rounded_full().bg(t.glass_press())))
             .child(crate::view_topbar::track_bounds(bounds))
             .when(!open, |d| d.child(crate::ui::hover_fill(crate::ui::HoverShape::Pill, t.glass_hover(), t.glass_press())))
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(t.text(TEXT_MD))
-            .text_color(t.t1())
+            .text_color(t.chrome_ink(t.t1()))
             .occlude()
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -80,9 +80,12 @@ impl Shell {
         // A developer override or sample data has no account to change.
         let switchable = !self.sample_mode && self.core.as_ref().is_some_and(|c| !c.lib.from_env);
         let reason = if self.sample_mode { tr("Sample data, for testing. The real app shows the server you connect to.") } else { tr("Set by NAVIDROME_URL, a developer override.") };
-        let mut rows = vec![
-            MenuRow::Header { initial: Self::account_initial(&name), name, host: host.clone() },
-            MenuRow::Divider,
+        let mut rows = vec![MenuRow::Header { initial: Self::account_initial(&name), name, host: host.clone() }, MenuRow::Divider];
+        if let Some(version) = self.update_status.newer() {
+            rows.push(MenuRow::item(crate::i18n::trf("Update to Navia {version}…", &[("version", version)]), "arrow-down-bold", |this, cx| this.open_update_notice(cx)));
+            rows.push(MenuRow::Divider);
+        }
+        rows.extend([
             MenuRow::toggle(tr("Private Mode"), "eye-slash-regular", self.private_mode, |this, cx| {
                 let on = !this.private_mode;
                 this.set_private_mode(on, cx);
@@ -93,7 +96,7 @@ impl Shell {
             }),
             MenuRow::Divider,
             MenuRow::item(tr("Settings…"), "gear-regular", |this, cx| this.open_settings(cx)).with_shortcut("Ctrl+,"),
-        ];
+        ]);
         if switchable {
             rows.push(MenuRow::item(tr("Change Server"), "hard-drives-regular", |this, cx| {
                 this.expanded = false;

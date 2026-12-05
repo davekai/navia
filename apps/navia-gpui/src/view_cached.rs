@@ -123,8 +123,8 @@ impl Shell {
         if count == 0 {
             return vec![Shell::plain_block(|this, layout, _, _| {
                 let off = this.storage.info.as_ref().is_some_and(|i| i.limit == 0);
-                let hint = if off { tr("Nothing is kept while the song cache is off.") } else { tr("Songs you play are kept here as they stream, so they start at once and play offline.") };
-                let empty = this.empty_state("music-note-regular", tr("No cached songs"), hint, false);
+                let (title, hint) = if off { (tr("Song cache is off"), tr("Turn it on in Settings to keep the songs you play.")) } else { (tr("No cached songs"), tr("Songs you play are kept here, so they start faster and play offline.")) };
+                let empty = this.empty_state("music-note-regular", title, hint, false);
                 this.list_page(layout, empty.into_any_element())
             })];
         }

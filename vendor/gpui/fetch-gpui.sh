@@ -27,4 +27,11 @@ sed -i -E "s#naga = \{ git = \"https://github.com/gfx-rs/wgpu\", rev = \"$WGPU_R
 for p in patches/*.patch; do
     patch -d zed -p1 -N --forward --silent -r - < "$p" || true
 done
+# wgpu's patches don't stack, so one already applied reverses cleanly and any other failure stops the build.
+for p in patches/wgpu/*.patch; do
+    if patch -d wgpu -p1 -R --dry-run --silent -f < "$p" > /dev/null 2>&1; then
+        continue
+    fi
+    patch -d wgpu -p1 -N --forward --silent -r - < "$p" || { echo "fetch-gpui: $p doesn't apply to wgpu" >&2; exit 1; }
+done
 echo "vendored zed $ZED_REV and wgpu $WGPU_REV"

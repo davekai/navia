@@ -20,6 +20,7 @@ pub enum ScriptAction {
     Close,
     Route(String),
     Toggle(&'static str),
+    ConnectStep(String),
     Translucent(bool),
     OwnFrame(bool),
     RowClick { row: usize, ctrl: bool, shift: bool, count: usize },
@@ -41,6 +42,7 @@ pub enum ScriptAction {
     Hidden(bool),
     /// as the desktop setting would.
     Reduce(bool),
+    LowPower(String),
     /// `core=pause`, `core=seek+90`; see `Shell::core_script`.
     Core(String),
     Back,
@@ -82,6 +84,7 @@ pub fn parse_script(text: &str) -> Vec<(u64, ScriptAction)> {
             "report" => ScriptAction::Report,
             "hidden" => ScriptAction::Hidden(value != "0"),
             "reduce" => ScriptAction::Reduce(value != "0"),
+            "lowpower" => ScriptAction::LowPower(value.to_string()),
             "core" => ScriptAction::Core(value.to_string()),
             "maximize" => ScriptAction::Maximize,
             "fullscreen" => ScriptAction::Fullscreen,
@@ -90,6 +93,13 @@ pub fn parse_script(text: &str) -> Vec<(u64, ScriptAction)> {
             "sortmenu" => ScriptAction::Toggle("sortmenu"),
             "quality" => ScriptAction::Toggle("quality"),
             "account" => ScriptAction::Toggle("account"),
+            "update" => ScriptAction::Toggle("update"),
+            "update-later" => ScriptAction::Toggle("update-later"),
+            "roundup" => ScriptAction::Toggle("roundup"),
+            "roundup-next" => ScriptAction::Toggle("roundup-next"),
+            "roundup-pause" => ScriptAction::Toggle("roundup-pause"),
+            "roundup-save" => ScriptAction::Toggle("roundup-save"),
+            "check-updates" => ScriptAction::Toggle("check-updates"),
             "refresh" => ScriptAction::Toggle("refresh"),
             "view" => ScriptAction::Toggle(match value {
                 "lyrics" => "view-lyrics",
@@ -102,6 +112,7 @@ pub fn parse_script(text: &str) -> Vec<(u64, ScriptAction)> {
             "back" => ScriptAction::Back,
             "like" => ScriptAction::Like,
             "addqueue" => ScriptAction::AddQueue(value.parse().unwrap_or(1)),
+            "connect-step" => ScriptAction::ConnectStep(value.to_string()),
             _ => continue,
         };
         out.push((t, action));
@@ -338,6 +349,8 @@ struct Profile {
     frame_start: Option<Instant>,
     /// Name to total milliseconds and count.
     totals: std::collections::BTreeMap<&'static str, (f64, u64)>,
+    worst: f64,
+    slow: u64,
     since: Option<Instant>,
 }
 
@@ -369,7 +382,10 @@ fn frame_painted() {
     with_profile(|p| {
         let now = Instant::now();
         if let Some(start) = p.frame_start.take() {
-            add_span(p, "frame", now.duration_since(start).as_secs_f64() * 1000.0);
+            let ms = now.duration_since(start).as_secs_f64() * 1000.0;
+            add_span(p, "frame", ms);
+            p.worst = p.worst.max(ms);
+            p.slow += u64::from(ms > 1000.0 / 60.0);
         }
         let since = *p.since.get_or_insert(now);
         if now.duration_since(since) < std::time::Duration::from_secs(5) {
@@ -380,10 +396,12 @@ fn frame_painted() {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let frames = p.totals.get("frame").map_or(0, |t| t.1).max(1);
                 let line: Vec<String> = p.totals.iter().map(|(k, (ms, n))| format!("{k}={:.3}ms(n{n})", ms / frames as f64)).collect();
-                let _ = writeln!(f, "{:.1} frames={frames} {}", since_start_ms() / 1000.0, line.join(" "));
+                let _ = writeln!(f, "{:.1} frames={frames} worst={:.1}ms slow={} {}", since_start_ms() / 1000.0, p.worst, p.slow, line.join(" "));
             }
         }
         p.totals.clear();
+        p.worst = 0.0;
+        p.slow = 0;
         p.since = Some(now);
     });
 }

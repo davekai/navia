@@ -308,6 +308,10 @@ pub fn fmt_day_month(days: i64) -> String {
     }
 }
 
+pub fn fmt_month(m: u32) -> &'static str {
+    full_month(LANGUAGES[ACTIVE.load(Ordering::Relaxed) as usize], m)
+}
+
 /// A month's full name in the language, 1 to 12.
 fn full_month(lang: &str, m: u32) -> &'static str {
     let months: [&str; 12] = match lang {

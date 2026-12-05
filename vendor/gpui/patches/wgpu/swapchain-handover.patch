@@ -1,0 +1,220 @@
+--- a/wgpu-core/src/instance.rs
++++ b/wgpu-core/src/instance.rs
+@@ -860,8 +860,27 @@
+         &self,
+         presentation: &mut MutexGuard<'a, Option<Presentation>>,
+     ) -> UserClosures {
++        self.unconfigure_inner_keeping(presentation, None)
++    }
++
++    /// with `keep_for` the device of the configure that follows: on Vulkan, when no texture is
++    /// acquired, that configure takes the swapchain over as its old swapchain and frees it once
++    /// the GPU is done with it, so nothing waits here.
++    fn unconfigure_inner_keeping<'a>(
++        &self,
++        presentation: &mut MutexGuard<'a, Option<Presentation>>,
++        keep_for: Option<&Arc<Device>>,
++    ) -> UserClosures {
+         let mut result = UserClosures::default();
+         if let Some(mut present) = presentation.take() {
++            let handed_over = present.acquired_texture.is_none()
++                && keep_for.is_some_and(|device| {
++                    Arc::ptr_eq(device, &present.device)
++                        && device.backend() == Backend::Vulkan
++                });
++            if handed_over {
++                return result;
++            }
+             if let Some(texture) = present.acquired_texture.take() {
+                 texture.destroy();
+             }
+@@ -995,7 +1014,7 @@
+             // so that no change can happen in the middle of it.
+             let mut presentation = self.presentation.lock();
+ 
+-            user_callbacks = self.unconfigure_inner(&mut presentation);
++            user_callbacks = self.unconfigure_inner_keeping(&mut presentation, Some(device));
+ 
+             let surface_raw = self.raw(device.backend()).unwrap();
+             match unsafe { surface_raw.configure(device.raw(), &hal_config) } {
+--- a/wgpu-hal/src/vulkan/instance.rs
++++ b/wgpu-hal/src/vulkan/instance.rs
+@@ -9,7 +9,7 @@
+ 
+ use arrayvec::ArrayVec;
+ use ash::{ext, khr, vk};
+-use wgpu_sync::RwLock;
++use wgpu_sync::{Mutex, RwLock};
+ 
+ /// Name of the `VK_OHOS_surface` extension. Used with [`super::Instance::create_surface_ohos`].
+ #[cfg(target_env = "ohos")]
+@@ -734,6 +734,7 @@
+ 
+         super::Surface {
+             swapchain: RwLock::new(None),
++            retired: Mutex::new(Vec::new()),
+             inner: Box::new(native_surface),
+         }
+     }
+@@ -1187,16 +1188,17 @@
+         device: &super::Device,
+         config: &crate::SurfaceConfiguration,
+     ) -> Result<(), crate::SurfaceError> {
+-        // SAFETY: `configure`'s contract guarantees there are no resources derived from the swapchain in use.
+         let mut swap_chain = self.swapchain.write();
+ 
+-        let mut old = swap_chain.take();
+-        if let Some(ref mut old) = old {
+-            unsafe { old.release_resources(device) };
++        // the old swapchain is retired, not released: frames in flight may still use its images,
++        // so it is freed once the fence passes them (see `acquire_texture`), even if this fails.
++        let old = swap_chain.take();
++        let created = unsafe { self.inner.create_swapchain(device, config, old.as_deref()) };
++        if let Some(old) = old {
++            let after = old.retired_after();
++            self.retired.lock().push((old, after));
+         }
+-
+-        let swapchain = unsafe { self.inner.create_swapchain(device, config, old)? };
+-        *swap_chain = Some(swapchain);
++        *swap_chain = Some(created?);
+ 
+         Ok(())
+     }
+@@ -1206,6 +1208,9 @@
+             // SAFETY: `unconfigure`'s contract guarantees there are no resources derived from the swapchain in use.
+             unsafe { sc.release_resources(device) };
+         }
++        for (mut sc, _) in self.retired.lock().drain(..) {
++            unsafe { sc.release_resources(device) };
++        }
+     }
+ 
+     unsafe fn acquire_texture(
+@@ -1213,6 +1218,10 @@
+         timeout: Option<core::time::Duration>,
+         fence: &super::Fence,
+     ) -> Result<crate::AcquiredSurfaceTexture<super::Api>, crate::SurfaceError> {
++        self.retired
++            .lock()
++            .retain_mut(|(sc, after)| !unsafe { sc.release_if_reached(fence, *after) });
++
+         let mut swapchain = self.swapchain.write();
+         let swapchain = swapchain.as_mut().unwrap();
+ 
+--- a/wgpu-hal/src/vulkan/mod.rs
++++ b/wgpu-hal/src/vulkan/mod.rs
+@@ -226,6 +226,8 @@
+ #[expect(missing_debug_implementations, reason = "TODO?")]
+ pub struct Surface {
+     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
++    /// swapchains replaced by a reconfigure, each with the fence value after which it is freed.
++    retired: Mutex<Vec<(Box<dyn swapchain::Swapchain>, crate::FenceValue)>>,
+     inner: Box<dyn swapchain::Surface>,
+ }
+ 
+--- a/wgpu-hal/src/vulkan/swapchain/mod.rs
++++ b/wgpu-hal/src/vulkan/swapchain/mod.rs
+@@ -37,7 +37,7 @@
+         &self,
+         device: &super::Device,
+         config: &crate::SurfaceConfiguration,
+-        provided_old_swapchain: Option<Box<dyn Swapchain>>,
++        provided_old_swapchain: Option<&dyn Swapchain>,
+     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError>;
+ 
+     /// This surface's current display HDR info, if it can report it.
+@@ -60,6 +60,18 @@
+     /// The swapchain must not be in use when this is called.
+     unsafe fn release_resources(&mut self, device: &super::Device);
+ 
++    /// fence value after which a retired swapchain is no longer in use: past the last
++    /// submission that used its images, so the presents that followed it are done too.
++    fn retired_after(&self) -> crate::FenceValue;
++
++    /// releases a retired swapchain's resources if `fence` has reached `value`, without waiting.
++    /// returns whether it did; the swapchain may then be dropped.
++    unsafe fn release_if_reached(
++        &mut self,
++        fence: &super::Fence,
++        value: crate::FenceValue,
++    ) -> bool;
++
+     /// Acquires the next available surface texture for rendering.
+     ///
+     /// `timeout` specifies the maximum time to wait for an image to become available.
+--- a/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -197,7 +197,7 @@
+         &self,
+         device: &crate::vulkan::Device,
+         config: &crate::SurfaceConfiguration,
+-        provided_old_swapchain: Option<Box<dyn Swapchain>>,
++        provided_old_swapchain: Option<&dyn Swapchain>,
+     ) -> Result<Box<dyn Swapchain>, crate::SurfaceError> {
+         profiling::scope!("Device::create_swapchain");
+         let functor = khr::swapchain::Device::new(&self.instance.raw, &device.shared.raw);
+@@ -414,17 +414,25 @@
+     present_semaphores: &mut Vec<Arc<Mutex<SwapchainPresentSemaphores>>>,
+     device: &crate::vulkan::Device,
+ ) {
++    destroy_swapchain_semaphores_on(acquire_semaphores, present_semaphores, &device.shared);
++}
++
++fn destroy_swapchain_semaphores_on(
++    acquire_semaphores: &mut Vec<Arc<Mutex<SwapchainAcquireSemaphore>>>,
++    present_semaphores: &mut Vec<Arc<Mutex<SwapchainPresentSemaphores>>>,
++    device: &DeviceShared,
++) {
+     for semaphore in acquire_semaphores.drain(..) {
+         if let Some(mutex_removed) = Arc::into_inner(semaphore) {
+             let semaphore_removed = mutex_removed.into_inner();
+-            unsafe { semaphore_removed.destroy(&device.shared.raw) };
++            unsafe { semaphore_removed.destroy(&device.raw) };
+         }
+     }
+ 
+     for semaphore in present_semaphores.drain(..) {
+         if let Some(mutex_removed) = Arc::into_inner(semaphore) {
+             let semaphore_removed = mutex_removed.into_inner();
+-            unsafe { semaphore_removed.destroy(&device.shared.raw) };
++            unsafe { semaphore_removed.destroy(&device.raw) };
+         }
+     }
+ }
+@@ -456,6 +464,35 @@
+         );
+     }
+ 
++    fn retired_after(&self) -> crate::FenceValue {
++        let last_use = self
++            .acquire_semaphores
++            .iter()
++            .map(|semaphore| semaphore.lock().previously_used_submission_index)
++            .max()
++            .unwrap_or(0);
++        last_use + 1
++    }
++
++    unsafe fn release_if_reached(
++        &mut self,
++        fence: &crate::vulkan::Fence,
++        value: crate::FenceValue,
++    ) -> bool {
++        if !matches!(self.device.wait_for_fence(fence, value, 0), Ok(true)) {
++            return false;
++        }
++        if let Some(fence) = self.fence.take() {
++            unsafe { self.device.raw.destroy_fence(fence, None) }
++        }
++        destroy_swapchain_semaphores_on(
++            &mut self.acquire_semaphores,
++            &mut self.present_semaphores,
++            &self.device,
++        );
++        true
++    }
++
+     unsafe fn acquire(
+         &mut self,
+         timeout: Option<core::time::Duration>,

@@ -93,12 +93,18 @@ pub fn sample(curve: Curve, from: f32, to: f32, speed: f32, t: f32) -> (f32, f32
 /// a damped spring's offset from rest and speed `t` seconds after it was let go at `offset` moving at `speed`. with no
 /// speed it's `motion::spring` turned around: the same curve and the same moment it counts as settled.
 pub fn spring(offset: f32, speed: f32, t: f32, secs: f32, bounce: f32) -> (f32, f32, bool) {
-    let omega = std::f32::consts::TAU / secs.max(0.01);
-    let zeta = (1.0 - bounce).clamp(0.05, 1.0);
-    let decay = zeta * omega;
+    let decay = (1.0 - bounce).clamp(0.05, 1.0) * std::f32::consts::TAU / secs.max(0.01);
     if t >= 1000f32.ln() / decay {
         return (0.0, 0.0, false);
     }
+    let (x, v) = spring_at(offset, speed, t, secs, bounce);
+    (x, v, true)
+}
+
+pub fn spring_at(offset: f32, speed: f32, t: f32, secs: f32, bounce: f32) -> (f32, f32) {
+    let omega = std::f32::consts::TAU / secs.max(0.01);
+    let zeta = (1.0 - bounce).clamp(0.05, 1.0);
+    let decay = zeta * omega;
     let fade = (-decay * t).exp();
     if zeta < 1.0 {
         let damped = omega * (1.0 - zeta * zeta).sqrt();
@@ -106,12 +112,12 @@ pub fn spring(offset: f32, speed: f32, t: f32, secs: f32, bounce: f32) -> (f32, 
         let b = (speed + decay * offset) / damped;
         let x = fade * (offset * cos + b * sin);
         let v = fade * ((b * damped - decay * offset) * cos - (offset * damped + decay * b) * sin);
-        (x, v, true)
+        (x, v)
     } else {
         let b = speed + omega * offset;
         let x = fade * (offset + b * t);
         let v = fade * (b - omega * (offset + b * t));
-        (x, v, true)
+        (x, v)
     }
 }
 
@@ -132,7 +138,7 @@ pub fn set_window_shown(window: gpui::WindowId, shown: bool) {
     });
 }
 
-fn window_shows(window: &gpui::Window) -> bool {
+pub(crate) fn window_shows(window: &gpui::Window) -> bool {
     let id = window.window_handle().window_id();
     window.is_visible() && HIDDEN.with(|hidden| !hidden.borrow().contains(&id))
 }
@@ -197,6 +203,11 @@ pub fn current(key: impl Into<ElementId>) -> Option<Motion> {
         log(&key, motion.value, motion.moving);
     }
     motion
+}
+
+pub fn target(key: impl Into<ElementId>) -> Option<f32> {
+    let key = key.into();
+    TRACKS.with(|tracks| tracks.borrow().get(&key).map(|track| track.to))
 }
 
 /// forgets `key`, so its next [`animate`] starts at rest.

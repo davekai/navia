@@ -1,0 +1,109 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -431,11 +431,13 @@
+             blur.corner_radii = transform.corners(blur.corner_radii);
+             blur.fades = transform.edges(blur.fades);
+             blur.content_mask = transform.mask(blur.content_mask.clone());
++            blur.reach = transform.edges(blur.reach);
+         }
+         let clipped_bounds = blur.bounds.intersect(&blur.content_mask.bounds);
+         if clipped_bounds.is_empty() || blur.opacity <= 0. {
+             return;
+         }
++        let read_bounds = clipped_bounds.extend(blur.reach);
+         if blur.rounded_clip == 0 {
+             blur.rounded_clip = self.clip_reaching(clipped_bounds, self.current_rounded_clip);
+         }
+@@ -444,7 +446,7 @@
+             .layer_stack
+             .last()
+             .copied()
+-            .unwrap_or_else(|| target.primitive_bounds.insert(clipped_bounds));
++            .unwrap_or_else(|| target.primitive_bounds.insert(read_bounds));
+         target.backdrop_blurs.push(blur);
+         self.paint_operations
+             .push(PaintOperation::BackdropBlur(blur));
+@@ -670,6 +672,9 @@
+     pub corner_radii: Corners<ScaledPixels>,
+     /// The rounded clip the effect is masked by: an index into [`Scene::rounded_clips`] plus one, or 0.
+     pub rounded_clip: u32,
++    /// How far past each edge of `bounds` the blur reads, so what lies beside the surface bleeds
++    /// into that edge. The blur runs after everything drawn in that wider rect.
++    pub reach: Edges<ScaledPixels>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5169,6 +5169,22 @@
+         saturation: f32,
+         fades: Edges<Pixels>,
+     ) {
++        self.paint_backdrop_blur_reaching(bounds, corner_radii, blur_radius, saturation, fades, Edges::default());
++    }
++
++    /// [`Self::paint_backdrop_blur_faded`] also reading `reach` past each edge of `bounds`, so
++    /// what lies beside the surface bleeds blurred into that edge, as through a thick pane.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    pub fn paint_backdrop_blur_reaching(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        blur_radius: Pixels,
++        saturation: f32,
++        fades: Edges<Pixels>,
++        reach: Edges<Pixels>,
++    ) {
+         self.invalidator.debug_assert_paint();
+ 
+         let scale_factor = self.scale_factor();
+@@ -5182,6 +5198,7 @@
+             content_mask: self.snapped_content_mask(),
+             corner_radii: corner_radii.scale(scale_factor),
+             rounded_clip: 0,
++            reach: reach.scale(scale_factor),
+         });
+     }
+ 
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -2532,10 +2532,13 @@
+         }
+         let frame_width = i64::from(frame_texture.width());
+         let frame_height = i64::from(frame_texture.height());
+-        let left = (visible.origin.x.0.floor() as i64).max(0);
+-        let top = (visible.origin.y.0.floor() as i64).max(0);
+-        let right = ((visible.origin.x.0 + visible.size.width.0).ceil() as i64).min(frame_width);
+-        let bottom = ((visible.origin.y.0 + visible.size.height.0).ceil() as i64).min(frame_height);
++        // A blur with reach also copies that much beside it, so its edges take what lies there.
++        let reach = blur.reach.map(|r| ScaledPixels(r.0.max(0.)));
++        let read = visible.extend(reach);
++        let left = (read.origin.x.0.floor() as i64).max(0);
++        let top = (read.origin.y.0.floor() as i64).max(0);
++        let right = ((read.origin.x.0 + read.size.width.0).ceil() as i64).min(frame_width);
++        let bottom = ((read.origin.y.0 + read.size.height.0).ceil() as i64).min(frame_height);
+         if right <= left || bottom <= top {
+             return;
+         }
+--- a/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
++++ b/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
+@@ -319,11 +319,13 @@
+         }
+         // `clamp` passes NaN through, and a NaN sigma would pad the region out to the target.
+         let sigma = if blur.blur_radius.0.is_nan() { 0.5 } else { blur.blur_radius.0.clamp(0.5, MAX_BACKDROP_BLUR_SIGMA) };
+-        // Only what lies under the surface is copied, and the blur clamps at the copy's edges.
+-        let left = visible.origin.x.0.floor().max(0.) as u32;
+-        let top = visible.origin.y.0.floor().max(0.) as u32;
+-        let right = visible.right().0.ceil().min(self.width as f32) as u32;
+-        let bottom = visible.bottom().0.ceil().min(self.height as f32) as u32;
++        // What lies under the surface, and its reach around it, is copied; the blur clamps at the copy's edges.
++        let reach = blur.reach.map(|r| ScaledPixels(r.0.max(0.)));
++        let read = visible.extend(reach);
++        let left = read.origin.x.0.floor().max(0.) as u32;
++        let top = read.origin.y.0.floor().max(0.) as u32;
++        let right = read.right().0.ceil().min(self.width as f32) as u32;
++        let bottom = read.bottom().0.ceil().min(self.height as f32) as u32;
+         if right <= left || bottom <= top {
+             return Ok(());
+         }

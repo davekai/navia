@@ -40,9 +40,10 @@ impl Default for PlaylistDetail {
 
 impl Shell {
     pub fn build_playlist(&mut self, id: &SharedString, layout: &Layout) -> Vec<Block> {
-        let Some(p) = self.playlists_full.iter().find(|p| &p.id == id).cloned() else { return vec![Self::not_found(tr("This playlist isn't here"))] };
+        let Some(p) = self.playlists_full.iter().find(|p| &p.id == id).cloned() else { return vec![Self::not_found(tr("This playlist isn't in the library"))] };
         let stored = self.library.as_ref().map(|l| l.playlist_songs(id)).unwrap_or_default();
         let stored_count = self.library.as_ref().map_or(0, |l| l.playlist_entry_count(id));
+        let loading = stored.is_empty() && self.library.as_ref().is_some_and(|l| l.playlist_loading(id));
         let saving = self.playlist_order_override.contains_key(id);
         let all = self.playlist_order_override.get(id).cloned().unwrap_or(stored);
         // Songs can only be moved on playlists this user can edit, in playlist order, unfiltered. Every stored song
@@ -78,22 +79,25 @@ impl Shell {
         let table = self.add_list(shown.clone());
         let can_move = editable && complete && !sorted && !narrowed && shown.len() > 1;
         self.reorder_list = can_move.then_some(table);
-        // Rows are removed by index, so not while a new order is still saving.
+        self.insert_list = (editable && complete && !sorted && !narrowed && !shown.is_empty()).then_some(table);
         self.playlist_remove = (editable && !saving).then(|| PlaylistRemove { list: table, id: p.id.clone(), name: p.name.clone(), places: std::rc::Rc::new(places) });
         let note = (editable && all.len() > 1 && (sorted || narrowed)).then_some(sorted);
         let head_p = p.clone();
         let head = Shell::plain_block(move |this, layout, _, cx| this.render_playlist_head(&head_p, layout, cx));
         let actions_p = p.clone();
         let actions = Shell::plain_block(move |this, layout, _, cx| this.render_playlist_actions(&actions_p, list, layout, cx));
-        let mut blocks = vec![head, Block::Spacer(28.0), actions];
+        let mut blocks = vec![head, Block::Spacer(HEAD_ACTIONS_GAP), actions];
         if let Some(sorted) = note {
             // Equal space between the pills and the column labels. The table follows the note directly.
             blocks.push(Block::Spacer(ORDER_NOTE_GAP));
             blocks.push(Shell::plain_block(move |this, layout, _, cx| this.render_order_note(sorted, layout, cx)));
         } else {
-            blocks.push(Block::Spacer(32.0));
+            blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
         }
-        if shown.is_empty() {
+        let missing = if sorted || narrowed { Vec::new() } else { self.spotify_missing_rows(id) };
+        if shown.is_empty() && loading {
+            blocks.push(Shell::plain_block(move |this, _, _, _| this.loading_state(true)));
+        } else if shown.is_empty() {
             let (empty_all, smart, owned, owner) = (all.is_empty(), p.smart, p.owned, p.owner.clone());
             blocks.push(Shell::plain_block(move |this, _, _, cx| {
                 if empty_all {
@@ -116,7 +120,19 @@ impl Shell {
                 this.set_playlist_sort(&header_id, next, cx);
             });
             blocks.push(Shell::plain_block(move |this, layout, _, cx| this.render_table_header(layout, column_sort, Some(on_sort.clone()), cx)));
-            blocks.extend((0..shown.len()).map(|pos| Block::Table { list: table, pos, variant: RowVariant::Full }));
+            let mut missing = missing.into_iter().enumerate().peekable();
+            let total = shown.len();
+            for pos in 0..=total {
+                let mut rule_above = pos == total && total > 0;
+                while let Some((index, (_, entry))) = missing.next_if(|(_, (before, _))| *before <= pos) {
+                    let last = pos == total && missing.peek().is_none();
+                    blocks.push(self.spotify_missing_block(id, entry, index, rule_above, last));
+                    rule_above = false;
+                }
+                if pos < total {
+                    blocks.push(Block::Table { list: table, pos, variant: RowVariant::Full });
+                }
+            }
         }
         // Suggestions only for the user's own regular playlists, and not while searching or filtering.
         self.recommended_list = None;
@@ -142,40 +158,17 @@ impl Shell {
             Some(SortColumn::Plays) => tr("Plays"),
         };
         let text = if sorted { trf("Sorted by {name}. Songs can only be moved in Playlist Order.", &[("name", sort_name)]) } else { tr("Showing some songs. Clear the search and filter to move songs.").to_string() };
-        div()
-            .mx(t.s(m.gutter))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.s(8.0))
-            .text_size(t.text(TEXT_SM))
-            .text_color(t.t2())
-            .child(icon(&t, "arrows-down-up-regular", 15.0, t.t2()))
-            .child(text)
-            .child(
-                div()
-                    .id("order-note-reset")
-                    .ml(t.s(4.0))
-                    .px(t.s(10.0))
-                    .py(t.s(3.0))
-                    .rounded_full()
-                    .text_color(t.t1())
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(crate::ui::hover_pill(&t))
-                    .child(if sorted { tr("Use Playlist Order") } else { tr("Show All") })
-                    .stop(&t)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(id) = this.current_playlist_id() {
-                            this.set_playlist_sort(&id, None, cx);
-                        }
-                        this.playlist_detail.filter = SongFilter::All;
-                        this.playlist_detail.query.clear();
-                        this.search_active = false;
-                        this.invalidate_page();
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+        let reset = div().id("order-note-reset").stop(&t).on_click(cx.listener(|this, _, _, cx| {
+            if let Some(id) = this.current_playlist_id() {
+                this.set_playlist_sort(&id, None, cx);
+            }
+            this.playlist_detail.filter = SongFilter::All;
+            this.playlist_detail.query.clear();
+            this.search_active = false;
+            this.invalidate_page();
+            cx.notify();
+        }));
+        crate::ui::list_note(&t, "arrows-down-up-regular", text, reset, if sorted { tr("Use Playlist Order") } else { tr("Show All") }).mx(t.s(m.gutter)).into_any_element()
     }
 
     /// A drop on a playlist's table. The new order shows at once and is saved, and a failed save restores the old order
@@ -220,11 +213,14 @@ impl Shell {
     pub fn on_playlist_songs_changed(&mut self, id: String, name: String, added: bool, toast: Option<String>, result: Result<(), navia_core::library::sync::PlaylistEditError>, cx: &mut Context<Self>) {
         use navia_core::library::sync::PlaylistEditError;
         if added {
+            self.playlist_order_override.remove(id.as_str());
             self.recommended_add_done(&id, result.is_ok());
+            self.keep_answered(&id, result.is_ok(), cx);
         }
         let message = match result {
             Ok(()) if added => toast.unwrap_or_else(|| trf("Added to {name}", &[("name", &name)])),
             Ok(()) => trf("Removed from {name}", &[("name", &name)]),
+            Err(PlaylistEditError::Changed) if added => tr("This playlist changed on the server, so nothing was added. Showing the latest songs.").to_string(),
             Err(PlaylistEditError::Changed) => tr("This playlist changed on the server, so nothing was removed. Showing the latest songs.").to_string(),
             Err(PlaylistEditError::WritesDisabled) => tr("Test and read-only runs can't change playlists.").to_string(),
             Err(PlaylistEditError::ReadOnly) => tr("This playlist can't be changed.").to_string(),
@@ -287,7 +283,10 @@ impl Shell {
             format!("{} • {} • {}", songs_and_length(p.song_count, p.duration_s), if p.public { tr("Public") } else { tr("Private") }, trf("By {owner}", &[("owner", &p.owner)]))
         };
         let meta = format!("{meta}{}", self.download_status_line(CollectionKind::Playlist, &p.id).unwrap_or_default());
-        let mut info = div().mt(t.s(14.0)).flex().flex_row().flex_wrap().items_center().gap_x(t.s(12.0)).gap_y(t.s(6.0)).child(meta).when(p.smart, |d| d.child(self.smart_rules_pill(p, cx))).into_any_element();
+        let mut info = div().mt(t.s(HEAD_META_GAP)).flex().flex_row().flex_wrap().items_center().gap_x(t.s(12.0)).gap_y(t.s(6.0)).child(meta).when(p.smart, |d| d.child(self.smart_rules_pill(p, cx))).into_any_element();
+        if let Some(source) = self.render_import_source_line(&p.id, layout) {
+            info = div().child(info).child(div().mt(t.s(SHEET_LABEL_GAP)).child(source)).into_any_element();
+        }
         if !p.description.is_empty() {
             let more = self.header_more_text("playlist-desc", self.playlist_about(p), cx);
             info = div().child(info).child(more).into_any_element();
@@ -428,13 +427,15 @@ impl Shell {
         action_list.push(
             icon_button(&t, "playlist-more", tr("More"), "dots-three-bold", false)
                 .stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let mut rows = vec![this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone()), this.info_row(crate::view_info::InfoTarget::Playlist(info_id.clone()))];
+                    let mut rows = this.playlist_source_rows(&info_id, &name, owned);
+                    rows.extend([this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone()), this.info_row(crate::view_info::InfoTarget::Playlist(info_id.clone()))]);
                     rows.extend(this.pin_row(&info_id));
                     this.open_toolbar_menu(rows, event, cx);
                 }))
                 .into_any_element(),
         );
-        let sort = self.playlist_sort(&p.id).map(|s| s.column);
+        let sorted = self.playlist_sort(&p.id);
+        let sort = sorted.map(|s| s.column);
         let sort_id = p.id.clone();
         let filter = self.playlist_detail.filter;
         let row = div()
@@ -442,23 +443,33 @@ impl Shell {
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap(t.s(8.0))
+            .gap(t.s(ACTION_ROW_GAP))
             .px(t.s(m.gutter))
             .w(layout.main_width)
-            .child(self.render_play_actions(list, has_songs, cx))
+            .child(self.render_play_actions(list, has_songs, (p.mine && !p.smart).then(|| navia_core::queue_order::SourceLink::Playlist(p.id.to_string())), cx))
             .child(pill_group(&t, action_list))
             .child(div().flex_1())
             .child(
                 glass_pill(&t)
                     .child(icon_button(&t, "playlist-sort", tr("Sort"), "arrows-down-up-regular", sort.is_some()).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         // The playlist's own order first, then the column sorts (ascending).
-                        let rows = [(None, tr("Playlist Order")), (Some(SortColumn::Title), tr("Title")), (Some(SortColumn::Artist), tr("Artist")), (Some(SortColumn::Album), tr("Album")), (Some(SortColumn::Time), tr("Length"))]
+                        let mut rows: Vec<MenuRow> = [(None, tr("Playlist Order")), (Some(SortColumn::Title), tr("Title")), (Some(SortColumn::Artist), tr("Artist")), (Some(SortColumn::Album), tr("Album")), (Some(SortColumn::Time), tr("Length"))]
                             .into_iter()
                             .map(|(o, label)| {
                                 let id = sort_id.clone();
-                                MenuRow::check(label, sort == o, move |this, cx| this.set_playlist_sort(&id, o.and_then(crate::view_rows::ColumnSort::asc), cx))
+                                MenuRow::check(label, sort == o, move |this, cx| {
+                                    if sort != o {
+                                        this.set_playlist_sort(&id, o.and_then(crate::view_rows::ColumnSort::asc), cx)
+                                    }
+                                })
                             })
                             .collect();
+                        if let Some(current) = sorted {
+                            let id = sort_id.clone();
+                            rows.extend(MenuRow::directions(!current.ascending, move |this, descending, cx| {
+                                this.set_playlist_sort(&id, Some(crate::view_rows::ColumnSort { column: current.column, ascending: !descending }), cx)
+                            }));
+                        }
                         this.open_toolbar_menu(rows, event, cx);
                     })))
                     .child(divider(&t))

@@ -34,11 +34,16 @@ fn library_items() -> [(&'static str, &'static str, Route); 5] {
     ]
 }
 
+pub fn go_pages() -> Vec<(&'static str, Route)> {
+    top_items().into_iter().chain(library_items()).map(|(_, label, route)| (label, route)).chain([(tr("All Playlists"), Route::Playlists)]).collect()
+}
+
 impl Shell {
     fn nav_item(&mut self, id: (&'static str, usize), name: &str, label: &'static str, route: Route, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
+        let t = self.chrome_theme();
         let active = self.route == route || (matches!(route, Route::Browse) && self.route == Route::Search);
-        let ink = if active { t.t_em() } else { t.t_nav() };
+        let ink = t.chrome_ink(if active { t.t_em() } else { t.t_nav() });
+        let glyph = t.chrome_glyph(t.accent_hsla());
         div()
             .id(id)
             .flex()
@@ -48,20 +53,20 @@ impl Shell {
             .h(t.s(45.0))
             .px(t.s(SIDEBAR_ITEM_PAD_X))
             .rounded(t.s(R_MD))
-            .when(active, |d| d.bg(t.hover()))
+            .when(active, |d| d.bg(t.chrome_selected()))
             .when(!active, |d| d.hover(|s| s.bg(t.row())))
             .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 this.navigate(route.clone(), cx);
                 this.sidebar_drawer = false;
             }))
-            .child(icon(&t, name, 22.0, ink))
+            .child(icon(&t, name, 22.0, glyph))
             .child(div().truncate().text_color(ink).when(active, |d| d.font_weight(SIDEBAR_ACTIVE_WEIGHT)).child(label))
             .into_any_element()
     }
 
     /// A heading line without a toggle, as used by Listening Now.
     pub(crate) fn heading_line(&self, title: &'static str) -> gpui::Div {
-        let t = self.theme;
+        let t = self.chrome_theme();
         div()
             .flex()
             .flex_row()
@@ -72,14 +77,14 @@ impl Shell {
             .pb(t.s(SIDEBAR_HEADING_PAD_Y))
             .pl(t.s(SIDEBAR_ITEM_PAD_X))
             .text_size(t.text(TEXT_SM))
-            .text_color(t.t_nav_section())
+            .text_color(t.chrome_glyph(t.t_nav_section()))
             .font_weight(FontWeight::SEMIBOLD)
             .child(title)
     }
 
     /// A group's heading. Its chevron folds and unfolds the group.
     fn heading(&mut self, group: usize, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
+        let t = self.chrome_theme();
         let open = !self.sidebar_folded[group];
         let label = trf(if open { "Collapse {section}" } else { "Expand {section}" }, &[("section", title)]);
         let row_group = gpui::SharedString::from(format!("sidebar-fold-{group}"));
@@ -96,7 +101,43 @@ impl Shell {
                 this.sidebar_folded[group] = !this.sidebar_folded[group];
                 cx.notify();
             }))
-            .child(icon(&t, if open { "caret-down-bold" } else { "caret-right-bold" }, 11.0, t.t_nav_section()).group_hover(row_group, move |s| s.text_color(t.t1())))
+            .child(icon(&t, if open { "caret-down-bold" } else { "caret-right-bold" }, 11.0, t.chrome_glyph(t.t_nav_section())).group_hover(row_group.clone(), move |s| s.text_color(t.chrome_ink(t.t1()))))
+            .when(group == 1, |d| d.relative().child(self.heading_add(row_group, cx)))
+            .into_any_element()
+    }
+
+    fn heading_add(&mut self, row_group: gpui::SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.chrome_theme();
+        let open = self.menu.as_ref().is_some_and(|m| m.from_heading);
+        let button = div()
+            .id("sidebar-playlists-add")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(t.s(SIDEBAR_HEADING_ADD_BOX))
+            .rounded(t.s(R_XS))
+            .hover(|s| s.bg(t.row()))
+            .tooltip(crate::ui::tip(&t, tr("New||create")))
+            .child(icon(&t, "plus-bold", SIDEBAR_HEADING_ADD_GLYPH, t.chrome_glyph(t.t_nav_section())))
+            .stop(&t)
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let rows = this.new_playlist_rows();
+                this.open_toolbar_menu(rows, event, cx);
+                if let Some(menu) = this.menu.as_mut() {
+                    menu.from_heading = true;
+                }
+            }));
+        div()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .right(t.s(SIDEBAR_HEADING_ADD_RIGHT))
+            .flex()
+            .items_center()
+            .opacity(if open { 1.0 } else { 0.0 })
+            .group_hover(row_group, |s| s.opacity(1.0))
+            .child(button)
             .into_any_element()
     }
 
@@ -104,13 +145,12 @@ impl Shell {
     pub fn render_sidebar_grab(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let width = t.s(SIDEBAR_GRAB_W);
-        let right = t.s(WINDOW_INSET) + layout.sidebar_width;
         div()
             .id("sidebar-grab")
             .absolute()
-            .left(right - width / 2.0)
-            .top(t.s(WINDOW_INSET))
-            .bottom(t.s(WINDOW_INSET))
+            .left(layout.sidebar_width - width / 2.0)
+            .top(px(0.0))
+            .bottom(px(0.0))
             .w(width)
             .cursor(gpui::CursorStyle::ResizeColumn)
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -127,9 +167,9 @@ impl Shell {
     }
 
     pub fn render_sidebar(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
+        let t = self.chrome_theme();
         let tokens_w = layout.tokens_w;
-        let mut scroll = div().id("sidebar-scroll").size_full().overflow_y_scroll().track_scroll(&self.sidebar_scroll).px(t.s(12.0)).pb(t.s(12.0));
+        let mut scroll = div().id("sidebar-scroll").size_full().overflow_y_scroll().track_scroll(&self.sidebar_scroll).px(t.s(SIDEBAR_ROW_INSET)).pb(t.s(12.0));
         let mut group = div().flex().flex_col();
         for (i, (name, label, route)) in top_items().into_iter().enumerate() {
             group = group.child(self.nav_item(("nav-top", i), name, label, route, cx));
@@ -161,25 +201,19 @@ impl Shell {
             }
         }
 
+        let lead = if self.nav_in_sidebar() && !layout.sidebar_overlay { self.render_nav_pill(cx) } else { self.render_window_buttons(Side::Left, false) };
         let top = div()
             .id("sidebar-top")
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .h(t.s(62.0))
-            .pl(t.s(14.0))
-            .pr(t.s(12.0))
+            .h(t.s(TOPBAR_H))
+            .pl(t.s(WINDOW_CORNER_GAP))
+            .pr(t.s(WINDOW_CORNER_GAP))
             .flex_none()
             .map(|d| Shell::drag_area(d, cx))
-            .child({
-                // When the window buttons are on the right, the back and forward pill takes this corner.
-                let mut left = div().flex().flex_row().items_center().child(self.render_window_buttons(Side::Left, false));
-                if self.nav_pill_in_sidebar(layout) {
-                    left = left.child(self.render_nav_pill(cx));
-                }
-                left
-            })
+            .child(lead)
             .child(icon_button(&t, "hide-sidebar", tr("Hide sidebar"), "sidebar-simple-regular", false).occlude().stop(&t).on_click(cx.listener(move |this, _, _, cx| this.toggle_sidebar(tokens_w, cx))));
 
         let offline = (self.core.is_some() && self.is_offline()).then(|| {
@@ -194,8 +228,8 @@ impl Shell {
                 .py(t.s(10.0))
                 .rounded(t.s(R_MD))
                 .bg(t.row())
-                .child(icon(&t, "cloud-slash-fill", 20.0, t.t_nav()))
-                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).child(div().font_weight(FontWeight::MEDIUM).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).text_color(t.t_nav()).child(tr("Downloads only"))))
+                .child(icon(&t, "cloud-slash-fill", 20.0, t.chrome_ink(t.t_nav())))
+                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).text_color(t.chrome_ink(t.t_nav())).child(div().font_weight(FontWeight::MEDIUM).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).child(tr("Downloads only"))))
                 .mb(t.s(12.0))
                 // the switch is the way back, so no Retry while it's on
                 .when(!self.offline_switch, |d| d.child(
@@ -216,38 +250,31 @@ impl Shell {
                 ))
         });
 
-        let inset = t.s(WINDOW_INSET);
-        let radius = t.s(R_LG);
-        // Shelf pages and the drawer have something bright under the sidebar, so it gets real blur and dark glass to
-        // keep labels readable.
-        let frosted = crate::ui::has_backdrop_blur() && (layout.sidebar_overlay || self.page.blocks.iter().any(|block| matches!(block, crate::pages::Block::Shelf(_))));
-        let glass = frosted || matches!(self.route, Route::Artist(_) | Route::ArtistTop(_) | Route::Album(_) | Route::Playlist(_) | Route::Upcoming(_));
-        let fill = if glass { t.sidebar_glass() } else { t.panel_glass() };
-        div()
-            .id("sidebar")
-            .relative()
+        let window = self.edge.corners;
+        let corners = gpui::Corners { top_left: window.top_left, bottom_left: window.bottom_left, top_right: px(0.0), bottom_right: px(0.0) };
+        let drawer = layout.sidebar_overlay;
+        let frosted = !drawer && crate::ui::has_backdrop_blur();
+        let placed = div().id("sidebar").absolute().top(px(0.0)).bottom(px(0.0));
+        let placed = if drawer { placed.left(px(0.0)) } else { crate::animation::at_left(placed, layout.sidebar_room - layout.sidebar_width, px(0.0), layout.scale) };
+        let placed = if frosted {
+            let blur = |radius: f32, reach: f32| {
+                crate::ui::backdrop_blur_reaching(corners, t.s(radius), gpui::Edges { right: t.s(reach), ..Default::default() })
+            };
+            placed
+                .child(crate::ui::backdrop_blur(corners, t.s(SIDEBAR_UNDER_BLUR), 1.0, px(0.0)))
+                .child(div().absolute().inset_0().opacity(SIDEBAR_NEAR_SHARE).child(blur(SIDEBAR_BLUR, 3.0 * SIDEBAR_BLUR)))
+                .child(div().absolute().inset_0().opacity(SIDEBAR_WIDE_SHARE).child(blur(SIDEBAR_BLUR_WIDE, SIDEBAR_BLEED)))
+                .child(crate::chrome::round_corners(div().absolute().inset_0(), corners).bg(t.sidebar_material(false)))
+        } else {
+            placed.bg(t.sidebar_material(drawer))
+        };
+        crate::chrome::round_corners(placed, corners)
             .flex()
             .flex_col()
-            .flex_none()
             .w(layout.sidebar_width)
-            .rounded(radius)
-            .when(layout.sidebar_overlay, |d| d.ml(inset).my(inset))
-            .when(!layout.sidebar_overlay, |d| crate::animation::at_left(d.absolute(), layout.sidebar_room - layout.sidebar_width, inset, layout.scale).top(inset).bottom(inset))
             .occlude()
             .overflow_hidden()
-            // Songs dragged over the sidebar leave their list, whether or not a playlist is under them.
-            .children(self.drop_mark("sidebar", crate::song_drop::SongTarget::Surface, R_LG, 0.0))
-            .when(frosted, |d| d.child(crate::ui::backdrop_blur(gpui::Corners::all(radius), t.s(SIDEBAR_BLUR), SIDEBAR_SATURATION, px(0.0))))
-            .child(
-                // Inset rings paint under children, so the fill and ring get their own layer over the blur.
-                div().absolute().inset_0().rounded(radius).bg(fill).shadow(vec![gpui::BoxShadow {
-                    color: t.line().into(),
-                    offset: gpui::point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(1.0),
-                    inset: true,
-                }]),
-            )
+            .children(self.drop_mark("sidebar", crate::song_drop::SongTarget::Surface, 0.0, 0.0))
             .child(top)
             .child({
                 let bar = self.render_scrollbar("sidebar", crate::ui_scroll::ScrollSource::Handle(self.sidebar_scroll.clone()), px(0.0), px(0.0), cx);
@@ -257,6 +284,7 @@ impl Shell {
             // Settings is in the account menu, so the playlists end the sidebar.
             .children(self.render_sync_card())
             .children(offline)
+            .child(div().absolute().top(px(0.0)).bottom(px(0.0)).right(px(0.0)).w(px(1.0)).bg(t.sidebar_seam()))
             .into_any_element()
     }
 

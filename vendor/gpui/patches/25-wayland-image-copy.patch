@@ -1,0 +1,43 @@
+--- a/crates/gpui_linux/src/linux/wayland/clipboard.rs
++++ b/crates/gpui_linux/src/linux/wayland/clipboard.rs
+@@ -174,8 +174,25 @@
+         self.self_mime.clone()
+     }
+ 
+-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
+-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
++    /// the mime types the copied item is offered as: an image's own, else text.
++    pub fn offered_mime_types(&self) -> Vec<String> {
++        match self.copied_image() {
++            Some(image) => vec![image.format.mime_type().to_string()],
++            None => TEXT_MIME_TYPES.iter().map(|m| m.to_string()).collect(),
++        }
++    }
++
++    fn copied_image(&self) -> Option<&Image> {
++        self.contents.as_ref()?.entries().iter().find_map(|entry| match entry {
++            ClipboardEntry::Image(image) => Some(image),
++            _ => None,
++        })
++    }
++
++    pub fn send(&self, mime_type: String, fd: OwnedFd) {
++        if let Some(image) = self.copied_image().filter(|image| image.format.mime_type() == mime_type) {
++            self.send_bytes(fd, image.bytes.clone());
++        } else if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+             self.send_bytes(fd, text.as_bytes().to_owned());
+         }
+     }
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -1496,8 +1496,8 @@
+             };
+             let data_source = data_device_manager
+                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+-            for mime_type in TEXT_MIME_TYPES {
+-                data_source.offer(mime_type.to_string());
++            for mime_type in state.clipboard.offered_mime_types() {
++                data_source.offer(mime_type);
+             }
+             data_source.offer(state.clipboard.self_mime());
+             data_device.set_selection(Some(&data_source), serial.as_raw());

@@ -128,7 +128,7 @@ impl Shell {
     pub fn build_smart_editor(&mut self, id: Option<SharedString>, layout: &Layout) -> Vec<Block> {
         self.smart_init(&id);
         if id.is_some() && !self.smart.existing.as_ref().is_some_and(|p| p.smart) {
-            return vec![Self::not_found(tr("This smart playlist isn't here"))];
+            return vec![Self::not_found(tr("This smart playlist isn't in the library"))];
         }
         let name_block = Shell::plain_block(|this, layout, window, cx| this.render_smart_name(layout, window, cx));
         let rules_block = Shell::plain_block(|this, layout, window, cx| this.render_smart_rules(layout, window, cx));
@@ -701,9 +701,9 @@ impl Shell {
             let shown = p.rowids.len() < p.matched;
             let vars: &[(&str, &str)] = &[("shown", &crate::i18n::fmt_int(p.rowids.len() as i64)), ("total", &crate::i18n::fmt_int(p.sampled as i64))];
             match (self.core.is_some(), shown) {
-                (true, false) => trnf("{count} match in your library of {total} songs", "{count} matches in your library of {total} songs", p.matched, vars),
+                (true, false) => trnf("{count} match in the library of {total} songs", "{count} matches in the library of {total} songs", p.matched, vars),
                 (false, false) => trnf("{count} match in a sample of {total} songs", "{count} matches in a sample of {total} songs", p.matched, vars),
-                (true, true) => trnf("showing {shown} of {count} match in your library of {total} songs", "showing {shown} of {count} matches in your library of {total} songs", p.matched, vars),
+                (true, true) => trnf("showing {shown} of {count} match in the library of {total} songs", "showing {shown} of {count} matches in the library of {total} songs", p.matched, vars),
                 (false, true) => trnf("showing {shown} of {count} match in a sample of {total} songs", "showing {shown} of {count} matches in a sample of {total} songs", p.matched, vars),
             }
         };
@@ -747,7 +747,7 @@ impl Shell {
         let st = &self.smart.state;
         let p = &self.smart.preview;
         let text: &'static str = if self.smart.loading {
-            tr("Checking your library…")
+            tr("Checking the library…")
         } else if !has_rules(&st.rows) {
             tr("Add a rule to see matching songs.")
         } else if !p.checkable && rows_complete(&st.rows) {

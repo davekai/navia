@@ -35,7 +35,7 @@ impl Shell {
         let gutter = f32::from(t.s(GUTTER));
         let width = f32::from(layout.main_width) - gutter * 2.0;
         let lead = if self.compact { 24.0 } else { 55.0 };
-        let c = crate::view_rows::table_cols(&t, width, lead, self.prefs.columns);
+        let c = crate::view_rows::table_cols(&t, width, lead, self.table_columns(self.compact));
         Columns {
             width: px(width),
             pad_left: t.s(5.0),
@@ -64,24 +64,21 @@ impl Shell {
         let sidebar_margin = if with_margin { self.main_column_margin(layout) } else { px(0.0) };
         let mut col = div().relative().flex_1().min_w(px(0.0)).h_full().ml(sidebar_margin).child(entry_ticker).children(self.land_ticker()).child(content);
         if self.content_scrolled() {
-            let page = gpui::rgb(crate::theme::BG);
+            let page = self.page_tone.map_or(gpui::rgb(crate::theme::BG), |tone| gpui::Rgba { r: tone.page.r, g: tone.page.g, b: tone.page.b, a: 1.0 });
             if crate::ui::has_backdrop_blur() {
                 let height = t.s(TOPBAR_H + 20.0);
-                let window = self.edge.corners;
-                // the band spans the window's whole top so it never ends in an edge beside either panel.
-                let left = -self.main_column_margin(layout);
                 let right = -layout.dock_room;
-                let corners = gpui::Corners { top_left: window.top_left, top_right: window.top_right, bottom_left: px(0.0), bottom_right: px(0.0) };
+                let corners = self.edge_band_corners(layout);
                 col = col
-                    .child(div().absolute().top(px(0.0)).left(left).right(right).h(height).child(crate::ui::backdrop_blur(corners, t.s(EDGE_BLUR), EDGE_SATURATION, height * EDGE_FADE)))
-                    .child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(left).right(right).h(height), corners).bg(gpui::linear_gradient(
+                    .child(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(height).child(crate::ui::backdrop_blur(corners, t.s(EDGE_BLUR), EDGE_SATURATION, height * EDGE_FADE)))
+                    .child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(height), corners).bg(gpui::linear_gradient(
                         180.0,
                         gpui::linear_color_stop(gpui::Rgba { a: EDGE_TINT, ..page }, 0.3),
                         gpui::linear_color_stop(gpui::Rgba { a: 0.0, ..page }, 1.0),
                     )));
             } else {
             let right = -layout.dock_room;
-            col = col.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(-self.main_column_margin(layout)).right(right).h(t.s(TOPBAR_H + 12.0)), gpui::Corners { top_left: self.edge.corners.top_left, top_right: self.edge.corners.top_right, bottom_left: px(0.0), bottom_right: px(0.0) }).bg(gpui::linear_gradient(
+            col = col.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(t.s(TOPBAR_H + 12.0)), self.edge_band_corners(layout)).bg(gpui::linear_gradient(
                 180.0,
                 gpui::linear_color_stop(page, 0.5),
                 gpui::linear_color_stop(gpui::Rgba { a: 0.0, ..page }, 1.0),
@@ -91,7 +88,6 @@ impl Shell {
         crate::focus::set_section(crate::focus::SECTION_TOPBAR);
         let topbar = self.render_topbar(layout, cx);
         crate::focus::set_section(crate::focus::SECTION_PAGE);
-        let col = if crate::ui::has_backdrop_blur() { col } else { col.child(self.render_shelf_glows(layout, cx)) };
         let mut col = col.child(topbar);
         let page_scroll = match self.route {
             Route::Songs => Some(crate::ui_scroll::ScrollSource::Uniform(self.list_scroll.clone())),
@@ -99,10 +95,16 @@ impl Shell {
         };
         if let Some(source) = page_scroll {
             let t = self.theme;
-            let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.s(WINDOW_INSET) + t.s(12.0) } else { px(0.0) };
+            let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.panel_gap() + t.s(12.0) } else { px(0.0) };
             col = col.child(self.render_scrollbar("page", source, t.s(TOPBAR_H), bottom, cx));
         }
         col.into_any_element()
+    }
+
+    fn edge_band_corners(&self, layout: &Layout) -> gpui::Corners<Pixels> {
+        let window = self.edge.corners;
+        let top_left = if layout.sidebar_room > px(0.0) { px(0.0) } else { window.top_left };
+        gpui::Corners { top_left, top_right: window.top_right, bottom_left: px(0.0), bottom_right: px(0.0) }
     }
 
     /// The sidebar's room to the left of the main column.
@@ -124,9 +126,8 @@ impl Shell {
             Some(h) => chips_top + h + t.s(FILTER_ROW_GAP),
             None => t.s(TOPBAR_H) + t.s(CONTENT_TOP),
         };
-        let bottom = t.s(48.0) + if layout.mode == PlayerMode::Bar { t.s(BAR_H) + t.s(WINDOW_INSET) + t.s(24.0) } else { px(0.0) };
-        // uniform_list renders only `height - padding` of rows and bottom padding doesn't scroll. So the list is made
-        // taller by the top padding, clipped by the window, and bottom space comes from blank trailing rows.
+        let bottom = t.s(48.0) + if layout.mode == PlayerMode::Bar { t.s(BAR_H) + t.panel_gap() + t.s(24.0) } else { px(0.0) };
+        // uniform_list renders only `height - padding` of rows, so bottom space comes from blank rows at the end.
         self.trailing_rows = (f32::from(bottom) / f32::from(self.row_height())).ceil() as usize;
         // The chips follow the table's scroll. GPUI adds scroll deltas unclamped and only clamps at layout, after this
         // render, so overscroll at the top would slide the chips over the header. Clamp it here the same way the list
@@ -142,10 +143,10 @@ impl Shell {
             let chips = self.render_filter_row(FilterPage::Songs, layout, window, cx).map(|row| div().absolute().left(px(0.0)).right(px(0.0)).top(chips_top).child(row));
             return div().size_full().relative().child(div().absolute().left(px(0.0)).right(px(0.0)).top(top).child(empty)).children(chips).into_any_element();
         } else if self.order.is_empty() && self.query.is_empty() && !filtering {
-            return self.library_empty_state("music-notes-regular", tr("No songs yet"), tr("Songs on the server show up here."), false).size_full().justify_center().into_any_element();
+            return self.library_empty_state("music-notes-regular", tr("No songs"), "", false).size_full().justify_center().into_any_element();
         } else {
             let count = if self.order.is_empty() { 0 } else { self.order.len() + 1 + self.trailing_rows };
-            uniform_list("songs-table", count, cx.processor(|this, range: Range<usize>, window, cx| this.render_rows(range, window, cx)))
+            uniform_list("songs-table", count, cx.processor(|this, range: Range<usize>, window, cx| this.with_page_ink(|this| this.render_rows(range, window, cx))))
                 .track_scroll(&self.list_scroll)
                 .absolute()
                 .top(px(0.0))
@@ -178,8 +179,8 @@ impl Shell {
             .collect()
     }
 
-    fn row_height(&self) -> Pixels {
-        self.theme.s(if self.compact { ROW_COMPACT_H } else { ROW_H })
+    pub fn row_height(&self) -> Pixels {
+        self.theme.s(if self.compact { ROW_COMPACT_H } else { MINI_ROW_H })
     }
 
     fn render_header(&mut self, c: Columns, cx: &mut Context<Self>) -> AnyElement {
@@ -244,7 +245,7 @@ impl Shell {
         }
         row = row.child(label(c.time, tr("Time"), SortColumn::Time));
         row.id("songs-header")
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| this.open_column_chooser(event.position, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| this.open_column_chooser(event.position, this.compact, cx)))
             .child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
             .into_any_element()
     }
@@ -259,7 +260,7 @@ impl Shell {
         let thumb = if self.compact { None } else { self.thumb_faded(&song.album_id, thumb_px) };
 
         let group = gpui::SharedString::new_static("song-row");
-        let inset = t.s(if self.compact { 3.0 } else { 13.0 });
+        let inset = t.s(if self.compact { 3.0 } else { 6.5 });
         let selected = self.selection.contains(song_ix);
         let fills = crate::view_rows::row_fills(&t, selected, downloaded);
         let hover_play = crate::view_rows::row_hover_play(&t, ("row-play", order_ix), group.clone()).on_click(cx.listener(move |this, _, _, cx| {
@@ -309,7 +310,12 @@ impl Shell {
                 // A press on the title lifts the row.
                 let count = this.order.len();
                 this.row_press(crate::row_drag::DragList::Songs, order_ix, count, event, cx);
-            })).child(crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)));
+            })).child(if self.compact {
+                crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)
+            } else {
+                let artists = self.artist_links(("songs-artist", order_ix), &song, dim_color, cx);
+                crate::view_rows::two_line_title(&t, &song, name_color, dim_color, artists)
+            }));
         // Artist, album and genre are links (`song_links.rs`).
         for col in crate::view_rows::OptCol::ALL {
             if let Some(w) = c.cols[col as usize] {
@@ -321,8 +327,8 @@ impl Shell {
 
         let actions = self.song_actions(("songs", order_ix), song_ix, None, c.actions, cx);
         row = row.child(actions);
-        let divider = div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line());
-        row.child(divider).into_any_element()
+        let last = order_ix + 1 == self.order.len();
+        row.when(!last, |d| d.child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))).into_any_element()
     }
 
 }

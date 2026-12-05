@@ -208,6 +208,65 @@ fn windows_build() -> u32 {
     if unsafe { RtlGetVersion(&mut info) } == 0 { info.build } else { 0 }
 }
 
+pub fn window_corner_radius(window: &gpui::Window) -> gpui::Pixels {
+    #[cfg(target_os = "windows")]
+    {
+        let size = if windows_rounds(window) { crate::theme::size::WINDOW_RADIUS_WINDOWS } else { 0.0 };
+        gpui::px(size)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        gpui::px(crate::theme::size::WINDOW_RADIUS)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_rounds(window: &gpui::Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    if windows_build() < 22000 || window.is_maximized() || window.is_fullscreen() {
+        return false;
+    }
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return false;
+    }
+    !hwnd(window).is_some_and(window_arranged)
+}
+
+#[cfg(target_os = "windows")]
+fn hwnd(window: &gpui::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return None };
+    Some(h.hwnd.get() as _)
+}
+
+#[cfg(target_os = "windows")]
+fn window_arranged(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Arranged = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND) -> windows_sys::core::BOOL;
+    static FOUND: std::sync::OnceLock<Option<Arranged>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| unsafe {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let module = GetModuleHandleW(user32.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        GetProcAddress(module, c"IsWindowArranged".as_ptr().cast()).map(|f| std::mem::transmute::<_, Arranged>(f))
+    });
+    found.is_some_and(|f| unsafe { f(hwnd) } != 0)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_round_corners(window: &gpui::Window) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+    let Some(hwnd) = hwnd(window) else { return };
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &preference as *const _ as *const _, std::mem::size_of_val(&preference) as u32);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod wayland {
     use std::ffi::OsString;
@@ -593,6 +652,9 @@ pub fn shadow_margin() -> f32 {
 impl Frame {
     /// `tiling` is `None` with server-side decorations or where the OS draws the frame.
     pub fn new(tiling: Option<gpui::Tiling>, maximized: bool, fullscreen: bool, radius: gpui::Pixels) -> Self {
+        if cfg!(target_os = "windows") {
+            return Self { corners: gpui::Corners::all(radius), ..Self::default() };
+        }
         let Some(tiling) = tiling.filter(|_| cfg!(target_os = "linux")) else { return Self::default() };
         let tiling = if maximized || fullscreen { gpui::Tiling { top: true, left: true, right: true, bottom: true } } else { tiling };
         let margin = gpui::px(crate::theme::size::FRAME_SHADOW_MARGIN);

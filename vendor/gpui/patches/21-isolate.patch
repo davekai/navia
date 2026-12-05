@@ -1,0 +1,80 @@
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -332,6 +332,11 @@
+     /// (`Window::paint_filter_group`). what they paint outside the element's bounds is cut off.
+     pub blur: Option<Pixels>,
+ 
++    /// paints the element and its children as one image, so the opacity above it fades the
++    /// whole rather than each layer (`Window::paint_filter_group`). what they paint outside the
++    /// element's bounds is cut off.
++    pub isolate: Option<bool>,
++
+     /// The grid columns of this element
+     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
+     pub grid_cols: Option<GridTemplate>,
+@@ -872,6 +877,7 @@
+             paint_scale: None,
+             paint_offset: None,
+             blur: None,
++            isolate: None,
+             grid_rows: None,
+             grid_cols: None,
+             grid_location: None,
+--- a/crates/gpui/src/styled.rs
++++ b/crates/gpui/src/styled.rs
+@@ -756,6 +756,14 @@
+         self
+     }
+ 
++    /// paints this element and its children as one image, so an opacity on it or above it fades
++    /// them together instead of letting lower layers show through upper ones. what they paint
++    /// outside this element's bounds is cut off.
++    fn isolate(mut self) -> Self {
++        self.style().isolate = Some(true);
++        self
++    }
++
+     /// draws this element and its children scaled by `scale` around their center, leaving layout
+     /// and hit testing as they are.
+     fn paint_scale(mut self, scale: f32) -> Self {
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5226,19 +5226,20 @@
+         result
+     }
+ 
+-    /// [`Self::paint_filter_group`] over `bounds` with a blur of `blur`, or `f` alone when there
+-    /// is no blur.
++    /// [`Self::paint_filter_group`] over `bounds` with a blur of `blur`, or unblurred when
++    /// `isolate`; `f` alone when neither.
+     pub(crate) fn with_optional_filter_group<R>(
+         &mut self,
+         bounds: Bounds<Pixels>,
+         blur: Option<Pixels>,
++        isolate: bool,
+         f: impl FnOnce(&mut Self) -> R,
+     ) -> R {
+-        match blur {
+-            Some(blur) if blur > Pixels::ZERO && self.invalidator.is_painting() => {
+-                self.paint_filter_group(bounds, crate::ElementFilter { blur, ..Default::default() }, f)
+-            }
+-            _ => f(self),
++        let blur = blur.filter(|b| *b > Pixels::ZERO);
++        if (blur.is_some() || isolate) && self.invalidator.is_painting() {
++            self.paint_filter_group(bounds, crate::ElementFilter { blur: blur.unwrap_or(Pixels::ZERO), ..Default::default() }, f)
++        } else {
++            f(self)
+         }
+     }
+ 
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -2599,7 +2599,7 @@
+                 let (scale, offset) = (style.paint_scale.unwrap_or(1.0), style.paint_offset.unwrap_or_default());
+                 window.with_paint_transform(scale, bounds.center(), offset, |window| {
+                 window.with_element_opacity(style.opacity, |window| {
+-                window.with_optional_filter_group(bounds, style.blur, |window| {
++                window.with_optional_filter_group(bounds, style.blur, style.isolate.unwrap_or(false), |window| {
+                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                         window.with_text_style(style.text_style().cloned(), |window| {
+                             style.with_overflow(

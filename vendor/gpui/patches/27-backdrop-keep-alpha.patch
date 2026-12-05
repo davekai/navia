@@ -1,0 +1,192 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -675,6 +675,12 @@
+     /// How far past each edge of `bounds` the blur reads, so what lies beside the surface bleeds
+     /// into that edge. The blur runs after everything drawn in that wider rect.
+     pub reach: Edges<ScaledPixels>,
++    /// Whether the effect changes only color: the blurred backdrop, unpremultiplied, takes each
++    /// pixel's own alpha, so a translucent surface stays as translucent as it was drawn.
++    pub keep_alpha: bool,
++    /// How much more of the effect a colorful backdrop takes: its opacity is scaled by one plus
++    /// this times the frosted color's chroma, up to fully opaque.
++    pub vivid: f32,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5169,11 +5169,13 @@
+         saturation: f32,
+         fades: Edges<Pixels>,
+     ) {
+-        self.paint_backdrop_blur_reaching(bounds, corner_radii, blur_radius, saturation, fades, Edges::default());
++        self.paint_backdrop_blur_reaching(bounds, corner_radii, blur_radius, saturation, fades, Edges::default(), false, 0.);
+     }
+ 
+     /// [`Self::paint_backdrop_blur_faded`] also reading `reach` past each edge of `bounds`, so
+     /// what lies beside the surface bleeds blurred into that edge, as through a thick pane.
++    /// With `keep_alpha` the effect changes only color and leaves each pixel's alpha as drawn;
++    /// `vivid` gives colorful backdrops more of the effect (see [`crate::BackdropBlur::vivid`]).
+     ///
+     /// This method should only be called as part of the paint phase of element drawing.
+     pub fn paint_backdrop_blur_reaching(
+@@ -5184,6 +5186,8 @@
+         saturation: f32,
+         fades: Edges<Pixels>,
+         reach: Edges<Pixels>,
++        keep_alpha: bool,
++        vivid: f32,
+     ) {
+         self.invalidator.debug_assert_paint();
+ 
+@@ -5199,6 +5203,8 @@
+             corner_radii: corner_radii.scale(scale_factor),
+             rounded_clip: 0,
+             reach: reach.scale(scale_factor),
++            keep_alpha,
++            vivid,
+         });
+     }
+ 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1472,9 +1472,15 @@
+     saturation: f32,
+     opacity: f32,
+     rounded_clip: u32,
+-    pad: u32,
++    // 1: the effect takes each pixel's own alpha and changes only its color.
++    keep_alpha: u32,
+     // How far in from the top, right, bottom and left edges the effect fades out (0: hard).
+     fades: vec4<f32>,
++    // Extra opacity per unit of the frosted color's chroma.
++    vivid: f32,
++    pad1: u32,
++    pad2: u32,
++    pad3: u32,
+ }
+ 
+ @group(1) @binding(0) var<uniform> backdrop_pass: BackdropBlurPassParams;
+@@ -1544,13 +1550,18 @@
+     let original = textureLoad(t_backdrop, texel, 0);
+     var frosted = textureSampleLevel(t_backdrop_blurred, s_backdrop,
+         source_position * params.blurred_scale, 0.0);
++    let plain = frosted.rgb / max(frosted.a, 1e-4);
++    let chroma = max(max(plain.r, plain.g), plain.b) - min(min(plain.r, plain.g), plain.b);
+ 
+     let luma = dot(frosted.rgb, GRAYSCALE_FACTORS);
+     let saturated = mix(vec3<f32>(luma), frosted.rgb, params.saturation);
+     frosted = vec4<f32>(clamp(saturated, vec3<f32>(0.0), vec3<f32>(frosted.a)), frosted.a);
++    if (params.keep_alpha != 0u) {
++        frosted = vec4<f32>(frosted.rgb / max(frosted.a, 1e-4) * original.a, original.a);
++    }
+ 
+     let distance = quad_sdf(position.xy, params.bounds, params.corner_radii);
+-    var coverage = saturate(0.5 - distance) * saturate(params.opacity)
++    var coverage = saturate(0.5 - distance) * saturate(params.opacity * (1.0 + params.vivid * chroma))
+         * rounded_clip_coverage(params.rounded_clip, position.xy);
+     let low = params.bounds.origin;
+     let high = params.bounds.origin + params.bounds.size;
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -140,9 +140,11 @@
+     saturation: f32,
+     opacity: f32,
+     rounded_clip: u32,
+-    _pad: u32,
++    keep_alpha: u32,
+     /// Top, right, bottom, left.
+     fades: [f32; 4],
++    vivid: f32,
++    _pad: [u32; 3],
+ }
+ 
+ /// must match `FilterCompositeParams` in `shaders.wgsl`.
+@@ -2610,8 +2612,10 @@
+             saturation: blur.saturation,
+             opacity: blur.opacity,
+             rounded_clip: blur.rounded_clip,
+-            _pad: 0,
++            keep_alpha: u32::from(blur.keep_alpha),
+             fades: [blur.fades.top.0, blur.fades.right.0, blur.fades.bottom.0, blur.fades.left.0],
++            vivid: blur.vivid,
++            _pad: [0; 3],
+         };
+         let first_offset = slot as u64 * BACKDROP_PARAM_SLOTS_PER_BLUR * stride;
+         let horizontal_offset = first_offset;
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -1476,7 +1476,8 @@
+     uint backdrop_tap_pair_count;
+     // Top, right, bottom, left: how far in from each edge the effect fades out (0: hard).
+     float4 backdrop_fades;
+-    uint4 backdrop_clip; // x: the rounded clip, one-based, or 0
++    uint4 backdrop_clip; // x: the rounded clip, one-based, or 0; z: 1 keeps each pixel's own alpha
++    float4 backdrop_vivid; // x: extra opacity per unit of the frosted color's chroma
+     // xy and zw are each one (offset, weight) pair of folded taps.
+     float4 backdrop_taps[48];
+ };
+@@ -1547,13 +1548,18 @@
+     int2 texel = int2(clamp(local, 0., backdrop_region_size - 1.));
+     float4 original = t_sprite.Load(int3(texel, 0));
+     float4 frosted = sample_backdrop(t_backdrop_blurred, (local - 0.5) / backdrop_scale + 0.5);
++    float3 plain = frosted.rgb / max(frosted.a, 1e-4);
++    float chroma = max(max(plain.r, plain.g), plain.b) - min(min(plain.r, plain.g), plain.b);
+ 
+     float luma = dot(frosted.rgb, GRAYSCALE_FACTORS);
+     frosted.rgb = clamp(lerp(float3(luma, luma, luma), frosted.rgb, backdrop_saturation), 0., frosted.a);
++    if (backdrop_clip.z != 0u) {
++        frosted = float4(frosted.rgb / max(frosted.a, 1e-4) * original.a, original.a);
++    }
+ 
+     float2 position = input.position.xy;
+     float distance = quad_sdf(position, backdrop_bounds, backdrop_corner_radii);
+-    float coverage = saturate(0.5 - distance) * saturate(backdrop_opacity)
++    float coverage = saturate(0.5 - distance) * saturate(backdrop_opacity * (1. + backdrop_vivid.x * chroma))
+         * rounded_clip_coverage(backdrop_clip.x, position);
+     float2 low = backdrop_bounds.origin;
+     float2 high = backdrop_bounds.origin + backdrop_bounds.size;
+--- a/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
++++ b/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
+@@ -42,11 +42,15 @@
+     pub(super) rounded_clip: u32,
+     /// filter composites only: 1 cuts the image to `bounds` rounded by `corner_radii`.
+     pub(super) has_mask: u32,
+-    pub(super) _pad: [u32; 2],
++    /// backdrop blurs only: 1 keeps each pixel's own alpha, so the effect changes only color.
++    pub(super) keep_alpha: u32,
++    pub(super) _pad: u32,
++    /// backdrop blurs only: x is the extra opacity per unit of the frosted color's chroma.
++    pub(super) vivid: [f32; 4],
+     pub(super) taps: [[f32; 4]; BACKDROP_TAP_VECTORS],
+ }
+ 
+-const _: () = assert!(std::mem::size_of::<BackdropBlurParams>() == (9 + BACKDROP_TAP_VECTORS) * 16);
++const _: () = assert!(std::mem::size_of::<BackdropBlurParams>() == (10 + BACKDROP_TAP_VECTORS) * 16);
+ 
+ fn bounds_to_array(bounds: &Bounds<ScaledPixels>) -> [f32; 4] {
+     [bounds.origin.x.0, bounds.origin.y.0, bounds.size.width.0, bounds.size.height.0]
+@@ -367,7 +371,9 @@
+             fades: [blur.fades.top.0, blur.fades.right.0, blur.fades.bottom.0, blur.fades.left.0],
+             rounded_clip: blur.rounded_clip,
+             has_mask: 0,
+-            _pad: [0; 2],
++            keep_alpha: u32::from(blur.keep_alpha),
++            _pad: 0,
++            vivid: [blur.vivid, 0., 0., 0.],
+             taps: [[0.; 4]; BACKDROP_TAP_VECTORS],
+         };
+         let (center_weight, tap_pair_count) = gaussian_tap_pairs(sigma, &mut params.taps);
+--- a/crates/gpui_windows/src/directx_renderer/filter_groups.rs
++++ b/crates/gpui_windows/src/directx_renderer/filter_groups.rs
+@@ -304,7 +304,9 @@
+             fades: [0.; 4],
+             rounded_clip: group.rounded_clip,
+             has_mask: group.mask_corner_radii.is_some() as u32,
+-            _pad: [0; 2],
++            keep_alpha: 0,
++            _pad: 0,
++            vivid: [0.; 4],
+             taps: [[0.; 4]; BACKDROP_TAP_VECTORS],
+         };
+ 

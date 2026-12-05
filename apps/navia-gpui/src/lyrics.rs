@@ -3,10 +3,11 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::{RenderImage, SharedString};
 use image::{GrayImage, RgbaImage, imageops};
+use navia_core::lyrics::EVERY_VOICE;
 
 use crate::art::{ArtEvent, into_render_image};
 
@@ -15,8 +16,7 @@ pub const BLUR_LEVELS: usize = 6;
 /// Levels from this one up are stored at half resolution. The GPU scales them up and the blur hides it.
 const HALF_RES_FROM: usize = 1;
 
-/// The blur in logical pixels at a distance from the current line.
-fn blur_css(level: usize) -> f32 {
+pub fn blur_css(level: usize) -> f32 {
     use crate::theme::size::{LYRIC_BLUR_MAX, LYRIC_BLUR_NEAR, LYRIC_BLUR_STEP};
     if level == 0 { 0.0 } else { (LYRIC_BLUR_NEAR + LYRIC_BLUR_STEP * level as f32).min(LYRIC_BLUR_MAX) }
 }
@@ -33,6 +33,9 @@ pub struct LyricKey {
     pub gap_px_x100: u32,
     /// bracketed parts moved under their lines or left as written.
     pub split: bool,
+    pub second: Option<crate::model::LyricLayer>,
+    pub revision: u32,
+    pub large: bool,
 }
 
 impl LyricKey {
@@ -48,29 +51,40 @@ pub struct LineSprite {
     pub width: f32,
     pub height: f32,
     pub padding: f32,
-    /// the held last word's letter-shaped halo, alone, so it never lights a neighbour.
     pub glow: Option<WordGlow>,
     /// The wrapped text's visual lines, top to bottom, so the sweep can fill them one at a time.
     pub rows: Vec<SweepRow>,
     /// the last word's letters drawn on their own, for a line with the server's word timing whose last word can roll.
     pub letters: Option<RollingLetters>,
+    pub x: f32,
+    pub backing: Option<Box<LineSprite>>,
+    pub second: Option<Box<LineSprite>>,
+}
+
+impl LineSprite {
+    fn read_as(&mut self, rtl: bool) {
+        for row in &mut self.rows {
+            row.rtl = rtl;
+        }
+    }
 }
 
 /// a halo over the sprite's columns `x0..x0 + width` at its full height (device pixels).
 #[derive(Clone)]
 pub struct WordGlow {
     pub image: Arc<RenderImage>,
+    pub halo: Arc<GrayImage>,
     pub x0: f32,
     pub width: f32,
 }
 
-/// the rolling word's even and odd letters in two images each, so a letter reaching over its neighbour (a kerned
 /// pair) is drawn whole: sharp ones and their halos, both over the sprite's columns `x0..x0 + width` at its full
 /// height (device pixels).
 #[derive(Clone)]
 pub struct RollingLetters {
     pub images: [Arc<RenderImage>; 2],
     pub glows: [Arc<RenderImage>; 2],
+    pub halos: [Arc<GrayImage>; 2],
     pub x0: f32,
     pub width: f32,
 }
@@ -82,9 +96,8 @@ pub struct SweepRow {
     pub height: f32,
     pub x0: f32,
     pub x1: f32,
-    /// Glyphs on this row. The sweep's progress is shared out by glyph in reading order.
-    pub glyphs: usize,
     pub rtl: bool,
+    pub glyphs: usize,
     /// each glyph's bytes in the lyric's text and its left and right edge, for lighting one timed word.
     pub spans: Vec<GlyphSpan>,
 }
@@ -95,6 +108,7 @@ pub struct GlyphSpan {
     pub end: usize,
     pub x0: f32,
     pub x1: f32,
+    pub rtl: bool,
 }
 
 impl SweepRow {
@@ -176,29 +190,29 @@ pub const LYRIC_WORD_SOFT: f32 = 0.8;
 /// past any row, in device pixels.
 const FAR: f32 = 1.0e6;
 
-/// how lit a row is, along its reading direction (`u` is `x`, or `-x` right to left): whole before `full_to`, then
-/// fading to nothing at `edge` over `soft`, and nothing from `stop` on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RowFill {
     pub rtl: bool,
+    pub from: f32,
     pub full_to: f32,
     pub edge: f32,
     pub soft: f32,
     pub stop: f32,
+    pub also: Vec<(f32, f32)>,
 }
 
 impl RowFill {
-    const LIT: Self = Self { rtl: false, full_to: FAR, edge: FAR, soft: 1.0, stop: FAR };
-    const UNLIT: Self = Self { rtl: false, full_to: -FAR, edge: -FAR, soft: 1.0, stop: -FAR };
+    const LIT: Self = Self { rtl: false, from: -FAR, full_to: FAR, edge: FAR, soft: 1.0, stop: FAR, also: Vec::new() };
+    const UNLIT: Self = Self { rtl: false, from: -FAR, full_to: -FAR, edge: -FAR, soft: 1.0, stop: -FAR, also: Vec::new() };
 
     /// the lit stretches as (left, right, 0 to 1) in `x`, left to right, the fade in strips about `step` wide.
     pub fn pieces(&self, step: f32) -> Vec<(f32, f32, f32)> {
         let full_end = self.full_to.max((self.edge - self.soft).min(self.stop)).min(FAR);
         let mut out = Vec::new();
-        if full_end > -FAR {
-            out.push((-FAR, full_end, 1.0));
+        if full_end > self.from {
+            out.push((self.from, full_end, 1.0));
         }
-        let (r0, r1) = (full_end.max(-FAR), self.edge.min(self.stop).min(FAR));
+        let (r0, r1) = (full_end.max(self.from), self.edge.min(self.stop).min(FAR));
         if r1 > r0 {
             let n = ((r1 - r0) / step.max(0.01)).ceil().clamp(1.0, LYRIC_SWEEP_STEPS_MAX as f32) as usize;
             for k in 0..n {
@@ -212,6 +226,10 @@ impl RowFill {
         if self.rtl {
             out = out.into_iter().rev().map(|(a, b, lit)| (-b, -a, lit)).collect();
         }
+        if !self.also.is_empty() {
+            out.extend(self.also.iter().map(|&(a, b)| (a, b, 1.0)));
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         out
     }
 }
@@ -219,9 +237,95 @@ impl RowFill {
 /// so a long fade can't cost hundreds of strips.
 pub const LYRIC_SWEEP_STEPS_MAX: usize = 40;
 
-/// each row's fill at `progress` (0 to 1 of the text's characters). with word timing (`timed`) the fill follows the
-/// glyphs and stays inside the word being sung, so neither the word before nor the one after is lit by its edge;
-/// without, the row fills by glyph count with a soft edge reaching ahead, as wide as `LYRIC_SWEEP_SOFT` of the row.
+pub fn lit_share(timed: Option<f32>) -> f32 {
+    timed.unwrap_or(1.0)
+}
+
+pub fn sung_end_ms(line: &crate::model::LyricLine) -> Option<f32> {
+    [&line.timed, &line.backing_timed].into_iter().flatten().flat_map(|t| t.words.iter()).map(|w| w.end_ms.unwrap_or(w.start_ms).max(w.start_ms) as f32).reduce(f32::max)
+}
+
+pub fn held_until(lines: &[crate::model::LyricLine], i: usize) -> Option<f32> {
+    let end = sung_end_ms(lines.get(i)?)?;
+    let next = lines.get(i + 1)?.start_ms as f32;
+    (end - next >= crate::theme::motion::LYRIC_OVERLAP_MIN * 1000.0).then_some(end)
+}
+
+fn paced_chars(l: &crate::model::LyricLine) -> usize {
+    let text = if l.text.is_empty() { l.backing.as_ref().map_or("", |b| b.as_ref()) } else { l.text.as_ref() };
+    navia_core::lyrics::LyricLine::plain(None, text.to_string())
+        .parts()
+        .map_or_else(|| text.chars().count(), |p| if p.main.text.is_empty() { p.backing.text.chars().count() } else { p.main.text.chars().count() })
+}
+
+fn blank(l: &crate::model::LyricLine) -> bool {
+    l.text.trim().is_empty() && l.backing.as_ref().is_none_or(|b| b.trim().is_empty())
+}
+
+pub fn fill_ms(l: &crate::model::LyricLine, next: f32, paced: bool) -> f32 {
+    use crate::theme::size::{LYRIC_FILL_PACE, LYRIC_LINE_MAX};
+    let start = l.start_ms as f32;
+    match timed_words(l).map(|w| w.start_ms).max() {
+        Some(last) => (last as f32 - start).min(next - start).max(0.0),
+        None if paced => {
+            let pace = paced_chars(l) as f32 / LYRIC_FILL_PACE * 1000.0;
+            pace.min(next - start).min(LYRIC_LINE_MAX * 1000.0).min(l.end_ms.map_or(f32::MAX, |e| e as f32 - start))
+        }
+        None => 0.0,
+    }
+}
+
+pub fn leave_ms(lines: &[crate::model::LyricLine], i: usize, paced: bool) -> Option<f32> {
+    let next = lines.get(i + 1)?.start_ms as f32;
+    let l = lines.get(i)?;
+    let lead = next - crate::theme::motion::LYRIC_MOVE_LEAD * 1000.0;
+    Some(if blank(l) { lead } else { lead.max(l.start_ms as f32 + fill_ms(l, next, paced)) })
+}
+
+fn singing_end_ms(l: &crate::model::LyricLine) -> Option<u32> {
+    let words = l.timed.as_ref().map(|t| t.words.as_slice()).unwrap_or_default();
+    let word_end = words.last().and_then(|w| w.end_ms);
+    match (l.end_ms, word_end) {
+        (None, w) => w,
+        (Some(end), Some(w)) => Some(end.max(w)),
+        (Some(end), None) if words.last().is_some_and(|w| w.start_ms >= end) => None,
+        (Some(end), None) => Some(end),
+    }
+}
+
+pub fn focus_line(lines: &[crate::model::LyricLine], shown: usize, ms: f32) -> usize {
+    (0..shown).find(|&k| held_until(lines, k).is_some_and(|end| end > ms)).unwrap_or(shown)
+}
+
+pub fn co_lit_lines(lines: &[crate::model::LyricLine], focus: usize, shown: usize, ms: f32) -> Vec<usize> {
+    (focus + 1..=shown).filter(|&i| lines.get(i).and_then(sung_end_ms).map_or(i == shown, |end| ms < end)).collect()
+}
+
+fn timed_words(line: &crate::model::LyricLine) -> impl Iterator<Item = &navia_core::lyrics::LyricWord> {
+    [&line.timed, &line.backing_timed].into_iter().flatten().flat_map(|t| t.words.iter())
+}
+
+pub fn singers(lines: &[crate::model::LyricLine]) -> u32 {
+    1 + lines.iter().flat_map(timed_words).map(|w| w.voice).filter(|&v| v != EVERY_VOICE).max().unwrap_or(0)
+}
+
+pub fn is_duet(lines: &[crate::model::LyricLine]) -> bool {
+    let mut voices = lines.iter().flat_map(timed_words).map(|w| w.voice).filter(|&v| v != EVERY_VOICE);
+    voices.next().is_some_and(|first| voices.any(|v| v != first))
+}
+
+pub fn singing(lines: &[crate::model::LyricLine], lit: &[usize], ms: f32, singers: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = lit
+        .iter()
+        .filter_map(|&i| lines.get(i))
+        .filter_map(|l| timed_words(l).filter(|w| w.start_ms as f32 <= ms).max_by_key(|w| w.start_ms).map(|w| w.voice))
+        .flat_map(|v| if v == EVERY_VOICE { 0..singers } else { v..v + 1 })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 pub fn row_fills(rows: &[SweepRow], text: &str, progress: f32, timed: bool) -> Vec<RowFill> {
     if !timed {
         return rows
@@ -234,72 +338,85 @@ pub fn row_fills(rows: &[SweepRow], text: &str, progress: f32, timed: bool) -> V
                 match f {
                     f if f <= 0.0 => RowFill { rtl: row.rtl, ..RowFill::UNLIT },
                     f if f >= 1.0 => RowFill { rtl: row.rtl, ..RowFill::LIT },
-                    _ => RowFill { rtl: row.rtl, full_to: cut, edge: cut + soft, soft, stop: FAR },
+                    _ => RowFill { rtl: row.rtl, full_to: cut, edge: cut + soft, soft, stop: FAR, ..RowFill::UNLIT },
                 }
             })
             .collect();
     }
-    let chars: Vec<usize> = text.char_indices().map(|(at, _)| at).chain(std::iter::once(text.len())).collect();
-    let position = progress.clamp(0.0, 1.0) * (chars.len() - 1) as f32;
-    let k = (position.floor() as usize).min(chars.len() - 1);
-    let byte = chars[k] as f32 + position.fract() * (chars.get(k + 1).copied().unwrap_or(chars[k]) - chars[k]) as f32;
-    rows.iter().map(|row| timed_row_fill(row, text, byte)).collect()
+    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let at = progress.clamp(0.0, 1.0) * starts.len() as f32;
+    let char_of = |byte: usize| starts.partition_point(|&b| b < byte);
+    rows.iter().map(|row| timed_row_fill(row, at, &char_of)).collect()
 }
 
-fn timed_row_fill(row: &SweepRow, text: &str, byte: f32) -> RowFill {
-    let (first, last) = row.spans.iter().fold((usize::MAX, 0), |(a, b), g| (a.min(g.start), b.max(g.end)));
-    if row.spans.is_empty() || last as f32 <= byte {
+struct SweepRun {
+    rtl: bool,
+    glyphs: Vec<GlyphSpan>,
+}
+
+fn sweep_runs(row: &SweepRow) -> Vec<SweepRun> {
+    if row.spans.iter().all(|g| g.rtl == row.spans[0].rtl) {
+        return vec![SweepRun { rtl: row.rtl, glyphs: row.spans.clone() }];
+    }
+    let mut glyphs = row.spans.clone();
+    glyphs.sort_by(|a, b| (a.x0 + a.x1).total_cmp(&(b.x0 + b.x1)));
+    let mut runs: Vec<SweepRun> = Vec::new();
+    for g in glyphs {
+        match runs.last_mut() {
+            Some(run) if run.rtl == g.rtl => run.glyphs.push(g),
+            _ => runs.push(SweepRun { rtl: g.rtl, glyphs: vec![g] }),
+        }
+    }
+    runs
+}
+
+fn timed_row_fill(row: &SweepRow, at: f32, char_of: &impl Fn(usize) -> usize) -> RowFill {
+    if row.spans.is_empty() {
         return RowFill { rtl: row.rtl, ..RowFill::LIT };
     }
-    if first as f32 >= byte {
-        return RowFill { rtl: row.rtl, ..RowFill::UNLIT };
-    }
-    // the row's words in reading order as (first byte, end byte, start, end along the reading direction).
-    let mut glyphs: Vec<&GlyphSpan> = row.spans.iter().collect();
-    glyphs.sort_by_key(|g| g.start);
-    let along = |g: &GlyphSpan| if row.rtl { (-g.x1, -g.x0) } else { (g.x0, g.x1) };
-    let mut words: Vec<(usize, usize, f32, f32)> = Vec::new();
-    let mut joined = false;
-    for g in glyphs.iter().copied() {
-        if text.get(g.start..g.end).is_none_or(|t| t.chars().all(char::is_whitespace)) {
-            joined = false;
-            continue;
-        }
-        let (a, b) = along(g);
-        match words.last_mut() {
-            Some(w) if joined => *w = (w.0.min(g.start), w.1.max(g.end), w.2.min(a), w.3.max(b)),
-            _ => words.push((g.start, g.end, a, b)),
-        }
-        joined = true;
-    }
-    words.sort_by(|a, b| a.2.total_cmp(&b.2));
-    // each word owns the room halfway to its neighbours, so a letter's overhang fills with it.
-    let room = row.height * 0.5;
-    let owned = |j: usize| {
-        let (_, _, a, b) = words[j];
-        (if j == 0 { a - room } else { (words[j - 1].3 + a) / 2.0 }, if j + 1 == words.len() { b + room } else { (b + words[j + 1].2) / 2.0 })
-    };
     let soft = (row.height * LYRIC_WORD_SOFT).max(1.0);
-    if let Some(j) = words.iter().position(|w| (w.0 as f32) < byte && byte < w.1 as f32) {
-        let (_, _, a, b) = words[j];
-        let at = glyphs
-            .iter()
-            .find(|g| (g.start as f32) <= byte && byte < g.end as f32)
-            .map_or(a, |g| {
-                let (ga, gb) = along(g);
-                ga + (gb - ga) * (byte - g.start as f32) / (g.end - g.start).max(1) as f32
-            });
-        let t = ((at - a) / (b - a).max(1.0)).clamp(0.0, 1.0);
-        let (oa, ob) = owned(j);
-        return RowFill { rtl: row.rtl, full_to: oa, edge: oa + t * (ob - oa + soft), soft, stop: ob };
-    }
-    match words.iter().position(|w| w.0 as f32 >= byte) {
-        Some(j) => {
-            let (oa, _) = owned(j);
-            RowFill { rtl: row.rtl, full_to: oa, edge: -FAR, soft, stop: oa }
+    let runs = sweep_runs(row);
+    let extent = |run: &SweepRun| run.glyphs.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), g| (l.min(g.x0), h.max(g.x1)));
+    let chars = |run: &SweepRun| run.glyphs.iter().fold((usize::MAX, 0), |(l, h), g| (l.min(char_of(g.start)), h.max(char_of(g.start) + 1)));
+    let region = |r: usize| {
+        if runs.len() == 1 {
+            return (-FAR, FAR);
         }
-        None => RowFill { rtl: row.rtl, ..RowFill::LIT },
+        let low = if r == 0 { -FAR } else { (extent(&runs[r - 1]).1 + extent(&runs[r]).0) / 2.0 };
+        let high = if r + 1 == runs.len() { FAR } else { (extent(&runs[r]).1 + extent(&runs[r + 1]).0) / 2.0 };
+        (low, high.max(low))
+    };
+    let edge = |run: &SweepRun| {
+        let ((low, high), (first, past)) = (extent(run), chars(run));
+        if at <= first as f32 {
+            return if run.rtl { high + soft } else { low - soft };
+        }
+        if at >= past as f32 {
+            return if run.rtl { low - soft } else { high + soft };
+        }
+        let char = at.floor() as usize;
+        let spans = &run.glyphs;
+        let Some(g) = spans.iter().filter(|g| char_of(g.start) <= char).max_by(|a, b| (char_of(a.start), a.x1 - a.x0).partial_cmp(&(char_of(b.start), b.x1 - b.x0)).unwrap_or(std::cmp::Ordering::Equal)) else {
+            return if run.rtl { high + soft } else { low - soft };
+        };
+        let held = char_of(g.start);
+        let next = spans.iter().map(|s| char_of(s.start)).filter(|&c| c > held).min().unwrap_or(past);
+        let part = (at - held as f32) / (next - held).max(1) as f32;
+        if run.rtl { g.x1 - part * (g.x1 - g.x0) } else { g.x0 + part * (g.x1 - g.x0) }
+    };
+    let mut fill = RowFill { rtl: row.rtl, ..RowFill::UNLIT };
+    for (r, run) in runs.iter().enumerate() {
+        let (low, high) = region(r);
+        let (first, past) = chars(run);
+        if at >= past as f32 && runs.len() > 1 {
+            fill.also.push((low, high));
+        } else if at > first as f32 || runs.len() == 1 {
+            let x = edge(run);
+            let (from, full_to, stop) = if run.rtl { (-high, -x, -low) } else { (low, x, high) };
+            fill = RowFill { rtl: run.rtl, from, full_to, edge: full_to + soft, soft, stop, also: std::mem::take(&mut fill.also) };
+        }
     }
+    fill
 }
 
 fn sweep_rows(buffer: &Buffer) -> Vec<SweepRow> {
@@ -309,8 +426,8 @@ fn sweep_rows(buffer: &Buffer) -> Vec<SweepRow> {
             let x0 = run.glyphs.iter().map(|g| g.x).fold(f32::INFINITY, f32::min);
             let x1 = run.glyphs.iter().map(|g| g.x + g.w).fold(f32::NEG_INFINITY, f32::max);
             let (x0, x1) = if run.glyphs.is_empty() { (0.0, 0.0) } else { (x0, x1) };
-            let spans = run.glyphs.iter().map(|g| GlyphSpan { start: g.start, end: g.end, x0: g.x, x1: g.x + g.w }).collect();
-            SweepRow { top: run.line_top, height: run.line_height, x0, x1, glyphs: run.glyphs.len(), rtl: run.rtl, spans }
+            let spans = run.glyphs.iter().map(|g| GlyphSpan { start: g.start, end: g.end, x0: g.x, x1: g.x + g.w, rtl: g.level.is_rtl() }).collect();
+            SweepRow { top: run.line_top, height: run.line_height, x0, x1, rtl: run.rtl, glyphs: run.glyphs.len(), spans }
         })
         .collect()
 }
@@ -318,30 +435,51 @@ fn sweep_rows(buffer: &Buffer) -> Vec<SweepRow> {
 pub struct LyricLayout {
     /// Height of each line's text in device pixels, known before any sprite is ready.
     pub heights: Vec<f32>,
+    pub backing_heights: Vec<f32>,
+    pub second_heights: Vec<f32>,
+}
+
+pub struct LyricJobLine {
+    pub text: SharedString,
+    pub backing: Option<SharedString>,
+    pub rolls: (bool, bool),
+    pub right: bool,
+    pub rtl: bool,
+    pub second: Option<SharedString>,
 }
 
 pub struct LyricJob {
     pub key: LyricKey,
-    pub lines: Vec<SharedString>,
-    /// lines with the server's word timing, whose last word may roll.
-    pub rolls: Vec<bool>,
+    pub lines: Vec<LyricJobLine>,
     /// Lines near this one are rasterized first.
     pub near: usize,
 }
 
 struct Slot {
-    job: Mutex<Option<LyricJob>>,
+    jobs: Mutex<Vec<LyricJob>>,
     ready: Condvar,
 }
 
-/// A single worker. A new request replaces any waiting one and stops one in progress.
+impl Slot {
+    fn put(&self, job: LyricJob) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.retain(|j| j.key.large != job.key.large);
+        jobs.push(job);
+        self.ready.notify_one();
+    }
+
+    fn superseded(&self, key: &LyricKey) -> bool {
+        self.jobs.lock().unwrap().iter().any(|j| j.key.large == key.large)
+    }
+}
+
 pub struct LyricRaster {
     slot: Arc<Slot>,
 }
 
 impl LyricRaster {
     pub fn start(events: UnboundedSender<ArtEvent>) -> Self {
-        let slot = Arc::new(Slot { job: Mutex::new(None), ready: Condvar::new() });
+        let slot = Arc::new(Slot { jobs: Mutex::new(Vec::new()), ready: Condvar::new() });
         let worker = slot.clone();
         std::thread::Builder::new()
             .name("navia-lyrics".into())
@@ -351,8 +489,7 @@ impl LyricRaster {
     }
 
     pub fn request(&self, job: LyricJob) {
-        *self.slot.job.lock().unwrap() = Some(job);
-        self.slot.ready.notify_one();
+        self.slot.put(job);
     }
 }
 
@@ -373,10 +510,10 @@ fn worker_loop(slot: &Slot, events: &UnboundedSender<ArtEvent>) {
     let mut cache = SwashCache::new();
     loop {
         let job = {
-            let mut guard = slot.job.lock().unwrap();
+            let mut guard = slot.jobs.lock().unwrap();
             loop {
-                if let Some(job) = guard.take() {
-                    break job;
+                if !guard.is_empty() {
+                    break guard.remove(0);
                 }
                 guard = slot.ready.wait(guard).unwrap();
             }
@@ -385,32 +522,59 @@ fn worker_loop(slot: &Slot, events: &UnboundedSender<ArtEvent>) {
     }
 }
 
-fn line_height(key: &LyricKey) -> f32 {
-    (key.font_px() * crate::theme::size::LYRIC_LINE_HEIGHT).ceil()
+fn line_height(font_px: f32) -> f32 {
+    (font_px * crate::theme::size::LYRIC_LINE_HEIGHT).ceil()
+}
+
+fn backing_px(key: &LyricKey) -> f32 {
+    key.font_px() * crate::theme::size::LYRIC_BACKING_SCALE
+}
+
+fn second_px(key: &LyricKey) -> f32 {
+    key.font_px() * crate::theme::size::LYRIC_SECOND_SCALE
+}
+
+pub fn second_gap(key: &LyricKey) -> f32 {
+    (crate::theme::size::LYRIC_SECOND_GAP * key.css_scale_x1000 as f32 / 1000.0).round()
 }
 
 fn run_job(job: &LyricJob, slot: &Slot, fonts: &mut FontSystem, cache: &mut SwashCache, events: &UnboundedSender<ArtEvent>) {
     let key = &job.key;
     // Shape everything first, since heights decide where every line goes.
     let mut buffers = Vec::with_capacity(job.lines.len());
-    let mut heights = Vec::with_capacity(job.lines.len());
+    let (mut heights, mut backing_heights, mut second_heights) = (Vec::with_capacity(job.lines.len()), Vec::with_capacity(job.lines.len()), Vec::with_capacity(job.lines.len()));
     for line in &job.lines {
-        let (buffer, height) = shape(line, key, fonts);
+        let (buffer, height) = shape(&line.text, key.font_px(), key, line.right, Weight::BOLD, fonts);
+        let backing = line.backing.as_ref().filter(|b| !b.is_empty()).map(|b| shape(b, backing_px(key), key, line.right, Weight::BOLD, fonts));
+        let second = line.second.as_ref().filter(|s| !s.is_empty()).map(|s| shape(s, second_px(key), key, line.right, Weight::SEMIBOLD, fonts));
         heights.push(height);
-        buffers.push(buffer);
+        backing_heights.push(backing.as_ref().map_or(0.0, |b| b.1));
+        second_heights.push(second.as_ref().map_or(0.0, |s| s.1 + second_gap(key)));
+        buffers.push((buffer, backing.map(|b| b.0), second.map(|s| s.0)));
     }
-    if events.unbounded_send(ArtEvent::LyricLayout { key: key.clone(), layout: LyricLayout { heights } }).is_err() {
+    if events.unbounded_send(ArtEvent::LyricLayout { key: key.clone(), layout: LyricLayout { heights, backing_heights, second_heights } }).is_err() {
         return;
     }
     let started = std::time::Instant::now();
     let mut order: Vec<usize> = (0..job.lines.len()).collect();
     order.sort_by_key(|i| i.abs_diff(job.near));
     for ix in order {
-        if slot.job.lock().unwrap().is_some() {
+        if slot.superseded(key) {
             return;
         }
-        let rolls = job.rolls.get(ix).copied().unwrap_or(false);
-        let sprite = rasterize(&buffers[ix], key, fonts, cache, job.lines[ix].as_ref(), rolls);
+        let line = &job.lines[ix];
+        let mut sprite = rasterize(&buffers[ix].0, key, key.font_px(), fonts, cache, line.text.as_ref(), line.rolls.0);
+        sprite.read_as(line.rtl);
+        if let (Some(buffer), Some(text)) = (buffers[ix].1.as_ref(), line.backing.as_ref()) {
+            let mut backing = rasterize(buffer, key, backing_px(key), fonts, cache, text.as_ref(), line.rolls.1);
+            backing.read_as(line.rtl);
+            sprite.backing = Some(Box::new(backing));
+        }
+        if let (Some(buffer), Some(text)) = (buffers[ix].2.as_ref(), line.second.as_ref()) {
+            let mut second = rasterize(buffer, key, second_px(key), fonts, cache, text.as_ref(), false);
+            second.read_as(line.rtl);
+            sprite.second = Some(Box::new(second));
+        }
         if events.unbounded_send(ArtEvent::LyricLine { key: key.clone(), ix, sprite }).is_err() {
             return;
         }
@@ -418,87 +582,75 @@ fn run_job(job: &LyricJob, slot: &Slot, fonts: &mut FontSystem, cache: &mut Swas
     eprintln!("navia: lyrics rasterized {} lines in {:.0} ms", job.lines.len(), started.elapsed().as_secs_f64() * 1000.0);
 }
 
-fn shape(text: &str, key: &LyricKey, fonts: &mut FontSystem) -> (Buffer, f32) {
-    let line_h = line_height(key);
-    let attrs = Attrs::new().family(Family::Name(crate::assets::FONT_FAMILY)).weight(Weight::BOLD).letter_spacing(-0.01);
-    let mut buffer = Buffer::new(fonts, Metrics::new(key.font_px(), line_h));
+fn shape(text: &str, font_px: f32, key: &LyricKey, right: bool, weight: Weight, fonts: &mut FontSystem) -> (Buffer, f32) {
+    let line_h = line_height(font_px);
+    let attrs = Attrs::new().family(Family::Name(crate::assets::FONT_FAMILY)).weight(weight).letter_spacing(-0.01);
+    let mut buffer = Buffer::new(fonts, Metrics::new(font_px, line_h));
     {
         let mut b = buffer.borrow_with(fonts);
         b.set_wrap(Wrap::WordOrGlyph);
         b.set_size(Some(key.wrap_px as f32), None);
-        b.set_text(text, &attrs, Shaping::Advanced, None);
+        b.set_text(text, &attrs, Shaping::Advanced, Some(if right { Align::Right } else { Align::Left }));
         b.shape_until_scroll(false);
     }
     let lines = buffer.layout_runs().count().max(1);
     (buffer, lines as f32 * line_h)
 }
 
-/// bracketed backing vocals move to `backing` and a long intro gets an empty first line; `split` off keeps lines as written.
-pub fn prepare(lines: Vec<crate::model::LyricLine>, split: bool) -> Vec<crate::model::LyricLine> {
+pub fn prepare(lines: Vec<crate::model::LyricLine>, split: bool, paced: bool) -> Vec<crate::model::LyricLine> {
     use crate::theme::size::LYRIC_GAP_MIN;
+    use std::sync::Arc;
     let synced = lines.first().is_some_and(|l| l.synced);
+    let gap_ms = LYRIC_GAP_MIN * 1000.0;
+    let gap = |start_ms: u32| crate::model::LyricLine { start_ms, text: SharedString::default(), end_ms: None, synced, timed: None, backing: None, backing_timed: None, voice: 0, backing_first: false, rtl: false, layers: Default::default(), seconds: Vec::new() };
     let mut out: Vec<crate::model::LyricLine> = Vec::with_capacity(lines.len() + 1);
-    if synced && lines.first().is_some_and(|l| l.start_ms as f32 >= LYRIC_GAP_MIN * 1000.0) {
-        out.push(crate::model::LyricLine { start_ms: 0, text: SharedString::default(), synced, timed: None, backing: None, backing_first: false });
+    if synced && lines.first().is_some_and(|l| l.start_ms as f32 >= gap_ms) {
+        out.push(gap(0));
     }
-    for mut line in lines {
-        if split && line.timed.is_none() {
-            let (main, backing) = split_backing(&line.text);
-            if let Some(backing) = backing {
-                line.backing_first = line.text.trim_start().starts_with('(');
-                line.text = main.into();
-                line.backing = Some(backing.into());
-            }
+    let nexts: Vec<Option<u32>> = lines.iter().skip(1).map(|l| Some(l.start_ms)).chain(std::iter::once(None)).collect();
+    let directions = navia_core::lyrics::line_directions(lines.iter().map(|l| l.text.as_ref()));
+    for ((mut line, rtl), next) in lines.into_iter().zip(directions).zip(nexts) {
+        line.rtl = rtl;
+        let ends = next.filter(|_| synced && !blank(&line)).and_then(|next| {
+            let filled = (paced && line.timed.is_none()).then(|| line.start_ms as f32 + fill_ms(&line, next as f32, true));
+            let end = filled.or_else(|| singing_end_ms(&line).map(|e| e as f32))?;
+            (end > line.start_ms as f32 && next as f32 - end >= gap_ms).then_some(end as u32)
+        });
+        let parts = split.then(|| line.timed.as_deref().map_or_else(|| navia_core::lyrics::LyricLine::plain(None, line.text.to_string()).parts(), |t| t.parts())).flatten();
+        if let Some(parts) = parts {
+            let timed = |part: navia_core::lyrics::LyricLine| (!part.words.is_empty()).then(|| Arc::new(part));
+            line.backing_first = parts.backing_first;
+            line.text = parts.main.text.clone().into();
+            line.backing = Some(parts.backing.text.clone().into());
+            line.timed = timed(parts.main);
+            line.backing_timed = timed(parts.backing);
         }
         out.push(line);
+        out.extend(ends.map(gap));
+    }
+    for k in (0..out.len().saturating_sub(1)).rev() {
+        if blank(&out[k]) && out[k].timed.is_none() {
+            out[k].rtl = out[k + 1].rtl;
+        }
     }
     out
 }
 
-/// a line's text without its bracketed parts, and those parts joined, when it has any.
-fn split_backing(text: &str) -> (String, Option<String>) {
-    let (mut main, mut backing, mut part) = (String::new(), Vec::new(), String::new());
-    let mut depth = 0;
-    for c in text.chars() {
-        match c {
-            '(' => {
-                if depth > 0 {
-                    part.push(c);
-                }
-                depth += 1;
-            }
-            ')' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    backing.push(std::mem::take(&mut part).trim().to_string());
-                } else {
-                    part.push(c);
-                }
-            }
-            _ if depth > 0 => part.push(c),
-            _ => main.push(c),
-        }
-    }
-    // an unclosed bracket isn't a backing part: keep the line as it was.
-    if depth > 0 || backing.iter().all(String::is_empty) {
-        return (text.to_string(), None);
-    }
-    let main = main.split_whitespace().collect::<Vec<_>>().join(" ");
-    (main, Some(backing.into_iter().filter(|b| !b.is_empty()).collect::<Vec<_>>().join(" ")))
-}
-
 /// `rolls`: the last word's letters may roll.
-fn rasterize(buffer: &Buffer, key: &LyricKey, fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, rolls: bool) -> LineSprite {
+fn rasterize(buffer: &Buffer, key: &LyricKey, font_px: f32, fonts: &mut FontSystem, cache: &mut SwashCache, text: &str, rolls: bool) -> LineSprite {
     let css_scale = key.css_scale_x1000 as f32 / 1000.0;
-    let line_h = line_height(key);
+    let line_h = line_height(font_px);
     let lines = buffer.layout_runs().count().max(1) as u32;
+    let shift = buffer.layout_runs().flat_map(|r| r.glyphs.iter().map(|g| g.x)).fold(f32::INFINITY, f32::min);
+    let shift = if shift.is_finite() { shift.max(0.0).floor() } else { 0.0 };
     let halos = glow_layers(line_h);
     // reaching 3 deviations of the widest halo.
     let glow_reach = (3.0 * halos[1].0).ceil() as u32 + 4;
     // enough room that the widest blur and the halo fade out before the sprite's edge.
     let padding = ((3.0 * blur_css(BLUR_LEVELS - 1) * css_scale).ceil() as u32 + 2).max(glow_reach);
     // Only as wide as the text: lines are often much shorter than the column.
-    let text_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max).ceil().max(1.0) as u32;
+    let right = buffer.layout_runs().flat_map(|r| r.glyphs.iter().map(|g| g.x + g.w)).fold(0.0f32, f32::max) - shift;
+    let text_w = buffer.layout_runs().map(|r| r.line_w).fold(right, f32::max).ceil().max(1.0) as u32;
     let width = text_w + padding * 2;
     let height = lines * line_h as u32 + padding * 2;
 
@@ -512,7 +664,7 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, fonts: &mut FontSystem, cache: &mu
         }
         for py in y..y + h as i32 {
             for px in x..x + w as i32 {
-                let (cx, cy) = (px + padding as i32, py + padding as i32);
+                let (cx, cy) = (px + padding as i32 - shift as i32, py + padding as i32);
                 if cx >= 0 && cy >= 0 && (cx as u32) < width && (cy as u32) < height {
                     let existing = coverage.get_pixel(cx as u32, cy as u32).0[0];
                     coverage.put_pixel(cx as u32, cy as u32, image::Luma([existing.max(alpha)]));
@@ -533,7 +685,7 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, fonts: &mut FontSystem, cache: &mu
                 continue;
             }
             let k = letters.as_ref().and_then(|l| l.iter().position(|&(a, b)| glyph.start >= a && glyph.end <= b));
-            let physical = glyph.physical((0., run.line_y), 1.0);
+            let physical = glyph.physical((-shift, run.line_y), 1.0);
             cache.with_pixels(fonts, physical.cache_key, Color::rgb(255, 255, 255), |x, y, color| {
                 let (cx, cy) = (physical.x + x + padding as i32, physical.y + y + padding as i32);
                 if color.a() == 0 || cx < 0 || cy < 0 || cx as u32 >= width || cy as u32 >= height {
@@ -557,12 +709,17 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, fonts: &mut FontSystem, cache: &mu
         (x0, ((hi + 1 + glow_reach as i32) as u32).min(width) - x0)
     });
     let crop = |image: &GrayImage, (x0, w): (u32, u32)| imageops::crop_imm(image, x0, 0, w, height).to_image();
-    let glow = columns.map(|c| WordGlow { image: coverage_to_image(&halo_of(&crop(&word, c), halos), 1.0), x0: c.0 as f32, width: c.1 as f32 });
+    let glow = columns.map(|c| {
+        let halo = halo_of(&crop(&word, c), halos);
+        WordGlow { image: coverage_to_image(&halo, 1.0), halo: Arc::new(halo), x0: c.0 as f32, width: c.1 as f32 }
+    });
     let letters = columns.zip(parity).map(|(c, parity)| {
         let crops = parity.each_ref().map(|p| crop(p, c));
+        let glow_halos = crops.each_ref().map(|c| Arc::new(halo_of(c, halos)));
         RollingLetters {
             images: crops.each_ref().map(|c| coverage_to_image(c, 1.0)),
-            glows: crops.each_ref().map(|c| coverage_to_image(&halo_of(c, halos), 1.0)),
+            glows: glow_halos.each_ref().map(|h| coverage_to_image(h, 1.0)),
+            halos: glow_halos,
             x0: c.0 as f32,
             width: c.1 as f32,
         }
@@ -582,7 +739,14 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, fonts: &mut FontSystem, cache: &mu
         levels.push(image);
     }
 
-    LineSprite { levels, width: width as f32, height: height as f32, padding: padding as f32, glow, rows: sweep_rows(buffer), letters }
+    let mut rows = sweep_rows(buffer);
+    for row in &mut rows {
+        (row.x0, row.x1) = (row.x0 - shift, row.x1 - shift);
+        for g in &mut row.spans {
+            (g.x0, g.x1) = (g.x0 - shift, g.x1 - shift);
+        }
+    }
+    LineSprite { levels, width: width as f32, height: height as f32, padding: padding as f32, glow, rows, letters, x: shift, backing: None, second: None }
 }
 
 /// a held last word's tight and wide halo as (gaussian deviation, opacity), for lines `line_h` tall.
@@ -603,9 +767,14 @@ fn halo_of(coverage: &GrayImage, [(tight_sigma, tight_alpha), (wide_sigma, wide_
 }
 
 fn coverage_to_image(coverage: &GrayImage, gain: f32) -> Arc<RenderImage> {
+    tinted(coverage, gain, [255, 255, 255])
+}
+
+pub fn tinted(coverage: &GrayImage, gain: f32, rgb: [u8; 3]) -> Arc<RenderImage> {
     let mut rgba = RgbaImage::new(coverage.width(), coverage.height());
     for (src, dst) in coverage.pixels().zip(rgba.pixels_mut()) {
-        dst.0 = [255, 255, 255, (f32::from(src.0[0]) * gain).round().clamp(0.0, 255.0) as u8];
+        let a = (f32::from(src.0[0]) * gain).round().clamp(0.0, 255.0) as u8;
+        dst.0 = [rgb[0], rgb[1], rgb[2], a];
     }
     into_render_image(rgba)
 }
@@ -619,37 +788,96 @@ mod tests {
     }
 
     fn line(start_ms: u32, text: &str) -> crate::model::LyricLine {
-        crate::model::LyricLine { start_ms, text: text.to_string().into(), synced: true, timed: None, backing: None, backing_first: false }
+        crate::model::LyricLine { start_ms, text: text.to_string().into(), end_ms: None, synced: true, timed: None, backing: None, backing_timed: None, voice: 0, backing_first: false, rtl: false, layers: Default::default(), seconds: Vec::new() }
     }
 
     #[test]
     fn bracketed_parts_move_under_their_line() {
-        assert_eq!(split_backing("Nothin' scares me anymore (One, two, three, four)"), ("Nothin' scares me anymore".into(), Some("One, two, three, four".into())));
-        assert_eq!(split_backing("(Yeah-yeah, yo)"), (String::new(), Some("Yeah-yeah, yo".into())));
-        assert_eq!(split_backing("No brackets here"), ("No brackets here".into(), None));
-        assert_eq!(split_backing("Unclosed (bracket"), ("Unclosed (bracket".into(), None));
+        let lines = prepare(vec![line(0, "Nothin' scares me anymore (One, two, three, four)"), line(1_000, "(Yeah-yeah, yo)"), line(2_000, "Unclosed (bracket")], true, false);
+        assert_eq!((lines[0].text.as_ref(), lines[0].backing.as_ref().map(|b| b.as_ref())), ("Nothin' scares me anymore", Some("One, two, three, four")));
+        assert_eq!((lines[1].text.as_ref(), lines[1].backing.as_ref().map(|b| b.as_ref())), ("", Some("Yeah-yeah, yo")));
+        assert!(lines[2].backing.is_none() && lines[2].text.as_ref() == "Unclosed (bracket");
+    }
+
+    #[test]
+    fn a_word_timed_line_splits_with_each_part_on_its_own_words() {
+        use navia_core::lyrics::{LyricLine as Core, LyricWord};
+        let word = |start: u32, end: u32, start_ms: u32| LyricWord { start, end, start_ms, end_ms: None, voice: 0 };
+        let core = Core { start_ms: Some(1000), text: "Havana, ooh na-na(Ayy)".into(), end_ms: None, words: vec![word(0, 7, 1000), word(8, 11, 1800), word(17, 22, 3000)], voice: 1, layers: Vec::new() };
+        let mut timed = line(1000, &core.text);
+        timed.voice = 1;
+        timed.timed = Some(std::sync::Arc::new(core));
+        let split = prepare(vec![timed.clone()], true, false);
+        assert_eq!((split[0].text.as_ref(), split[0].backing.as_ref().map(|b| b.as_ref())), ("Havana, ooh na-na", Some("Ayy")));
+        assert_eq!(split[0].timed.as_ref().map(|t| t.words.len()), Some(2));
+        assert_eq!(split[0].backing_timed.as_ref().map(|t| (t.words[0].start, t.words[0].end, t.words[0].start_ms)), Some((0, 3, 3000)));
+        assert_eq!(split[0].voice, 1);
+        let whole = prepare(vec![timed], false, false);
+        assert!(whole[0].backing.is_none() && whole[0].timed.as_ref().is_some_and(|t| t.words.len() == 3));
+    }
+
+    fn sung(start: u32, end: u32, voice: u32, text: &str) -> crate::model::LyricLine {
+        use navia_core::lyrics::{LyricLine as Core, LyricWord};
+        let words = vec![LyricWord { start: 0, end: text.len() as u32, start_ms: start, end_ms: Some(end), voice }];
+        let mut l = line(start, text);
+        l.voice = voice;
+        l.timed = Some(std::sync::Arc::new(Core { start_ms: Some(start), text: text.into(), end_ms: None, words, voice, layers: Vec::new() }));
+        l
+    }
+
+    #[test]
+    fn a_duet_lights_whoever_sings_and_both_on_an_overlap() {
+        let lines = vec![sung(1_000, 3_000, 0, "first"), sung(2_000, 6_000, 1, "second")];
+        assert!(is_duet(&lines));
+        assert!(!is_duet(&lines[..1]), "one singer");
+        assert_eq!(singing(&lines, &[0], 1_500.0, 2), [0]);
+        assert_eq!(singing(&lines, &[0, 1], 2_500.0, 2), [0, 1]);
+        assert_eq!(singing(&lines, &[1], 500.0, 2), Vec::<u32>::new(), "nothing sung yet");
+    }
+
+    #[test]
+    fn a_group_part_is_every_singer_not_another_one() {
+        let lines = vec![sung(1_000, 2_000, 0, "first"), sung(3_000, 4_000, 1, "second"), sung(5_000, 6_000, EVERY_VOICE, "all")];
+        assert_eq!(singers(&lines), 2);
+        assert!(is_duet(&lines));
+        assert!(!is_duet(&[lines[0].clone(), lines[2].clone()]), "one singer and the group");
+        assert_eq!(singing(&lines, &[2], 5_500.0, 2), [0, 1]);
+        assert_eq!(singing(&lines, &[1, 2], 5_500.0, 3), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_line_sung_over_the_next_stays_lit_with_it() {
+        let lines = vec![sung(57_328, 58_242, 0, "Turn me on"), sung(57_501, 64_809, 1, "Bota na boca"), sung(61_107, 62_021, 0, "Turn me on"), sung(64_809, 68_603, 1, "O novinho")];
+        assert_eq!(held_until(&lines, 0), Some(58_242.0));
+        assert_eq!(held_until(&lines, 1), Some(64_809.0));
+        assert_eq!(held_until(&lines, 2), None);
+        assert_eq!((focus_line(&lines, 1, 57_900.0), co_lit_lines(&lines, 0, 1, 57_900.0)), (0, vec![1]), "both lit, the first in place");
+        assert_eq!(focus_line(&lines, 1, 58_300.0), 1, "the first leaves as its singing ends");
+        assert_eq!((focus_line(&lines, 2, 61_500.0), co_lit_lines(&lines, 1, 2, 61_500.0)), (1, vec![2]));
+        assert_eq!((focus_line(&lines, 2, 63_000.0), co_lit_lines(&lines, 1, 2, 63_000.0)), (1, vec![]), "the short line is done, the long one stays");
+        assert_eq!(focus_line(&lines, 3, 64_809.0), 3);
+    }
+
+    #[test]
+    fn a_short_overlap_or_no_word_timing_is_a_hand_off() {
+        let lines = vec![sung(0, 2_400, 0, "One"), sung(2_000, 4_000, 0, "Two"), line(4_000, "Three"), line(6_000, "Four")];
+        assert_eq!(held_until(&lines, 0), None, "0.4 s is under LYRIC_OVERLAP_MIN");
+        assert_eq!(held_until(&lines, 2), None);
+        assert_eq!((focus_line(&lines, 1, 2_200.0), co_lit_lines(&lines, 1, 1, 2_200.0)), (1, vec![]));
+        assert_eq!(focus_line(&lines, 3, 6_000.0), 3);
     }
 
     #[test]
     fn a_leading_bracket_is_sung_first() {
-        let lines = prepare(vec![line(0, "(Ooh) here it comes"), line(3_000, "Here it comes (ooh)")], true);
+        let lines = prepare(vec![line(0, "(Ooh) here it comes"), line(3_000, "Here it comes (ooh)")], true, false);
         assert!(lines[0].backing_first && lines[0].text.as_ref() == "here it comes");
         assert!(!lines[1].backing_first);
     }
 
     #[test]
     fn unsplit_brackets_stay_in_the_line() {
-        let lines = prepare(vec![line(0, "Here it comes (ooh)")], false);
+        let lines = prepare(vec![line(0, "Here it comes (ooh)")], false, false);
         assert!(lines[0].backing.is_none() && lines[0].text.as_ref() == "Here it comes (ooh)");
-    }
-
-    #[test]
-    fn a_long_intro_gets_its_own_gap_line() {
-        let long = prepare(vec![line(12_000, "First"), line(15_000, "Second")], true);
-        assert_eq!(long.len(), 3);
-        assert!(long[0].text.is_empty() && long[0].start_ms == 0);
-        let short = prepare(vec![line(2_000, "First")], true);
-        assert_eq!(short.len(), 1);
     }
 
     #[test]
@@ -663,24 +891,76 @@ mod tests {
     }
 
     #[test]
+    fn each_player_keeps_its_own_waiting_job() {
+        let slot = Slot { jobs: Mutex::new(Vec::new()), ready: Condvar::new() };
+        let job = |font: u32, large: bool| LyricJob { key: LyricKey { song: "s".into(), font_px_x100: font, wrap_px: 300, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large }, lines: Vec::new(), near: 0 };
+        slot.put(job(2000, false));
+        slot.put(job(4000, true));
+        slot.put(job(2100, false));
+        let waiting: Vec<(u32, bool)> = slot.jobs.lock().unwrap().iter().map(|j| (j.key.font_px_x100, j.key.large)).collect();
+        assert_eq!(waiting, vec![(4000, true), (2100, false)]);
+        assert!(slot.superseded(&job(9999, true).key) && slot.superseded(&job(9999, false).key));
+        slot.jobs.lock().unwrap().retain(|j| !j.key.large);
+        assert!(!slot.superseded(&job(4000, true).key), "the full player's job runs on while the side player's waits");
+    }
+
+    #[test]
+    fn a_long_intro_gets_its_own_gap_line() {
+        let long = prepare(vec![line(12_000, "First"), line(15_000, "Second")], true, false);
+        assert_eq!(long.len(), 3);
+        assert!(long[0].text.is_empty() && long[0].start_ms == 0);
+        let short = prepare(vec![line(2_000, "First")], true, false);
+        assert_eq!(short.len(), 1);
+    }
+
+    #[test]
+    fn a_break_after_a_sung_line_gets_a_gap_row_left_a_move_early() {
+        use crate::theme::motion::LYRIC_MOVE_LEAD;
+        let lines = prepare(vec![sung(1_000, 3_000, 0, "first"), sung(9_000, 10_000, 0, "second"), sung(12_000, 13_000, 0, "third")], true, false);
+        assert_eq!(lines.iter().map(|l| (l.start_ms, l.text.to_string())).collect::<Vec<_>>(), [(1_000, "first".into()), (3_000, String::new()), (9_000, "second".into()), (12_000, "third".into())], "a gap where the singing ends, none for a short break");
+        let lead = LYRIC_MOVE_LEAD * 1000.0;
+        assert_eq!(leave_ms(&lines, 0, false), Some(3_000.0 - lead).map(|l| l.max(1_000.0)), "the sung line, a move before the gap");
+        assert_eq!(leave_ms(&lines, 1, false), Some(9_000.0 - lead), "the gap, a move before the next line");
+        let late = prepare(vec![sung(1_000, 1_500, 0, "a"), sung(1_400, 2_000, 0, "b")], true, false);
+        assert_eq!(leave_ms(&late, 0, false), Some(1_000.0), "never before its last word starts");
+    }
+
+    #[test]
+    fn a_line_without_word_timing_lights_whole() {
+        assert_eq!(lit_share(None), 1.0, "lit while current");
+        assert_eq!(lit_share(Some(0.4)), 0.4, "word timing decides");
+        let mut fonts = FontSystem::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 300, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let text = "In the stillness of the evening light, remembering what you had";
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let rows = sweep_rows(&buffer);
+        assert!(rows.len() >= 2);
+        let ink = |row: &SweepRow| row.spans.iter().map(|g| (g.x0 + g.x1) / 2.0).collect::<Vec<_>>();
+        let before = row_fills(&rows, text, 0.0, true);
+        assert!(rows.iter().zip(&before).all(|(row, f)| ink(row).iter().all(|&x| lit_at(f, x) == 0.0)), "nothing lit before it starts");
+        let after = row_fills(&rows, text, 1.0, true);
+        assert!(rows.iter().zip(&after).all(|(row, f)| ink(row).iter().all(|&x| lit_at(f, x) == 1.0)), "every row whole once it has");
+    }
+
+    #[test]
     fn real_text_wraps_into_rows_with_direction() {
         let mut fonts = FontSystem::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 300, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
-        let (buffer, _) = shape("In the stillness of the evening light, remembering what you had", &key, &mut fonts);
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 300, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let (buffer, _) = shape("In the stillness of the evening light, remembering what you had", key.font_px(), &key, false, Weight::BOLD, &mut fonts);
         let rows = sweep_rows(&buffer);
         assert!(rows.len() >= 2, "{rows:?}");
         assert!(rows.windows(2).all(|w| w[1].top > w[0].top));
         assert!(rows.iter().all(|r| !r.rtl && r.x1 > r.x0));
-        let (buffer, _) = shape("في سكون الليل الطويل نتذكر كل ما كان لدينا", &key, &mut fonts);
+        let (buffer, _) = shape("في سكون الليل الطويل نتذكر كل ما كان لدينا", key.font_px(), &key, false, Weight::BOLD, &mut fonts);
         assert!(sweep_rows(&buffer).iter().all(|r| r.rtl));
     }
 
     #[test]
     fn a_timed_word_is_found_by_its_bytes_on_its_row() {
         let mut fonts = FontSystem::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
         let text = "Hold the line";
-        let (buffer, _) = shape(text, &key, &mut fonts);
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
         let rows = sweep_rows(&buffer);
         let (h0, h1) = rows[0].span_of(0, 4).expect("Hold");
         let (l0, l1) = rows[0].span_of(9, 13).expect("line");
@@ -728,29 +1008,45 @@ mod tests {
     }
 
     #[test]
+    fn a_second_singers_line_sits_at_the_right_in_a_sprite_as_wide_as_its_text() {
+        let mut fonts = FontSystem::new();
+        let mut cache = SwashCache::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 600, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let text = "Tell nobody";
+        let (left, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let (right, _) = shape(text, key.font_px(), &key, true, Weight::BOLD, &mut fonts);
+        let (a, b) = (rasterize(&left, &key, key.font_px(), &mut fonts, &mut cache, text, false), rasterize(&right, &key, key.font_px(), &mut fonts, &mut cache, text, false));
+        assert_eq!(a.x, 0.0);
+        assert!((a.width - b.width).abs() <= 1.0, "same size either side: {} {}", a.width, b.width);
+        let text_w = b.width - 2.0 * b.padding;
+        assert!((b.x + text_w - 600.0).abs() <= 2.0, "ends at the column's right edge: {} + {text_w}", b.x);
+        assert!((a.rows[0].x0 - b.rows[0].x0).abs() <= 1.0, "its rows sit inside the sprite as on the left");
+    }
+
+    #[test]
     fn a_rolling_line_gets_its_last_words_letters_in_two_images() {
         let mut fonts = FontSystem::new();
         let mut cache = SwashCache::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
         let text = "I want you to stay";
-        let (buffer, _) = shape(text, &key, &mut fonts);
-        let sprite = rasterize(&buffer, &key, &mut fonts, &mut cache, text, true);
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let sprite = rasterize(&buffer, &key, key.font_px(), &mut fonts, &mut cache, text, true);
         let letters = sprite.letters.expect("letters");
         let (a, b) = sprite.rows[0].span_of(14, 18).unwrap();
         assert!(letters.x0 <= a + sprite.padding && letters.x0 + letters.width >= b + sprite.padding, "covers the word");
         assert!(letters.width < sprite.width / 2.0, "only the word's columns");
-        assert!(rasterize(&buffer, &key, &mut fonts, &mut cache, text, false).letters.is_none());
+        assert!(rasterize(&buffer, &key, key.font_px(), &mut fonts, &mut cache, text, false).letters.is_none());
         let arabic = "في سكون الليل";
-        let (buffer, _) = shape(arabic, &key, &mut fonts);
-        assert!(rasterize(&buffer, &key, &mut fonts, &mut cache, arabic, true).letters.is_none(), "joined letters stay whole");
+        let (buffer, _) = shape(arabic, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        assert!(rasterize(&buffer, &key, key.font_px(), &mut fonts, &mut cache, arabic, true).letters.is_none(), "joined letters stay whole");
     }
 
     #[test]
     fn each_letter_of_a_shaped_word_has_its_own_box() {
         let mut fonts = FontSystem::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
         let text = "I want you to stay";
-        let (buffer, _) = shape(text, &key, &mut fonts);
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
         let rows = sweep_rows(&buffer);
         let (a, b) = last_word(text);
         let letters = wave_letters(text, a, b).unwrap();
@@ -770,47 +1066,152 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_fill_lights_only_the_word_being_sung() {
+    fn a_timed_fill_follows_the_character_being_sung() {
         let mut fonts = FontSystem::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
         let text = "starry night";
-        let (buffer, _) = shape(text, &key, &mut fonts);
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
         let rows = sweep_rows(&buffer);
         let (s0, s1) = rows[0].span_of(0, 6).unwrap();
+        let soft = rows[0].height * LYRIC_WORD_SOFT;
+        let n = rows[0].span_of(7, 8).unwrap();
+        let fill = row_fills(&rows, text, at_char(text, 7), true).remove(0);
+        assert!((0..20).all(|k| lit_at(&fill, s0 + (s1 - s0) * (k as f32 + 0.5) / 20.0) == 1.0), "{fill:?}");
+        assert!((lit_at(&fill, n.0 + soft / 2.0) - 0.5).abs() < 0.05 && lit_at(&fill, n.0 + soft + 1.0) == 0.0, "{fill:?}");
+        let i = rows[0].span_of(8, 9).unwrap();
+        let fill = row_fills(&rows, text, (8.5) / 12.0, true).remove(0);
+        let mid = (i.0 + i.1) / 2.0;
+        assert_eq!(lit_at(&fill, mid - 0.6), 1.0);
+        assert!((lit_at(&fill, mid + soft / 2.0) - 0.5).abs() < 0.05);
         let (n0, n1) = rows[0].span_of(7, 12).unwrap();
-        let ink = |a: f32, b: f32| (0..20).map(move |k| a + (b - a) * (k as f32 + 0.5) / 20.0);
-        // waiting for "night": all of "starry" lit, none of "night"
-        let fill = row_fills(&rows, text, at_char(text, 7), true)[0];
-        assert!(ink(s0, s1).all(|x| lit_at(&fill, x) == 1.0), "{fill:?}");
-        assert!(ink(n0, n1).all(|x| lit_at(&fill, x) == 0.0), "{fill:?}");
-        // a little into "night": "starry" stays whole, nothing past "night" is lit
-        let fill = row_fills(&rows, text, at_char(text, 8), true)[0];
-        assert!(ink(s0, s1).all(|x| lit_at(&fill, x) == 1.0));
-        assert!(lit_at(&fill, n0 + 1.0) > 0.0 && lit_at(&fill, n1 + 40.0) == 0.0);
-        // the fill moves smoothly: more of the word is lit a moment later, never less
         let mut before = 0.0;
         for k in 0..=50 {
-            let fill = row_fills(&rows, text, (7.0 + 5.0 * k as f32 / 50.0) / 12.0, true)[0];
-            let total: f32 = ink(n0, n1).map(|x| lit_at(&fill, x)).sum();
+            let fill = row_fills(&rows, text, (7.0 + 5.0 * k as f32 / 50.0) / 12.0, true).remove(0);
+            let total: f32 = (0..40).map(|j| lit_at(&fill, n0 + (n1 - n0) * (j as f32 + 0.5) / 40.0)).sum();
             assert!(total >= before - 1e-3, "step {k}: {total} < {before}");
             before = total;
         }
-        assert!(ink(n0, n1).all(|x| lit_at(&row_fills(&rows, text, 1.0, true)[0], x) == 1.0));
     }
 
     #[test]
     fn the_glow_holds_only_the_last_word() {
         let mut fonts = FontSystem::new();
         let mut cache = SwashCache::new();
-        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true };
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
         let text = "starry night";
-        let (buffer, _) = shape(text, &key, &mut fonts);
-        let sprite = rasterize(&buffer, &key, &mut fonts, &mut cache, text, false);
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let sprite = rasterize(&buffer, &key, key.font_px(), &mut fonts, &mut cache, text, false);
         let glow = sprite.glow.expect("glow");
         let (n0, n1) = sprite.rows[0].span_of(7, 12).unwrap();
         let (_, s1) = sprite.rows[0].span_of(0, 6).unwrap();
         assert!(glow.x0 <= n0 + sprite.padding && glow.x0 + glow.width >= n1 + sprite.padding, "covers the word");
         assert!(glow.x0 > s1 + sprite.padding - 2.0 * sprite.padding, "starts near the word, not the line");
         assert_eq!(glow.image.size(0).height.0 as f32, sprite.height, "full size, in the sprite's frame");
+    }
+
+    fn word_lit(rows: &[SweepRow], fill: &RowFill, a: usize, b: usize) -> (f32, f32) {
+        let (x0, x1) = rows[0].span_of(a, b).unwrap();
+        (0..20).map(|k| lit_at(fill, x0 + (x1 - x0) * (k as f32 + 0.5) / 20.0)).fold((1.0, 0.0), |(lo, hi), v| (f32::min(lo, v), f32::max(hi, v)))
+    }
+
+    fn at_word(text: &str, needle: &str, into: usize) -> f32 {
+        let start = text.find(needle).unwrap();
+        (text[..start].chars().count() + into) as f32 / text.chars().count() as f32
+    }
+
+    #[test]
+    fn each_line_reads_in_its_own_direction_and_a_gap_follows_the_next_line() {
+        let lines = prepare(vec![line(12_000, "يالله كلنا نغني"), line(15_000, ""), line(20_000, "Step into the unknown"), line(24_000, "...")], true, false);
+        assert_eq!(lines.iter().map(|l| l.rtl).collect::<Vec<_>>(), vec![true, true, false, false, false], "intro gap, arabic, gap, english, dots");
+        let mut duet = line(0, "אם ננעלו");
+        duet.rtl = true;
+        assert!(duet.right(), "right to left sits at the right");
+        duet.voice = 1;
+        assert!(!duet.right(), "a second singer mirrors to the left");
+        let mut english = line(0, "Tell nobody");
+        english.voice = 1;
+        assert!(english.right());
+    }
+
+    #[test]
+    fn a_right_to_left_line_sits_at_the_right_and_a_second_singers_at_the_left() {
+        let mut fonts = FontSystem::new();
+        let mut cache = SwashCache::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 600, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let text = "نعيش الحلم";
+        let (right, _) = shape(text, key.font_px(), &key, true, Weight::BOLD, &mut fonts);
+        let (left, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let (r, l) = (rasterize(&right, &key, key.font_px(), &mut fonts, &mut cache, text, false), rasterize(&left, &key, key.font_px(), &mut fonts, &mut cache, text, false));
+        let text_w = r.width - 2.0 * r.padding;
+        assert!((r.x + text_w - 600.0).abs() <= 2.0, "ends at the column's right edge: {} + {text_w}", r.x);
+        assert_eq!(l.x, 0.0, "mirrored to the left");
+        assert!(r.rows[0].rtl && l.rows[0].rtl);
+    }
+
+    #[test]
+    fn a_right_to_left_timed_fill_lights_from_the_right_word_by_word() {
+        let mut fonts = FontSystem::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let text = "نعيش الحلم";
+        let (buffer, _) = shape(text, key.font_px(), &key, true, Weight::BOLD, &mut fonts);
+        let rows = sweep_rows(&buffer);
+        let (first, second) = (rows[0].span_of(0, 8).unwrap(), rows[0].span_of(9, text.len()).unwrap());
+        assert!(first.0 > second.1 - 1.0, "the first word is the right one: {first:?} {second:?}");
+        let fill = row_fills(&rows, text, at_word(text, "الحلم", 0), true).remove(0);
+        assert_eq!(word_lit(&rows, &fill, 0, 8), (1.0, 1.0), "{fill:?}");
+        assert!(word_lit(&rows, &fill, 9, text.len()).1 < 1.0, "the next word only in the fade");
+        let fill = row_fills(&rows, text, at_word(text, "الحلم", 2), true).remove(0);
+        let (x0, x1) = second;
+        assert!(lit_at(&fill, x1 - 1.0) == 1.0 && lit_at(&fill, x0 + 1.0) < 1.0, "the second word fills from its right edge: {fill:?}");
+        let paced = row_fills(&rows, text, 0.5, false).remove(0);
+        assert!(lit_at(&paced, first.1 - 1.0) == 1.0 && lit_at(&paced, x0 + 1.0) == 0.0, "{paced:?}");
+    }
+
+    #[test]
+    fn mixed_directions_light_each_words_own_glyphs() {
+        let mut fonts = FontSystem::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 2000, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let text = "Step into يالله كلنا";
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let rows = sweep_rows(&buffer);
+        let (ya, ka) = (text.find("يالله").unwrap(), text.find("كلنا").unwrap());
+        let (y, k) = (rows[0].span_of(ya, ka - 1).unwrap(), rows[0].span_of(ka, text.len()).unwrap());
+        assert!(k.1 <= y.0 + 1.0, "reordered on screen: {y:?} {k:?}");
+        let fill = row_fills(&rows, text, at_word(text, "يالله", 2), true).remove(0);
+        assert_eq!(word_lit(&rows, &fill, 0, 4), (1.0, 1.0), "Step");
+        assert_eq!(word_lit(&rows, &fill, 5, 9), (1.0, 1.0), "into");
+        assert!(lit_at(&fill, y.1 - 1.0) == 1.0 && lit_at(&fill, y.0 + 1.0) < 1.0, "the sung word fills from its right: {fill:?}");
+        assert!(word_lit(&rows, &fill, ka, text.len()).1 < 1.0, "the next word, left of it, at most in the fade");
+        let done = row_fills(&rows, text, at_word(text, "كلنا", 0), true).remove(0);
+        assert_eq!(word_lit(&rows, &done, ya, ka - 1), (1.0, 1.0));
+        assert!(word_lit(&rows, &done, ka, text.len()).1 < 1.0);
+        let text = "يالله Heroes نغني";
+        let (buffer, _) = shape(text, key.font_px(), &key, true, Weight::BOLD, &mut fonts);
+        let rows = sweep_rows(&buffer);
+        let (ha, hb) = (text.find("Heroes").unwrap(), text.find("Heroes").unwrap() + 6);
+        let heroes = rows[0].span_of(ha, hb).unwrap();
+        let fill = row_fills(&rows, text, at_word(text, "Heroes", 2), true).remove(0);
+        assert_eq!(word_lit(&rows, &fill, 0, ha - 1), (1.0, 1.0), "the first word, at the right");
+        assert!(lit_at(&fill, heroes.0 + 1.0) == 1.0 && lit_at(&fill, heroes.1 - 1.0) < 1.0, "Heroes fills from its left: {fill:?}");
+        assert_eq!(word_lit(&rows, &fill, hb + 1, text.len()), (0.0, 0.0), "the last word, at the left, waits");
+        let text = "starry night";
+        let (buffer, _) = shape(text, key.font_px(), &key, false, Weight::BOLD, &mut fonts);
+        let fill = row_fills(&sweep_rows(&buffer), text, at_char(text, 8), true).remove(0);
+        assert!(fill.also.is_empty() && fill.from == -FAR && !fill.rtl);
+    }
+
+    #[test]
+    fn a_backing_line_fills_in_its_lines_direction() {
+        let mut fonts = FontSystem::new();
+        let mut cache = SwashCache::new();
+        let key = LyricKey { song: "s".into(), font_px_x100: 3000, wrap_px: 600, css_scale_x1000: 1000, gap_px_x100: 0, split: true, second: None, revision: 0, large: false };
+        let (buffer, _) = shape("ooh yeah", key.font_px(), &key, true, Weight::BOLD, &mut fonts);
+        let mut backing = rasterize(&buffer, &key, key.font_px(), &mut fonts, &mut cache, "ooh yeah", false);
+        assert!(!backing.rows[0].rtl);
+        backing.read_as(true);
+        assert!(backing.rows[0].rtl, "under a right-to-left line");
+        let paced = row_fills(&backing.rows, "ooh yeah", 0.5, false).remove(0);
+        let (y0, y1) = backing.rows[0].span_of(4, 8).unwrap();
+        assert!(lit_at(&paced, y1 - 1.0) == 1.0 && lit_at(&paced, backing.rows[0].x0 + 1.0) == 0.0 && y0 > 0.0, "{paced:?}");
     }
 }

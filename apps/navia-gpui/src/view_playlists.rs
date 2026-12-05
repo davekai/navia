@@ -8,7 +8,6 @@ use crate::focus::FocusStop;
 use gpui::{FontWeight, div, px, relative};
 
 use crate::model::{PlaylistDetails, Section};
-use crate::ui_controls::segmented_glass;
 use crate::pages::{Block, CardItem, PageMetrics, Route, grid_fit};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
@@ -42,6 +41,7 @@ pub enum PlaylistScope {
 
 pub struct PlaylistsView {
     pub sort: PlaylistSort,
+    pub descending: bool,
     pub kind: PlaylistKind,
     pub scope: PlaylistScope,
     pub list: bool,
@@ -50,20 +50,31 @@ pub struct PlaylistsView {
 
 impl Default for PlaylistsView {
     fn default() -> Self {
-        Self { sort: PlaylistSort::Library, kind: PlaylistKind::All, scope: PlaylistScope::All, list: false, query: String::new() }
+        Self { sort: PlaylistSort::Library, descending: false, kind: PlaylistKind::All, scope: PlaylistScope::All, list: false, query: String::new() }
     }
 }
 
 impl Shell {
     pub fn playlists_sort_rows(&self) -> Vec<MenuRow> {
-        [(PlaylistSort::Library, tr("Library Order")), (PlaylistSort::Name, tr("Name")), (PlaylistSort::Songs, tr("Song Count"))]
+        let mut rows: Vec<MenuRow> = [(PlaylistSort::Library, tr("Library Order")), (PlaylistSort::Name, tr("Name")), (PlaylistSort::Songs, tr("Song Count"))]
             .into_iter()
             .map(|(sort, label)| MenuRow::check(label, self.playlists_view.sort == sort, move |this, cx| {
-                this.playlists_view.sort = sort;
+                if this.playlists_view.sort != sort {
+                    this.playlists_view.sort = sort;
+                    this.playlists_view.descending = sort == PlaylistSort::Songs;
+                }
                 this.invalidate_page();
                 cx.notify();
             }))
-            .collect()
+            .collect();
+        if self.playlists_view.sort != PlaylistSort::Library {
+            rows.extend(MenuRow::directions(self.playlists_view.descending, |this, descending, cx| {
+                this.playlists_view.descending = descending;
+                this.invalidate_page();
+                cx.notify();
+            }));
+        }
+        rows
     }
 
     pub fn playlists_kind_rows(&self) -> Vec<MenuRow> {
@@ -105,7 +116,9 @@ impl Shell {
             PlaylistSort::Name => found.sort_by_cached_key(|i| all[*i as usize].name.to_lowercase()),
             PlaylistSort::Songs => found.sort_by_key(|i| std::cmp::Reverse(all[*i as usize].song_count)),
         }
-        // When every playlist is yours, Mine and Shared add nothing. Downloaded always can.
+        if self.playlists_view.sort != PlaylistSort::Library && self.playlists_view.descending != (self.playlists_view.sort == PlaylistSort::Songs) {
+            found.reverse();
+        }
         let others = all.iter().any(|p| p.section() != Section::Mine);
         let mut head = vec![Shell::plain_block(move |this, layout, _, cx| this.playlists_scope(layout, scope, others, cx)), Block::Spacer(24.0)];
         if found.is_empty() {
@@ -115,22 +128,24 @@ impl Shell {
             let filtered = filtered || scope != PlaylistScope::All;
             head.push(Shell::plain_block(move |this, _, _, _| {
                 if nothing_downloaded {
-                    this.empty_state("playlist-regular", tr("No downloaded playlists"), tr("Turn on Download on a playlist to keep it on this device and in step with the server."), false).into_any_element()
+                    this.empty_state("playlist-regular", tr("No downloaded playlists"), tr("Turn on Download on a playlist to play it offline."), false).into_any_element()
                 } else if nothing_shared {
-                    this.empty_state("playlist-regular", tr("Nothing shared yet"), tr("Public playlists other people make on this server show up here."), false).into_any_element()
+                    this.empty_state("playlist-regular", tr("No shared playlists"), "", false).into_any_element()
                 } else if filtered {
                     this.empty_state("magnifying-glass-regular", tr("No playlists match"), tr("Nothing matches your search or filter."), false).into_any_element()
                 } else {
-                    this.library_empty_state("playlist-regular", tr("No playlists yet"), tr("Playlists from the server show up here."), false).into_any_element()
+                    this.library_empty_state("playlist-regular", tr("No playlists yet"), tr("Choose New Playlist to make one."), false).into_any_element()
                 }
             }));
             return head;
         }
         if self.playlists_view.list {
             let t = self.theme;
+            let count = found.len();
             head.extend(found
                 .into_iter()
-                .map(|index| {
+                .enumerate()
+                .map(|(pos, index)| {
                     let p: PlaylistDetails = all[index as usize].clone();
                     Shell::plain_block(move |this, layout, _, cx| {
                         let m = PageMetrics::of(layout);
@@ -138,6 +153,7 @@ impl Shell {
                         let thumb = this.artwork(Some(&cover_id), "playlist-regular", 42.0, crate::view_cards::ArtShape::Rounded(R_SM), layout);
                         let route = Route::Playlist(p.id.clone());
                         let menu_id = p.id.clone();
+                        let carried = this.playlist_drag(&p);
                         let drop = this.drop_mark(format!("row:{}", p.id), this.playlist_drop(&p.id, &p.name), R_MD, 0.0);
                         div()
                             .id(("playlist-row", index as usize))
@@ -151,13 +167,18 @@ impl Shell {
                             .pl(t.s(5.0))
                             .text_color(t.t2())
                             .hover(|s| s.bg(t.row()))
-                            .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.collection_press(carried.clone(), event, cx)))
+                            .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                                if this.take_card_click() {
+                                    this.navigate(route.clone(), cx)
+                                }
+                            }))
                             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_playlist_menu(menu_id.clone(), event.position, cx)))
                             .child(div().w(t.s(55.0)).flex_none().child(thumb))
                             .child(div().id("name").flex_1().truncate().min_w(px(0.0)).font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
                             .child(div().w(relative(0.2)).flex_none().flex().flex_row().items_center().gap(t.s(DOWNLOAD_MARK_GAP)).min_w(px(0.0)).children(this.download_mark(CollectionKind::Playlist, &p.id)).child(div().min_w(px(0.0)).truncate().child(crate::view_cards::playlist_subtitle(&p))))
                             .child(div().w(relative(0.2)).flex_none().child(long_duration(p.duration_s)))
-                            .child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
+                            .when(pos + 1 < count, |d| d.child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))
                             .into_any_element()
                     })
                 })
@@ -178,14 +199,12 @@ impl Shell {
             options.extend([(PlaylistScope::Mine, tr("Mine||playlists")), (PlaylistScope::Shared, tr("Shared||playlists"))]);
         }
         options.push((PlaylistScope::Downloaded, tr("Downloaded||playlists")));
-        div()
-            .flex()
-            .px(t.s(m.gutter))
-            .child(segmented_glass(&t, "playlists-scope", scope, &options, cx, |this, next, cx| {
-                this.playlists_view.scope = next;
-                this.invalidate_page();
-                cx.notify();
-            }))
-            .into_any_element()
+        let room = t.s(self.grid_width(layout));
+        let choice = self.segmented_glass_or_select("playlists-scope", scope, &options, room, |this, next, cx| {
+            this.playlists_view.scope = next;
+            this.invalidate_page();
+            cx.notify();
+        }, cx);
+        div().flex().px(t.s(m.gutter)).child(choice).into_any_element()
     }
 }

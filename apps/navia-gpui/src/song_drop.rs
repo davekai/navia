@@ -24,7 +24,7 @@ pub enum SongTarget {
     Queue,
     /// The queue tab or the bar's queue button, meaning the end of Next in Queue.
     QueueEnd,
-    /// A playlist that can't take songs, such as a smart one or someone else's, or the queue during a station.
+    PlaylistRows,
     Refused,
     /// Somewhere that is neither the list nor a target, like the sidebar or the dock.
     Surface,
@@ -41,12 +41,8 @@ impl SongTarget {
 /// carried and emptied on drop.
 pub type DropMarks = std::rc::Rc<std::cell::RefCell<HashMap<SharedString, (Bounds<Pixels>, SongTarget)>>>;
 
-/// Songs from another list over the queue. The gap they'd land in, and how rows and headings
-/// part around it.
-#[derive(Default)]
-pub struct QueueTake {
-    /// The position among the songs after the playing one, and whether it falls in Next in Queue
-    /// rather than Next from.
+pub struct Take {
+    pub list: DragList,
     pub at: usize,
     pub queued: bool,
     /// in window coordinates, while over the queue.
@@ -57,7 +53,11 @@ pub struct QueueTake {
     pub follow: Option<Slide>,
 }
 
-impl QueueTake {
+impl Take {
+    fn new(list: DragList) -> Self {
+        Self { list, at: 0, queued: false, slot_y: None, gap_h: px(0.0), shifts: HashMap::new(), split: None, follow: None }
+    }
+
     fn sliding(&self, now: Instant) -> bool {
         self.shifts.values().any(|s| s.moving(now)) || self.split.is_some_and(|s| s.moving(now)) || self.follow.is_some_and(|s| s.moving(now))
     }
@@ -84,7 +84,7 @@ impl Shell {
         .inset_0();
         let highlight = over.then(|| {
             let pad = t.s(pad);
-            div().absolute().top(-pad).bottom(-pad).left(-pad).right(-pad).rounded(t.s(radius)).bg(t.drop_target()).border(t.s(DROP_RING)).border_color(t.drop_target_edge())
+            div().absolute().top(-pad).bottom(-pad).left(-pad).right(-pad).rounded(t.s(radius)).bg(t.drop_target())
         });
         Some(div().absolute().inset_0().child(mark).children(highlight).into_any_element())
     }
@@ -142,9 +142,32 @@ impl Shell {
                 moving = true;
             }
         }
-        let over_queue = self.row_drag.as_ref().is_some_and(|d| d.target == Some(SongTarget::Queue)) && list != DragList::Queue;
-        if over_queue {
+        if self.insert_list.is_some() && matches!(list, DragList::Page { .. }) {
+            let state = self.page.state.clone();
+            let view = state.viewport_bounds();
+            let speed = crate::row_drag::edge_speed(f32::from(pointer.y), f32::from(view.top()), f32::from(view.bottom()));
+            if view.contains(&pointer) && speed != 0.0 {
+                let before = state.logical_scroll_top();
+                state.scroll_by(px(speed));
+                moving |= state.logical_scroll_top() != before;
+            }
+        }
+        let target = self.row_drag.as_ref().and_then(|d| d.target.clone());
+        let taking = match target {
+            Some(SongTarget::Queue) if list != DragList::Queue => Some(DragList::Queue),
+            Some(SongTarget::PlaylistRows) => self.insert_list.and_then(|l| self.page_drag_list(l)),
+            _ => None,
+        };
+        if let Some(d) = self.row_drag.as_mut()
+            && let (Some(taking), Some(take)) = (taking, d.take.as_ref())
+            && take.list != taking
+        {
+            d.take = None;
+        }
+        if taking == Some(DragList::Queue) {
             moving |= self.queue_take_frame();
+        } else if let Some(into) = taking {
+            moving |= self.page_take_frame(into);
         } else if let Some(take) = self.row_drag.as_mut().and_then(|d| d.take.as_mut()) {
             // The pointer left the queue, so its rows slide back before the take ends.
             let now = Instant::now();
@@ -215,7 +238,7 @@ impl Shell {
         let now = Instant::now();
         let Some(drag) = self.row_drag.as_mut() else { return moving };
         let fresh = drag.take.is_none();
-        let take = drag.take.get_or_insert_with(QueueTake::default);
+        let take = drag.take.get_or_insert_with(|| Take::new(DragList::Queue));
         (take.at, take.queued, take.gap_h, take.slot_y) = (at, queued, px(gap), slot.map(px));
         for &(pos, _) in &seen {
             let target = if pos >= at { gap } else { 0.0 };
@@ -229,7 +252,86 @@ impl Shell {
         moving | take.sliding(now)
     }
 
-    /// Drops the songs on the target under the pointer.
+    pub(crate) fn playlist_rows_at(&self, p: Point<Pixels>, from: DragList) -> Option<SongTarget> {
+        let into = self.page_drag_list(self.insert_list?)?;
+        let DragList::Page { list, first_block } = into else { return None };
+        if !matches!(from, DragList::Page { .. }) || from == into {
+            return None;
+        }
+        let state = &self.page.state;
+        let view = state.viewport_bounds();
+        let count = self.page.lists.get(list)?.len();
+        if count == 0 || !view.contains(&p) {
+            return None;
+        }
+        let last = first_block + count - 1;
+        let (first_b, last_b) = (state.bounds_for_item(first_block), state.bounds_for_item(last));
+        if first_b.is_none() && last_b.is_none() {
+            let top = state.logical_scroll_top().item_ix;
+            if last < top || first_block > top {
+                return None;
+            }
+        }
+        let top = first_b.map_or(view.top(), |b| b.top());
+        let bottom = last_b.map_or(view.bottom(), |b| b.bottom() + b.size.height / 2.0);
+        (p.y >= top && p.y <= bottom).then_some(SongTarget::PlaylistRows)
+    }
+
+    fn page_take_frame(&mut self, into: DragList) -> bool {
+        let DragList::Page { list, first_block } = into else { return false };
+        let count = self.page.lists.get(list).map_or(0, |l| l.len());
+        let state = self.page.state.clone();
+        let Some(drag) = self.row_drag.as_ref() else { return false };
+        let (y, carried) = (f32::from(drag.pointer.y), drag.rows.len());
+        let h = f32::from(self.theme.s(MINI_ROW_H));
+        let seen: Vec<(usize, f32)> = (0..count).filter_map(|p| state.bounds_for_item(first_block + p).map(|b| (p, f32::from(b.top())))).collect();
+        let found = seen.iter().find(|(_, top)| y < top + h / 2.0).map(|(p, _)| *p);
+        let at = found.unwrap_or_else(|| seen.last().map_or(count, |(p, _)| p + 1));
+        let gap = h * carried as f32;
+        let slot = match seen.iter().find(|(p, _)| *p == at) {
+            Some((_, top)) => Some(*top),
+            None => seen.last().map(|(_, top)| top + h),
+        };
+        let now = Instant::now();
+        let Some(drag) = self.row_drag.as_mut() else { return false };
+        let fresh = drag.take.is_none();
+        let take = drag.take.get_or_insert_with(|| Take::new(into));
+        (take.at, take.gap_h, take.slot_y) = (at, px(gap), slot.map(px));
+        for &(pos, _) in &seen {
+            let target = if pos >= at { gap } else { 0.0 };
+            take.shifts.entry(pos).or_insert_with(|| Slide::fixed(if fresh { 0.0 } else { target })).retarget(target, now);
+        }
+        take.follow.get_or_insert_with(|| Slide::fixed(0.0)).retarget(gap, now);
+        take.sliding(now)
+    }
+
+    pub fn take_follow_shift(&self, ix: usize) -> Option<Pixels> {
+        let take = self.row_drag.as_ref().filter(|d| d.lifted)?.take.as_ref()?;
+        let DragList::Page { list, first_block } = take.list else { return None };
+        let count = self.page.lists.get(list)?.len();
+        (ix >= first_block + count).then(|| px(take.follow.map_or(0.0, |s| s.value(Instant::now()))))
+    }
+
+    pub fn insert_into_open_playlist(&mut self, songs: Vec<u32>, at: usize, cx: &mut Context<Self>) {
+        let crate::pages::Route::Playlist(id) = self.route.clone() else { return };
+        let Some(mut order) = self.insert_list.and_then(|l| self.page.lists.get(l)).map(|l| l.as_ref().clone()) else { return };
+        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else {
+            self.show_toast(tr("Playlists can't be changed without the server."), cx);
+            return;
+        };
+        let at = at.min(order.len());
+        order.splice(at..at, songs.iter().copied());
+        let name = self.playlists_full.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+        if let Some(rec) = self.recommended.as_mut().filter(|r| r.playlist == id) {
+            rec.adding.extend(songs.iter().copied());
+        }
+        self.playlist_order_override.insert(id.clone(), order);
+        lib.save_playlist_insert(id.to_string(), name.to_string(), songs.clone(), at);
+        self.flash_rows(&songs);
+        self.invalidate_page();
+        cx.notify();
+    }
+
     pub fn drop_songs_out(&mut self, songs: Vec<u32>, target: Option<SongTarget>, take: Option<(usize, bool)>, cx: &mut Context<Self>) {
         if songs.is_empty() {
             return;
@@ -242,11 +344,58 @@ impl Shell {
                 self.queue_songs_at(&songs, at, queued, cx);
             }
             Some(SongTarget::QueueEnd) => self.add_to_queue(&songs, cx),
+            Some(SongTarget::PlaylistRows) => {
+                if let Some((at, _)) = take {
+                    self.insert_into_open_playlist(songs, at, cx);
+                }
+            }
             _ => {}
         }
     }
 
-    /// Whether a row is dimmed because it's being carried out of its list.
+    pub fn drop_collection(&mut self, carried: crate::row_drag::Carried, target: Option<SongTarget>, take: Option<(usize, bool)>, cx: &mut Context<Self>) {
+        use crate::row_drag::Carried;
+        if !matches!(target, Some(SongTarget::Playlist { .. } | SongTarget::Queue | SongTarget::QueueEnd)) {
+            return;
+        }
+        let dropped = move |this: &mut Shell, songs: Vec<u32>, cx: &mut Context<Shell>| {
+            if songs.is_empty() {
+                this.show_toast(tr("No songs to add"), cx);
+            } else {
+                this.drop_songs_out(songs, target, take, cx);
+            }
+        };
+        match carried {
+            Carried::Album(id) => {
+                let songs = self.album_tracks_cached(&id);
+                dropped(self, songs, cx);
+            }
+            Carried::Mix(songs) => dropped(self, songs.as_ref().clone(), cx),
+            Carried::Playlist(id) => {
+                let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                let read = done.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs_f32(crate::theme::motion::DRAG_READ_WAIT)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if !done.get() {
+                            this.show_toast_for(tr("Reading…"), std::time::Duration::from_secs(30), cx);
+                        }
+                    });
+                })
+                .detach();
+                self.with_playlist_songs(
+                    id,
+                    Box::new(move |this, songs, cx| {
+                        read.set(true);
+                        this.dismiss_toast(tr("Reading…"));
+                        dropped(this, songs, cx);
+                    }),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub fn row_drag_out(&self, list: DragList, pos: usize) -> bool {
         self.row_drag.as_ref().is_some_and(|d| d.lifted && d.out && d.list == list && d.rows.contains(&pos))
     }
@@ -255,15 +404,22 @@ impl Shell {
     pub fn render_song_drag_out(&mut self, layout: &Layout) -> Option<AnyElement> {
         let t = self.theme;
         let drag = self.row_drag.as_ref().filter(|d| d.lifted && d.out)?;
-        let (list, pressed, count, pointer) = (drag.list, drag.pressed, drag.rows.len(), drag.pointer);
-        let slot = drag.take.as_ref().and_then(|take| take.slot_y.map(|y| (y, take.gap_h)));
-        let song_ix = self.drag_song(list, pressed)?;
-        let song = match list {
-            DragList::Queue => self.song_by_rowid(song_ix),
-            _ => self.song_at(song_ix).unwrap_or_default(),
+        let (list, pressed, pointer) = (drag.list, drag.pressed, drag.pointer);
+        let slot = drag.take.as_ref().and_then(|take| take.slot_y.map(|y| (y, take.gap_h, take.list)));
+        let (art, title, line, count) = match drag.collection.clone() {
+            Some(c) => (c.art, c.name, c.line, c.count),
+            None => {
+                let count = drag.rows.len();
+                let song_ix = self.drag_song(list, pressed)?;
+                let song = match list {
+                    DragList::Queue => self.song_by_rowid(song_ix),
+                    _ => self.song_at(song_ix).unwrap_or_default(),
+                };
+                (Some(song.album_id), song.title, song.artist, count)
+            }
         };
         let thumb_px = (f32::from(t.s(THUMB)) * layout.scale).round() as u32;
-        let thumb: AnyElement = match self.thumb_faded(&song.album_id, thumb_px) {
+        let thumb: AnyElement = match art.and_then(|art| self.thumb_faded(&art, thumb_px)) {
             Some((image, _)) => crate::ui::image(image).size(t.s(THUMB)).rounded(t.s(R_SM)).into_any_element(),
             None => div().size(t.s(THUMB)).rounded(t.s(R_SM)).bg(t.drag_card_under()).into_any_element(),
         };
@@ -285,7 +441,7 @@ impl Shell {
             .shadow(vec![crate::ui::shadow_lift(&t)])
             .text_size(t.text(TEXT_MD))
             .child(div().flex_none().child(thumb))
-            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(song.title.clone())).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(song.artist.clone())));
+            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(title)).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(line)));
         let card = if count > 1 {
             // For several songs, a second card under the first with the count on its corner.
             div()
@@ -305,10 +461,16 @@ impl Shell {
         let x = if pointer.x + ox + w > layout.viewport.width { pointer.x - ox - w } else { pointer.x + ox };
         let y = if pointer.y + oy + h > layout.viewport.height { pointer.y - oy - h } else { pointer.y + oy };
         let mut layers = vec![deferred(anchored().position(point(x, y)).child(card)).with_priority(6).into_any_element()];
-        if let Some((slot_y, gap_h)) = slot {
-            let view = self.queue_list.viewport_bounds();
-            let inset = t.s(2.0);
-            let slot = div().absolute().left(t.s(crate::view_queue::SIDE_PAD)).right(t.s(crate::view_queue::SIDE_PAD)).top(slot_y - view.top() + inset).h(gap_h - inset * 2.0).rounded(t.s(R_MD)).bg(t.drag_slot()).border_1().border_color(t.drag_slot_edge());
+        if let Some((slot_y, gap_h, into)) = slot {
+            let (view, left, right, inset) = match into {
+                DragList::Queue => (self.queue_list.viewport_bounds(), t.s(crate::view_queue::SIDE_PAD), t.s(crate::view_queue::SIDE_PAD), t.s(2.0)),
+                _ => {
+                    let m = crate::pages::PageMetrics::of(layout);
+                    let view = self.page.state.viewport_bounds();
+                    (view, self.sidebar_under(layout) + t.s(m.gutter - 6.0), t.s(m.gutter - 6.0), t.s(9.0))
+                }
+            };
+            let slot = div().absolute().left(left).right(right).top(slot_y - view.top() + inset).h(gap_h - inset * 2.0).rounded(t.s(R_MD)).bg(t.drag_slot()).border_1().border_color(t.drag_slot_edge());
             let layer = div().relative().w(view.size.width).h(view.size.height).overflow_hidden().child(slot);
             layers.push(deferred(anchored().position(view.origin).child(layer)).with_priority(5).into_any_element());
         }

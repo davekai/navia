@@ -203,7 +203,9 @@ impl ColumnSort {
 /// The header click handler, given the clicked column.
 pub type OnSort = std::rc::Rc<dyn Fn(&mut Shell, SortColumn, &mut Context<Shell>)>;
 
-#[derive(Clone)]
+const ACTIONS_END_PAD: f32 = 9.0;
+
+#[derive(Clone, Default)]
 pub struct UnavailableRow {
     pub number: u32,
     pub title: gpui::SharedString,
@@ -212,6 +214,13 @@ pub struct UnavailableRow {
     pub duration_s: u32,
     pub rule_above: bool,
     pub last: bool,
+    pub full: Option<UnavailableFull>,
+}
+
+#[derive(Clone, Default)]
+pub struct UnavailableFull {
+    pub album: gpui::SharedString,
+    pub note: gpui::SharedString,
 }
 
 #[derive(Clone, Copy)]
@@ -257,10 +266,16 @@ impl Shell {
                 RowCols { width: px(width), lead: t.s(lead), title: px((width - fixed * t.token_scale()).max(0.0)), time: time.map(|w| t.s(w)), cols, heat: heat.map(|w| t.s(w)), actions: t.s(actions), gutter: t.s(m.gutter) }
             }
             RowVariant::Full => {
-                let c = table_cols(&t, width, 55.0, self.prefs.columns);
+                let c = table_cols(&t, width, 55.0, self.table_columns(false));
                 RowCols { width: px(width), lead: t.s(55.0), title: c.title, time: Some(c.time), cols: c.cols, heat: None, actions: c.actions, gutter: t.s(m.gutter) }
             }
         }
+    }
+
+    pub fn table_columns(&self, compact: bool) -> [bool; 5] {
+        let mut chosen = self.prefs.columns;
+        chosen[OptCol::Artist as usize] &= compact;
+        chosen
     }
 
     /// album numbers need their labels; Time alone reads without one.
@@ -315,7 +330,7 @@ impl Shell {
             }
             head_cell(&t, w, is_number(column)).child(inner)
         };
-        let mut row = table_head_row(&t, t.s(ROW_H), c.width, c.gutter, t.s(5.0)).child(label(c.lead + c.title, tr("Song Name"), SortColumn::Title));
+        let mut row = table_head_row(&t, t.s(MINI_ROW_H), c.width, c.gutter, t.s(5.0)).child(label(c.lead + c.title, tr("Song Name"), SortColumn::Title));
         for col in OptCol::ALL {
             if let Some(w) = c.cols[col as usize] {
                 row = row.child(label(w, col.head(), col.sort()));
@@ -325,7 +340,7 @@ impl Shell {
             row = row.child(label(w, tr("Time"), SortColumn::Time));
         }
         row.id("table-header")
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| this.open_column_chooser(event.position, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_column_chooser(event.position, false, cx)))
             .child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
             .into_any_element()
     }
@@ -354,10 +369,10 @@ impl Shell {
             .into_any_element()
     }
 
-    /// right-click on a song table's header: the optional columns, remembered and shared by every table.
-    pub fn open_column_chooser(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn open_column_chooser(&mut self, position: gpui::Point<Pixels>, compact: bool, cx: &mut Context<Self>) {
         let rows = OptCol::ALL
             .into_iter()
+            .filter(|col| *col != OptCol::Artist || compact)
             .map(|col| {
                 crate::view_menu::MenuRow::check(col.label(), self.prefs.columns[col as usize], move |this, cx| {
                     this.prefs.columns[col as usize] = !this.prefs.columns[col as usize];
@@ -407,7 +422,7 @@ impl Shell {
         let selected = self.selection_list == ListId::Page(list) && self.selection.contains(song_ix);
         let group = SharedGroup::new("page-row", pos);
 
-        let fills = row_fills(&t, selected, downloaded && variant == RowVariant::Full);
+        let fills = row_fills(&t, selected, downloaded && variant != RowVariant::Album);
         let name_color: Hsla = if is_now {
             t.accent_soft_hsla()
         } else {
@@ -431,10 +446,7 @@ impl Shell {
 
         // No rule under an album's last song or a disc's last song, since the next disc header has its own.
         let next_disc = songs.get(pos + 1).and_then(|s| self.song_peek(*s)).map(|s| s.disc.max(1));
-        let last_row = variant == RowVariant::Album && (pos + 1 == songs.len() || next_disc.is_some_and(|d| d != song.disc.max(1)));
-        // A grip shows in the gutter on hover for reordering. While rows are lifted, the others slide apart to open a
-        // gap. Any table's rows can be dragged out to a playlist or the queue, and editable playlists can also be
-        // reordered.
+        let last_row = pos + 1 == songs.len() || (variant == RowVariant::Album && next_disc.is_some_and(|d| d != song.disc.max(1)));
         let drag_list = self.page_drag_list(list);
         let (lifted, carried) = drag_list.map_or((false, false), |l| self.row_drag_marks(l, pos));
         let out = drag_list.is_some_and(|l| self.row_drag_out(l, pos));
@@ -457,26 +469,14 @@ impl Shell {
         });
         let lead_w = c.lead;
         let actions_w = c.actions;
-        // Album tracks are two lines, title over artists, at the compact row height.
-        let album = variant == RowVariant::Album;
-        let (row_h, pill_inset) = if album { (65.0, 6.5) } else { (ROW_H, 13.0) };
-        let title_cell = if album {
-            let artists = self.artist_links(("album-artist", list * 100_000 + pos), &song, dim_color, cx);
-            div()
-                .flex()
-                .flex_col()
-                .min_w(px(0.0))
-                .line_height(relative(1.32))
-                .child(div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()))
-                .child(div().flex().flex_row().items_center().min_w(px(0.0)).overflow_hidden().text_color(dim_color).when(song.explicit, |d| d.child(crate::ui::explicit_mark(&t, TEXT_MD).ml(px(0.0)).mr(t.s(TEXT_MD * 0.3)))).child(artists))
-        } else {
-            crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)
-        };
+        let pill_inset = 6.5;
+        let artists = self.artist_links(("album-artist", list * 100_000 + pos), &song, dim_color, cx);
+        let title_cell = two_line_title(&t, &song, name_color, dim_color, artists);
         let mut row = div()
             .id(("page-row", pos))
             .group(group.name())
             .relative()
-            .h(t.s(row_h))
+            .h(t.s(MINI_ROW_H))
             .flex()
             .flex_row()
             .items_center()
@@ -491,13 +491,13 @@ impl Shell {
                     // The art's play button and the row's own buttons never lift the row.
                     if let Some(b) = this.page.state.bounds_for_item(match drag_list {
                         crate::row_drag::DragList::Page { first_block, .. } => first_block + pos,
-                        crate::row_drag::DragList::Queue | crate::row_drag::DragList::Mini { .. } | crate::row_drag::DragList::Songs => return,
+                        crate::row_drag::DragList::Queue | crate::row_drag::DragList::Mini { .. } | crate::row_drag::DragList::Songs | crate::row_drag::DragList::Collection => return,
                     }) {
                         let layout_w = f32::from(b.size.width);
                         let x = f32::from(event.position.x - b.left());
                         let layout = this.layout_ref(window);
                         let m = PageMetrics::of(&layout);
-                        let start = f32::from(this.sidebar_under(&layout)) + f32::from(this.theme.s(m.gutter + 5.0));
+                        let start = f32::from(this.theme.s(m.gutter + 5.0));
                         if x < start + f32::from(lead_w) || x > layout_w - f32::from(this.theme.s(m.gutter)) - f32::from(actions_w) {
                             return;
                         }
@@ -542,7 +542,7 @@ impl Shell {
         }
         // Recommended's suggestions end with Add in place of Download and Favorite.
         let actions = if self.recommended_list == Some(list) { self.recommended_actions(pos, song_ix, list, c.actions, cx) } else { self.song_actions(("page", pos), song_ix, Some((list, pos)), c.actions, cx) };
-        row = row.child(div().flex_1()).child(actions).when(self.recommended_refreshing(list), |d| d.opacity(DISABLED_OPACITY));
+        row = row.child(div().flex_1()).child(actions);
         if last_row {
             row.into_any_element()
         } else {
@@ -550,24 +550,37 @@ impl Shell {
         }
     }
 
-    /// `rule_above` stands in for the rule a playable row leaves off when it's the last of its list.
-    pub fn render_unavailable_row(&mut self, row: UnavailableRow, layout: &Layout) -> AnyElement {
+    pub fn render_unavailable_row(&mut self, row: UnavailableRow, actions: Option<AnyElement>, layout: &Layout) -> AnyElement {
         let t = self.theme;
-        let c = self.row_columns(RowVariant::Album, layout);
+        let full = row.full.clone();
+        let c = self.row_columns(if full.is_some() { RowVariant::Full } else { RowVariant::Album }, layout);
         let dim_color: Hsla = t.t2().into();
-        let lead = div().w(c.lead).flex_none().child(div().w(t.s(42.0)).h(t.s(THUMB)).flex().items_center().justify_center().text_color(dim_color).child(row.number.to_string()));
+        let unavailable = ROW_UNAVAILABLE_OPACITY;
+        let lead_content: AnyElement = match full {
+            Some(_) => crate::ui::missing_art(&t).into_any_element(),
+            None => div().text_color(dim_color).child(row.number.to_string()).into_any_element(),
+        };
+        let lead = div().w(c.lead).flex_none().child(div().w(t.s(42.0)).h(t.s(THUMB)).flex().items_center().justify_center().child(lead_content));
+        let title = div().truncate().text_color(t.t1()).font_weight(FontWeight::MEDIUM).child(row.title.clone());
+        let title_line = match full.as_ref() {
+            Some(f) => div().flex().flex_row().items_baseline().gap(t.s(MISSING_TAG_GAP)).min_w(px(0.0)).child(title).child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(dim_color).child(f.note.clone())).into_any_element(),
+            None => title.into_any_element(),
+        };
         let title_cell = div()
             .flex()
             .flex_col()
             .min_w(px(0.0))
             .line_height(relative(1.32))
-            .child(div().truncate().text_color(t.t1()).font_weight(FontWeight::MEDIUM).child(row.title))
-            .child(div().flex().flex_row().items_center().min_w(px(0.0)).overflow_hidden().text_color(dim_color).when(row.explicit, |d| d.child(crate::ui::explicit_mark(&t, TEXT_MD).ml(px(0.0)).mr(t.s(TEXT_MD * 0.3)))).child(div().truncate().child(row.artist)));
-        let unavailable = ROW_UNAVAILABLE_OPACITY;
-        let mut el = div().relative().h(t.s(65.0)).flex().flex_row().items_center().w(c.width).ml(c.gutter).pl(t.s(5.0)).child(lead.opacity(unavailable)).child(div().w(c.title).flex_none().pr(t.s(NAME_CELL_PAD)).flex().min_w(px(0.0)).opacity(unavailable).child(title_cell));
+            .child(title_line)
+            .child(div().flex().flex_row().items_center().min_w(px(0.0)).overflow_hidden().text_color(dim_color).when(row.explicit, |d| d.child(crate::ui::explicit_mark(&t, TEXT_MD).ml(px(0.0)).mr(t.s(TEXT_MD * 0.3)))).child(div().truncate().child(row.artist.clone())));
+        let mut el = div().relative().h(t.s(MINI_ROW_H)).flex().flex_row().items_center().w(c.width).ml(c.gutter).pl(t.s(5.0)).child(lead.opacity(unavailable)).child(div().w(c.title).flex_none().pr(t.s(NAME_CELL_PAD)).flex().min_w(px(0.0)).opacity(unavailable).child(title_cell));
         for col in OptCol::ALL {
             if let Some(w) = c.cols[col as usize] {
-                el = el.child(body_cell(&t, w, col == OptCol::Plays));
+                let text = match (col, full.as_ref()) {
+                    (OptCol::Album, Some(f)) => Some(f.album.clone()),
+                    _ => None,
+                };
+                el = el.child(body_cell(&t, w, col == OptCol::Plays).text_color(dim_color).opacity(unavailable).children(text.map(|text| div().truncate().child(text))));
             }
         }
         if let Some(w) = c.heat {
@@ -576,24 +589,50 @@ impl Shell {
         if let Some(w) = c.time {
             el = el.child(body_cell(&t, w, true).text_color(dim_color).opacity(unavailable).child(div().truncate().child(clock(row.duration_s))));
         }
-        el = el.child(div().flex_1()).child(div().w(c.actions).flex_none());
+        el = el.child(div().flex_1()).child(div().w(c.actions).flex_none().flex().flex_row().justify_end().items_center().pr(t.s(ACTIONS_END_PAD)).children(actions));
         let rule = || div().absolute().left(px(0.0)).right(px(0.0)).h(px(1.0)).bg(t.line());
         el.when(row.rule_above, |d| d.child(rule().top(px(0.0)))).when(!row.last, |d| d.child(rule().bottom(px(0.0)))).into_any_element()
     }
 
+    pub fn render_placeholder_table_row(&self, layout: &Layout) -> AnyElement {
+        let t = self.theme;
+        let c = self.row_columns(RowVariant::Full, layout);
+        let lead = div().w(c.lead).flex_none().child(div().w(t.s(42.0)).h(t.s(THUMB)).flex().items_center().justify_center().child(crate::ui::placeholder_art(&t)));
+        div()
+            .h(t.s(MINI_ROW_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .w(c.width)
+            .ml(c.gutter)
+            .pl(t.s(5.0))
+            .child(lead)
+            .child(div().w(c.title).flex_none().pr(t.s(NAME_CELL_PAD)).child(crate::ui::placeholder_lines(&t)))
+            .into_any_element()
+    }
+
     /// the lifted row of a table drag, without its pill, rule, links or buttons (they'd share ids with the source row).
-    pub fn lifted_row_copy(&mut self, song_ix: u32, layout: &Layout) -> AnyElement {
+    pub fn lifted_row_copy(&mut self, song_ix: u32, compact: bool, layout: &Layout) -> AnyElement {
         let t = self.theme;
         let Some(song) = self.song_at(song_ix) else { return div().into_any_element() };
-        let c = self.row_columns(RowVariant::Full, layout);
+        let mut c = self.row_columns(RowVariant::Full, layout);
+        if compact {
+            let lead = 24.0;
+            let tc = table_cols(&t, f32::from(c.width), lead, self.table_columns(true));
+            c = RowCols { lead: t.s(lead), title: tc.title, time: Some(tc.time), cols: tc.cols, actions: tc.actions, ..c };
+        }
         let name_color: Hsla = if self.player.song_ix == Some(song_ix as usize) { t.accent_soft_hsla() } else { t.t1().into() };
         let dim_color: Hsla = t.t2().into();
         let thumb_px = (f32::from(t.s(THUMB)) * layout.scale).round() as u32;
-        let lead = div().w(c.lead).flex_none().child(div().w(t.s(42.0)).h(t.s(THUMB)).flex().items_center().justify_center().child(row_thumb(&t, self.thumb_faded(&song.album_id, thumb_px))));
-        let title = crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD);
+        let lead = div().w(c.lead).flex_none().child(div().w(t.s(42.0)).h(t.s(THUMB)).flex().items_center().justify_center().when(!compact, |d| d.child(row_thumb(&t, self.thumb_faded(&song.album_id, thumb_px)))));
+        let title = if compact {
+            crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()), song.explicit, TEXT_MD)
+        } else {
+            two_line_title(&t, &song, name_color, dim_color, div().truncate().child(song.artist.clone()).into_any_element())
+        };
         let mut row = div()
             .relative()
-            .h(t.s(ROW_H))
+            .h(t.s(if compact { ROW_COMPACT_H } else { MINI_ROW_H }))
             .w(c.width)
             .pl(t.s(5.0))
             .flex()
@@ -640,7 +679,7 @@ impl Shell {
         let downloaded = self.is_downloaded(song_ix);
         let starred = self.is_starred(song_ix);
         let key = id.1 * 4 + id.0.len() % 4;
-        let row = div().w(width).flex_none().flex().flex_row().items_center().justify_end().pr(t.s(9.0)).child(
+        let row = div().w(width).flex_none().flex().flex_row().items_center().justify_end().pr(t.s(ACTIONS_END_PAD)).child(
             if downloaded {
                 div().w(t.s(ACTION_W)).flex_none().into_any_element()
             } else if self.page_collection_pending() {
@@ -744,18 +783,7 @@ impl Shell {
                 .child(div().flex_shrink(1.0).min_w(px(0.0)).overflow_hidden().child(album))
                 .into_any_element()
         };
-        div()
-            .id(("mini-row", id_key))
-            .group(group.name())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.s(12.0))
-            .w(t.s(width))
-            .h(t.s(65.0))
-            .pl(t.s(5.0))
-            .pr(t.s(12.0))
-            .rounded(t.s(R_MD))
+        mini_row_frame(&t, ("mini-row", id_key), group.name(), width)
             .relative()
             .children(self.row_flash(song_ix, px(0.0), R_MD))
             .when(selected, |d| d.bg(t.row_selected()))
@@ -777,18 +805,13 @@ impl Shell {
                 }))),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .line_height(relative(1.32))
+                mini_row_text(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::MEDIUM).text_color(name).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD), sub)
                     .opacity(offline_opacity)
                     // Pressing the text lifts the row. The art's play button and the actions are buttons.
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                         let count = this.page.lists.get(list).map_or(0, |l| l.len());
                         this.row_press(drag_list, pos, count, event, cx);
-                    }))
-                    .child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::MEDIUM).text_color(name).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD))
-                    .child(sub),
+                    })),
             )
             .child(div().mr(t.s(16.0)).flex_none().text_color(dim).child(clock(song.duration_s)))
             .child(self.song_actions(("mini", id_key), song_ix, None, t.s(132.0), cx))
@@ -811,7 +834,10 @@ impl Shell {
         if self.route == crate::pages::Route::Search
             && let Some(&song_ix) = songs.get(pos)
         {
-            self.play_as_radio(song_ix, cx);
+            if let Some(song) = self.song_at(song_ix) {
+                self.opened_from_search(navia_core::library::search_history::OpenedKind::Song, &song.id, cx);
+            }
+            self.play_as_radio(song_ix, false, cx);
             return;
         }
         if let Some(source) = self.page.list_sources.get(list).cloned().flatten() {
@@ -925,11 +951,32 @@ pub fn row_fills(t: &crate::theme::Theme, selected: bool, downloaded: bool) -> (
     }
 }
 
-/// A song row's artwork, over a placeholder until it loads.
+pub fn two_line_title(t: &crate::theme::Theme, song: &crate::model::Song, name: Hsla, dim: Hsla, artists: AnyElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w(px(0.0))
+        .line_height(relative(1.32))
+        .child(div().id("title").truncate().text_color(name).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(t, song.title.clone()))
+        .child(div().flex().flex_row().items_center().min_w(px(0.0)).overflow_hidden().text_color(dim).when(song.explicit, |d| d.child(crate::ui::explicit_mark(t, TEXT_MD).ml(px(0.0)).mr(t.s(TEXT_MD * 0.3)))).child(artists))
+}
+
+pub fn mini_row_frame(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, group: gpui::SharedString, width: f32) -> gpui::Stateful<gpui::Div> {
+    div().id(id).group(group).flex().flex_row().items_center().gap(t.s(12.0)).w(t.s(width)).h(t.s(MINI_ROW_H)).pl(t.s(5.0)).pr(t.s(12.0)).rounded(t.s(R_MD))
+}
+
+pub fn mini_row_text(name: impl IntoElement, sub: impl IntoElement) -> gpui::Div {
+    div().flex_1().min_w(px(0.0)).line_height(relative(1.32)).child(name).child(sub)
+}
+
 pub fn row_thumb(t: &crate::theme::Theme, thumb: Option<(std::sync::Arc<gpui::RenderImage>, f32)>) -> AnyElement {
-    let placeholder = || div().size(t.s(THUMB)).rounded(t.s(R_SM)).bg(t.panel_2());
+    row_thumb_sized(t, thumb, THUMB)
+}
+
+pub fn row_thumb_sized(t: &crate::theme::Theme, thumb: Option<(std::sync::Arc<gpui::RenderImage>, f32)>, size: f32) -> AnyElement {
+    let placeholder = || div().size(t.s(size)).rounded(t.s(R_SM)).bg(t.panel_2());
     match thumb {
-        Some((image, fade)) => crate::ui::fade_in(crate::ui::image(image).size(t.s(THUMB)).rounded(t.s(R_SM)), placeholder(), fade),
+        Some((image, fade)) => crate::ui::fade_in(crate::ui::image(image).size(t.s(size)).rounded(t.s(R_SM)), placeholder(), fade),
         None => placeholder().into_any_element(),
     }
 }

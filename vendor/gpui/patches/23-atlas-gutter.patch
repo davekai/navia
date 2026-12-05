@@ -1,0 +1,153 @@
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -2000,6 +2000,42 @@
+     pub bounds: Bounds<DevicePixels>,
+ }
+ 
++/// texels kept around every atlas tile, filled with copies of the tile's own edge, so smooth
++/// sampling at a sprite's border (scaled, or off the pixel grid) reads its own edge and never
++/// the tile packed next to it.
++pub const ATLAS_GUTTER: i32 = 1;
++
++/// the size an atlas allocates for content of `size`: the content plus its gutter on each side.
++pub fn atlas_gutter_size(size: Size<DevicePixels>) -> Size<DevicePixels> {
++    Size {
++        width: DevicePixels(size.width.0 + 2 * ATLAS_GUTTER),
++        height: DevicePixels(size.height.0 + 2 * ATLAS_GUTTER),
++    }
++}
++
++/// `bytes` (rows of `size.width` pixels of `bytes_per_pixel`) with the gutter around them, each
++/// gutter texel a copy of the nearest edge texel, laid out for [`atlas_gutter_size`].
++pub fn atlas_gutter_bytes(size: Size<DevicePixels>, bytes: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
++    let (w, h, g) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize, ATLAS_GUTTER as usize);
++    if w == 0 || h == 0 || bytes.len() < w * h * bytes_per_pixel {
++        return bytes.to_vec();
++    }
++    let (pw, ph) = (w + 2 * g, h + 2 * g);
++    let row = w * bytes_per_pixel;
++    let mut out = Vec::with_capacity(pw * ph * bytes_per_pixel);
++    for y in 0..ph {
++        let src = &bytes[y.saturating_sub(g).min(h - 1) * row..][..row];
++        for _ in 0..g {
++            out.extend_from_slice(&src[..bytes_per_pixel]);
++        }
++        out.extend_from_slice(src);
++        for _ in 0..g {
++            out.extend_from_slice(&src[row - bytes_per_pixel..]);
++        }
++    }
++    out
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+--- a/crates/gpui_wgpu/src/wgpu_atlas.rs
++++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
+@@ -132,7 +132,19 @@
+         bytes: &[u8],
+     ) -> Result<AtlasTile> {
+         let tile = self.allocate(size, kind).context("failed to allocate")?;
+-        self.upload_texture(tile.texture_id, tile.bounds, bytes);
++        let bytes_per_pixel = match kind {
++            AtlasTextureKind::Monochrome => 1,
++            AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => 4,
++        };
++        let padded = gpui::atlas_gutter_bytes(size, bytes, bytes_per_pixel);
++        let outer = Bounds {
++            origin: Point {
++                x: tile.bounds.origin.x - DevicePixels(gpui::ATLAS_GUTTER),
++                y: tile.bounds.origin.y - DevicePixels(gpui::ATLAS_GUTTER),
++            },
++            size: gpui::atlas_gutter_size(size),
++        };
++        self.upload_texture(tile.texture_id, outer, &padded);
+         Ok(tile)
+     }
+ 
+@@ -176,7 +188,7 @@
+             }
+         }
+ 
+-        let texture = self.push_texture(size, texture_kind);
++        let texture = self.push_texture(gpui::atlas_gutter_size(size), texture_kind);
+         texture.allocate(size)
+     }
+ 
+@@ -347,13 +359,19 @@
+ 
+ impl WgpuAtlasTexture {
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
++        let allocation = self
++            .allocator
++            .allocate(device_size_to_etagere(gpui::atlas_gutter_size(size)))?;
++        let corner = etagere_point_to_device(allocation.rectangle.min);
+         let tile = AtlasTile {
+             texture_id: self.id,
+             tile_id: allocation.id.into(),
+-            padding: 0,
++            padding: gpui::ATLAS_GUTTER as u32,
+             bounds: Bounds {
+-                origin: etagere_point_to_device(allocation.rectangle.min),
++                origin: Point {
++                    x: corner.x + DevicePixels(gpui::ATLAS_GUTTER),
++                    y: corner.y + DevicePixels(gpui::ATLAS_GUTTER),
++                },
+                 size,
+             },
+         };
+--- a/crates/gpui_windows/src/directx_atlas.rs
++++ b/crates/gpui_windows/src/directx_atlas.rs
+@@ -101,7 +101,15 @@
+         let texture = self
+             .texture(tile.texture_id)
+             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
+-        texture.upload(&self.device_context, tile.bounds, bytes);
++        let padded = gpui::atlas_gutter_bytes(size, bytes, texture.bytes_per_pixel as usize);
++        let outer = Bounds {
++            origin: Point {
++                x: tile.bounds.origin.x - DevicePixels(gpui::ATLAS_GUTTER),
++                y: tile.bounds.origin.y - DevicePixels(gpui::ATLAS_GUTTER),
++            },
++            size: gpui::atlas_gutter_size(size),
++        };
++        texture.upload(&self.device_context, outer, &padded);
+         Ok(tile)
+     }
+ 
+@@ -152,7 +160,7 @@
+             }
+         }
+ 
+-        let texture = self.push_texture(size, texture_kind)?;
++        let texture = self.push_texture(gpui::atlas_gutter_size(size), texture_kind)?;
+         texture.allocate(size)
+     }
+ 
+@@ -262,15 +270,21 @@
+ 
+ impl DirectXAtlasTexture {
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
++        let allocation = self
++            .allocator
++            .allocate(device_size_to_etagere(gpui::atlas_gutter_size(size)))?;
++        let corner = etagere_point_to_device(allocation.rectangle.min);
+         let tile = AtlasTile {
+             texture_id: self.id,
+             tile_id: allocation.id.into(),
+             bounds: Bounds {
+-                origin: etagere_point_to_device(allocation.rectangle.min),
++                origin: Point {
++                    x: corner.x + DevicePixels(gpui::ATLAS_GUTTER),
++                    y: corner.y + DevicePixels(gpui::ATLAS_GUTTER),
++                },
+                 size,
+             },
+-            padding: 0,
++            padding: gpui::ATLAS_GUTTER as u32,
+         };
+         self.live_atlas_keys += 1;
+         Some(tile)

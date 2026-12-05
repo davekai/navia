@@ -319,7 +319,7 @@ impl FocusStop for Stateful<Div> {
 
     fn stop_field(self, t: &Theme, target: TextTarget) -> Self {
         // The dialog's field belongs to the dialog's layer.
-        let top = matches!(target, TextTarget::NewPlaylistName | TextTarget::NewPlaylistDescription | TextTarget::PlaylistName | TextTarget::PlaylistDescription | TextTarget::ShareDescription | TextTarget::ShareDate);
+        let top = matches!(target, TextTarget::NewPlaylistName | TextTarget::NewPlaylistDescription | TextTarget::PlaylistName | TextTarget::PlaylistDescription | TextTarget::ShareDescription | TextTarget::ShareDate | TextTarget::ImportLink | TextTarget::ImportName | TextTarget::ImportDescription | TextTarget::ImportFind);
         attach(self, t, StopKind::Field, Some(target), top, px(0.0))
     }
 }

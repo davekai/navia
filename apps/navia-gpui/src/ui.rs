@@ -42,7 +42,8 @@ pub fn backdrop_blur(corners: gpui::Corners<gpui::Pixels>, radius: gpui::Pixels,
 pub fn backdrop_blur_faded(corners: gpui::Corners<gpui::Pixels>, radius: gpui::Pixels, saturation: f32, fades: gpui::Edges<gpui::Pixels>) -> impl IntoElement {
     gpui::canvas(|_, _, _| {}, move |bounds, _, window, _| {
         if has_backdrop_blur() {
-            window.paint_backdrop_blur_faded(bounds, corners, radius, saturation, fades);
+            // as a quad's own corners: a radius past half the shorter side bends the shader's corner out of round.
+            window.paint_backdrop_blur_faded(bounds, corners.clamp_radii_for_quad_size(bounds.size), radius, saturation, fades);
         }
     })
     // Pin to all four edges. An absolute child with no insets sits inside the parent's padding,
@@ -51,8 +52,18 @@ pub fn backdrop_blur_faded(corners: gpui::Corners<gpui::Pixels>, radius: gpui::P
     .inset_0()
 }
 
-/// The layers of a glass surface, the blur of what's beneath and then its fill and edge. Call
-/// it before the element's children. Without backdrop blur it falls back to a nearly opaque fill.
+pub fn backdrop_blur_reaching(corners: gpui::Corners<gpui::Pixels>, radius: gpui::Pixels, reach: gpui::Edges<gpui::Pixels>) -> impl IntoElement {
+    gpui::canvas(|_, _, _| {}, move |bounds, _, window, _| {
+        if has_backdrop_blur() {
+            window.paint_backdrop_blur_reaching(bounds, corners.clamp_radii_for_quad_size(bounds.size), radius, 1.0, gpui::Edges::default(), reach, true, 0.0);
+        }
+    })
+    .absolute()
+    .inset_0()
+}
+
+pub const ROUND_FULL: gpui::Pixels = px(1.0e6);
+
 pub fn glass_layers<E: gpui::ParentElement + gpui::Styled>(el: E, t: &Theme, radius: gpui::Pixels, blur: f32, saturation: f32, frosted_fill: gpui::Rgba, stand_in_fill: gpui::Rgba, edge: Vec<BoxShadow>) -> E {
     if !has_backdrop_blur() {
         return el.bg(stand_in_fill).shadow(edge);
@@ -115,7 +126,10 @@ fn drop(t: &Theme, color: u32, y: f32, blur: f32, spread: f32) -> BoxShadow {
     BoxShadow { color: gpui::rgba(color).into(), offset: point(px(0.0), t.s(y)), blur_radius: t.s(blur), spread_radius: t.s(spread), inset: false }
 }
 
-/// The shadow for floating panels, dialogs and the bottom bar.
+pub fn shadow_roundup_art(t: &Theme) -> BoxShadow {
+    drop(t, 0x00000059, 16.0, 30.0, 0.0)
+}
+
 pub fn shadow_float(t: &Theme) -> BoxShadow {
     let (color, y, blur, spread) = SHADOW_FLOAT;
     drop(t, color, y, blur, spread)
@@ -155,6 +169,23 @@ pub fn blurred_fill(color: impl Into<Hsla>, radius: gpui::Pixels, blur: gpui::Pi
     div().absolute().child(div().absolute().top(px(0.0)).bottom(px(0.0)).left(-away).right(away).rounded(radius).shadow(vec![shadow]))
 }
 
+pub fn head_shade(t: &Theme, base: Option<u32>, extra: f32) -> Div {
+    let fade = |from: Hsla| gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(gpui::transparent_black(), 1.0));
+    let hold = HEAD_SHADE_H * HEAD_SHADE_HOLD;
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(t.s(HEAD_SHADE_H))
+        .when_some(base, |d, base| d.child(div().absolute().inset_0().bg(fade(gpui::rgba(base).into()))))
+        .when(extra > 0.0, |d| {
+            let shade = gpui::black().opacity(extra);
+            d.child(div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(t.s(hold)).bg(shade))
+                .child(div().absolute().top(t.s(hold)).left(px(0.0)).right(px(0.0)).bottom(px(0.0)).bg(fade(shade)))
+        })
+}
+
 /// `--shadow-player-art`: the expanded player's cover.
 pub fn shadow_player_art(t: &Theme) -> BoxShadow {
     drop(t, 0x00000099, 30.0, 70.0, -22.0)
@@ -185,9 +216,37 @@ pub fn shadow_eq_handle(t: &Theme) -> BoxShadow {
     drop(t, 0x00000073, 2.0, 8.0, 0.0)
 }
 
-/// The accent pill with the count on lifted songs, like "3 songs".
+pub fn placeholder_art(t: &Theme) -> Div {
+    div().flex_none().size(t.s(THUMB)).rounded(t.s(R_XS)).bg(t.on_art_placeholder())
+}
+
+pub fn placeholder_lines(t: &Theme) -> Div {
+    let block = t.on_art_placeholder();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(t.s(ROW_PLACEHOLDER_GAP))
+        .child(div().h(t.s(ROW_PLACEHOLDER_LINE)).w(relative(ROW_PLACEHOLDER_TITLE_W)).rounded(t.s(R_XS)).bg(block))
+        .child(div().h(t.s(ROW_PLACEHOLDER_LINE)).w(relative(ROW_PLACEHOLDER_ARTIST_W)).rounded(t.s(R_XS)).bg(block))
+}
+
+pub fn placeholder_card(t: &Theme, width: f32) -> Div {
+    let block = t.on_art_placeholder();
+    let line = |share: f32| div().relative().child("\u{00a0}").child(div().absolute().inset_0().flex().items_center().child(div().h(t.s(ROW_PLACEHOLDER_LINE)).w(relative(share)).rounded(t.s(R_XS)).bg(block)));
+    div()
+        .flex_none()
+        .w(t.s(width))
+        .flex()
+        .flex_col()
+        .line_height(relative(CARD_LINE_HEIGHT))
+        .child(div().size(t.s(width)).rounded(t.s(R_MD)).bg(block))
+        .child(line(ROW_PLACEHOLDER_TITLE_W).mt(t.s(CARD_TEXT_GAP)).font_weight(FontWeight::MEDIUM))
+        .child(line(ROW_PLACEHOLDER_ARTIST_W))
+}
+
 pub fn count_badge(t: &Theme, text: impl Into<SharedString>) -> Div {
-    div().h(t.s(20.0)).px(t.s(8.0)).flex().items_center().rounded(t.s(10.0)).bg(t.accent_hsla()).text_color(t.on_accent.hsla(1.0)).text_size(t.s(12.0)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(text.into())
+    div().h(t.s(20.0)).px(t.s(8.0)).flex().items_center().rounded(t.s(10.0)).bg(t.accent_hsla()).text_color(t.on_accent.hsla(1.0)).text_size(t.text(BADGE_TEXT)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(text.into())
 }
 
 /// The shadow for a row lifted by a drag.
@@ -198,14 +257,64 @@ pub fn shadow_lift(t: &Theme) -> BoxShadow {
 /// A pill-shaped glass container for one or more controls. Falls back to a mostly opaque fill
 /// without backdrop blur.
 pub fn glass_pill(t: &Theme) -> Div {
-    let pill = div().flex().flex_row().items_center().flex_none().h(t.s(CONTROL_H)).px(t.s(3.0)).rounded_full();
-    glass_layers(pill, t, t.s(CONTROL_H / 2.0), GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), glass_edge())
+    let pill = div().flex().flex_row().items_center().flex_none().h(t.s(CONTROL_H)).px(t.s(GLASS_PILL_PAD)).rounded_full();
+    glass_layers(pill, t, ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), glass_edge())
 }
 
 /// A small single-line float chip, like the mini player's time chip. It moves with the playhead
 /// every frame, so it uses the stand-in fill instead of its own backdrop blur.
 pub fn float_chip(t: &Theme) -> Div {
-    div().flex_none().px(t.s(8.0)).py(t.s(3.0)).rounded_full().bg(t.float_fill()).shadow(glass_edge()).text_size(t.text(TEXT_XS)).line_height(relative(1.2)).text_color(t.t1()).whitespace_nowrap()
+    div().flex_none().px(t.s(FLOAT_CHIP_PAD_X)).py(t.s(FLOAT_CHIP_PAD_Y)).rounded_full().bg(t.float_fill()).shadow(glass_edge()).text_size(t.text(TEXT_XS)).line_height(relative(FLOAT_CHIP_LINE)).text_color(t.t1()).whitespace_nowrap()
+}
+
+#[derive(Default)]
+struct TipRoom {
+    inside: Option<gpui::Bounds<gpui::Pixels>>,
+    avoid: Vec<gpui::Bounds<gpui::Pixels>>,
+}
+
+thread_local! {
+    static TIP_ROOMS: std::cell::RefCell<std::collections::HashMap<gpui::WindowId, TipRoom>> = Default::default();
+}
+
+pub fn tip_room(window: &gpui::Window, inside: gpui::Bounds<gpui::Pixels>) {
+    TIP_ROOMS.with(|rooms| {
+        let mut rooms = rooms.borrow_mut();
+        let room = rooms.entry(window.window_handle().window_id()).or_default();
+        room.inside = Some(inside);
+        room.avoid.clear();
+    });
+}
+
+pub fn tip_avoid() -> impl IntoElement {
+    gpui::canvas(
+        |bounds, window, _| TIP_ROOMS.with(|rooms| rooms.borrow_mut().entry(window.window_handle().window_id()).or_default().avoid.push(bounds)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn tip_place(at: gpui::Point<gpui::Pixels>, size: gpui::Size<gpui::Pixels>, inside: gpui::Bounds<gpui::Pixels>, avoid: &[gpui::Bounds<gpui::Pixels>], gap: gpui::Pixels) -> gpui::Point<gpui::Pixels> {
+    let pointer = px(1.0);
+    let fit = |want: gpui::Pixels, start: gpui::Pixels, end: gpui::Pixels, len: gpui::Pixels| want.min(end - len).max(start);
+    let mut x = at.x + pointer;
+    if x + size.width > inside.right() {
+        x = at.x - size.width - pointer;
+    }
+    let mut y = at.y + pointer;
+    if y + size.height > inside.bottom() {
+        y = at.y - size.height - pointer;
+    }
+    x = fit(x, inside.left(), inside.right(), size.width);
+    y = fit(y, inside.top(), inside.bottom(), size.height);
+    for area in avoid {
+        if gpui::Bounds::new(gpui::point(x, y), size).intersects(area) {
+            let below = area.bottom() + gap;
+            y = if below + size.height <= inside.bottom() { below } else { fit(area.top() - gap - size.height, inside.top(), inside.bottom(), size.height) };
+        }
+    }
+    gpui::point(x, y)
 }
 
 /// A hover tip shown by GPUI after its hover delay. Pass `tip(&t, text)` to `.tooltip(...)`.
@@ -214,20 +323,41 @@ pub struct Tip {
     text: SharedString,
     /// shown only while this is set (see [`FullTextTip`]).
     when: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    at: Option<gpui::Point<gpui::Pixels>>,
+}
+
+impl Tip {
+    fn new(theme: Theme, text: SharedString, when: Option<std::rc::Rc<std::cell::Cell<bool>>>) -> Self {
+        Tip { theme, text, when, at: None }
+    }
 }
 
 impl gpui::Render for Tip {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         if self.when.as_ref().is_some_and(|on| !on.get()) {
             return div();
         }
-        float_chip(&self.theme).child(self.text.clone())
+        let t = self.theme;
+        let at = *self.at.get_or_insert_with(|| window.mouse_position());
+        let (room, avoid) = TIP_ROOMS.with(|rooms| rooms.borrow().get(&window.window_handle().window_id()).map(|r| (r.inside, r.avoid.clone())).unwrap_or_default());
+        let inset = t.panel_gap();
+        let room = room.unwrap_or(gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), window.viewport_size()));
+        let inside = gpui::Bounds::from_corners(room.origin + gpui::point(inset, inset), room.bottom_right() - gpui::point(inset, inset));
+        let (pad_x, pad_y, font) = (t.s(FLOAT_CHIP_PAD_X), t.s(FLOAT_CHIP_PAD_Y), t.text(TEXT_XS));
+        let text_w = text_width(window, &self.text, font, FontWeight::NORMAL);
+        let wraps = text_w + pad_x * 2.0 > inside.size.width;
+        let lines = if wraps { (text_w / (inside.size.width - pad_x * 2.0).max(px(1.0))).ceil() + 1.0 } else { 1.0 };
+        let width = if wraps { inside.size.width } else { text_w + pad_x * 2.0 };
+        let size = gpui::size(width, font * FLOAT_CHIP_LINE * lines + pad_y * 2.0);
+        let place = tip_place(at, size, inside, &avoid, inset);
+        let chip = float_chip(&t).when(wraps, |d| d.w(width).whitespace_normal().rounded(t.s(R_SM))).child(self.text.clone());
+        div().child(gpui::anchored().position_mode(gpui::AnchoredPositionMode::Window).position(place).child(chip))
     }
 }
 
 pub fn tip(t: &Theme, text: impl Into<SharedString>) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     let (theme, text) = (*t, text.into());
-    move |_, cx| cx.new(|_| Tip { theme, text: text.clone(), when: None }).into()
+    move |_, cx| cx.new(|_| Tip::new(theme, text.clone(), None)).into()
 }
 
 /// text that can be cut short (`truncate`, `line_clamp`) shows its full text as its tip, only while it's cut.
@@ -245,7 +375,7 @@ impl FullTextTip for Stateful<Div> {
             gpui::canvas(move |bounds, window, _| cut.set(is_cut(window, &text, bounds.size.width)), |_, _, _, _| {}).absolute().size_full()
         };
         // Taffy places an absolute child in its own parent, so the element keeps its own position.
-        self.child(probe).tooltip(move |_, cx| cx.new(|_| Tip { theme, text: text.clone(), when: Some(cut.clone()) }).into())
+        self.child(probe).tooltip(move |_, cx| cx.new(|_| Tip::new(theme, text.clone(), Some(cut.clone()))).into())
     }
 }
 
@@ -284,21 +414,24 @@ pub fn float_filter(t: &Theme, id: &'static str, line: impl IntoElement, clear: 
         .flex_row()
         .items_center()
         .flex_none()
-        .gap(t.s(MENU_FIND_GLYPH_GAP))
+        .gap(t.s(MENU_FIND_GAP))
         .h(t.s(MENU_FIND_H))
-        .mb(t.s(MENU_FIND_GAP))
+        .mb(t.s(MENU_FIND_SPACE))
         .px(t.s(MENU_FIND_PAD))
         .rounded(t.s(MENU_ROW_R))
         .bg(t.row())
         .text_size(t.text(MENU_TEXT))
-        .child(icon(t, "magnifying-glass-regular", MENU_FIND_ICON, t.t2()))
+        .child(icon(t, "magnifying-glass-regular", MENU_FIND_GLYPH, t.t2()))
         .child(line)
         .children(clear)
 }
 
-/// A dialog's or toast's glass surface with the given corner radius.
+pub fn toast_surface(t: &Theme, radius: gpui::Pixels) -> Div {
+    glass_layers(div().relative().rounded(radius), t, radius, FLOAT_BLUR, FLOAT_SATURATION, t.dialog_glass(), t.float_fill(), edge_and(shadow_float(t)))
+}
+
 pub fn dialog_surface(t: &Theme, radius: gpui::Pixels) -> Div {
-    glass_layers(div().relative().rounded(radius), t, radius, FLOAT_BLUR, FLOAT_SATURATION, t.dialog_glass(), t.dialog_fill(), edge_and(shadow_float(t)))
+    div().relative().rounded(radius).bg(t.dialog_fill()).shadow(vec![shadow_float(t)])
 }
 
 /// A modal dialog's scrim over the window, centering its panel. The caller handles closing on
@@ -400,6 +533,10 @@ pub fn dialog_actions(t: &Theme) -> Div {
 
 /// A dialog's text field. A glass pill with the focus ring, an optional icon, then `line`.
 pub fn dialog_field(t: &Theme, id: &'static str, focused: bool, glyph: Option<&str>, line: impl IntoElement) -> Stateful<Div> {
+    dialog_field_led(t, id, focused, glyph.map(|g| icon(t, g, 16.0, t.t2()).into_any_element()), line)
+}
+
+pub fn dialog_field_led(t: &Theme, id: &'static str, focused: bool, lead: Option<AnyElement>, line: impl IntoElement) -> Stateful<Div> {
     let edge = if focused { crate::ui_controls::with_ring(glass_edge(), t.accent_hsla()) } else { glass_edge() };
     div()
         .id(id)
@@ -414,7 +551,7 @@ pub fn dialog_field(t: &Theme, id: &'static str, focused: bool, glyph: Option<&s
         .shadow(edge)
         .text_color(t.t2())
         .cursor_text()
-        .when_some(glyph, |d, g| d.child(icon(t, g, 16.0, t.t2())))
+        .children(lead)
         .child(line)
 }
 
@@ -445,9 +582,8 @@ pub fn search_field(t: &Theme, id: &'static str, size: SearchSize, width: Search
     let el = match width {
         SearchWidth::Fixed(w) => el.w(t.s(w)),
         SearchWidth::Fit { step, fit } => el.w(fit).flex_shrink(1.0).min_w(t.s(step)),
-        SearchWidth::Fill { min, max } => el.w_full().min_w(t.s(min)).max_w(t.s(max)),
     };
-    glass_layers(el, t, t.s(h / 2.0), GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), edge)
+    glass_layers(el, t, ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), edge)
         .when(focused, |d| d.child(focus_ring(t, t.s(h / 2.0))))
         .occlude()
         .cursor_text()
@@ -473,8 +609,6 @@ pub fn pill_search_width(main_tokens: f32) -> f32 {
 pub enum SearchWidth {
     Fixed(f32),
     Fit { step: f32, fit: gpui::Pixels },
-    /// the room it's given, between `min` and `max` tokens.
-    Fill { min: f32, max: f32 },
 }
 
 impl SearchSize {
@@ -520,7 +654,7 @@ pub fn art_overlay(t: &Theme, key: impl Into<ElementId>, radius: gpui::Pixels, g
 }
 
 pub fn divider(t: &Theme) -> Div {
-    div().w(px(1.0)).h(t.s(20.0)).mx(t.s(3.0)).bg(t.glass_divider()).flex_none()
+    div().w(px(1.0)).h(t.s(20.0)).mx(t.s(GLASS_DIVIDER_GAP)).bg(t.glass_divider()).flex_none()
 }
 
 /// `--t1` at `ICON_REST`, brightening on hover; on the glass when active. every icon-only button takes its `label` as its tip.
@@ -530,10 +664,39 @@ pub fn icon_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedS
 
 /// a small icon button in `color` that brightens to `hover`; active, it sits on `--glass-on`, easing in and out.
 pub fn icon_button_colored(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, name: &str, active: bool, color: Hsla, hover: Hsla) -> Stateful<Div> {
-    icon_button_drawn(t, id, label, active, color, hover, |glyph| glyph, name)
+    icon_button_drawn(t, id, label, active, color, hover, |ink| icon(t, name, ICON_BUTTON_GLYPH, ink).into_any_element())
 }
 
-fn icon_button_drawn(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, color: Hsla, hover: Hsla, shape: impl FnOnce(Svg) -> Svg, name: &str) -> Stateful<Div> {
+pub fn glass_menu_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, label_w: gpui::Pixels, name: &str, open: bool) -> Stateful<Div> {
+    let id = id.into();
+    let (on, ticker) = toggle_ease(id.clone(), open);
+    let ink = ink(id.clone());
+    let fill = t.glass_on();
+    let color = t.chrome_ink(ink.color(t.t1(), t.hover_ink()));
+    div()
+        .id(id.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(t.s(ROUNDUP_TOOL_GAP))
+        .px(t.s(ROUNDUP_TOOL_PAD))
+        .h(t.s(ICON_BUTTON_H))
+        .rounded_full()
+        .child(ticker)
+        .when(on > 0.0, |d| d.bg(gpui::Rgba { a: fill.a * on, ..fill }))
+        .child(hover_track(id.clone()))
+        .opacity(ink.opacity(ICON_REST) + (1.0 - ink.opacity(ICON_REST)) * on)
+        .text_color(color)
+        .text_size(t.text(TEXT_SM))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .child(icon(t, name, ROUNDUP_TOOL_GLYPH, color))
+        .child(div().min_w(label_w).child(label.into()))
+        .child(icon(t, "caret-down-bold", ROUNDUP_TOOL_CARET, color).opacity(0.6))
+}
+
+fn icon_button_drawn(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, color: Hsla, hover: Hsla, glyph: impl FnOnce(Hsla) -> AnyElement) -> Stateful<Div> {
     let id = id.into();
     let (on, ticker) = toggle_ease(id.clone(), active);
     let ink = ink(id.clone());
@@ -544,22 +707,13 @@ fn icon_button_drawn(t: &Theme, id: impl Into<ElementId>, label: impl Into<Share
         .child(hover_track(id.clone()))
         .opacity(ink.opacity(ICON_REST) + (1.0 - ink.opacity(ICON_REST)) * on)
         .paint_scale(ink.press_scale())
-        .child(popped(&id, shape(icon(t, name, 20.0, ink.color(color, hover)))))
+        .child(popped(&id, glyph(t.chrome_ink(ink.color(color, hover)))))
 }
 
-/// a page's refresh, the last of its controls, in its own pill: `arrows-clockwise` turning once per `SPIN_PERIOD`
-/// while `busy`, ending on a whole turn; still while motion is reduced. a click while `busy` does nothing.
 pub fn refresh_button(t: &Theme, busy: bool, on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static) -> Div {
     use crate::focus::FocusStop;
-    use gpui::{Transformation, percentage};
-    let spin = ElementId::Name("refresh-spin".into());
-    let turning = animation::current(spin.clone()).is_some_and(|m| m.moving);
-    if busy && !turning && !motion::reduced() {
-        animation::restart(spin.clone(), 0.0, 1.0, animation::Curve::ease(SPIN_PERIOD as f32 / 1000.0, motion::LINEAR));
-    }
-    let turn = animation::current(spin.clone()).filter(|m| m.moving).map_or(0.0, |m| m.value);
-    let button = icon_button_drawn(t, "refresh", crate::i18n::tr("Refresh"), false, t.t1().into(), t.hover_ink(), |glyph| glyph.with_transformation(Transformation::rotate(percentage(turn))), "arrows-clockwise-regular")
-        .child(animation::ticker([spin]))
+    let glyph = |ink: Hsla| if busy { spinner(t, "refresh-spin", ICON_BUTTON_GLYPH, ink) } else { icon(t, "arrows-clockwise-regular", ICON_BUTTON_GLYPH, ink).into_any_element() };
+    let button = icon_button_drawn(t, "refresh", crate::i18n::tr("Refresh"), false, t.t1().into(), t.hover_ink(), glyph)
         .stop(t)
         .on_click(move |event, window, cx| {
             if !busy {
@@ -571,9 +725,13 @@ pub fn refresh_button(t: &Theme, busy: bool, on_click: impl Fn(&gpui::ClickEvent
 
 /// a small icon button whose glyph (`size` tokens) rests at `ICON_REST` in `rest` and brightens to full `hover`.
 pub fn ink_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, name: &str, size: f32, rest: Hsla, hover: Hsla) -> Stateful<Div> {
+    ink_button_with(t, id, label, rest, hover, |ink| icon(t, name, size, ink).into_any_element())
+}
+
+pub fn ink_button_with(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, rest: Hsla, hover: Hsla, glyph: impl FnOnce(Hsla) -> AnyElement) -> Stateful<Div> {
     let id = id.into();
     let ink = ink(id.clone());
-    icon_button_shell(t, id.clone(), label).child(hover_track(id)).opacity(ink.opacity(ICON_REST)).paint_scale(ink.press_scale()).child(icon(t, name, size, ink.color(rest, hover)))
+    icon_button_shell(t, id.clone(), label).child(hover_track(id)).opacity(ink.opacity(ICON_REST)).paint_scale(ink.press_scale()).child(glyph(ink.color(rest, hover)))
 }
 
 /// a player control's `ink_button`, pressed as its `feel` says: in the bar a round `--active-fill` shows while held.
@@ -599,7 +757,7 @@ pub fn player_menu_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<
 
 #[allow(clippy::too_many_arguments)]
 fn player_button_with(t: &Theme, id: ElementId, label: SharedString, name: &str, size: f32, rest: Hsla, hover: Hsla, feel: Feel, menu: bool) -> Stateful<Div> {
-    let glyph = popped(&id, icon(t, name, size, ink(id.clone()).color(rest, hover))).into_any_element();
+    let glyph = popped(&id, icon(t, name, size, ink(id.clone()).color(rest, hover)).into_any_element());
     player_button_around(t, id, label, glyph, size, feel, menu)
 }
 
@@ -657,9 +815,6 @@ pub fn active_fill(t: &Theme, ink: Ink, feel: Feel, box_tokens: (f32, f32), glyp
         .into_any_element()
 }
 
-/// The margin around an icon drawn to be scaled (`assets::GROW_PREFIX`), as a fraction of its side.
-pub const GROW_MARGIN: f32 = 0.1;
-
 /// Play and skip: the glyph grows on hover and shrinks while pressed, as its `feel` says.
 pub fn transport_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, name: &str, size: f32, color: Hsla, enabled: bool, feel: Feel) -> Stateful<Div> {
     let id = id.into();
@@ -700,26 +855,15 @@ fn transport_shell(id: ElementId, enabled: bool, feel: Feel, inner: Div) -> Stat
         .child(inner)
 }
 
-/// a transport glyph at `scale` of `size`, centred in its box.
 fn grow_glyph(t: &Theme, name: &str, size: f32, color: Hsla, scale: f32, opacity: f32) -> Div {
-    // one raster at the grown size, scaled on the GPU so the glyph moves by fractions of a pixel; its margin keeps neighbours out.
-    let grown = size * HOVER_GROW;
-    let side = t.s(grown * (1.0 + 2.0 * GROW_MARGIN));
+    let side = t.s(size * HOVER_GROW);
     let glyph = svg()
-        .path(format!("{}{name}.svg", crate::assets::GROW_PREFIX))
+        .path(icon_path(&format!("{name}.svg")))
         .absolute()
         .size(side)
         .text_color(color.opacity(opacity))
         .with_transformation(gpui::Transformation::scale(gpui::size(scale / HOVER_GROW, scale / HOVER_GROW)));
-    // the atlas samples linearly, so the glyph is clipped a pixel inside its scaled raster to avoid a neighbour's edge.
-    let inset = side * (1.0 - scale / HOVER_GROW) / 2.0 + px(1.0);
-    div()
-        .absolute()
-        .left((t.s(size) - side) / 2.0 + inset)
-        .top((t.s(size) - side) / 2.0 + inset)
-        .size(side - inset * 2.0)
-        .overflow_hidden()
-        .child(glyph.left(-inset).top(-inset))
+    div().absolute().left((t.s(size) - side) / 2.0).top((t.s(size) - side) / 2.0).size(side).child(glyph)
 }
 
 /// `icon_button` with a drawn glyph in place of an icon (the Download switch's progress ring).
@@ -748,15 +892,15 @@ pub fn accent_wheel() -> impl IntoElement {
         |_, _, _| {},
         move |bounds, _, window, _| {
             let r = bounds.size.width / 2.0;
-            let centre = bounds.center();
+            let center = bounds.center();
             let at = |f: f32| {
                 let angle = f * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                centre + point(r * angle.cos(), r * angle.sin())
+                center + point(r * angle.cos(), r * angle.sin())
             };
             for i in 0..WEDGES {
                 let (from, to) = (i as f32 / WEDGES as f32, (i as f32 + 1.5) / WEDGES as f32);
                 let mut b = gpui::PathBuilder::fill();
-                b.move_to(centre);
+                b.move_to(center);
                 b.line_to(at(from));
                 b.arc_to(point(r, r), px(0.0), false, true, at(to.min(1.0 + 0.5 / WEDGES as f32)));
                 b.close();
@@ -857,15 +1001,47 @@ pub fn explicit_mark(t: &Theme, text: f32) -> gpui::Div {
         .flex()
         .items_center()
         .justify_center()
-        .ml(t.s(text * 0.27))
-        .size(t.s(text * 0.85))
-        .rounded(t.s(3.0))
+        .ml(t.s(text * MARK_GAP))
+        .size(t.s(text * MARK_SIDE))
+        .rounded(t.s(MARK_RADIUS))
         .bg(gpui::rgba(crate::theme::EXPLICIT_FILL))
         .text_color(gpui::rgba(crate::theme::EXPLICIT_INK))
-        .text_size(t.s(text * 0.68))
+        .text_size(t.s(text * MARK_LETTER))
         .font_weight(gpui::FontWeight::BOLD)
         .line_height(gpui::relative(1.0))
         .child("E")
+}
+
+const MARK_GAP: f32 = 0.27;
+const MARK_SIDE: f32 = 0.85;
+const MARK_LETTER: f32 = 0.68;
+const MARK_RADIUS: f32 = 3.0;
+const MARK_ROOM: &str = "\u{2060}\u{2002}\u{2009}";
+
+pub fn wrapped_titled(t: &Theme, title: SharedString, explicit: bool, title_text: f32) -> AnyElement {
+    if !explicit {
+        return div().child(title).into_any_element();
+    }
+    let mark_text = (title_text * crate::theme::TITLE_MARK_RATIO).max(crate::theme::TITLE_MARK_MIN) / MARK_LETTER;
+    let text = gpui::StyledText::new(SharedString::from(format!("{title}{MARK_ROOM}")));
+    let layout = text.layout().clone();
+    let (theme, room_at) = (*t, title.len() + '\u{2060}'.len_utf8());
+    let mark = gpui::canvas(|_, _, _| {}, move |_, _, window, cx| {
+        if !layout.text().ends_with(MARK_ROOM) {
+            return;
+        }
+        let Some(at) = layout.position_for_index(room_at) else { return };
+        let side = theme.s(mark_text * MARK_SIDE);
+        let origin = point(at.x + theme.s(mark_text * MARK_GAP), at.y + (layout.line_height() - side) / 2.0);
+        let bounds = gpui::Bounds::new(origin, gpui::size(side, side));
+        window.paint_quad(gpui::fill(bounds, gpui::rgba(crate::theme::EXPLICIT_FILL)).corner_radii(theme.s(MARK_RADIUS)));
+        let mut font = window.text_style().font();
+        font.weight = FontWeight::BOLD;
+        let run = gpui::TextRun { len: 1, font, color: gpui::rgba(crate::theme::EXPLICIT_INK).into(), background_color: None, underline: None, strikethrough: None };
+        let letter = window.text_system().shape_line(SharedString::new_static("E"), theme.s(mark_text * MARK_LETTER), &[run], None);
+        let _ = letter.paint(origin, side, gpui::TextAlign::Center, Some(side), window, cx);
+    });
+    div().relative().child(text).child(mark.absolute().size_full()).into_any_element()
 }
 
 /// a one-line title, followed by its explicit mark; `title` should truncate itself (and take a [`FullTextTip`]).
@@ -885,7 +1061,7 @@ impl<E: Styled> LinkCursor for E {}
 
 /// Dims a tile, card or other large link while pressed. Rows and small controls use their own hover.
 pub fn press_dim(el: Stateful<Div>) -> Stateful<Div> {
-    el.active(|s| s.opacity(PRESS_DIM))
+    el.active(|s| s.opacity(PRESS_DIM).isolate())
 }
 
 /// The usual hover for a button or a segment that can't be selected.
@@ -1031,8 +1207,11 @@ pub struct Swapping<K> {
 /// which fades in. only the latest old key is kept, so quick changes never pile up. add the element as a child of the
 /// view that draws both; it asks for frames while the fade runs.
 pub fn swap<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current: &K, secs: f32) -> (Swapping<K>, AnyElement) {
+    swap_on(id, current, animation::Curve::ease(secs, motion::EASE))
+}
+
+pub fn swap_on<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current: &K, curve: animation::Curve) -> (Swapping<K>, AnyElement) {
     let id = id.into();
-    let curve = animation::Curve::ease(secs, motion::EASE);
     let (shown, leaving) = SWAPS.with(|m| {
         let mut m = m.borrow_mut();
         let state = m.entry(id.clone()).or_insert_with(|| {
@@ -1054,11 +1233,13 @@ pub fn swap<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current: &
     (Swapping { shown, leaving }, ticker)
 }
 
-/// a layer of a [`swap`] filling its `relative` parent: the incoming one fades in rising `rise`, the leaving one fades out.
-pub fn swap_layer(content: impl IntoElement, shown: f32, rise: gpui::Pixels, incoming: bool) -> Div {
-    let (opacity, lift) = if incoming { (shown, rise * (1.0 - shown)) } else { (1.0 - shown, px(0.0)) };
-    // the rise is painted, not laid out, so it moves by fractions of a pixel
-    div().absolute().inset_0().when(lift != px(0.0), |d| d.paint_offset(gpui::point(px(0.0), lift))).when(opacity < 1.0, |d| d.opacity(opacity)).child(content)
+pub fn swap_layer(content: impl IntoElement, shown: f32, zoom: f32, incoming: bool) -> Div {
+    let (opacity, scale) = if incoming { (shown, zoom + (1.0 - zoom) * shown) } else { (1.0 - shown, 1.0) };
+    div().absolute().inset_0().when(scale != 1.0, |d| d.paint_scale(scale)).when(opacity < 1.0, |d| d.opacity(opacity.clamp(0.0, 1.0))).child(content)
+}
+
+pub fn view_swap<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current: &K) -> (Swapping<K>, AnyElement) {
+    swap_on(id, current, animation::Curve::spring(motion::VIEW_FADE, 0.0))
 }
 
 fn pop_key(id: &ElementId) -> ElementId {
@@ -1086,8 +1267,8 @@ fn pop_scale(id: &ElementId) -> Option<f32> {
 }
 
 /// `glyph`, scaled while a [`pop`] of `id` runs.
-fn popped(id: &ElementId, glyph: Svg) -> AnyElement {
-    let Some(scale) = pop_scale(id) else { return glyph.into_any_element() };
+fn popped(id: &ElementId, glyph: AnyElement) -> AnyElement {
+    let Some(scale) = pop_scale(id) else { return glyph };
     div().flex_none().relative().paint_scale(scale).child(animation::ticker([pop_key(id)])).child(glyph).into_any_element()
 }
 
@@ -1107,15 +1288,95 @@ pub fn card_track(group: &str) -> impl IntoElement {
     hover_track(card_key(group))
 }
 
-/// one segment of a glass pill of choices: `--glass-on` behind it while on; draw the label in the ink returned.
 pub fn segment(t: &Theme, id: impl Into<ElementId>, on: bool, rest: impl Into<Hsla>) -> (Stateful<Div>, Hsla) {
     let id = id.into();
     let ink = ink(id.clone());
     let (shown, ticker) = toggle_ease(id.clone(), on);
-    let fill = t.glass_on();
-    let color = mix_hsla(ink.color(rest, t.hover_ink()), t.t_em(), shown);
-    let el = pressable(div().id(id.clone()), id).child(ticker).rounded_full().when(shown > 0.0, |d| d.bg(gpui::Rgba { a: fill.a * shown, ..fill })).when(!on, |d| d.opacity(ink.opacity(1.0)));
+    let color = t.chrome_ink(mix_hsla(ink.color(rest, t.hover_ink()), t.t_em(), shown));
+    let el = pressable(div().id(id.clone()), id).child(ticker).rounded_full().when(!on, |d| d.opacity(ink.opacity(1.0)));
     (el, color)
+}
+
+#[derive(Clone, Copy)]
+pub struct GlideCells {
+    pub width: gpui::Pixels,
+    pub height: gpui::Pixels,
+    pub pad: gpui::Pixels,
+}
+
+thread_local! {
+    static GLIDES_RIGHT: std::cell::RefCell<std::collections::HashMap<&'static str, bool>> = Default::default();
+}
+
+fn glide_key(key: &'static str, part: &'static str) -> ElementId {
+    ElementId::NamedChild(std::sync::Arc::new(ElementId::Name(key.into())), part.into())
+}
+
+pub fn glide_capsule(key: &'static str, lit: Option<usize>, cells: GlideCells, fill: gpui::Rgba, held: bool, dips: bool) -> Option<AnyElement> {
+    let (glide, shown_key, stretch, press_key) = (glide_key(key, "glide"), glide_key(key, "shown"), glide_key(key, "stretch"), glide_key(key, "press"));
+    let dip_key = glide_key(key, "dip");
+    let was_lit = animation::target(shown_key.clone()) != Some(0.0);
+    if let Some(i) = lit {
+        let to = i as f32;
+        match animation::target(glide.clone()) {
+            Some(from) if from == to => {}
+            Some(from) if was_lit => {
+                animation::animate(glide.clone(), to, animation::Curve::ease(motion::PILL_SLIDE, motion::PILL_EASE));
+                animation::restart(stretch.clone(), 0.0, 1.0, animation::Curve::ease(motion::PILL_SLIDE, motion::EASE_IN_OUT));
+                GLIDES_RIGHT.with(|m| m.borrow_mut().insert(key, to > from));
+                if dips {
+                    animation::animate(dip_key.clone(), motion::SWITCH_DIP, animation::Curve::ease(motion::SWITCH_DIP_IN, motion::EASE_OUT));
+                }
+            }
+            _ => {
+                animation::restart(glide.clone(), to, to, animation::Curve::ease(0.0, motion::EASE));
+                animation::forget(stretch.clone());
+            }
+        }
+    }
+    let shown = animation::animate(shown_key.clone(), if lit.is_some() { 1.0 } else { 0.0 }, animation::Curve::ease(motion::PILL_FADE, motion::EASE)).value;
+    let x = animation::current(glide.clone())?.value;
+    let press = if held && lit.is_some() && !motion::reduced() {
+        animation::animate(press_key.clone(), motion::PILL_PRESS, animation::Curve::ease(motion::PRESS_IN, motion::EASE_OUT))
+    } else {
+        animation::animate(press_key.clone(), 1.0, animation::Curve::ease(motion::PILL_SLIDE, motion::PILL_EASE))
+    }
+    .value;
+    let dip = match animation::current(dip_key.clone()) {
+        Some(m) if !m.moving && animation::target(dip_key.clone()) == Some(motion::SWITCH_DIP) => {
+            animation::animate(dip_key.clone(), 1.0, animation::Curve::spring(motion::SWITCH_DIP_BACK, 0.0)).value
+        }
+        Some(m) => m.value,
+        None => 1.0,
+    };
+    let press = press * dip;
+    let e = animation::current(stretch.clone()).map_or(1.0, |m| m.value);
+    let peak = motion::PILL_STRETCH_PEAK;
+    let k = if e < peak { e / peak } else { (1.0 - e) / (1.0 - peak) };
+    let right = GLIDES_RIGHT.with(|m| m.borrow().get(key).copied().unwrap_or(true));
+    let (cell, tall, pad) = (f32::from(cells.width), f32::from(cells.height), f32::from(cells.pad));
+    let w = cell * (1.0 + (motion::PILL_STRETCH - 1.0) * k);
+    let h = tall * (1.0 + (motion::PILL_STRETCH_Y - 1.0) * k);
+    let left = pad + x * cell + if right { 0.0 } else { cell - w };
+    let top = pad + (tall - h) / 2.0;
+    let (pw, ph) = (w * press, h * press);
+    let capsule = div()
+        .absolute()
+        .left(px(left + (w - pw) / 2.0))
+        .top(px(top + (h - ph) / 2.0))
+        .w(px(pw))
+        .h(px(ph))
+        .rounded_full()
+        .bg(fill)
+        .when(shown < 1.0, |d| d.opacity(shown));
+    Some(div().absolute().inset_0().child(animation::ticker([glide, shown_key, stretch, press_key, dip_key])).child(capsule).into_any_element())
+}
+
+pub fn glide_away(key: &'static str) {
+    animation::forget(glide_key(key, "glide"));
+    animation::forget(glide_key(key, "stretch"));
+    animation::forget(glide_key(key, "dip"));
+    animation::restart(glide_key(key, "shown"), 0.0, 0.0, animation::Curve::ease(0.0, motion::EASE));
 }
 
 /// `a` mixed toward `b` by `t`.
@@ -1286,9 +1547,6 @@ fn track_pointer(window: &mut gpui::Window, hitbox: &gpui::Hitbox, hovered: bool
 pub enum HoverShape {
     /// The whole control with fully rounded ends, like a pill segment or round button.
     Pill,
-    /// A circle of this diameter centered on the control, for row icons wider than their glyph.
-    Circle(gpui::Pixels),
-    /// The whole control with this corner radius, like a small square button.
     Rounded(gpui::Pixels),
 }
 
@@ -1440,7 +1698,6 @@ pub fn hover_fill(shape: HoverShape, hover: gpui::Rgba, press: gpui::Rgba) -> im
                 let color = if pressed.get() { press } else { gpui::Rgba { a: hover.a * amount, ..hover } };
                 let (rect, radius) = match shape {
                     HoverShape::Pill => (bounds, bounds.size.height.min(bounds.size.width) / 2.0),
-                    HoverShape::Circle(d) => (gpui::Bounds::centered_at(bounds.center(), gpui::size(d, d)), d / 2.0),
                     HoverShape::Rounded(r) => (bounds, r),
                 };
                 window.paint_quad(gpui::fill(rect, color).corner_radii(radius));
@@ -1479,7 +1736,37 @@ pub fn clock(seconds: u32) -> SharedString {
     SharedString::from(format!("{}:{:02}", seconds / 60, seconds % 60))
 }
 
-/// The mark and wordmark side by side, `mark` tall. Art from tools/brand_icons.py.
+pub fn player_badge(t: &Theme, glyph: &'static str, ink: Hsla) -> Div {
+    div().flex().flex_row().flex_none().items_center().gap(t.s(PLAYER_BADGE_GAP)).text_size(t.text(TEXT_XS)).text_color(ink).child(icon(t, glyph, PLAYER_BADGE_GLYPH, ink))
+}
+
+pub fn clock_long(seconds: u32) -> SharedString {
+    if seconds < 3600 {
+        return clock(seconds);
+    }
+    SharedString::from(format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60))
+}
+
+pub fn recommended_mark(t: &Theme) -> Stateful<Div> {
+    div()
+        .id("recommended-mark")
+        .flex_none()
+        .mr(t.s(RECOMMENDED_GAP))
+        .child(icon(t, "sparkle-fill", RECOMMENDED_GLYPH, t.accent_soft_hsla()))
+        .tooltip(tip(t, crate::i18n::tr("Recommended")))
+}
+
+pub fn shuffle_glyph(t: &Theme, name: &'static str, size: f32, ink: Hsla, smart: bool) -> AnyElement {
+    let sparkle = size * SMART_SPARKLE;
+    div()
+        .relative()
+        .flex_none()
+        .size(t.s(size))
+        .child(icon(t, name, size, ink))
+        .when(smart, |d| d.child(div().absolute().left(t.s(size * (1.0 + SMART_SPARKLE_OUT) - sparkle)).top(t.s(-size * SMART_SPARKLE_OUT)).child(icon(t, "sparkle-fill", sparkle, ink))))
+        .into_any_element()
+}
+
 pub fn brand_lockup(t: &Theme, mark: f32, color: impl Into<Hsla>) -> Div {
     let color = color.into();
     let word = mark * BRAND_WORD_RATIO;
@@ -1695,15 +1982,56 @@ pub fn filter_chip_pair(t: &Theme, main: Stateful<Div>, remove: Stateful<Div>) -
     div().flex().flex_row().items_center().flex_none().h(t.s(CHIP_H)).rounded_full().bg(t.chip_on()).text_color(t.on_chip()).child(main.pr(t.s(CHIP_GAP))).child(remove)
 }
 
-/// The width of `text` in the app's font as a line of it draws. [`fold_chips`] needs it before layout.
+pub fn filter_chip_hover_remove(t: &Theme, group: impl Into<SharedString>, main: Stateful<Div>, remove: Stateful<Div>) -> Div {
+    let group = group.into();
+    let (gap, pad) = (t.s(CHIP_GAP), t.s(CHIP_PAD));
+    let x_w = t.s(CHIP_PAD + CHIP_GLYPH);
+    div()
+        .group(group.clone())
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .h(t.s(CHIP_H))
+        .rounded_full()
+        .text_size(t.text(TEXT_SM))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .bg(t.glass_fill())
+        .shadow(glass_edge())
+        .text_color(t.t1())
+        .child(hover_fill(HoverShape::Pill, t.glass_hover(), t.glass_press()))
+        .child(main.h_full().flex().items_center().pl(pad).pr(gap))
+        .child(div().flex_none().h_full().w(x_w).opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(remove))
+}
+
+pub fn filter_chip_hover_x(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .size_full()
+        .opacity(0.7)
+        .hover(|s| s.opacity(1.0))
+        .tooltip(tip(t, label))
+        .child(div().flex_none().pl(t.s(CHIP_GAP)).child(chip_glyph(t, "x-bold", false)))
+}
+
 pub fn text_width(window: &mut gpui::Window, text: &str, size: gpui::Pixels, weight: FontWeight) -> gpui::Pixels {
-    let mut font = window.text_style().font();
+    // the app's font by name: while views render, the window's text style is still the platform default.
+    let mut font = gpui::font(crate::assets::FONT_FAMILY);
     font.weight = weight;
     let run = gpui::TextRun { len: text.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
     window.text_system().shape_line(SharedString::from(text.to_string()), size, &[run], None).width
 }
 
-/// How wide [`filter_chip`] draws a chip, with the caret when it opens a popover.
+pub fn text_width_family(window: &mut gpui::Window, text: &str, size: gpui::Pixels, family: &str) -> gpui::Pixels {
+    let font = gpui::font(SharedString::from(family.to_string()));
+    let run = gpui::TextRun { len: text.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+    window.text_system().shape_line(SharedString::from(text.to_string()), size, &[run], None).width
+}
+
 pub fn filter_chip_width(t: &Theme, window: &mut gpui::Window, label: &str, menu: bool) -> gpui::Pixels {
     let glyph = if menu { t.s(CHIP_GAP + CHIP_GLYPH) } else { px(0.0) };
     t.s(CHIP_PAD * 2.0) + text_width(window, label, t.text(TEXT_SM), FontWeight::MEDIUM) + glyph
@@ -1810,6 +2138,23 @@ mod tests {
     use super::fold_chips;
 
     #[test]
+    fn a_tip_stays_inside_and_off_the_window_buttons() {
+        use gpui::{Bounds, point, px, size};
+        let inside = Bounds::new(point(px(10.0), px(10.0)), size(px(600.0), px(460.0)));
+        let tip = size(px(120.0), px(24.0));
+        let at = |x: f32, y: f32| super::tip_place(point(px(x), px(y)), tip, inside, &[], px(10.0));
+        assert_eq!(at(100.0, 100.0), point(px(101.0), px(101.0)));
+        assert_eq!(at(600.0, 100.0).x, px(600.0 - 120.0 - 1.0));
+        assert_eq!(at(100.0, 465.0).y, px(465.0 - 24.0 - 1.0));
+        assert_eq!(at(60.0, 100.0).x, px(61.0));
+        let wide = size(px(600.0), px(24.0));
+        assert_eq!(super::tip_place(point(px(300.0), px(100.0)), wide, inside, &[], px(10.0)).x, px(10.0));
+        let buttons = Bounds::new(point(px(500.0), px(20.0)), size(px(90.0), px(26.0)));
+        let placed = super::tip_place(point(px(450.0), px(30.0)), tip, inside, &[buttons], px(10.0));
+        assert_eq!(placed.y, px(56.0));
+    }
+
+    #[test]
     fn chips_fold_from_the_first_that_does_not_fit_and_keep_active_ones() {
         // Everything fits and there's nothing else to add, so no More.
         let f = fold_chips(&[50.0, 50.0], &[false, false], None, 40.0, 0.0, 5.0, 200.0, false);
@@ -1893,7 +2238,6 @@ pub fn tabular_figures() -> gpui::FontFeatures {
     gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// the `tile_fill` ramp along `TILE_FILL_ANGLE`, or `--panel-2` while the tint isn't known.
 pub fn tile_fill_bg(t: &Theme, tint: Option<crate::color::Srgb>) -> gpui::Background {
     match tint {
         Some(tint) => {
@@ -1904,6 +2248,18 @@ pub fn tile_fill_bg(t: &Theme, tint: Option<crate::color::Srgb>) -> gpui::Backgr
     }
 }
 
+pub fn vivid_bg(t: &Theme, bottom: Option<crate::color::Srgb>) -> gpui::Background {
+    match bottom {
+        Some(bottom) => gpui::linear_gradient(180.0, gpui::linear_color_stop(crate::color::vivid_top(bottom).hsla(1.0), 0.0), gpui::linear_color_stop(bottom.hsla(1.0), 1.0)),
+        None => t.panel_2().into(),
+    }
+}
+
+pub fn brand_corner(t: &Theme, width: f32, ink: impl Into<Hsla>) -> Div {
+    let mark = width * COVER_BRAND_LOCKUP;
+    div().absolute().top(t.s(width * COVER_BRAND_TOP - mark * (BRAND_WORD_RATIO - 1.0) / 2.0)).right(t.s(width * COVER_BRAND_END)).child(brand_lockup(t, mark, ink))
+}
+
 /// one line's width from glyph advances, for layout outside paint; kerning isn't counted, so it errs slightly wide.
 /// watches the room an element gets: when whether `need` fits differs from `fits` (what was drawn),
 /// it draws again, so a whole-or-nothing choice follows a resize without waiting for another event.
@@ -1912,6 +2268,20 @@ pub fn watch_fit(store: std::rc::Rc<std::cell::RefCell<gpui::Bounds<gpui::Pixels
         move |bounds, window, _| {
             *store.borrow_mut() = bounds;
             if (bounds.size.width + px(0.5) >= need) != fits {
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub fn watch_width(store: std::rc::Rc<std::cell::RefCell<gpui::Bounds<gpui::Pixels>>>) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let was = std::mem::replace(&mut *store.borrow_mut(), bounds);
+            if (was.size.width - bounds.size.width).abs() > px(0.5) {
                 window.refresh();
             }
         },
@@ -1998,4 +2368,75 @@ impl gpui::Element for FadeRight {
     fn paint(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::InspectorElementId>, bounds: gpui::Bounds<gpui::Pixels>, _: &mut (), _: &mut (), window: &mut gpui::Window, cx: &mut gpui::App) {
         self.within(bounds, window, |child, window| child.paint(window, cx));
     }
+}
+
+pub fn sheet_head(t: &Theme, id: &'static str, art: AnyElement, art_size: f32, mark: Option<AnyElement>, kind: impl Into<SharedString>, title: impl Into<SharedString>, sub: Option<AnyElement>) -> Div {
+    let title = title.into();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(16.0))
+        .min_w(px(0.0))
+        .child(div().flex_none().size(t.s(art_size)).child(art))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(t.s(2.0))
+                .min_w(px(0.0))
+                .child(div().flex().flex_row().items_center().gap(t.s(SERVICE_MARK_GAP)).text_size(t.text(TEXT_XS)).font_weight(FontWeight::SEMIBOLD).text_color(t.t_section()).children(mark).child(kind.into()))
+                .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::BOLD).line_height(relative(1.2)).text_color(t.t_em()).line_clamp(3).text_ellipsis().id(id).child(title.clone()).full_text_tip(t, title))
+                .when_some(sub, |d, s| d.child(div().text_color(t.t2()).line_height(relative(1.3)).child(s))),
+        )
+}
+
+pub fn sheet_section_head(t: &Theme, mark: Option<AnyElement>, title: impl Into<SharedString>, sub: Option<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(SERVICE_MARK_GAP))
+        .min_w(px(0.0))
+        .children(mark)
+        .child(div().flex_none().text_size(t.text(TEXT_MD)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(title.into()))
+        .when_some(sub, |d, s| d.child(div().min_w(px(0.0)).truncate().text_size(t.text(TEXT_SM)).text_color(t.t3()).child(s)))
+}
+
+pub fn still_song(t: &Theme, art: AnyElement, title: impl Into<SharedString>, sub: impl Into<SharedString>, seconds: Option<u32>, dimmed: bool, end: Option<AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(IMPORT_ROW_GAP))
+        .h(t.s(MINI_ROW_H))
+        .child(div().flex_none().size(t.s(THUMB)).when(dimmed, |d| d.opacity(ROW_UNAVAILABLE_OPACITY)).child(art))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .line_height(relative(1.32))
+                .when(dimmed, |d| d.opacity(ROW_UNAVAILABLE_OPACITY))
+                .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(title.into()))
+                .child(div().truncate().text_color(t.t2()).child(sub.into())),
+        )
+        .when_some(seconds, |d, s| d.child(div().flex_none().text_color(t.t2()).when(dimmed, |d| d.opacity(ROW_UNAVAILABLE_OPACITY)).child(clock(s))))
+        .children(end)
+}
+
+pub fn missing_art(t: &Theme) -> Div {
+    div().size(t.s(THUMB)).rounded(t.s(R_SM)).bg(t.panel_2()).flex().items_center().justify_center().child(icon(t, "music-note-regular", 16.0, t.t3()))
+}
+
+pub fn list_note(t: &Theme, glyph: &str, text: impl Into<SharedString>, action: Stateful<Div>, label: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s(8.0))
+        .text_size(t.text(TEXT_SM))
+        .text_color(t.t2())
+        .child(icon(t, glyph, 15.0, t.t2()))
+        .child(text.into())
+        .child(action.ml(t.s(4.0)).px(t.s(10.0)).py(t.s(3.0)).rounded_full().text_color(t.t1()).font_weight(FontWeight::MEDIUM).child(hover_pill(t)).child(label.into()))
 }

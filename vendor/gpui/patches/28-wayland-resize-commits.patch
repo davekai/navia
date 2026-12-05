@@ -1,0 +1,127 @@
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -142,6 +142,8 @@
+     pending_frame_callback: Option<wl_callback::WlCallback>,
+     in_progress_configure: Option<InProgressConfigure>,
+     resize_throttle: bool,
++    /// size and scale of the last buffer handed to the compositor.
++    presented_size: Option<(Size<Pixels>, f32)>,
+     in_progress_window_controls: Option<WindowControls>,
+     window_controls: WindowControls,
+     client_inset: Option<Pixels>,
+@@ -571,6 +573,18 @@
+ }
+ 
+ impl WaylandWindowState {
++    /// commits pending surface state now, unless a resize is waiting for its buffer: that commit
++    /// would show the previous buffer under the new size, and the coming present carries it.
++    fn commit_now(&self) {
++        let awaiting_buffer = self.renderer.is_some()
++            && self
++                .presented_size
++                .is_some_and(|presented| presented != (self.bounds.size, self.scale));
++        if !awaiting_buffer {
++            self.surface.commit();
++        }
++    }
++
+     pub(crate) fn new(
+         handle: AnyWindowHandle,
+         surface: wl_surface::WlSurface,
+@@ -666,6 +680,7 @@
+             window_bounds: options.bounds,
+             in_progress_configure: None,
+             resize_throttle: false,
++            presented_size: None,
+             client,
+             appearance,
+             handle,
+@@ -1591,11 +1606,7 @@
+             self.callbacks.borrow_mut().resize = Some(fun);
+         }
+ 
+-        let state = self.state.borrow_mut();
+-        if let Some(viewport) = &state.viewport {
+-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+-        }
+-        update_window(state);
++        update_window(self.state.borrow_mut());
+     }
+ 
+     pub fn resize(&self, size: Size<Pixels>) {
+@@ -2118,10 +2129,21 @@
+             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+             state.pending_frame_callback = Some(callback);
+         }
++        // the destination is double-buffered state: sent only with the buffer of that size, any
++        // other commit would scale the previous buffer to the new size.
++        let target = (state.bounds.size, state.scale);
++        let resized = state.presented_size != Some(target);
++        if resized {
++            set_viewport_destination(state.viewport.as_ref(), target.0);
++        }
+         if renderer.draw(scene) {
++            state.presented_size = Some(target);
+             state.presentation = PresentationState::Presented;
+             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+         } else {
++            if resized && let Some((size, _)) = state.presented_size {
++                set_viewport_destination(state.viewport.as_ref(), size);
++            }
+             state.presentation = state.presentation.failed();
+             self.0.frame_loop.set(FrameLoop::PresentationFailed);
+         }
+@@ -2207,7 +2229,7 @@
+         {
+             // Commit to apply it immediately, otherwise it only takes effect
+             // on the next frame.
+-            state.surface.commit();
++            state.commit_now();
+         }
+     }
+ 
+@@ -2216,7 +2238,7 @@
+         if state.surface_state.set_exclusive_edge(edge) {
+             // Commit to apply it immediately, otherwise it only takes effect
+             // on the next frame.
+-            state.surface.commit();
++            state.commit_now();
+         }
+     }
+ 
+@@ -2226,7 +2248,7 @@
+         if state.surface_state.set_margin(px(top), px(right), px(bottom), px(left)) {
+             // Margins are double-buffered state: commit so the surface moves now, not on the
+             // next frame.
+-            state.surface.commit();
++            state.commit_now();
+         }
+     }
+ 
+@@ -2259,7 +2281,7 @@
+         // Commit so the new input region applies immediately. Otherwise it
+         // waits for the next frame, which could be the very click we want to
+         // allow passing through.
+-        state.surface.commit();
++        state.commit_now();
+     }
+ 
+     fn window_decorations(&self) -> Decorations {
+@@ -2545,6 +2567,17 @@
+     }
+ }
+ 
++fn set_viewport_destination(viewport: Option<&wp_viewport::WpViewport>, size: Size<Pixels>) {
++    let (width, height) = (f32::from(size.width) as i32, f32::from(size.height) as i32);
++    // a zero destination is a protocol error
++    if let Some(viewport) = viewport
++        && width > 0
++        && height > 0
++    {
++        viewport.set_destination(width, height);
++    }
++}
++
+ fn update_window(mut state: RefMut<WaylandWindowState>) {
+     let opaque = !state.is_transparent();
+ 

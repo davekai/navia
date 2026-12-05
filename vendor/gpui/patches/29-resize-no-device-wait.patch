@@ -1,0 +1,20 @@
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -1352,15 +1352,8 @@
+         };
+         let resources = &mut core.resources;
+ 
+-        // Wait for any in-flight GPU work to complete before destroying textures
+-        if let Err(e) = resources.device.poll(wgpu::PollType::Wait {
+-            submission_index: None,
+-            timeout: None,
+-        }) {
+-            warn!("Failed to poll device during resize: {e:?}");
+-        }
+-
+-        // Destroy old textures before allocating new ones to avoid GPU memory spikes
++        // wgpu frees a destroyed texture once the frames in flight that use it finish, so this
++        // needs no device wait; destroying first avoids holding old and new at once
+         if let Some(ref texture) = resources.path_intermediate_texture {
+             texture.destroy();
+         }

@@ -20,6 +20,7 @@ pub enum LinkTarget {
     Mix(SharedString),
     Liked,
     Songs,
+    PublicPlaylist(SharedString),
 }
 
 impl From<&navia_core::queue_order::SourceLink> for LinkTarget {
@@ -34,6 +35,7 @@ impl From<&navia_core::queue_order::SourceLink> for LinkTarget {
             L::Mix(id) => Self::Mix(id.clone().into()),
             L::Liked => Self::Liked,
             L::Songs => Self::Songs,
+            L::PublicPlaylist(id) => Self::PublicPlaylist(id.clone().into()),
         }
     }
 }
@@ -41,15 +43,10 @@ impl From<&navia_core::queue_order::SourceLink> for LinkTarget {
 impl Shell {
     /// sized to its text so only the text reacts; cut short, its full text is its tip. `key` must be unique in the frame.
     pub fn link(&mut self, key: (&'static str, usize), text: SharedString, target: Option<LinkTarget>, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
-        self.link_with(key, text, target, color, true, cx)
-    }
-
-    /// `tip`: off for a name inside a list, whose tip is the whole list.
-    fn link_with(&mut self, key: (&'static str, usize), text: SharedString, target: Option<LinkTarget>, color: Hsla, tip: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         // room above and below, taken back with margins, so a short name is easy to hit without moving.
         let pad = t.s(3.0);
-        let base = div().id(key).min_w(px(0.0)).truncate().text_color(color).py(pad).my(-pad).child(text.clone()).when(tip, |d| d.full_text_tip(&t, text));
+        let base = div().id(key).min_w(px(0.0)).truncate().text_color(color).py(pad).my(-pad).child(text.clone()).full_text_tip(&t, text);
         let Some(target) = target else { return base.into_any_element() };
         base
             .link_cursor()
@@ -83,6 +80,7 @@ impl Shell {
             LinkTarget::Genre(name) => self.open_genre(name, cx),
             LinkTarget::Playlist(id) => self.navigate(Route::Playlist(id), cx),
             LinkTarget::Mix(id) => self.navigate(Route::Mix(id), cx),
+            LinkTarget::PublicPlaylist(id) => self.navigate(Route::SpotifyPlaylist(id), cx),
             LinkTarget::Liked => self.navigate(Route::Liked, cx),
             LinkTarget::Songs => self.open_all_songs(cx),
         }
@@ -92,41 +90,108 @@ impl Shell {
     /// comma-separated; each a link when the library knows them.
     pub fn artist_links(&mut self, key: (&'static str, usize), song: &Song, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
         let names: Vec<SharedString> = if song.artists.len() > 1 { song.artists.clone() } else { vec![song.artist.clone()] };
-        let full = SharedString::from(names.iter().map(|n| n.as_ref()).collect::<Vec<_>>().join(", "));
-        let mut row = div().id(list_key(key)).flex().flex_row().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().full_text_tip(&self.theme, full);
-        let count = names.len();
+        let mut pieces = Vec::new();
         for (k, name) in names.into_iter().enumerate() {
-            let target = self.artist_named(&name).map(|a| LinkTarget::Artist(a.id.clone()));
-            let last = k + 1 == count;
-            // only the last name shortens, so the line reads as one text cut at its end.
-            let link = self.link_with((key.0, key.1 * 16 + k.min(15)), name, target, color, false, cx);
-            row = if last { row.child(link) } else { row.child(div().flex_none().child(link)) };
-            if !last {
-                row = row.child(div().flex_none().mr(px(4.0)).text_color(color).child(","));
+            if k > 0 {
+                pieces.push((SharedString::from(", "), None));
             }
+            let target = self.artist_named(&name).map(|a| LinkTarget::Artist(a.id.clone()));
+            pieces.push((name, target));
         }
-        row.into_any_element()
+        self.link_list(key, pieces, color, cx)
     }
 
     /// A credit line like "A, B & C", with each known artist as its own link and the separators
     /// as plain text. A credit the library knows as one artist is one link.
     pub fn artist_name_links(&mut self, key: (&'static str, usize), credit: &SharedString, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div().id(list_key(key)).flex().flex_row().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_color(color).full_text_tip(&self.theme, credit.clone());
         if let Some(a) = self.artist_named(credit) {
-            let id = a.id.clone();
-            return row.child(self.link_with(key, credit.clone(), Some(LinkTarget::Artist(id)), color, false, cx)).into_any_element();
+            let target = Some(LinkTarget::Artist(a.id.clone()));
+            return self.link_list(key, vec![(credit.clone(), target)], color, cx);
         }
-        let mut k = 0;
-        for (piece, is_name) in split_credit(credit) {
-            if !is_name {
-                row = row.child(div().flex_none().whitespace_nowrap().child(SharedString::from(piece.replace(' ', "\u{00a0}"))));
-                continue;
+        let pieces = split_credit(credit)
+            .into_iter()
+            .map(|(piece, is_name)| {
+                let target = is_name.then(|| self.artist_named(&SharedString::from(piece.clone())).map(|a| LinkTarget::Artist(a.id.clone()))).flatten();
+                (SharedString::from(piece), target)
+            })
+            .collect();
+        self.link_list(key, pieces, color, cx)
+    }
+
+    fn link_list(&mut self, key: (&'static str, usize), pieces: Vec<(SharedString, Option<LinkTarget>)>, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let id = list_key(key);
+        let mut text = String::new();
+        let mut links: Vec<(std::ops::Range<usize>, LinkTarget)> = Vec::new();
+        for (piece, target) in pieces {
+            let start = text.len();
+            text.push_str(&piece);
+            if let Some(target) = target {
+                links.push((start..text.len(), target));
             }
-            let target = self.artist_named(&SharedString::from(piece.clone())).map(|a| LinkTarget::Artist(a.id.clone()));
-            row = row.child(self.link_with((key.0, key.1 * 16 + k.min(15)), piece.into(), target, color, false, cx));
-            k += 1;
         }
-        row.into_any_element()
+        let text = SharedString::from(text);
+        let hovered = self.hovered_link.as_ref().filter(|(at, _)| *at == id).map(|(_, range)| range.clone());
+        let underline = gpui::HighlightStyle { underline: Some(gpui::UnderlineStyle { thickness: px(crate::theme::size::LINK_UNDERLINE), ..Default::default() }), ..Default::default() };
+        let styled = gpui::StyledText::new(text.clone()).with_highlights(hovered.clone().map(|range| (range, underline)));
+        let layout = styled.layout().clone();
+        let links = std::rc::Rc::new(links);
+        let link_at = move |position: gpui::Point<gpui::Pixels>| -> Option<(std::ops::Range<usize>, LinkTarget)> {
+            let index = layout.index_for_position(position).ok()?;
+            links.iter().find(|(range, _)| range.contains(&index)).cloned()
+        };
+        let link_at = std::rc::Rc::new(link_at);
+        let pad = t.s(3.0);
+        div()
+            .id(id.clone())
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(color)
+            .py(pad)
+            .my(-pad)
+            .child(styled)
+            .full_text_tip(&t, text)
+            .when(hovered.is_some(), |d| d.link_cursor())
+            .on_mouse_move({
+                let (id, link_at) = (id.clone(), link_at.clone());
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let over = link_at(event.position).map(|(range, _)| (id.clone(), range));
+                    let mine = this.hovered_link.as_ref().is_some_and(|(at, _)| *at == id);
+                    if (over.is_some() || mine) && this.hovered_link != over {
+                        this.hovered_link = over;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_hover({
+                let id = id.clone();
+                cx.listener(move |this, inside: &bool, _, cx| {
+                    if !*inside && this.hovered_link.as_ref().is_some_and(|(at, _)| *at == id) {
+                        this.hovered_link = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let link_at = link_at.clone();
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, _| {
+                    let m = event.modifiers;
+                    if !(m.shift || m.control || m.platform) && link_at(event.position).is_some() {
+                        this.link_pressed = Some(std::time::Instant::now());
+                    }
+                })
+            })
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let m = event.modifiers();
+                if m.secondary(cx) || m.shift {
+                    return;
+                }
+                let Some((_, target)) = event.mouse_position().and_then(|at| link_at(at)) else { return };
+                cx.stop_propagation();
+                this.link_pressed = None;
+                this.follow_link(target, cx);
+            }))
+            .into_any_element()
     }
 
     pub fn album_link(&mut self, key: (&'static str, usize), song: &Song, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
@@ -140,7 +205,6 @@ impl Shell {
     }
 }
 
-/// a list's own id beside its links' `(key.0, key.1 * 16 + k)`.
 fn list_key(key: (&'static str, usize)) -> gpui::ElementId {
     gpui::ElementId::Name(format!("{}-list-{}", key.0, key.1).into())
 }

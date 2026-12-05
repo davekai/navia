@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui::SharedString;
 
 pub use navia_core::library::discography::ReleaseSection;
+pub use navia_core::library::top::TopRange;
 
 /// An artist's albums by section, as indexes into `Library::albums`.
 pub type Discography = Vec<(ReleaseSection, Vec<u32>)>;
@@ -51,13 +52,68 @@ pub struct LyricLine {
     pub text: SharedString,
     /// False when the server's lyrics have no timing, so every line has `start_ms` 0.
     pub synced: bool,
-    /// The core's line when the server gave real word timing, for the word fill. `None` estimates
-    /// it from the line's length.
+    pub end_ms: Option<u32>,
     pub timed: Option<std::sync::Arc<navia_core::lyrics::LyricLine>>,
     /// the line's bracketed backing vocals, shown smaller under it while current.
     pub backing: Option<SharedString>,
+    pub backing_timed: Option<std::sync::Arc<navia_core::lyrics::LyricLine>>,
+    pub voice: u32,
     /// the bracketed part comes before the main words, so it's sung, and filled, first.
     pub backing_first: bool,
+    pub rtl: bool,
+    pub layers: std::sync::Arc<[LyricLayer]>,
+    pub seconds: Vec<Option<SharedString>>,
+}
+
+pub use navia_core::lyrics::LayerKind;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LyricLayer {
+    pub kind: LayerKind,
+    pub lang: SharedString,
+}
+
+impl LyricLayer {
+    pub fn key(&self) -> String {
+        let kind = match self.kind {
+            LayerKind::Translation => "translation",
+            LayerKind::Pronunciation => "pronunciation",
+        };
+        format!("{kind}:{}", self.lang)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (kind, lang) = key.split_once(':').unwrap_or((key, ""));
+        let kind = match kind {
+            "translation" => LayerKind::Translation,
+            "pronunciation" => LayerKind::Pronunciation,
+            _ => return None,
+        };
+        Some(Self { kind, lang: lang.to_string().into() })
+    }
+
+    pub fn in_lines(lines: &[LyricLine]) -> Vec<Self> {
+        lines.iter().find(|l| !l.layers.is_empty()).map(|l| l.layers.to_vec()).unwrap_or_default()
+    }
+
+    pub fn language(&self) -> Option<String> {
+        navia_core::lyrics::language_code(&self.lang)
+    }
+
+    pub fn native_name(&self) -> Option<&'static str> {
+        navia_core::lyrics::native_language_name(&self.lang)
+    }
+}
+
+impl LyricLine {
+    pub fn second(&self, layer: Option<&LyricLayer>) -> Option<&SharedString> {
+        let at = self.layers.iter().position(|l| Some(l) == layer)?;
+        self.seconds.get(at)?.as_ref()
+    }
+
+    pub fn right(&self) -> bool {
+        self.rtl != (self.voice > 0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +261,7 @@ pub struct Artist {
     pub image: Option<SharedString>,
     pub plays: u32,
     pub starred: bool,
+    pub performer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +376,7 @@ pub struct HomeTaste {
     pub stations: Vec<(u32, Vec<u32>)>,
     /// Essentials: played artists with enough top songs, best lately first.
     pub essentials: Vec<u32>,
+    pub inspired: Vec<u32>,
 }
 
 /// One of today's mixes on For You.
@@ -334,8 +392,8 @@ pub struct MixInfo {
     pub duration_s: u32,
     /// Main artists in order of first appearance, for the "A, B, C and more" line.
     pub artists: Vec<SharedString>,
-    /// The first four different albums, which make its cover like a playlist's grid.
     pub covers: Vec<SharedString>,
+    pub seed: Option<u32>,
 }
 
 /// Discover's For You. Albums are indexes into `Library::albums` and songs are row ids. Rows are
@@ -348,12 +406,59 @@ pub struct ForYouPage {
     pub forgotten: Vec<u32>,
     pub on_this_day: Vec<u32>,
     pub not_played_recently: Vec<u32>,
+    pub top: Vec<TopRows>,
     /// today's mixes are still being made, so an empty page isn't final.
     pub loading: bool,
 }
 
-/// The only data contract the UI needs from a library. The shell owns playback state, and the
-/// library answers questions about content. Safe to call from background threads.
+#[derive(Clone, Debug)]
+pub struct TopRows {
+    pub range: TopRange,
+    pub songs: Vec<u32>,
+    pub albums: Vec<u32>,
+    pub artists: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoundupItem {
+    pub id: SharedString,
+    pub title: SharedString,
+    pub sub: SharedString,
+    pub art: Option<SharedString>,
+    pub plays: u32,
+    pub minutes: u32,
+    pub duration: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoundupPage {
+    pub year: i32,
+    pub banner: bool,
+    pub complete: bool,
+    pub plays: u32,
+    pub minutes: u32,
+    pub songs: u32,
+    pub artists: u32,
+    pub cards: Vec<navia_core::library::roundup::RoundupCard>,
+    pub top_songs: Vec<RoundupItem>,
+    pub top_artists: Vec<RoundupItem>,
+    pub top_albums: Vec<RoundupItem>,
+    pub months: Vec<(u32, RoundupItem)>,
+    pub biggest_day: Option<(i64, u32, u32, RoundupItem)>,
+    pub first: Option<(RoundupItem, i64)>,
+    pub last: Option<(RoundupItem, i64)>,
+    pub genres: Vec<(SharedString, f64)>,
+    pub new_artists: u32,
+    pub top_new_artists: Vec<RoundupItem>,
+    pub streak: (u32, i64, i64, u32),
+    pub active_days: u32,
+    pub laps: u32,
+    pub top_artist_song: Option<RoundupItem>,
+    pub top_album_song: Option<RoundupItem>,
+    pub top_genre_song: Option<RoundupItem>,
+    pub top_new_artist_song: Option<RoundupItem>,
+}
+
 pub trait Library: Send + Sync + 'static {
     /// All songs, most played first.
     fn songs(&self) -> Arc<Vec<Song>>;
@@ -375,8 +480,6 @@ pub trait Library: Send + Sync + 'static {
         let _ = px;
         self.album_artwork(id)
     }
-    /// whether the art last given for `id` was the server's no-cover placeholder, to be asked for
-    /// again after `navia_core::artwork::NO_STORE_TTL` rather than kept.
     fn artwork_is_placeholder(&self, id: &str) -> bool {
         let _ = id;
         false
@@ -402,6 +505,12 @@ pub trait Library: Send + Sync + 'static {
     }
     /// Lyric lines in order, empty if the song has none. Every line at 0 means unsynced.
     fn lyrics(&self, song_id: &str) -> Vec<LyricLine>;
+    fn chorus_ms(&self, _song_id: &str) -> Option<u32> {
+        None
+    }
+    fn refreshed_lyrics(&self, _song_id: &str) -> Option<Vec<LyricLine>> {
+        None
+    }
     /// lyricists, else composers (OpenSubsonic `contributors`); empty when the server credits neither.
     fn lyrics_writers(&self, _song_id: &str) -> Vec<String> {
         Vec::new()
@@ -458,6 +567,9 @@ pub trait Library: Send + Sync + 'static {
     fn playlist_entry_count(&self, _playlist_id: &str) -> usize {
         0
     }
+    fn playlist_loading(&self, _playlist_id: &str) -> bool {
+        false
+    }
     fn playlist_songs(&self, _playlist_id: &str) -> Vec<u32> {
         Vec::new()
     }
@@ -478,6 +590,9 @@ pub trait Library: Send + Sync + 'static {
     /// The artist's best-known songs, with duplicates removed, as indexes into `songs`.
     fn artist_top_songs(&self, _artist_id: &str) -> Vec<u32> {
         Vec::new()
+    }
+    fn essential_songs(&self, artist_id: &str) -> Vec<u32> {
+        self.artist_top_songs(artist_id)
     }
     /// All the artist's songs, when there are no top songs to play.
     fn artist_songs(&self, _artist_id: &str) -> Vec<u32> {
@@ -527,7 +642,20 @@ pub trait Library: Send + Sync + 'static {
     fn can_share(&self) -> bool {
         false
     }
-    /// For You. Sample data only has Not Played Recently, from the albums' own dates.
+    fn roundup_years(&self) -> Vec<i32> {
+        Vec::new()
+    }
+    fn roundup_year(&self, _year: i32) -> Option<Arc<RoundupPage>> {
+        None
+    }
+    fn roundup(&self) -> Option<Arc<RoundupPage>> {
+        None
+    }
+    fn artist_picks(&self) -> Option<Arc<Vec<u32>>> {
+        None
+    }
+    fn save_artist_picks(&self, _ids: &[String]) {}
+    fn artist_picks_later(&self) {}
     fn for_you(&self) -> Arc<ForYouPage> {
         let albums = self.albums();
         let now = navia_core::library::taste::now_unix();
@@ -536,8 +664,8 @@ pub trait Library: Send + Sync + 'static {
         stale.truncate(20);
         Arc::new(ForYouPage { not_played_recently: stale, ..Default::default() })
     }
-    /// Recent-taste rows. Without dated plays, as in sample data, it uses all-time order, picks the
-    /// first played artist with four albums for World of, and skips rows that need dates.
+    fn set_home_on_screen(&self, _on: bool) {}
+    fn recommendations_changed(&self) {}
     fn home_taste(&self) -> HomeTaste {
         let (artists, albums) = (self.artists(), self.albums());
         let played_artists: Vec<u32> = (0..artists.len() as u32).filter(|i| artists[*i as usize].plays > 0).collect();
@@ -548,13 +676,13 @@ pub trait Library: Send + Sync + 'static {
             .iter()
             .take(navia_core::stations::CANDIDATES)
             .filter_map(|seed| {
-                let mut neighbours: Vec<u32> = Vec::new();
+                let mut neighbors: Vec<u32> = Vec::new();
                 for name in self.artist_info(&artists[*seed as usize].id).similar {
-                    if let Some(i) = by_name.get(name.as_ref()).copied().filter(|i| i != seed && artists[*i as usize].image.is_some() && !neighbours.contains(i)) {
-                        neighbours.push(i);
+                    if let Some(i) = by_name.get(name.as_ref()).copied().filter(|i| i != seed && artists[*i as usize].image.is_some() && !neighbors.contains(i)) {
+                        neighbors.push(i);
                     }
                 }
-                (neighbours.len() >= navia_core::stations::MIN_NEIGHBOURS).then_some((*seed, neighbours))
+                (neighbors.len() >= navia_core::stations::MIN_NEIGHBORS).then_some((*seed, neighbors))
             })
             .take(navia_core::stations::STATIONS_MAX)
             .collect();

@@ -69,10 +69,10 @@ pub struct Prefs {
     pub sidebar_open: bool,
     /// Interface size in percent, 70 to 130.
     pub zoom: u32,
+    pub zoom_rebased: bool,
     pub accent: u32,
     /// follows the desktop's accent, snapped to the closest preset, instead of `accent`.
     pub accent_system: bool,
-    pub accent_system_migrated: bool,
     pub volume: f32,
     pub muted: bool,
     /// The user's Translucency choice. `None` follows the desktop, on only where blur behind
@@ -98,10 +98,12 @@ pub struct Prefs {
     pub lyric_blur: bool,
     /// lyric effects.
     pub lyric_effects: bool,
-    /// off, the current line lights whole, with no rising words.
-    pub lyric_sweep: bool,
+    pub lyric_sweep: LyricSweep,
+    pub lyric_sweep_migrated: bool,
     /// off, bracketed backing vocals stay inline, as written.
     pub backing_vocals_line: bool,
+    pub lyric_layer: Option<crate::model::LyricLayer>,
+    pub lyric_layer_last: Option<crate::model::LyricLayer>,
     pub between_songs: BetweenSongs,
     /// Crossfade length, 1 to 12 seconds.
     pub crossfade_s: u32,
@@ -120,8 +122,7 @@ pub struct Prefs {
     pub autoplay: bool,
     /// Shuffle style, Fewer Repeats by default or Standard.
     pub shuffle_style: navia_core::queue_order::ShuffleStyle,
-    /// Each playlist's column sort, like "title:asc", by playlist id. Without one a playlist keeps
-    /// its own order.
+    pub smart_shuffle: bool,
     pub playlist_sorts: std::collections::HashMap<String, String>,
     /// Scrobbling choices by account (`Library::account_key`). A missing entry means on. Private
     /// mode overrides it. The legacy `scrobble` field is ignored because it never reflected a choice.
@@ -146,10 +147,10 @@ pub struct Prefs {
     pub mini_at: Option<(f32, f32)>,
     /// The one-time Always on Top hint was dismissed, on desktops without layer-shell.
     pub mini_hint_seen: bool,
-    /// Minimizing the main window opens the mini player. Off by default.
+    pub spotify_step_asked: bool,
     pub mini_on_minimize: bool,
-    /// Keep playing in the tray when the window closes, the default, or quit. Without a tray host,
-    /// closing always quits.
+    pub mini_line: MiniLine,
+    pub top_nav: TopNav,
     pub close_to_tray: bool,
     /// Check for updates automatically. On by default.
     pub check_updates: bool,
@@ -158,6 +159,67 @@ pub struct Prefs {
     pub artist_split: bool,
     /// the time under the seek bar shows what's left (`-1:23`) rather than the length.
     pub time_remaining: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LyricSweep {
+    Off,
+    Words,
+    #[default]
+    All,
+}
+
+impl LyricSweep {
+    const KEYS: [(Self, &'static str); 3] = [(Self::Off, "off"), (Self::Words, "words"), (Self::All, "all")];
+
+    fn from_saved(value: &Value) -> Option<Self> {
+        match value {
+            Value::Bool(on) => Some(if *on { Self::All } else { Self::Off }),
+            Value::String(key) => Self::KEYS.iter().find(|k| k.1 == key).map(|k| k.0),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MiniLine {
+    #[default]
+    Lyrics,
+    Album,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TopNav {
+    #[default]
+    Always,
+    Auto,
+    Off,
+}
+
+impl TopNav {
+    pub fn id(self) -> &'static str {
+        match self {
+            TopNav::Always => "always",
+            TopNav::Auto => "auto",
+            TopNav::Off => "off",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "auto" => TopNav::Auto,
+            "off" => TopNav::Off,
+            _ => TopNav::Always,
+        }
+    }
+
+    pub fn pill_shown(self, sidebar_shown: bool) -> bool {
+        match self {
+            TopNav::Always => true,
+            TopNav::Auto => !sidebar_shown,
+            TopNav::Off => false,
+        }
+    }
 }
 
 /// Where Discord's album art comes from.
@@ -171,7 +233,7 @@ pub enum DiscordArt {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { mode: PlayerMode::Dock, view: DockView::Artwork, sidebar_open: true, zoom: 100, accent: crate::color::DEFAULT_ACCENT, accent_system: false, accent_system_migrated: false, volume: 80.0, muted: false, translucent: None, system_title_bar: false, dock_width: crate::theme::size::DOCK_W, sidebar_width: crate::theme::size::SIDEBAR_W, private_mode: false, share_listening: false, listeners_control: false, spotify_friends: Vec::new(), lanyard_address: String::new(), lyric_blur: true, lyric_effects: true, lyric_sweep: true, backing_vocals_line: true, between_songs: BetweenSongs::Gapless, crossfade_s: 6, output_device: None, sidebar_orders: Default::default(), sidebar_pins: Default::default(), columns: [true, true, false, false, false], album_columns: [true, false, true], autoplay: true, shuffle_style: Default::default(), playlist_sorts: Default::default(), scrobble_choices: Default::default(), offline_accounts: Default::default(), discord_status: false, discord_art: DiscordArt::MatchPublic, discord_public_address: String::new(), discord_covers_from: Default::default(), library_sync: true, language: None, mini_size: None, mini_at: None, mini_hint_seen: false, mini_on_minimize: false, close_to_tray: true, check_updates: true, album_split: false, artist_split: false, time_remaining: false }
+        Self { mode: PlayerMode::Dock, view: DockView::Artwork, sidebar_open: true, zoom: 100, zoom_rebased: false, accent: crate::color::DEFAULT_ACCENT, accent_system: false, volume: 80.0, muted: false, translucent: None, system_title_bar: false, dock_width: crate::theme::size::DOCK_W, sidebar_width: crate::theme::size::SIDEBAR_W, private_mode: false, share_listening: false, listeners_control: false, spotify_friends: Vec::new(), lanyard_address: String::new(), lyric_blur: true, lyric_effects: true, lyric_sweep: LyricSweep::All, lyric_sweep_migrated: false, backing_vocals_line: true, lyric_layer: None, lyric_layer_last: None, between_songs: BetweenSongs::Gapless, crossfade_s: 6, output_device: None, sidebar_orders: Default::default(), sidebar_pins: Default::default(), columns: [true, true, false, false, false], album_columns: [true, false, true], autoplay: true, shuffle_style: Default::default(), smart_shuffle: false, playlist_sorts: Default::default(), scrobble_choices: Default::default(), offline_accounts: Default::default(), discord_status: false, discord_art: DiscordArt::MatchPublic, discord_public_address: String::new(), discord_covers_from: Default::default(), library_sync: true, language: None, mini_size: None, mini_at: None, mini_hint_seen: false, spotify_step_asked: false, mini_on_minimize: false, mini_line: MiniLine::Lyrics, top_nav: TopNav::Always, close_to_tray: true, check_updates: true, album_split: false, artist_split: false, time_remaining: false }
     }
 }
 
@@ -229,13 +291,31 @@ impl Prefs {
         self.translucent.unwrap_or(blur_detected)
     }
 
-    /// one-release migration: every install moves to the System accent once, then later choices stick. true when it ran.
-    pub fn migrate_to_system_accent(&mut self) -> bool {
-        if self.accent_system_migrated {
+    pub fn sweeps_timed(&self) -> bool {
+        self.lyric_effects && self.lyric_sweep != LyricSweep::Off
+    }
+
+    pub fn sweeps_untimed(&self) -> bool {
+        self.lyric_effects && self.lyric_sweep == LyricSweep::All
+    }
+
+    pub fn migrate_lyric_sweep(&mut self) -> bool {
+        if self.lyric_sweep_migrated {
             return false;
         }
-        self.accent_system = true;
-        self.accent_system_migrated = true;
+        self.lyric_sweep = LyricSweep::Words;
+        self.lyric_sweep_migrated = true;
+        true
+    }
+
+    pub fn migrate_zoom(&mut self) -> bool {
+        if self.zoom_rebased {
+            return false;
+        }
+        if self.zoom == 95 {
+            self.zoom = 100;
+        }
+        self.zoom_rebased = true;
         true
     }
 
@@ -260,6 +340,7 @@ impl Prefs {
         if let Some(z) = value.get("zoom").and_then(Value::as_u64) {
             prefs.zoom = z.clamp(70, 130) as u32;
         }
+        prefs.zoom_rebased = value.get("zoom_rebased").and_then(Value::as_bool).unwrap_or(false);
         if let Some(a) = value.get("accent").and_then(Value::as_str) {
             if let Ok(c) = u32::from_str_radix(a.trim_start_matches('#'), 16) {
                 prefs.accent = c;
@@ -268,7 +349,6 @@ impl Prefs {
         if let Some(on) = value.get("accent_system").and_then(Value::as_bool) {
             prefs.accent_system = on;
         }
-        prefs.accent_system_migrated = value.get("accent_system_migrated").and_then(Value::as_bool).unwrap_or(false);
         if let Some(v) = value.get("volume").and_then(Value::as_f64) {
             prefs.volume = v as f32;
         }
@@ -311,6 +391,7 @@ impl Prefs {
         if value.get("shuffle_style").and_then(Value::as_str) == Some("standard") {
             prefs.shuffle_style = navia_core::queue_order::ShuffleStyle::Standard;
         }
+        prefs.smart_shuffle = value.get("smart_shuffle").and_then(Value::as_bool).unwrap_or(false);
         if let Some(map) = value.get("playlist_sorts").and_then(Value::as_object) {
             prefs.playlist_sorts = map.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
         }
@@ -328,11 +409,16 @@ impl Prefs {
         if let Some(b) = value.get("lyric_effects").and_then(Value::as_bool) {
             prefs.lyric_effects = b;
         }
-        if let Some(b) = value.get("lyric_sweep").and_then(Value::as_bool) {
-            prefs.lyric_sweep = b;
+        if let Some(sweep) = value.get("lyric_sweep").and_then(LyricSweep::from_saved) {
+            prefs.lyric_sweep = sweep;
         }
+        prefs.lyric_sweep_migrated = value.get("lyric_sweep_migrated").and_then(Value::as_bool).unwrap_or(false);
         if let Some(b) = value.get("backing_vocals_line").and_then(Value::as_bool) {
             prefs.backing_vocals_line = b;
+        }
+        prefs.lyric_layer = value.get("lyric_layer").and_then(Value::as_str).and_then(crate::model::LyricLayer::from_key);
+        if let Some(layer) = value.get("lyric_layer_last").and_then(Value::as_str).and_then(crate::model::LyricLayer::from_key) {
+            prefs.lyric_layer_last = Some(layer);
         }
         prefs.language = value.get("language").and_then(Value::as_str).filter(|l| *l != "system").map(str::to_string);
         if let Some(s) = value.get("between_songs").and_then(Value::as_str) {
@@ -378,7 +464,10 @@ impl Prefs {
             prefs.mini_at = x.as_f64().zip(y.as_f64()).map(|(x, y)| (x as f32, y as f32));
         }
         prefs.mini_hint_seen = value.get("mini_hint_seen").and_then(Value::as_bool).unwrap_or(false);
+        prefs.spotify_step_asked = value.get("spotify_step_asked").and_then(Value::as_bool).unwrap_or(false);
         prefs.mini_on_minimize = value.get("mini_on_minimize").and_then(Value::as_bool).unwrap_or(false);
+        prefs.top_nav = TopNav::from_id(value.get("top_nav").and_then(Value::as_str).unwrap_or_default());
+        prefs.mini_line = if value.get("mini_line").and_then(Value::as_str) == Some("album") { MiniLine::Album } else { MiniLine::Lyrics };
         prefs.close_to_tray = value.get("close_to_tray").and_then(Value::as_bool).unwrap_or(true);
         prefs.check_updates = value.get("check_updates").and_then(Value::as_bool).unwrap_or(true);
         prefs.time_remaining = value.get("time_remaining").and_then(Value::as_bool).unwrap_or(false);
@@ -410,9 +499,9 @@ impl Prefs {
             },
             "sidebar": self.sidebar_open,
             "zoom": self.zoom,
+            "zoom_rebased": self.zoom_rebased,
             "accent": format!("#{:06X}", self.accent),
             "accent_system": self.accent_system,
-            "accent_system_migrated": self.accent_system_migrated,
             "volume": self.volume,
             "muted": self.muted,
             "translucency_choice": self.translucent,
@@ -426,8 +515,11 @@ impl Prefs {
             "sidebar_width": self.sidebar_width,
             "lyric_blur": self.lyric_blur,
             "lyric_effects": self.lyric_effects,
-            "lyric_sweep": self.lyric_sweep,
+            "lyric_sweep": LyricSweep::KEYS.iter().find(|k| k.0 == self.lyric_sweep).map_or("all", |k| k.1),
+            "lyric_sweep_migrated": self.lyric_sweep_migrated,
             "backing_vocals_line": self.backing_vocals_line,
+            "lyric_layer": self.lyric_layer.as_ref().map_or_else(|| "off".to_string(), crate::model::LyricLayer::key),
+            "lyric_layer_last": self.lyric_layer_last.as_ref().map(crate::model::LyricLayer::key),
             "language": self.language,
             "between_songs": match self.between_songs {
                 BetweenSongs::Gapless => "gapless",
@@ -454,11 +546,15 @@ impl Prefs {
             "album_columns": crate::view_rows::AlbumCol::ALL.iter().filter(|c| self.album_columns[**c as usize]).map(|c| c.key()).collect::<Vec<_>>(),
             "autoplay": self.autoplay,
             "shuffle_style": if self.shuffle_style == navia_core::queue_order::ShuffleStyle::Standard { "standard" } else { "fewer" },
+            "smart_shuffle": self.smart_shuffle,
             "playlist_sorts": self.playlist_sorts,
             "mini_size": self.mini_size.map(|(w, h)| [w, h]),
             "mini_at": self.mini_at.map(|(x, y)| [x, y]),
             "mini_hint_seen": self.mini_hint_seen,
+            "spotify_step_asked": self.spotify_step_asked,
             "mini_on_minimize": self.mini_on_minimize,
+            "top_nav": self.top_nav.id(),
+            "mini_line": if self.mini_line == MiniLine::Album { "album" } else { "lyrics" },
             "close_to_tray": self.close_to_tray,
             "check_updates": self.check_updates,
             "album_layout": if self.album_split { "split" } else { "grid" },
@@ -470,21 +566,46 @@ impl Prefs {
 }
 
 #[cfg(test)]
-mod system_accent_migration_tests {
+mod migration_tests {
     use super::*;
 
     #[test]
-    fn a_saved_colour_moves_to_system_once() {
-        let mut prefs = Prefs { accent: 0xf2685c, ..Prefs::default() };
-        assert!(prefs.migrate_to_system_accent());
-        assert!(prefs.accent_system && prefs.accent_system_migrated);
-        assert_eq!(prefs.accent, 0xf2685c);
+    fn the_lyric_sweep_switch_becomes_its_choice() {
+        assert_eq!(LyricSweep::from_saved(&Value::Bool(true)), Some(LyricSweep::All));
+        assert_eq!(LyricSweep::from_saved(&Value::Bool(false)), Some(LyricSweep::Off));
+        for (choice, key) in LyricSweep::KEYS {
+            assert_eq!(LyricSweep::from_saved(&Value::String(key.into())), Some(choice));
+        }
+        assert_eq!(LyricSweep::from_saved(&Value::String("later".into())), None);
+        assert_eq!(Prefs::default().lyric_sweep, LyricSweep::All);
     }
 
     #[test]
-    fn a_choice_after_the_migration_sticks() {
-        let mut prefs = Prefs { accent: 0x8b7cf6, accent_system: false, accent_system_migrated: true, ..Prefs::default() };
-        assert!(!prefs.migrate_to_system_accent());
-        assert!(!prefs.accent_system);
+    fn every_sweep_moves_to_word_timed_once() {
+        for sweep in [LyricSweep::Off, LyricSweep::Words, LyricSweep::All] {
+            let mut prefs = Prefs { lyric_sweep: sweep, ..Prefs::default() };
+            assert!(prefs.migrate_lyric_sweep());
+            assert_eq!(prefs.lyric_sweep, LyricSweep::Words);
+        }
+    }
+
+    #[test]
+    fn a_saved_95_moves_to_100_once() {
+        let mut prefs = Prefs { zoom: 95, ..Prefs::default() };
+        assert!(prefs.migrate_zoom());
+        assert_eq!(prefs.zoom, 100);
+        prefs.zoom = 95;
+        assert!(!prefs.migrate_zoom());
+        assert_eq!(prefs.zoom, 95);
+        let mut other = Prefs { zoom: 110, ..Prefs::default() };
+        assert!(other.migrate_zoom());
+        assert_eq!(other.zoom, 110);
+    }
+
+    #[test]
+    fn a_sweep_chosen_after_the_migration_sticks() {
+        let mut prefs = Prefs { lyric_sweep: LyricSweep::All, lyric_sweep_migrated: true, ..Prefs::default() };
+        assert!(!prefs.migrate_lyric_sweep());
+        assert_eq!(prefs.lyric_sweep, LyricSweep::All);
     }
 }
