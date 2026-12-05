@@ -19,7 +19,7 @@ struct FilterRow: View {
 
     var body: some View {
         let candidates = filters.shown
-        let opening = shell.popups.filter.flatMap { $0.filters === filters ? $0.id : nil } ?? filters.pendingOpen
+        let opening = filters.popover
         let fold = ChipFold.fold(widths: candidates.map { widths[$0] ?? 0 }, keep: candidates.map { filters.value($0) != nil },
                                  pin: opening.flatMap { candidates.firstIndex(of: $0) } ?? -1, moreW: moreW,
                                  endW: filters.isFiltering ? endW : 0, gap: T.chipGap, room: room, rest: !filters.rest.isEmpty)
@@ -45,32 +45,31 @@ struct FilterRow: View {
     /// Folded chips in line order, then the filters outside the main set, then Clear All and Save if they didn't fit.
     /// A picked filter joins the line and opens.
     private func more(_ folded: [SongFilterId], end: Bool) -> some View {
-        FilterChip(menu: true, action: {}) {
+        FilterChip(menu: true, entries: {
+            let chips = folded.map { id -> MenuEntry in
+                let info = filters.info(id), value = filters.value(id)
+                let title = value.map { info.kind == .toggle ? L(info.label) : L(info.label) + ": " + filters.summary(id, $0) } ?? L(info.label)
+                return entry(id, title: title, checked: value != nil)
+            }
+            let rest = filters.rest.map { id in entry(id, title: L(filters.info(id).label), checked: false) }
+            var ends: [MenuEntry] = []
+            if end {
+                ends = [.divider, MenuEntry(title: L("Clear All")) { filters.clear() }]
+                if offersSave { ends.append(MenuEntry(title: L("Save as Smart Playlist"), enabled: save != nil) { save?() }) }
+            }
+            return chips + rest + ends
+        }) {
             Image(systemName: "plus").font(.system(size: T.chipGlyph, weight: .bold))
             Text(L("More Filters"))
         }
-        .overlay {
-            MenuHitArea {
-                let chips = folded.map { id -> MenuEntry in
-                    let info = filters.info(id), value = filters.value(id)
-                    let title = value.map { info.kind == .toggle ? L(info.label) : L(info.label) + ": " + filters.summary(id, $0) } ?? L(info.label)
-                    return MenuEntry(title: title, checked: value != nil) {
-                        if info.kind == .toggle { filters.set(id, value == nil ? .on : nil) } else { filters.pendingOpen = id }
-                    }
-                }
-                let rest = filters.rest.map { id in
-                    MenuEntry(title: L(filters.info(id).label)) {
-                        if !filters.added.contains(id) { filters.added.append(id) }
-                        if filters.info(id).kind == .toggle { filters.set(id, .on) } else { filters.pendingOpen = id }
-                    }
-                }
-                var ends: [MenuEntry] = []
-                if end {
-                    ends = [.divider, MenuEntry(title: L("Clear All")) { filters.clear() }]
-                    if offersSave { ends.append(MenuEntry(title: L("Save as Smart Playlist"), enabled: save != nil) { save?() }) }
-                }
-                return chips + rest + ends
-            }
+    }
+
+    private func entry(_ id: SongFilterId, title: String, checked: Bool) -> MenuEntry {
+        let keep = { if !filters.added.contains(id) { filters.added.append(id) } }
+        switch filters.info(id).kind {
+        case .toggle: return MenuEntry(title: title, checked: checked) { keep(); filters.set(id, filters.value(id) == nil ? .on : nil) }
+        case .list where filters.info(id).find == nil: return MenuEntry(title: title, checked: checked, submenu: filterMenu(filters, id, picked: keep))
+        default: return MenuEntry(title: title, checked: checked) { keep(); filters.popover = id }
         }
     }
 
@@ -101,85 +100,128 @@ struct FilterRow: View {
     }
 }
 
-/// One filter's chip, which knows its place so its popover can open under it. `measuring` makes an unseen copy for
-/// measuring the fold.
+struct ChoiceChipRow<Value: Hashable>: View {
+    struct Choice: Hashable {
+        let value: Value
+        let label: String
+    }
+
+    let choices: [Choice]
+    let chosen: Value
+    let label: String
+    let choose: (Value) -> Void
+    @State private var widths: [Value: CGFloat] = [:]
+    @State private var moreW: CGFloat = 0
+    @State private var room: CGFloat = 0
+
+    var body: some View {
+        let fold = ChipFold.fold(widths: choices.map { widths[$0.value] ?? 0 }, keep: choices.map { _ in false }, pin: choices.firstIndex { $0.value == chosen } ?? -1,
+                                 moreW: moreW, endW: 0, gap: T.chipGap, room: room, rest: false)
+        let folded = zip(choices, fold.shown).filter { !$0.1 }.map(\.0)
+        HStack(spacing: T.chipGap) {
+            ForEach(zip(choices, fold.shown).filter(\.1).map(\.0), id: \.self) { chip($0) }
+            if fold.more { more(folded) }
+        }
+        // `minWidth: 0`, or a line that's too long would widen the page instead of folding.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: T.chipH, maxHeight: T.chipH, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { room = $0 }
+        .background(alignment: .topLeading) { measure }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+
+    private func chip(_ choice: Choice) -> some View {
+        let on = choice.value == chosen
+        return FilterChip(on: on, action: { choose(choice.value) }) { Text(choice.label) }
+            .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func more(_ folded: [Choice]) -> some View {
+        FilterChip(menu: true, entries: { folded.map { choice in MenuEntry(title: choice.label) { choose(choice.value) } } }) { Text(L("More")) }
+    }
+
+    private var measure: some View {
+        HStack(spacing: 0) {
+            ForEach(choices, id: \.self) { choice in
+                chip(choice).onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { widths[choice.value] = $0 }
+            }
+            more([]).onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { moreW = $0 }
+        }
+        .fixedSize()
+        .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+func filterMenu(_ filters: FiltersModel, _ id: SongFilterId, picked: @escaping () -> Void = {}) -> [MenuEntry] {
+    let chosen: [String] = { if case .list(let values) = filters.value(id) { return values }; return [] }()
+    let choices = filters.options(id).map { option in
+        MenuEntry(title: filters.label(option), checked: chosen.contains(option.value)) { picked(); filters.toggleChoice(id, option.value) }
+    }
+    return filters.value(id) == nil ? choices : choices + [.divider, MenuEntry(title: L("Clear")) { filters.set(id, nil) }]
+}
+
 private struct FilterChipView: View {
     let shell: ShellModel
     let filters: FiltersModel
     let id: SongFilterId
     var measuring = false
-    @State private var probe = WindowFrameProbe()
-    @Environment(\.isSnapshot) private var isSnapshot
+    @State private var placed = false
 
     var body: some View {
         let info = filters.info(id)
         let value = filters.value(id)
+        let pulls = info.kind == .list && info.find == nil
+        let entries: (() -> [MenuEntry])? = pulls && !measuring ? { filterMenu(filters, id) } : nil
+        let open = { if !pulls { filters.popover = filters.popover == id ? nil : id } }
         Group {
             if info.kind == .toggle {
-                FilterChip(on: value != nil, action: { filters.set(id, value == nil ? .on : nil) }) { Text(L(info.label)) }
+                Toggle(isOn: Binding(get: { value != nil }, set: { filters.set(id, $0 ? .on : nil) })) { Text(L(info.label)) }
+                    .toggleStyle(FilterChipToggleStyle())
             } else if let value {
-                FilterChip(on: true, menu: true, remove: { filters.set(id, nil) }, removeLabel: L("Clear {filter}", ["filter": L(info.label)]), action: toggle) {
+                FilterChip(on: true, menu: true, entries: entries, remove: { filters.set(id, nil) }, removeLabel: L("Clear {filter}", ["filter": L(info.label)]), action: open) {
                     Text(L(info.label) + ":").opacity(0.6)
                     ChipValue(text: filters.summary(id, value))
                 }
             } else {
-                FilterChip(menu: true, action: toggle) { Text(L(info.label)) }
+                FilterChip(menu: true, entries: entries, action: open) { Text(L(info.label)) }
             }
         }
-        .background { if !isSnapshot && !measuring { WindowFrameReader(probe: probe) } }
-        .onChange(of: filters.pendingOpen) { _, next in if !measuring { openIfPending(next) } }
-        .onAppear { if !measuring { openIfPending(filters.pendingOpen) } }
-    }
-
-    private func toggle() {
-        if shell.popups.filter?.id == id { shell.popups.close(); return }
-        shell.popups.open(.init(id: id, anchor: probe.frame(), filters: filters))
-    }
-
-    /// A filter picked in More Filters opens once its chip is in place.
-    private func openIfPending(_ pending: SongFilterId?) {
-        guard pending == id else { return }
-        DispatchQueue.main.async {
-            filters.pendingOpen = nil
-            shell.popups.open(.init(id: id, anchor: probe.frame(), filters: filters))
+        .popover(isPresented: Binding(get: { !measuring && !pulls && placed && filters.popover == id }, set: { if !$0 && filters.popover == id { filters.popover = nil } }), arrowEdge: .bottom) {
+            FilterPopover(filters: filters, id: id, accent: shell.theme.accent)
         }
+        .onAppear { if !measuring { DispatchQueue.main.async { placed = true } } }
     }
 }
 
-struct FilterPopoverLayer: View {
-    let request: PopupCenter.FilterRequest
-    let center: PopupCenter
+struct FilterPopover: View {
+    let filters: FiltersModel
+    let id: SongFilterId
     let accent: RGBA
-    let windowSize: CGSize
-    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        let filters = request.filters
-        AnchoredPopover(anchor: request.anchor, width: T.filterPopW, wanted: contentHeight, windowSize: windowSize, minHeight: min(T.px(120), contentHeight), close: { center.close() }) {
-            VStack(spacing: 0) {
-                Group {
-                    if filters.info(request.id).kind == .range {
-                        FilterRangeEditor(filters: filters, id: request.id, accent: accent)
-                    } else {
-                        FilterListEditor(filters: filters, id: request.id, accent: accent)
-                    }
-                }
-                .padding(T.dialogGap)
-                if filters.value(request.id) != nil {
-                    Rectangle().fill(T.line.color).frame(height: 1)
-                    HStack {
-                        Spacer(minLength: 0)
-                        TextPillButton(symbol: nil, title: L("Clear")) { filters.set(request.id, nil) }
-                    }
-                    .padding(T.chipGap)
+        VStack(spacing: 0) {
+            Group {
+                if filters.info(id).kind == .range {
+                    FilterRangeEditor(filters: filters, id: id, accent: accent)
+                } else {
+                    FilterListEditor(filters: filters, id: id, accent: accent)
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(L(filters.info(request.id).label))
+            .padding(T.dialogGap)
+            if filters.value(id) != nil {
+                Rectangle().fill(T.line.color).frame(height: 1)
+                TextPillButton(symbol: nil, title: L("Clear")) { filters.set(id, nil) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, T.dialogGap)
+                    .padding(.vertical, T.chipGap)
+            }
         }
-        .id(request.id)
+        .frame(width: T.filterPopW)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L(filters.info(id).label))
     }
 }
 
@@ -195,41 +237,32 @@ private struct FilterListEditor: View {
         let info = filters.info(id)
         let options = filters.options(id)
         let picked: [String] = { if case .list(let values) = filters.value(id) { return values }; return [] }()
-        if info.find == nil && options.count <= 6 {
-            FlowChips(spacing: T.chipGap, lineSpacing: T.chipGap) {
-                ForEach(options, id: \.value) { option in
-                    FilterChip(on: picked.contains(option.value), action: { filters.toggleChoice(id, option.value) }) { Text(filters.label(option)) }
-                }
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let shown = options.filter { picked.contains($0.value) } + options.filter { !picked.contains($0.value) && (needle.isEmpty || filters.label($0).lowercased().contains(needle)) }
+        VStack(spacing: T.px(4)) {
+            HStack(spacing: T.px(8)) {
+                Image(systemName: "magnifyingglass").font(.system(size: T.px(13))).foregroundStyle(T.t2.color)
+                TextField("", text: $query, prompt: Text(L(info.find ?? N_("Find"))).foregroundStyle(T.t3.color))
+                    .textFieldStyle(.plain)
+                    .font(.navia(T.textSM))
+                    .accessibilityLabel(L(info.find ?? N_("Find")))
+                SearchClearButton(text: $query, size: T.searchClearSM)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-            let shown = options.filter { picked.contains($0.value) } + options.filter { !picked.contains($0.value) && (needle.isEmpty || filters.label($0).lowercased().contains(needle)) }
-            VStack(spacing: T.px(4)) {
-                HStack(spacing: T.px(8)) {
-                    Image(systemName: "magnifyingglass").font(.system(size: T.px(13))).foregroundStyle(T.t2.color)
-                    TextField("", text: $query, prompt: Text(L(info.find ?? N_("Find"))).foregroundStyle(T.t3.color))
-                        .textFieldStyle(.plain)
-                        .font(.navia(T.textSM))
-                        .accessibilityLabel(L(info.find ?? N_("Find")))
-                    SearchClearButton(text: $query, size: T.searchClearSM)
-                }
-                .padding(.horizontal, T.px(11))
-                .frame(height: T.px(34))
-                .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(T.row.color))
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if shown.isEmpty {
-                            Text(L("No matches")).font(.navia(T.textSM)).foregroundStyle(T.t2.color).padding(T.listRowPadX)
-                        }
-                        ForEach(shown, id: \.value) { option in
-                            row(option, on: picked.contains(option.value))
-                        }
+            .padding(.horizontal, T.px(11))
+            .frame(height: T.px(34))
+            .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(T.row.color))
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if shown.isEmpty {
+                        Text(L("No matches")).font(.navia(T.textSM)).foregroundStyle(T.t2.color).padding(T.listRowPadX)
+                    }
+                    ForEach(shown, id: \.value) { option in
+                        row(option, on: picked.contains(option.value))
                     }
                 }
-                .scrollIndicators(.automatic)
-                .frame(height: min(CGFloat(max(shown.count, 1)) * Self.rowH, T.filterListMaxH))
             }
+            .scrollIndicators(.automatic)
+            .frame(height: min(CGFloat(max(shown.count, 1)) * Self.rowH, T.filterListMaxH))
         }
     }
 

@@ -16,6 +16,13 @@
 		<string>_airplay._tcp</string>
 		<string>_dacp._tcp</string>
 	</array>
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocLargeCache</key>
+		<string>0</string>
+		<key>MallocSpaceEfficient</key>
+		<string>1</string>
+	</dict>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

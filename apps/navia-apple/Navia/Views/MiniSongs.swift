@@ -169,6 +169,7 @@ struct SelectableRow<Lead: View, Text1: View, Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
     @State private var hovering = false
     @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.underCover) private var covered
 
     var body: some View {
         let selected = selection.selected.contains(index)
@@ -208,7 +209,7 @@ struct SelectableRow<Lead: View, Text1: View, Trailing: View>: View {
             .padding(.trailing, trailPad)
         }
         .frame(height: height)
-        .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(selected ? selectedFill : hovering ? hoverFill : .clear))
+        .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(selected ? (covered ? T.rowSelectedMuted.color : selectedFill) : hovering ? hoverFill : .clear))
         .background { if let flashID { RowFlashFill(id: flashID, radius: radius) } }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -270,32 +271,47 @@ struct SongColumnsView: View {
     var playsAsRadio = false
     /// What the rows play from when it isn't the page itself (a shelf's name).
     var source: PlaySource? = nil
+    var played: ((SongRow) -> Void)? = nil
+    var nearEnd: (() -> Void)? = nil
     @State private var selection = RowSelection()
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageContext[atMost: 1000]) private var narrow
+    @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
-        let columns = one || ctx.cssWidth <= 1000 ? 1 : 2
+        let columns = one || narrow ? 1 : 2
         let rows = (songs.count + columns - 1) / columns
-        VStack(spacing: 0) {
-            ForEach(0..<rows, id: \.self) { row in
-                HStack(spacing: T.px(38)) {
-                    ForEach(row * columns..<(row + 1) * columns, id: \.self) { index in
-                        if index < songs.count {
-                            MiniSongRow(song: songs[index], index: index, shell: shell, showAlbum: showAlbum, selection: selection,
-                                        play: { play($0) },
-                                        menu: { menuEntries(at: $0) }, hold: hold(index))
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
-                        }
-                    }
-                }
+        Group {
+            if isSnapshot {
+                VStack(spacing: 0) { rowsView(rows, columns: columns) }
+            } else {
+                LazyVStack(spacing: 0) { rowsView(rows, columns: columns) }
             }
         }
         .padding(.horizontal, gutter)
     }
 
-    private func play(_ index: Int) { playsAsRadio ? shell.playAsRadio(songs[index]) : shell.play(songs, at: index, from: source) }
+    private func rowsView(_ rows: Int, columns: Int) -> some View {
+        ForEach(0..<rows, id: \.self) { row in
+            HStack(spacing: T.px(38)) {
+                ForEach(row * columns..<(row + 1) * columns, id: \.self) { index in
+                    if index < songs.count {
+                        MiniSongRow(song: songs[index], index: index, shell: shell, showAlbum: showAlbum, selection: selection,
+                                    play: { play($0) },
+                                    menu: { menuEntries(at: $0) }, hold: hold(index))
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                    }
+                }
+            }
+            .onAppear { if row == rows - 1 { nearEnd?() } }
+        }
+    }
+
+    private func play(_ index: Int) {
+        playsAsRadio ? shell.playAsRadio(songs[index]) : shell.play(songs, at: index, from: source)
+        played?(songs[index])
+    }
 
     private func menuEntries(at index: Int) -> [MenuEntry] {
         if selection.selected.count > 1, selection.selected.contains(index) {
@@ -326,13 +342,13 @@ private struct MiniSongRow: View {
     let play: (Int) -> Void
     let menu: (Int) -> [MenuEntry]
     let hold: RowHold
+    @Environment(\.pageInk) private var ink
 
     var body: some View {
-        SelectableRow(index: index, selection: selection, height: T.miniRowH, radius: T.rMD, hoverFill: T.row.color,
+        SelectableRow(index: index, selection: selection, height: T.miniRowH, radius: T.rMD, hoverFill: ink.row.color,
                       selectedFill: shell.theme.rowSelected.color, leadWidth: T.thumb,
                       onPlay: play, menu: menu, onReturn: { play(index) }, leadPad: T.px(5), trailPad: T.px(12), hold: hold, flashID: song.id) {
-            ArtworkView(url: song.artworkURL, pixels: Int(T.thumb * 2))
-                .frame(width: T.thumb, height: T.thumb)
+            ArtworkView(url: song.artworkURL, size: .square(T.thumb))
                 .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
                 .allowsHitTesting(false)
         } text: {
@@ -341,10 +357,10 @@ private struct MiniSongRow: View {
                     .foregroundStyle((song.id == shell.player.current?.id ? shell.theme.accentSoft : T.t1).color)
                     .allowsHitTesting(false)
                 LinkedText(pieces: subtitle, shell: shell) { selection.click(index, modifiers: $0) }
-                    .font(.navia(T.textMD)).foregroundStyle(T.t2.color)
+                    .font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(clock(Double(song.duration))).font(.navia(T.textMD).monospacedDigit()).foregroundStyle(T.t2.color).padding(.trailing, T.px(4))
+            Text(clock(Double(song.duration))).font(.navia(T.textMD).monospacedDigit()).foregroundStyle(ink.t2.color).padding(.trailing, T.px(4))
                 .allowsHitTesting(false)
         } trailing: {
             SongActions(song: song, shell: shell)
@@ -376,5 +392,98 @@ struct SongActions: View {
             MenuIconButton(symbol: "ellipsis", label: L("More"), width: T.actionW) { SongMenu.single(song, shell: shell) }
         }
         .padding(.trailing, T.px(12))
+    }
+}
+
+struct StillSong: Identifiable {
+    let id: String
+    let title: String
+    let artist: String
+    let album: String
+    let duration: Int?
+    var artworkURL: URL? = nil
+    var explicit = false
+    var dimmed = false
+
+    init(_ song: SongRow) {
+        id = song.id
+        title = song.title
+        artist = song.artist
+        album = song.album
+        duration = song.duration
+        artworkURL = song.artworkURL
+        explicit = song.isExplicit
+    }
+
+    init(id: String, title: String, artist: String, album: String, duration: Int?, dimmed: Bool) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.dimmed = dimmed
+    }
+}
+
+struct StillSongRows<Trailing: View>: View {
+    let songs: [StillSong]
+    @ViewBuilder var trailing: (StillSong) -> Trailing
+
+    var body: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(songs) { song in
+                HStack(spacing: T.px(12)) {
+                    HStack(spacing: T.px(12)) {
+                        ArtworkView(url: song.artworkURL, size: .square(T.thumb))
+                            .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
+                        VStack(alignment: .leading, spacing: 0) {
+                            TitledText(title: song.title, explicit: song.explicit, size: T.textMD, weight: .medium).foregroundStyle(T.t1.color)
+                            Text(song.album.isEmpty ? song.artist : "\(song.artist) • \(song.album)")
+                                .font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(1).truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(song.duration.map { clock(Double($0)) } ?? "").font(.navia(T.textMD).monospacedDigit()).foregroundStyle(T.t2.color)
+                    }
+                    .opacity(song.dimmed ? T.rowUnavailableOpacity : 1)
+                    trailing(song)
+                }
+                .frame(height: T.miniRowH)
+            }
+        }
+    }
+}
+
+extension StillSongRows where Trailing == EmptyView {
+    init(songs: [StillSong]) { self.init(songs: songs) { _ in EmptyView() } }
+}
+
+struct WideSongRow: View {
+    let song: SongRow
+    let shell: ShellModel
+    let action: () -> Void
+    @Environment(\.pageInk) private var ink
+
+    var body: some View {
+        HoverCard(action: action, menu: { SongMenu.single(song, shell: shell) }) { hovering in
+            HStack(spacing: T.px(12)) {
+                ZStack {
+                    ArtworkView(url: song.artworkURL, size: .square(T.wideRowThumb))
+                        .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
+                    if hovering {
+                        Image(systemName: "play.fill").font(.system(size: T.px(17))).foregroundStyle(T.tOnArt.color)
+                    }
+                }
+                VStack(alignment: .leading, spacing: T.px(1)) {
+                    TitledText(title: song.title, explicit: song.isExplicit, size: T.textMD, weight: .semibold)
+                        .foregroundStyle(T.tEm.color)
+                    Text(song.artist).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, T.wideRowPad)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: T.rMD, style: .continuous).fill((hovering ? T.hover : ink.row).color))
+            .contentShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
+        }
     }
 }

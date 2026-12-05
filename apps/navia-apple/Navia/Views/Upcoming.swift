@@ -54,7 +54,7 @@ struct UpcomingShelf: View {
     var body: some View {
         if !albums.isEmpty {
             Shelf(title: L("Upcoming")) {
-                ForEach(albums) { album in UpcomingCard(album: album) { shell.go(.upcoming(album.id)) } }
+                ForEach(albums) { album in UpcomingCard(album: album, shell: shell) { shell.go(.upcoming(album.id)) } }
             }
         }
     }
@@ -103,7 +103,7 @@ struct UpcomingPage: View {
             switch state {
             case .upcoming(let album): UpcomingDetail(shell: shell, album: album).id(album.id)
             case .loading, .onServer: Color.clear
-            case .missing: PageScroll { EmptyStateView(symbol: "square.stack", title: L("This album isn't in your library")) }
+            case .missing: PageScroll { EmptyStateView(symbol: "square.stack", title: L("This album isn't in the library")) }
             }
         }
         .onChange(of: state, initial: true) { _, now in
@@ -117,7 +117,12 @@ private struct UpcomingDetail: View {
     let album: UpcomingAlbum
     @State private var holder = Once<any SongsViewModel>()
     @State private var tintHex: String?
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageContext.gutter) private var gutter
+    @Environment(\.pageContext.end) private var end
+    @Environment(\.pageContext.dockUnder) private var dockUnder
+    @Environment(\.pageContext.hasBar) private var hasBar
+    @Environment(\.pageContext[atMost: 620]) private var stacked
+    @Environment(\.motionLive) private var live
 
     var body: some View {
         let songs = holder.get { shell.library.songs(forUpcoming: album) }
@@ -126,11 +131,11 @@ private struct UpcomingDetail: View {
         let note = [L("{listed} of {total} songs announced so far", ["listed": String(album.tracks.count), "total": String(max(album.total, album.tracks.count))]),
                     owned > 0 ? L("{count} in the library", ["count": String(owned)]) : ""].filter { !$0.isEmpty }.joined(separator: " • ")
         let header = VStack(alignment: .leading, spacing: T.albumSectionGap) {
-            AlbumHead(artworkURL: album.coverURL, stacked: ctx.cssWidth <= 620) {
+            AlbumHead(artworkURL: album.coverURL, stacked: stacked) {
                 Text(L("Album")).font(.navia(T.textMD, .semibold)).foregroundStyle(tint.fgDim.color).padding(.bottom, T.countdownLabelGap)
                 AlbumTitle(name: album.title, explicit: album.isExplicit)
-                AlbumArtistLine(name: album.artist, artistID: libraryArtist, color: tint.fg, shell: shell).padding(.top, T.albumArtistGap)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
+                AlbumArtistLine(name: album.artist, artistID: shell.upcomingArtist(album), color: tint.fg, shell: shell).padding(.top, T.albumArtistGap)
+                TimelineView(.seconds(live: live)) { context in
                     let left = TimeLeft(album, now: context.date)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(releaseLine(album, left: left, short: false)).font(.navia(T.textMD, .medium)).foregroundStyle(tint.fgDim.color).padding(.top, T.albumMetaGap)
@@ -141,22 +146,23 @@ private struct UpcomingDetail: View {
             SectionHeading(title: L("Tracklist preview"), note: note)
         }
         .foregroundStyle(T.t1.color)
-        .padding(.leading, ctx.sidebarUnder + ctx.gutter)
-        .padding(.trailing, ctx.end + ctx.gutter + ctx.dockUnder)
+        .padding(.leading, gutter)
+        .padding(.trailing, end + gutter + dockUnder)
         .padding(.top, PagePadding.top)
         .padding(.bottom, T.shelfHeadGap)
         .background(alignment: .top) { PageTint(hex: tintHex ?? "2a2b33") }
         SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision,
                    nowPlayingID: shell.player.current?.id, variant: .album, pageHeader: AnyView(header),
-                   bottomInset: PagePadding.bottom(hasBar: ctx.hasBar), unavailable: album.unavailable)
+                   bottomInset: PagePadding.bottom(hasBar: hasBar), unavailable: album.unavailable)
             .task(id: album.coverURL) {
                 guard let url = album.coverURL else { return }
                 tintHex = await PlaylistTints.shared.read(.image(url))
             }
     }
+}
 
-    /// only when the artist it was found for has the album artist's name.
-    private var libraryArtist: String? {
-        shell.library.artist(id: album.artistID).flatMap { $0.name.localizedCaseInsensitiveCompare(album.artist) == .orderedSame ? $0.id : nil }
+extension ShellModel {
+    func upcomingArtist(_ album: UpcomingAlbum) -> String? {
+        library.artist(id: album.artistID).flatMap { $0.name.localizedCaseInsensitiveCompare(album.artist) == .orderedSame ? $0.id : nil }
     }
 }

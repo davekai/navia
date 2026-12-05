@@ -87,7 +87,7 @@ struct SmartEditorPage: View {
         let existing = id.flatMap { shell.library.playlist(id: $0) }
         if id != nil, existing == nil || !existing!.isSmart {
             PageFrame(shell: shell, nav: .none, title: L("Edit Smart Playlist")) {
-                PageScroll { EmptyStateView(symbol: "questionmark", title: L("This smart playlist isn't in your library"), actionTitle: L("Back")) { leave() } }
+                PageScroll { EmptyStateView(symbol: "questionmark", title: L("This smart playlist isn't in the library"), actionTitle: L("Back")) { leave() } }
             }
         } else {
             editor(existing)
@@ -204,7 +204,7 @@ private struct SmartEditorForm: View {
     let model: SmartEditorModel
     let existing: PlaylistRow?
     let problem: String?
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageContext[atMost: 720]) private var compactRules
     @FocusState private var nameFocused: Bool
 
     private var theme: Theme { shell.theme }
@@ -319,7 +319,7 @@ private struct SmartEditorForm: View {
                 }
             }
         case .kept, .rule:
-            SmartRuleRowView(shell: shell, row: row, model: model, compact: ctx.cssWidth <= 720)
+            SmartRuleRowView(shell: shell, row: row, model: model, compact: compactRules)
         }
     }
 
@@ -435,7 +435,7 @@ private struct SmartEditorForm: View {
     }
 
     private var emptyLine: String {
-        if model.loading { return L("Checking your library…") }
+        if model.loading { return L("Checking the library…") }
         if !model.hasRules { return L("Add a rule to see matching songs.") }
         if !model.preview.checkable {
             return model.complete ? L("None of these rules can be checked against the local library.") : L("Finish a rule to see matching songs.")

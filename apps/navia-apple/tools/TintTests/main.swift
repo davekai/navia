@@ -33,8 +33,8 @@ for (tint, fg, dim, vivid) in reference {
     check(t.playerFgDim.contrast(against: t.playerVivid) >= 4.25, "dim contrast \(tint)")
 }
 check(hex(Tint(hex: "29609e").playerFg) == "a0e3ff", "the blue cover's glyphs are #a0e3ff")
-let grey = Tint(hex: "9e9e9e").playerFg
-check(abs(grey.r - grey.g) < 0.004 && abs(grey.g - grey.b) < 0.004, "a grey cover stays grey")
+let gray = Tint(hex: "9e9e9e").playerFg
+check(abs(gray.r - gray.g) < 0.004 && abs(gray.g - gray.b) < 0.004, "a gray cover stays gray")
 
 // The scrim: none on a dark backdrop, and enough to bring a bright one to 4.5:1.
 let t = Tint(hex: "9e9e9e")

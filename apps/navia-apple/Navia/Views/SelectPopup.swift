@@ -10,7 +10,6 @@ struct SelectOption: Identifiable, Equatable {
     var id: String { value }
 }
 
-/// drawn by `RootView` above every page.
 @Observable final class PopupCenter {
     struct Request {
         let label: String
@@ -34,18 +33,13 @@ struct SelectOption: Identifiable, Equatable {
         var copy = false
     }
 
-    /// A filter's popover, with which filter and under which chip.
-    struct FilterRequest {
-        let id: SongFilterId
-        let anchor: CGRect
-        let filters: FiltersModel
+    func open(_ request: Request) { rules = nil; self.request = request }
+    func open(_ rules: RulesRequest) { request = nil; self.rules = rules }
+    func close() {
+        if request != nil { request = nil }
+        if rules != nil { rules = nil }
+        if quality != nil { quality = nil }
     }
-    var filter: FilterRequest?
-
-    func open(_ request: Request) { rules = nil; filter = nil; self.request = request }
-    func open(_ rules: RulesRequest) { request = nil; filter = nil; self.rules = rules }
-    func open(_ filter: FilterRequest) { request = nil; rules = nil; self.filter = filter }
-    func close() { request = nil; rules = nil; quality = nil; filter = nil }
 
     /// The quality badge's details, shown over the badge at `anchor` in window coordinates from the top left.
     /// Pinned by a click, or open while the pointer rests on the badge or the details.

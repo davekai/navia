@@ -94,8 +94,12 @@ struct RGBA: Equatable, Sendable {
 /// `zoom` is the Interface size setting, 1 at 100%. `RootView` rebuilds the page when it changes.
 enum T {
     static var zoom: CGFloat = 1
-    static var scale: CGFloat { 0.875 * zoom }
+    static let baseScale: CGFloat = 0.875 * 0.95
+    static var scale: CGFloat { baseScale * zoom }
     static func px(_ value: CGFloat) -> CGFloat { value * scale }
+    static func pt(_ value: CGFloat) -> CGFloat { value * baseScale / 0.875 * zoom }
+    static func textStyle(_ points: CGFloat) -> CGFloat { points * zoom }
+    static func displayText(_ value: CGFloat) -> CGFloat { (value * baseScale).rounded() * zoom }
 
     static let bg = RGBA(hex: "171718")!
     static let panel = RGBA(hex: "1f1f21")!
@@ -108,8 +112,7 @@ enum T {
     static let row = RGBA.css(255, 255, 255, 0.07)
     static let danger = RGBA(hex: "e5484d")!
     static let hover = RGBA.css(255, 255, 255, 0.10)
-    /// Small controls brighten their ink on hover instead of taking a fill, and dim when pressed. Play and skip
-    /// grow instead, and shrink when pressed.
+    static let rowSelectedMuted = RGBA.css(255, 255, 255, 0.16)
     static let hoverInk = t1
     static let pressDim = 0.7
     /// A disabled control keeps its shape and colors at this opacity.
@@ -117,6 +120,13 @@ enum T {
     /// The player's mode buttons at rest, and disabled.
     static let modeRest = 0.62
     static let modeDisabled = 0.35
+    static var modeDot: CGFloat { px(4) }
+    static let smartSparkle: CGFloat = 0.5
+    static let smartSparkleOut: CGFloat = 0.22
+    static var recommendedGlyph: CGFloat { px(11) }
+    static var recommendedGap: CGFloat { px(3) }
+    static var sleepBadgeH: CGFloat { px(18) }
+    static var sleepBadgePad: CGFloat { px(4) }
     /// `--icon-rest`: an icon button's resting opacity. `switcherRest`: an unselected player view switcher segment.
     static let iconRest = 0.88
     static let switcherRest = 0.85
@@ -149,6 +159,10 @@ enum T {
     /// sidebar's headings and their chevrons. `--t-section`: other section headings.
     static let tNav = tEm
     static let tNavSection = tEm
+    static let tInactive = RGBA.css(255, 255, 255, 0.36)
+    static let tInactiveGlyph = RGBA.css(255, 255, 255, 0.24)
+    static let selectedInactive = row
+    static func chromeInk(_ ink: RGBA, inactive: Bool) -> RGBA { inactive ? tInactive : ink }
     static let tSection = t3
     /// Text and icons over artwork or the cover-tinted player, and slider thumbs.
     static let tOnArt = RGBA(1, 1, 1)
@@ -164,6 +178,9 @@ enum T {
     static var glowScrimReach: CGFloat { px(96) }
     static var glowScrimBlur: CGFloat { px(64) }
     static let glowScrimMax = 0.32
+    static var headShadeH: CGFloat { px(100) }
+    static let headShadeHold = 0.5
+    static let headShadeMax = 0.5
 
     static let glass = RGBA.css(58, 58, 62, 0.46)
     static let glassOn = RGBA.css(255, 255, 255, 0.12)
@@ -174,9 +191,9 @@ enum T {
     static let glassDivider = RGBA.css(255, 255, 255, 0.22)
     /// Behind a dialog and the sidebar drawer.
     static let scrim = RGBA(0, 0, 0, 0.45)
-    /// the sign-in and prompt cards' tint; for the surfaces on the system's glass (menus, popovers, dialogs, the bar),
     /// only offscreen check images draw it.
     static let floatGlass = RGBA.css(38, 38, 42, 0.82)
+    static let dialogFill = panel
     /// `--menu-glass`: menus and popovers; on the system's glass, so only offscreen check images draw it.
     static let menuGlass = RGBA.css(95, 95, 100, 0.41)
     /// download marks (`--download-*`): the ring's track, a waiting download, the mark, the glyph and the gap before a mark.
@@ -187,16 +204,18 @@ enum T {
     static var downloadMarkGap: CGFloat { px(6) }
     /// The room above each queue section heading.
     static var queueSectionGap: CGFloat { px(14) }
-    /// Placeholder rows under the Autoplay heading while its songs are being found.
+    static let queueLineInk = 0.7
+    static let queueTimeInk = 0.65
+    static let queueAutoDim = 0.6
     static let queueFindingRows = 3
     /// A placeholder row's two text lines as quiet blocks: height, gap, and widths as fractions of the row.
     static var rowPlaceholderLine: CGFloat { px(9) }
     static var rowPlaceholderGap: CGFloat { px(8) }
     static let rowPlaceholderTitleW: CGFloat = 0.55
     static let rowPlaceholderArtistW: CGFloat = 0.35
-    /// The square X that removes a queue row.
+    static let lateShelfPlaceholders = 6
     static var queueRemoveW: CGFloat { px(28) }
-    /// The queue headings' icon buttons (Clear, Shuffle): glyph size and gap.
+    static var queueRowGlyph: CGFloat { px(13) }
     static var queueHeadIcon: CGFloat { px(18) }
     /// Listening Now rows: the cover beside each person, and the live mark's three accent bars.
     static var personArt: CGFloat { px(30) }
@@ -206,7 +225,7 @@ enum T {
     /// A Spotify friend's row: the friend mark on the avatar's corner, and initials when there's no avatar.
     static var friendMark: CGFloat { px(13) }
     static var friendMarkGlyph: CGFloat { px(8) }
-    static var friendInitials: CGFloat { px(11) }
+    static var friendInitials: CGFloat { displayText(11) }
     static var queueHeadGap: CGFloat { px(8) }
     /// A dialog's width, padding, gaps, and button padding.
     static var dialogW: CGFloat { px(420) }
@@ -226,6 +245,32 @@ enum T {
     static let sheetCoverFadeFrom: CGFloat = 0.45
     static var sheetSectionGap: CGFloat { px(22) }
     static var sheetLabelGap: CGFloat { px(8) }
+    static var importStatusGap: CGFloat { px(8) }
+    static var importToolsGap: CGFloat { px(12) }
+    static var importRowGap: CGFloat { px(12) }
+    static let spinnerGlyph: CGFloat = 0.92
+    static var spinnerButton: CGFloat { px(16) }
+    static var spinnerField: CGFloat { px(18) }
+    static var pageSpinner: CGFloat { px(28) }
+    nonisolated static let pageSpinnerDelay = 0.3
+    static var refreshGlyph: CGFloat { px(17) }
+    static var importSpinner: CGFloat { px(15) }
+    static var importLinkGlyph: CGFloat { px(18) }
+    static var serviceMark: CGFloat { px(21) }
+    static var serviceMarkGap: CGFloat { px(8) }
+    static var syncBadgeGap: CGFloat { px(4) }
+    static var syncBadgePadX: CGFloat { px(8) }
+    static var syncBadgePadY: CGFloat { px(2) }
+    static var syncBadgeGlyph: CGFloat { px(10) }
+    static let syncOffOpacity = 0.4
+    static var missingTagGap: CGFloat { px(10) }
+    static var importModeW: CGFloat { px(150) }
+    static let spotifyFill = RGBA(hex: "1ed760")!
+    static let spotifyInk = RGBA(0, 0, 0)
+    static var checkboxSize: CGFloat { px(20) }
+    static var checkboxR: CGFloat { rXS }
+    static var checkboxGlyph: CGFloat { px(13) }
+    static var settingsChoiceW: CGFloat { px(240) }
     /// a hovered link's underline and its gap below the baseline.
     static var linkUnderline: CGFloat { px(1) }
     static var linkUnderlineGap: CGFloat { px(2) }
@@ -257,7 +302,6 @@ enum T {
     static let menuIcon: CGFloat = 14
     /// the box every menu icon sits in, so titles line up whatever the symbol's width.
     static let menuIconCell = CGSize(width: 20, height: 16)
-    /// the widest a menu icon draws; wider symbols scale down to it, so the column's edges line up too.
     static let menuIconFitW: CGFloat = 16
     static let menuContentInset: CGFloat = 14
     /// `--menu-text`, `--menu-detail-text`: the system menu's own sizes, for rows the app draws into a native menu.
@@ -280,7 +324,6 @@ enum T {
     static var menuTipPadY: CGFloat { px(3) }
     static var menuTipGap: CGFloat { px(4) }
     static var menuTipRadius: CGFloat { px(5) }
-    /// A submenu's filter field; its fill is the label colour at `row`'s opacity.
     static let menuFindH: CGFloat = 24
     static let menuFindSpace: CGFloat = 8
     static let menuFindRadius: CGFloat = 7
@@ -300,6 +343,12 @@ enum T {
     static var qualityPopRowGap: CGFloat { px(7) }
     static var qualityPopGap: CGFloat { px(8) }
     static var qualityPopEdge: CGFloat { px(10) }
+    static var updateGlyph: CGFloat { px(20) }
+    static var updatePopW: CGFloat { px(500) }
+    static var updatePopPad: CGFloat { px(22) }
+    static var updatePopIcon: CGFloat { px(55) }
+    static var updatePopGap: CGFloat { px(18) }
+    static var updatePopHeadGap: CGFloat { px(15) }
     /// song filters: `--chip-*`, `--filter-*` and `--number-field-w`.
     static var chipH: CGFloat { px(32) }
     static var chipPad: CGFloat { px(13) }
@@ -307,6 +356,10 @@ enum T {
     static var chipGap: CGFloat { px(6) }
     static var filterRowGap: CGFloat { px(16) }
     static var chipValueMaxW: CGFloat { px(180) }
+    static var recentChipGap: CGFloat { px(8) }
+    static let recentQueriesShown = 8
+    static let recentOpenedShown = 6
+    static let searchScopePage = 120
     static var filterPopW: CGFloat { px(300) }
     static var filterListMaxH: CGFloat { px(300) }
     static var numberFieldW: CGFloat { px(76) }
@@ -328,15 +381,10 @@ enum T {
     static let systemAccentMinS = 0.1
     /// `--accent-swatch`: an accent swatch in Settings.
     static var accentSwatch: CGFloat { px(26) }
-    /// `--accent-wheel-check-shadow`: lifts the check off the System swatch's colour wheel; its colour and blur.
     static let accentWheelCheckShadow = RGBA.css(0, 0, 0, 0.85)
     static var accentWheelCheckBlur: CGFloat { px(2) }
-    /// Mac only: room above the sidebar's first row, so the scroll edge doesn't cut the top of its highlight.
-    static var sidebarListTop: CGFloat { px(6) }
-    /// `--sidebar-heading-top`, `--sidebar-heading-pad-y`: the room above a sidebar heading, and the padding above and below its text (where a foldable one's hover fill reaches).
-    static var sidebarHeadingTop: CGFloat { px(18) }
-    static var sidebarHeadingPadY: CGFloat { px(7) }
-    static var sidebarItemPadX: CGFloat { px(14) }
+    static var sidebarHeadingAddGlyph: CGFloat { px(13) }
+    static var sidebarHeadingAddBox: CGFloat { px(22) }
     /// `--sidebar-cover`, `--sidebar-cover-r`, `--sidebar-cover-glyph`: a sidebar playlist's cover and the play or pause glyph over it.
     static var sidebarCover: CGFloat { px(22) }
     static var sidebarCoverR: CGFloat { px(5) }
@@ -348,6 +396,9 @@ enum T {
     /// `--search-pill-pad`, `--search-pill-gap`: a page's search pill, its side padding and the gap after its glyph.
     static var searchPillPad: CGFloat { px(15) }
     static var searchPillGap: CGFloat { px(9) }
+    static var searchFieldW: CGFloat { px(384) }
+    static var searchFieldWMid: CGFloat { px(260) }
+    static var searchFieldMinW: CGFloat { px(120) }
     /// the system text field's own room each side of its text.
     static let fieldTextInset: CGFloat = 2
     static var settingsSectionGap: CGFloat { px(30) }
@@ -363,12 +414,17 @@ enum T {
     /// The small glass button, such as a toast's Undo.
     static var buttonSmallH: CGFloat { px(30) }
     static var buttonSmallPad: CGFloat { px(12) }
+    static var buttonPad: CGFloat { px(18) }
     /// seconds a toast stays; one with an action stays longer, so there's time to reach it.
     static let toast = 3.0
     static let toastAction = 5.0
     /// `--switcher-on`: the switcher's selected view.
     static let switcherOn = RGBA.css(255, 255, 255, 0.20)
-    /// A queue row hovered and selected over the tinted player.
+    static var switcherCellW: CGFloat { px(50) }
+    static var switcherCellH: CGFloat { px(40) }
+    static var switcherInset: CGFloat { px(4) }
+    static var switcherH: CGFloat { switcherCellH + 2 * switcherInset }
+    static var switcherSideGap: CGFloat { px(10) }
     static let onArtHover = RGBA.css(255, 255, 255, 0.12)
     static let onArtSelected = RGBA.css(255, 255, 255, 0.22)
     /// Where artwork or a row hasn't arrived yet over the player.
@@ -414,6 +470,7 @@ enum T {
     nonisolated static let lyricMove = 0.62
     /// `--lyric-move-lead`: seconds early, so the move has landed when the fill begins.
     nonisolated static let lyricMoveLead = lyricMove
+    nonisolated static let lyricOverlapMin = lyricMove
     /// `--lyric-move-settle`: seconds the spring runs before it's at rest.
     nonisolated static let lyricMoveSettle = 1.4
     /// `--lyric-bounce`: how much a lyric line overshoots and settles when the lines move up.
@@ -423,6 +480,9 @@ enum T {
     /// `--lyric-backing-scale`, `--lyric-backing-gap`: bracketed backing vocals on their own line under it.
     static let lyricBackingScale: CGFloat = 0.62
     static var lyricBackingGap: CGFloat { px(4) }
+    static let lyricSecondScale: CGFloat = 0.62
+    static let lyricSecondInk = 0.62
+    static var lyricSecondGap: CGFloat { px(5) }
     /// `--lyric-gap-min`: seconds without lyrics that get the gap marker.
     nonisolated static let lyricGapMin = 5.0
     /// `--lyric-line-max`: the longest a line counts as sung, in seconds, when the server gives no end.
@@ -436,6 +496,7 @@ enum T {
     static let lyricGapBarStill = 0.5
     static let lyricGapUnlit = RGBA.css(255, 255, 255, 0.24)
     static let lyricGapGlow: CGFloat = 2.5
+    static let lyricGapGlowRoom: CGFloat = 3
     /// `--lyric-gap-bounce-*`: bar i loops at `rate + i * spread` radians a second, offset by `i * phase`.
     static let lyricGapBounceRate = 2.1
     static let lyricGapBounceSpread = 0.37
@@ -471,6 +532,8 @@ enum T {
     nonisolated static let lyricWaveOut = 0.45
     /// seconds before Core Animation layers take over a line's fill, once it has sharpened, so the swap can't be seen.
     nonisolated static let lyricLayerSettle = 0.36
+    static let lyricRowSpread = 40
+    nonisolated static let lyricRowSpreadStep = 0.02
     /// how many values a second the layers' animations are worked out at.
     nonisolated static let lyricLayerRate = 60.0
     /// the layers' clock is put right once it's this many seconds off the song's.
@@ -479,7 +542,6 @@ enum T {
     /// the full screen player's right column (`--expanded-*`).
     static var expandedPanelTop: CGFloat { px(88) }
     static var expandedEdge: CGFloat { px(24) }
-    static var expandedTopRow: CGFloat { px(24) }
     /// `--lyric-expanded`: CSS `clamp(28px, 2.7vw, 44px)` of the window's CSS width.
     static let lyricExpandedShare: CGFloat = 0.027
     static let lyricExpandedMin: CGFloat = 28
@@ -532,7 +594,6 @@ enum T {
     /// `--bar-scrub-delay`: how long the pointer rests on the bar's line before it rises and the times show.
     static let barScrubDelay = 0.35
     static var barScrubReach: CGFloat { px(8) }
-    static var sidebarBlur: CGFloat { px(38) }
     static var edgeBlur: CGFloat { px(24) }
     /// Soft copies of artwork: the dock's reflection, the hero wash, the page glow and the player's backdrop.
     static var reflectBlur: CGFloat { px(32) }
@@ -550,15 +611,71 @@ enum T {
     static let pageGlowSaturation = 1.2
     static let pageGlowBrightness = 0.72
     static let pageGlowOpacity = 0.72
+    static let pageGlowStep = 0.02
+    nonisolated static let pageGlowCells = 8
     static var playerGlowBlur: CGFloat { px(110) }
     static let playerGlowSaturation = 1.3
     static let playerGlowBrightness = 0.82
     static let playerGlowOpacity = 0.55
+    nonisolated static let duetInkL = 0.86
+    nonisolated static let duetInkC = 0.14
+    static let duetGlowTint = 0.35
+    static let duetLight = 0.26
+    static let duetLightMove = 0.9
+    static let duetLightSpot = UnitPoint(x: 0.7, y: 0.35)
+    static let duetLightReach = 0.55
+    static let duetLightFar = 0.35
+    static let duetLightDockShare = 0.5
     /// The bar glow's strength at its brightest (`--bar-glow-strength`).
-    static let barGlowStrength = 0.24
+    static let barGlowStrength = 0.36
+    static var barGlowRise: CGFloat { px(125) }
+    static var barGlowSide: CGFloat { px(160) }
+    static var barGlowSpill: CGFloat { px(80) }
+    static let barGlowFalloff = 1.5
+    static let barGlowMaskStep: CGFloat = 4
+    static var barUnderBlur: CGFloat { px(10) }
+    static var barUnderBlurUnder: CGFloat { rLG }
+    static var barUnderBlurFade: CGFloat { px(8) }
+    static var barUnderBlurH: CGFloat { panelGap + barUnderBlurUnder }
+    static var barUnderBlurSpill: CGFloat { px(28) }
+    nonisolated static let barGlowColors = 3
+    nonisolated static let barGlowHueGap = 45.0
+    nonisolated static let barGlowMinShare: Float = 0.12
+    static let barGlowSpreadStart = 0.3
+    static let barGlowSpread = 0.4
+    static let barGlowDriftPeriod = 18.0
+    static let barGlowDriftReach = 0.1
+    static let barGlowDriftPhase = 2.1
+    static let barGlowDriftRate: Float = 30
+    static let barGlowDriftSteps = 72
 
-    /// The system blur behind a translucent window, kept dark by the app's forced dark appearance. `.sidebar` is what
-    /// Finder's sidebar uses, for its strong, soft blur of the desktop.
+    static let pageToneL = 0.32
+    static let pageToneFloorL = 0.18
+    static let pageToneStep = 0.01
+    static let pageToneContrast = 4.5
+    static let pageGlassLight = 0.12
+    static let gamutFitMinC = 0.02
+    static let gamutFitStep = 0.005
+    static let pageToneChromaGain = 1.2
+    static let pageToneChromaMax = 0.105
+    static let pageLiftL = 0.045
+    static let pageLiftC = 1.08
+    static let pageGlassL = 0.1
+    static let pageGlassTint = 0.38
+    static let pageInkT3 = (l: 0.78, share: 0.7, cap: 0.05)
+    static let pageInkT2 = (l: 0.86, share: 0.6, cap: 0.045)
+    static let pageInkLine = (l: 0.86, share: 0.6, alpha: 0.13)
+    static let pageInkRow = (l: 0.9, share: 0.5, alpha: 0.08)
+    static let pageToneSolid = 0.28
+    static let pageToneFade = 0.62
+    static let pageToneFadeOpacity = 0.55
+    static var pageToneReach: CGFloat { px(1100) }
+    static let pageToneReachWindow = 1.25
+    static var pageTintH: CGFloat { px(460) }
+    static let pageTintTop = 0.56
+    static let pageTintMid = 0.34
+    static let pageTintMidAt = 0.62
+
     static let windowMaterial = NSVisualEffectView.Material.sidebar
     /// The page color over that blur: secondary text keeps 4:1 contrast even over pure white.
     static let windowTint = bg.opacity(0.74)
@@ -586,8 +703,6 @@ enum T {
     static let shadowPlayerArt = Shadow(color: RGBA(0, 0, 0, 0.6), blur: 70, y: 30)
     /// The count badge on a multi-row drag.
     static let shadowBadge = Shadow(color: RGBA(0, 0, 0, 0.35), blur: 12, y: 4)
-    /// A sidebar row being dragged, slider thumbs, and the EQ graph's handles.
-    static let shadowGhost = Shadow(color: RGBA(0, 0, 0, 0.4), blur: 18, y: 6)
     static let shadowKnob = Shadow(color: RGBA(0, 0, 0, 0.4), blur: 4, y: 1)
     static let shadowKnobHue = Shadow(color: RGBA(0, 0, 0, 0.5), blur: 5, y: 1)
     static let shadowEqHandle = Shadow(color: RGBA(0, 0, 0, 0.45), blur: 8, y: 2)
@@ -609,8 +724,8 @@ enum T {
     static let dragOutOffsetX = px(14)
     static let dragOutOffsetY = px(12)
     static let dragOutDim = 0.4
+    static let dragReadWait = 0.4
     static let rowUnavailableOpacity = 0.4
-    static let dropRing = px(2)
     static let dropPadCard = px(8)
 
     /// The EQ graph: grid lines, the 0 dB line, a handle's ring and the curve's area.
@@ -657,7 +772,8 @@ enum T {
     /// `--explicit-fill`, `--explicit-ink`: the explicit "E" mark.
     static let explicitFill = RGBA.css(255, 255, 255, 0.45)
     static let explicitInk = RGBA(0, 0, 0, 0.82)
-    /// The tint when an album has none.
+    static let titleMarkRatio: CGFloat = 0.4
+    static var titleMarkMin: CGFloat { displayText(13) }
     static let tintFallback = RGBA(hex: "34506b")!
 
     /// Timing. Every hover change takes `hoverIn` going on and `hoverOut` going off, and a press `hoverPress`, all on
@@ -675,19 +791,29 @@ enum T {
     nonisolated static let toggleFade = 0.2
     nonisolated static let playerEnter = 0.38
     nonisolated static let shelfScroll = 0.3
-    /// `--panel-slide`: the sidebar, side player and bar sliding in and out while the page resizes with them.
+    nonisolated static let scrollRestoreWait = 2.0
     nonisolated static let panelSlide = 0.3
     /// seconds at most that a panel coming in waits, built off-screen, for the app to keep up with the display again.
     nonisolated static let panelBuildWait = 0.3
     /// a panel waiting to slide in: above 0, so it's drawn, and too faint to see.
     nonisolated static let panelWarmOpacity = 0.002
+    nonisolated static let pressureReleaseGap = 10.0
     /// `--art-fade`: artwork fading in as it arrives.
     nonisolated static let artFade = 0.18
+    nonisolated static let pillSlide = 0.5
+    nonisolated static let pillEase = lyricEase
+    nonisolated static let pillStretch: CGFloat = 1.14
+    nonisolated static let pillStretchY: CGFloat = 0.94
+    nonisolated static let pillStretchPeak = 0.2
+    nonisolated static let pillPress: CGFloat = 0.92
+    nonisolated static let pillFade = fast
     /// `--song-fade`: the player's artwork and title cross-fading on a song change.
     nonisolated static let songFade = 0.25
-    /// `--view-fade`, `--view-rise`: the player's views cross-fading, the incoming one rising.
-    nonisolated static let viewFade = 0.22
-    static var viewRise: CGFloat { px(8) }
+    nonisolated static let viewFade = 0.26
+    nonisolated static let viewZoom: CGFloat = 0.97
+    nonisolated static let switchDip: CGFloat = 0.96
+    nonisolated static let switchDipIn = 0.09
+    nonisolated static let switchDipBack = 0.24
     /// `--page-fade`, `--page-rise`: a new page fading in rising, or falling after Back.
     nonisolated static let pageFade = 0.15
     static var pageRise: CGFloat { px(6) }
@@ -700,6 +826,7 @@ enum T {
     nonisolated static let likePop = 0.3
     nonisolated static let likePopScale: CGFloat = 1.28
     nonisolated static let likePopPeak = 0.4
+    nonisolated static let pillLeaveScale: CGFloat = 0.8
     /// `--row-flash`: rows lit as songs are queued or added to a playlist, fading back.
     nonisolated static let rowFlash = 0.35
     /// every animation is nil (instant) while motion is reduced, so views never check the setting.
@@ -715,9 +842,13 @@ enum T {
     nonisolated static let pressIn = 0.09
     nonisolated static let pressOut = 0.12
     nonisolated static let pressSwap = 0.1
+    nonisolated static let menuHold = 0.4
     nonisolated static func activeFill(_ held: Bool) -> Animation? { easeOut(held ? activeFillGrow : activeFillFade) }
     nonisolated static func hoverCurve(_ duration: Double) -> Animation? {
         Motion.isReduced ? nil : .timingCurve(hoverEase.0, hoverEase.1, hoverEase.2, hoverEase.3, duration: duration)
+    }
+    nonisolated static var pillCurve: Animation? {
+        Motion.isReduced ? nil : .timingCurve(pillEase.0, pillEase.1, pillEase.2, pillEase.3, duration: pillSlide)
     }
     /// A toggle's on state (shuffle, repeat, a switcher's segment, a view button) easing in and out, `toggleFade` both ways.
     nonisolated static var toggle: Animation? { hoverCurve(toggleFade) }
@@ -751,19 +882,20 @@ enum T {
     }
     /// Whether a canceled table drag slides its card back to the rows.
     static var dragSlidesBack: Bool { !Motion.isReduced }
-    /// A spinner's clock. It stands still while motion is reduced.
-    static var spinSchedule: AnimationTimelineSchedule { .animation(paused: Motion.shared.reduced) }
-    /// One turn of the busy glyph, in seconds.
-    static let spinPeriod: Double = 0.9
 
-    static var textXS: CGFloat { px(14) }
-    static var textSM: CGFloat { px(15) }
-    static var textMD: CGFloat { px(16) }
-    static var textLG: CGFloat { px(18) }
-    static var textSection: CGFloat { px(25) }
-    static var textFeature: CGFloat { px(21) }
-    static var textSubtitle: CGFloat { px(23) }
-    static var textTitle: CGFloat { px(42) }
+    static var textXS: CGFloat { textStyle(11) }
+    static var textSM: CGFloat { textStyle(12) }
+    static var textMD: CGFloat { textStyle(13) }
+    static var textLG: CGFloat { textStyle(15) }
+    static var textSection: CGFloat { displayText(25) }
+    static var textFeature: CGFloat { textStyle(17) }
+    static var textSubtitle: CGFloat { displayText(23) }
+    static var textTitle: CGFloat { displayText(42) }
+    static var badgeText: CGFloat { displayText(12) }
+    static var qualityText: CGFloat { displayText(12) }
+    static var qualityBarText: CGFloat { displayText(11.5) }
+    static var modeBadgeText: CGFloat { displayText(9.5) }
+    static var topResultName: CGFloat { displayText(24) }
 
     static var rSM: CGFloat { px(8) }
     static var rMD: CGFloat { px(12) }
@@ -786,15 +918,12 @@ enum T {
     static var splitGutter: CGFloat { px(20) }
     static var splitEnd: CGFloat { px(25) }
     static let splitMinW: CGFloat = 760
+    static let pageBreaks: [CGFloat] = [620, 720, 760, 780, 900, 1000]
     static var contentTop: CGFloat { px(32) }
-    /// `--sidebar-w`, `--sidebar-w-min`, `--sidebar-w-max`, unscaled tokens so a saved width survives an Interface size change.
     static let sidebarW: CGFloat = 245
     static let sidebarWMin: CGFloat = 200
     static let sidebarWMax: CGFloat = 360
-    /// `--sidebar-grab-w` and the dock's twin: the invisible strip straddling a resizable edge.
-    static var sidebarGrabW: CGFloat { px(12) }
-    static var dockGrabW: CGFloat { sidebarGrabW }
-    /// `--dock-w` and its drag range, unscaled tokens like the sidebar's.
+    static var dockGrabW: CGFloat { px(12) }
     static let dockW: CGFloat = 437
     static let dockMinW: CGFloat = 340
     static let dockMaxW: CGFloat = 640
@@ -802,9 +931,12 @@ enum T {
     static var pageMinW: CGFloat { px(478) }
     static var shelfFade: CGFloat { px(130) }
     static var shelfGap: CGFloat { px(4) }
-    /// The margin the sidebar, the dock and the bottom bar keep from the window's edges.
-    static var windowInset: CGFloat { px(10) }
-    static var windowControlsW: CGFloat { px(76) }
+    static let panelGap: CGFloat = 6
+    static let windowMinW: CGFloat = 620
+    static let windowMinH: CGFloat = 480
+    static let windowControlsW: CGFloat = 101
+    static let sidebarRowInset: CGFloat = 10
+    static var barToolGap: CGFloat { px(10) }
     static var barW: CGFloat { px(1010) }
     static var barH: CGFloat { px(62) }
     /// The player chip over the bar, centered above the play controls.
@@ -818,12 +950,16 @@ enum T {
     /// The AirPlay output badge: glyph to name, and the name's max width beside the bar's title.
     static var outputBadgeGap: CGFloat { px(6) }
     static var outputBadgeMaxW: CGFloat { px(200) }
-    /// `--quality-glyph`, `--quality-glyph-twin-gap`: the quality badge's lossless wave, as parts of the badge text; hi-res stacks the same wave twice, centre to centre this far apart.
     static let qualityGlyph: CGFloat = 0.905
     static let qualityGlyphTwinGap: CGFloat = 0.419
     static var topbarH: CGFloat { px(76) }
     static var pillH: CGFloat { px(56) }
     static var controlH: CGFloat { px(40) }
+    static var scrollArrowW: CGFloat { px(34) }
+    static var scrollArrowH: CGFloat { px(62) }
+    static var scrollArrowGlyph: CGFloat { px(31) }
+    static let scrollArrowMaterial: Material = .thinMaterial
+    static let scrollArrowFill = RGBA.css(45, 46, 50, 0.55)
     static var iconW: CGFloat { px(38) }
     static var iconButtonH: CGFloat { px(34) }
     static var actionW: CGFloat { px(41) }
@@ -876,16 +1012,21 @@ enum T {
     static var artistColumnsGap: CGFloat { px(44) }
     static var artistColumnsStackGap: CGFloat { px(24) }
     static var sectionGap: CGFloat { px(42) }
-    /// A section heading's gap above its rows or cards, and to a button at its right.
+    static var headMetaGap: CGFloat { px(14) }
+    static var headActionsGap: CGFloat { sectionGap + px(6) }
+    static var actionRowGap: CGFloat { px(8) }
     static var shelfHeadGap: CGFloat { px(16) }
-    /// How far below the visible rows a later section counts as near view and gets loaded. Matches GPUI's
-    /// `NEAR_VIEW_MARGIN`.
+    static var topRowGap: CGFloat { px(24) }
     static var nearViewMargin: CGFloat { 420 }
     /// The gap below a playlist's sort note. The table follows the note directly.
     static var orderNoteGap: CGFloat { px(28) }
     static var miniRowH: CGFloat { px(65) }
-    /// The mini player: its compact size and large square, padding, controls, glass, scrim, and starting margin from
-    /// the screen corner.
+    static var wideRowMinW: CGFloat { px(225) }
+    static let wideRowRows = 3
+    static var wideRowH: CGFloat { px(64) }
+    static var wideRowGap: CGFloat { px(10) }
+    static var wideRowPad: CGFloat { px(8) }
+    static var wideRowThumb: CGFloat { px(48) }
     static var miniW: CGFloat { px(366) }
     static var miniH: CGFloat { px(100) }
     static var miniLarge: CGFloat { px(366) } // = miniW: the large one is a true square.
@@ -938,7 +1079,7 @@ enum T {
     static var countdownPadY: CGFloat { px(14) }
     static var countdownPadX: CGFloat { px(28) }
     static var countdownCellW: CGFloat { px(92) }
-    static var countdownNumber: CGFloat { px(34) }
+    static var countdownNumber: CGFloat { displayText(34) }
     static var countdownLabel: CGFloat { textXS }
     static var countdownLabelGap: CGFloat { px(4) }
     static let countdownFill = RGBA(0, 0, 0, 0.24)
@@ -956,6 +1097,11 @@ enum T {
     /// `--art-glyph`: missing artwork's stand-in glyph, its point size as a share of the artwork.
     static let artGlyph: CGFloat = 0.406
     static let coverMarkInk = RGBA(1, 1, 1, 0.75)
+    static let coverBrandLockup: CGFloat = 0.055
+    static let coverBrandTop: CGFloat = 0.04
+    static let coverBrandEnd: CGFloat = 0.045
+    static let essentialsInk = RGBA(hex: "111111")!
+    static let essentialsPaper = RGBA(hex: "c9c9c9")!
     /// `--card-text-gap`: from a card's art (or tile) to the text under it.
     static var cardTextGap: CGFloat { px(10) }
     /// Artist Radio tiles (`--station-*`), as shares of the tile's width. the shade runs from the tint mixed toward black
@@ -967,14 +1113,26 @@ enum T {
     static let stationFace: CGFloat = 0.133
     static let stationFaceGap: CGFloat = 0.019
     static let stationFacesBottom: CGFloat = 0.19
-    static let stationRing: CGFloat = 0.007
-    static let stationRingInk = RGBA(1, 1, 1, 0.7)
     static let stationInset: CGFloat = 0.029
     static let stationFaceHover: CGFloat = 1.12
     static let stationFaceSpread: CGFloat = 0.014
     static let stationShade: Double = 0.88
     static let stationShadeEnd: CGFloat = 0.55
     static let stationMarkShadeEnd: CGFloat = 0.34
+    static let mixTilePad: CGFloat = stationPad
+    static let mixWashContrast = 1.1
+    static let mixWashTint = 0.25
+    static let mixWashShadeEnd: CGFloat = 0.4
+    static let mixFanSize: CGFloat = 0.40
+    static let mixFanMid: CGFloat = 0.48
+    static let mixFan = [FanCard(x: -0.125, y: 0.013, degrees: -12), FanCard(x: 0, y: 0, degrees: 0), FanCard(x: 0.125, y: 0.013, degrees: 12)]
+    static let mixFanHover = [FanCard(x: -0.165, y: 0.023, degrees: -16), FanCard(x: 0, y: -0.02, degrees: 0), FanCard(x: 0.165, y: 0.023, degrees: 16)]
+    static let mixFanSingle = FanCard(x: 0, y: 0, degrees: 0)
+    static let vividBottomL = 0.56...0.64
+    static let vividBoost = 4.0
+    static let vividChroma = 0.05...0.22
+    static let vividTopL = 0.55
+    static let vividTopC = 0.5
 
     /// genre tiles (`--genre-tile-ratio`, `--genre-fan-*`): up to three covers fanned out of the bottom right.
     static let genreTileRatio: CGFloat = 4.0 / 3.0
@@ -993,18 +1151,18 @@ enum T {
     /// A tinted tile darkens toward the covers' corner: the lightness multiplier there and the ramp's angle in CSS degrees.
     static let tileFillShade = 0.7
     static let tileFillAngle = 150.0
-    /// The most lightness a tint background may have under light text.
+    static let tileInkL = 0.86
+    static let tileInkChroma = 0.11
+    static let tileInkBoost = 1.6
     nonisolated static let tintTextSafeL = 0.47
     /// Dense genre rows: their minimum width, side padding, and cover-to-text gap.
     static var genreChipW: CGFloat { px(250) }
     static var genreRowPad: CGFloat { px(8) }
     static var genreRowGap: CGFloat { px(13) }
 
-    /// 78 CSS pixels, 68.25 points. Whole points keep the 1px separators crisp.
-    static var rowH: CGFloat { (68 * zoom).rounded() }
-    static var rowCompactH: CGFloat { (38 * zoom).rounded() }
+    static var rowH: CGFloat { pt(68).rounded() }
+    static var rowCompactH: CGFloat { pt(38).rounded() }
 
-    /// Window widths below which the dock becomes the bar and the sidebar becomes a drawer.
     static var dockMinWindow: CGFloat { px(1180) }
     static var sidebarMinWindow: CGFloat { px(860) }
 }
@@ -1019,14 +1177,12 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
 @Observable final class Theme {
     static let defaultAccent = RGBA(hex: "5a93f5")!
 
-    /// what everything draws with: the chosen colour, or the preset closest to the system's while System is chosen.
     private(set) var accent: RGBA
     private(set) var followsSystem: Bool
     @ObservationIgnored private var chosen: RGBA
     @ObservationIgnored private var systemWatch: NSObjectProtocol?
 
     init() {
-        Self.migrateToSystemAccent()
         chosen = UserDefaults.standard.string(forKey: "accentHex").flatMap(RGBA.init(hex:)) ?? Theme.defaultAccent
         followsSystem = UserDefaults.standard.bool(forKey: "accentSystem")
         accent = chosen
@@ -1051,14 +1207,6 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
         choose(RGBA.hsl(hue, T.accentS, T.accentL))
     }
 
-    /// one-release migration: every install moves to the System accent once, then later choices stick.
-    private static func migrateToSystemAccent() {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "accentSystemMigrated") else { return }
-        defaults.set(true, forKey: "accentSystem")
-        defaults.set(true, forKey: "accentSystemMigrated")
-    }
-
     func followSystem() {
         followsSystem = true
         UserDefaults.standard.set(true, forKey: "accentSystem")
@@ -1079,7 +1227,6 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
     }
 
     /// the system accent with its hue and chroma kept and its lightness held to the presets' range, so it reads on
-    /// Navia's surfaces like they do; chroma drops only as far as sRGB needs. graphite and other greys give the default.
     static func systemAccent() -> RGBA {
         guard let system = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return defaultAccent }
         let color = RGBA(system.redComponent, system.greenComponent, system.blueComponent)
@@ -1123,9 +1270,7 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
     var syncFill: RGBA { accent }
     var downloadedInk: RGBA { onAccent }
 
-    /// A drop target under dragged songs: the accent at 24%.
-    var dropTarget: RGBA { accent.opacity(0.24) }
-    var dropTargetEdge: RGBA { accent }
+    var dropTarget: RGBA { accent.mixed(with: RGBA(1, 1, 1), amount: 0.5).opacity(0.16) }
 
     /// The current song's title.
     var accentSoft: RGBA { accent.mixed(with: RGBA(1, 1, 1), amount: 0.55) }
@@ -1142,17 +1287,20 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
 extension EnvironmentValues {
     /// True while drawing an offscreen check image, where AppKit-backed views can't render.
     @Entry var isSnapshot = false
+    @Entry var onSystemMaterial = false
+    @Entry var chromeInactive = false
     /// false while the main window isn't shown: its motion lands at once instead of animating unseen.
     @Entry var motionLive = true
     /// The user's colors, for shared views that aren't handed the shell (the sync meter under an empty state).
     @Entry var theme: Theme? = nil
+    @Entry var pageTone: PageTone? = nil
+    var pageInk: PageInk { pageTone?.ink ?? .neutral }
 }
 
 /// Reduce Motion. Follows the system's Accessibility setting live, and the animation tokens in `T` read it.
 /// Check runs can force it with `-naviaReduceMotion YES|NO`.
 @Observable final class Motion {
     static let shared = Motion()
-    /// Observed by views whose look depends on it (a spinner's clock).
     private(set) var reduced = false
     /// The same flag, readable from the animation tokens, which aren't on the main actor.
     nonisolated private static let flag = Atomic<Bool>(false)
@@ -1182,6 +1330,34 @@ extension EnvironmentValues {
     }
 }
 
+@Observable final class LowPower {
+    static let shared = LowPower()
+    private(set) var on = false
+    @ObservationIgnored private var forced: Bool?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+
+    private init() {
+        #if DEBUG
+        if UserDefaults.standard.object(forKey: "naviaLowPower") != nil { forced = UserDefaults.standard.bool(forKey: "naviaLowPower") }
+        #endif
+        // posted on whichever thread changed the power state.
+        observer = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { LowPower.shared.update() }
+        }
+        update()
+    }
+
+    func force(_ value: Bool?) {
+        forced = value
+        update()
+    }
+
+    private func update() {
+        let value = forced ?? ProcessInfo.processInfo.isLowPowerModeEnabled
+        if on != value { on = value }
+    }
+}
+
 enum PressPhase {
     case rest, held, squash, over
 
@@ -1200,4 +1376,194 @@ enum PressPhase {
         case .over, .rest: .easeInOut(duration: T.pressOut)
         }
     }
+}
+
+// MARK: the Roundup (`--roundup-*`, `--flow-*`, `--grain-*` in the mockup)
+
+extension T {
+    static let flowBaseL = 0.60
+    static let flowBlobL: [Double] = [0.68, 0.55, 0.64, 0.50]
+    static let flowChroma = 0.21
+    static let flowHueSteps: [Double] = [0, -35, 30, 0]
+    static let flowMuddy = 70.0...135.0
+    static let flowBlob: (long: CGFloat, short: CGFloat) = (1.3, 0.9)
+    static let flowStops: [Double] = [0.8, 0.6, 0.36, 0.14, 0]
+    static let flowStopAt: [Double] = [0, 0.25, 0.55, 0.8, 1]
+    static let flowShade = 0.38
+    static let flowShadeReach: CGFloat = 0.5
+    static var pickPhoto: CGFloat { px(132) }
+    static var pickGap: CGFloat { px(22) }
+    static var pickCardPad: CGFloat { px(26) }
+    static var pickHeadMin: CGFloat { px(360) }
+    static var pickRing: CGFloat { px(3.5) }
+    static var pickRingGap: CGFloat { px(3) }
+    static var pickCheck: CGFloat { px(30) }
+    static var pickCheckGlyph: CGFloat { px(13.5) }
+    static let pickCheckInset: CGFloat = 0.04
+    static let pickCheckFrom: CGFloat = 0.4
+    nonisolated static var pickSpring: Animation? { Motion.isReduced ? nil : .spring(duration: 0.3, bounce: 0.35) }
+    static let pickPage = 24
+    static let pickOfferMax = 240
+    static let pickSuggest = 3
+    static var roundupBannerH: CGFloat { px(230) }
+    static var roundupBannerPadX: CGFloat { px(40) }
+    static var roundupBannerTitle: CGFloat { displayText(54) }
+    static var roundupBannerTitleW: CGFloat { px(600) }
+    static var roundupBannerYear: CGFloat { displayText(170) }
+    static var roundupBannerYearPad: CGFloat { px(36) }
+    static var roundupBannerYearGap: CGFloat { px(32) }
+    static var roundupBannerYearMinW: CGFloat { px(220) }
+    static var roundupBannerGap: CGFloat { px(8) }
+    static var roundupBannerButtonGap: CGFloat { px(10) }
+    static let roundupBannerYearFade = 0.15
+    static let roundupBannerYearAlpha = 0.55
+    static let roundupBannerYearDot: CGFloat = 0.76
+    static let roundupBannerRegion: Float = 1
+    static let roundupBannerScanDepth: Float = 0.72
+    static let roundupBannerQuiet = SIMD4<Float>(0, 0.1, 0.6, 0.9)
+    static let roundupBannerScrim: [(alpha: Double, at: Double)] = [(0.7, 0), (0.35, 0.45), (0, 0.75)]
+    static var roundupSlide: CGSize { CGSize(width: slide(1400), height: slide(875)) }
+    static func slide(_ v: CGFloat) -> CGFloat { v * zoom }
+    static func slideText(_ v: CGFloat) -> CGFloat { displayText(v) }
+    static var roundupMaxW: CGFloat { slide(760) }
+    static var roundupRow: CGFloat { px(72) }
+    static var roundupNumber: CGFloat { slideText(190) }
+    static var roundupHero: CGFloat { slideText(104) }
+    static var roundupName: CGFloat { slideText(120) }
+    static var roundupHead: CGFloat { slideText(64) }
+    static var roundupRank: CGFloat { slideText(44) }
+    static var roundupRankLead: CGFloat { slideText(46) }
+    static var roundupStat: CGFloat { slideText(46) }
+    static var roundupRowName: CGFloat { slideText(40) }
+    static var roundupLeadLine: CGFloat { slideText(36) }
+    static var roundupSmallName: CGFloat { slideText(28) }
+    static var roundupGenreTitle: CGFloat { slideText(84) }
+    static var roundupNumberLabel: CGFloat { slideText(48) }
+    static var roundupMark: CGFloat { slide(56) }
+    static let roundupGenreBars: CGFloat = 1.6
+    static let roundupRule = 0.3
+    static var roundupLabel: CGFloat { textStyle(11) }
+    static let roundupLabelTracking: CGFloat = 0.6
+    static var roundupWide: CGFloat { slide(1100) }
+    static var roundupColumn: CGFloat { slide(540) }
+    static var roundupListName: CGFloat { slide(440) }
+    static var roundupGap: CGFloat { slide(70) }
+    static var roundupLead: CGFloat { displayText(30) }
+    static var roundupFact: CGFloat { displayText(24) }
+    static var roundupArt: CGFloat { slide(400) }
+    static var roundupFanArt: CGFloat { slide(300) }
+    static var roundupFaceArt: CGFloat { slide(150) }
+    static var roundupPlayArt: CGFloat { slide(170) }
+    static var roundupDayArt: CGFloat { slide(120) }
+    static var roundupMonthArt: CGSize { CGSize(width: slide(232), height: slide(120)) }
+    static var roundupBarH: CGFloat { 3 }
+    static var roundupBarGap: CGFloat { px(6) }
+    static var roundupHeadGap: CGFloat { px(14) }
+    static var roundupTitleRoom: CGFloat { windowControlsW + px(60) }
+    static var roundupToolLead: CGFloat { px(4) }
+    static var roundupToolGap: CGFloat { px(6) }
+    static var roundupToolPad: CGFloat { px(12) }
+    static var roundupToolCaret: CGFloat { px(9) }
+    static var roundupToolPopPad: CGFloat { px(14) }
+    static var roundupToolPopGap: CGFloat { px(10) }
+    static var roundupButtonH: CGFloat { px(50) }
+    static var roundupButtonPad: CGFloat { px(30) }
+    static var roundupBottom: CGFloat { px(34) }
+    static let roundupEvery = 9.0
+    static var roundupRise: CGFloat { slide(26) }
+    static let roundupReveal = 0.6
+    static let roundupRevealReduced = 0.4
+    static let roundupArriveScale: CGFloat = 0.94
+    static var roundupArriveRise: CGFloat { slide(18) }
+    static let roundupArrive = 0.8
+    static let roundupTeaserIn = 0.2
+    static let roundupTeaserOut = 1.9
+    static let roundupResult = 2.3
+    static let roundupStep = 0.6
+    static let roundupRankFirst = 1.0
+    static let roundupRankGap = 0.55
+    static let roundupRankOpen = 0.5
+    static let roundupRankLand = 1.0
+    static let roundupCount = 1.2
+    static let roundupCountLong = 2.4
+    static let roundupMonthFirst = 0.9
+    static let roundupMonthGap = 0.28
+    static let roundupBuildEnd = 7.0
+    static let roundupBeat = 0.35
+    static let roundupFade = 0.45
+    static let roundupTransition = 1.2
+    static let roundupTransitionReduced = 0.35
+    static let roundupBuildAfter = 0.85
+    static let roundupFlyFlash: Float = 0.06
+    static let roundupFlyGrow: CGFloat = 0.25
+    static let roundupColorShift = 1.5
+    static let roundupHues: [Double] = [295, 245, 0, 160, 215, 215, 27, 300, 335, 27, 265, 160, 0, 160, 230, 245]
+    static let roundupLandedHue = 230.0
+    static let roundupFieldBase = RGBA(hex: "121214")!
+    static let roundupRing: [(l: Double, c: Double, step: Double)] = [(0.86, 0.09, 0), (0.66, 0.17, 0), (0.58, 0.19, -30), (0.72, 0.15, 28)]
+    static let roundupFieldDown: Float = 4
+    static let roundupDotPitch: Float = 3
+    static let roundupScanDepth: Float = 0.36
+    static let roundupStars: Float = 1.3
+    static let roundupFieldRate = 60
+    static let roundupFieldStill: Float = 40
+    static let roundupSlideExportScale: CGFloat = 2
+    static let roundupQuiet = SIMD4<Float>(0.14, 0.2, 0.86, 0.82)
+    static let roundupQuietTitle = SIMD4<Float>(0.14, 0.36, 0.86, 0.7)
+    static let roundupInkChroma = 0.14
+    static let roundupInkFrom = 0.78
+    static let roundupInkContrast = 3.0
+    static let roundupUnderText = 0.45
+    static let roundupBodyInk = (l: 0.9, c: 0.035, contrast: 6.0)
+    static let roundupDimInk = (l: 0.78, c: 0.05, contrast: 4.5)
+    static let roundupPictureChroma = 0.035
+    static let roundupPictureHueGap = 25.0
+    static let roundupTracking: CGFloat = -0.02
+    static let roundupLineGap: CGFloat = 0.12
+    static let roundupGlow: [(radius: CGFloat, strength: Double)] = [(3, 0.8), (8, 0.35)]
+    static let roundupGlowWarm = 1.0
+    static let roundupGlowFade = 0.8
+    static let roundupSnippetAt = 0.3
+    static let roundupSnippetFade = 0.8
+    static let roundupIssOrbit = 92.7
+    static let roundupHugeTracking: CGFloat = -0.04
+    static let roundupFitMin: CGFloat = 0.3
+    static let roundupRunnersUp = 4
+    static var roundupLapsArt: CGFloat { slide(340) }
+    static let roundupLapsGlobe: CGFloat = 0.56
+    static let roundupLapsStation: CGFloat = 0.17
+    static let roundupLapsStationAt = CGPoint(x: 0.44, y: -0.28)
+    static var roundupSummaryBelow: CGFloat { px(120) }
+    static var roundupYearTile: CGFloat { displayText(64) }
+    static let roundupFaceEdge: CGFloat = 64
+    static let roundupFaceHeroTop: CGFloat = 90
+    static let roundupFaceHeroH: CGFloat = 620
+    static let roundupFaceArtR: CGFloat = 26
+    static let roundupFaceLabel: CGFloat = 23
+    static let roundupFaceRow: CGFloat = 28
+    static let roundupFaceStat: CGFloat = 66
+    static let roundupFaceFoot: CGFloat = 26
+    static let roundupFaceMark: CGFloat = 30
+    static let roundupFaceLight = RGBA(0.975, 0.97, 0.98)
+    static let roundupFaceInk = RGBA(0.07, 0.07, 0.09)
+    static let roundupFaceDark = RGBA(hex: "121214")!
+    static let roundupColorK = 5
+    static let roundupColorSide = 40
+    static let roundupColorL: [Double] = [0.32, 0.42, 0.27, 0.38, 0.23]
+    static let roundupColorChroma = 0.07...0.2
+    static let roundupColorBoost = 1.4
+    static let roundupWarmHue = 62.0
+    static let roundupPosterPaper = RGBA(0.925, 0.918, 0.898)
+    static let roundupPosterNight = RGBA(hex: "151517")!
+    static let roundupPosterEdge: CGFloat = 52
+    static let roundupPosterTitle: CGFloat = 112
+    static let roundupPosterRow: CGFloat = 30
+    static let roundupPosterSmall: CGFloat = 23
+    static let roundupPosterMark: CGFloat = 22
+    static let roundupExportPoints = CGSize(width: 810, height: 1440)
+    static let roundupExportScale: CGFloat = 1080 / 810
+    static var roundupExportMark: CGFloat { px(26) }
+    static var roundupExportEdge: CGFloat { px(56) }
+    static let roundupArtShadow = Shadow(color: RGBA(0, 0, 0, 0.35), blur: 60, y: 16)
+    static let roundupLightShadow = Shadow(color: RGBA(0, 0, 0, 0.18), blur: 36, y: 10)
 }

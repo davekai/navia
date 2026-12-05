@@ -98,7 +98,7 @@ import NaviaCoreFFI
     var totalCount: Int { all.count }
 
     var query = "" { didSet { if query != oldValue { rebuild() } } }
-    var sort: SongSort { didSet { if sort != oldValue { descending = false; rebuild() } } }
+    var sort: SongSort { didSet { if sort != oldValue { if descending != sort.startsDescending { descending = sort.startsDescending } else { rebuild() } } } }
     var descending = false { didSet { if descending != oldValue { rebuild() } } }
     var ownSort: SongSort { defaultSort }
     func canSort(_ sort: SongSort) -> Bool { sortable }
@@ -110,6 +110,7 @@ import NaviaCoreFFI
         self.defaultSort = defaultSort
         self.sortable = sortable
         sort = defaultSort
+        descending = defaultSort.startsDescending
         haystacks = rows.map { "\($0.title) \($0.artist) \($0.album)".lowercased() }
         rebuild()
         collection.listen { [weak self] in
@@ -161,9 +162,20 @@ import NaviaCoreFFI
         setRows(order.map { all[$0] })
     }
 
+    func insert(_ songs: [SongRow], at place: Int) {
+        guard showsListOrder else { return }
+        var rows = all
+        rows.insert(contentsOf: songs, at: min(max(0, place), rows.count))
+        setRows(rows)
+    }
+
+    func startLoading() { isLoading = true }
+    func finishLoading() { isLoading = false }
+
     /// once they've loaded in the background.
     func setRows(_ rows: [SongRow]) {
         all = rows
+        placeholders = Set(rows.lazy.map(\.id).filter(Self.isPlaceholder))
         haystacks = rows.map { "\($0.title) \($0.artist) \($0.album)".lowercased() }
         rebuild()
     }
@@ -192,7 +204,7 @@ import NaviaCoreFFI
         case .dateAdded: indices.sort { (rows[$0].added ?? "") < (rows[$1].added ?? "") }
         case .playCount: indices.sort { rows[$0].plays < rows[$1].plays }
         }
-        if descending, sort.column != nil { indices.reverse() }
+        if sort.hasDirection, descending != sort.startsDescending { indices.reverse() }
         visible = indices
         count = indices.count
         revision &+= 1
@@ -213,16 +225,25 @@ import NaviaCoreFFI
         if let downloader { downloader([collection.apply(all[visible[index]])], downloaded) } else { collection.setDownloaded([all[visible[index]].id], downloaded) }
     }
 
-    func allSongs() -> [SongRow] { visible.map { collection.apply(all[$0]) } }
-    func entireList() -> [SongRow] { all.map { collection.apply($0) } }
-    /// The list position of shown song `index`, whatever the sort and filter.
+    @ObservationIgnored private(set) var placeholders: Set<String> = []
+    nonisolated static func isPlaceholder(_ id: String) -> Bool { id.hasPrefix(SpotifyAccountModel.missingPrefix) }
+
+    func allSongs() -> [SongRow] { visible.filter { !placeholders.contains(all[$0].id) }.map { collection.apply(all[$0]) } }
+    func entireList() -> [SongRow] { all.filter { !placeholders.contains($0.id) }.map { collection.apply($0) } }
+    func serverPlace(_ place: Int) -> Int? {
+        guard all.indices.contains(place), !placeholders.contains(all[place].id) else { return nil }
+        return placeholders.isEmpty ? place : all[..<place].count { !placeholders.contains($0.id) }
+    }
+    func serverCount(before place: Int) -> Int { all.prefix(max(0, place)).count { !placeholders.contains($0.id) } }
+    func row(atPlace place: Int) -> SongRow? { all.indices.contains(place) ? all[place] : nil }
     func listPlace(of index: Int) -> Int? { visible.indices.contains(index) ? visible[index] : nil }
 
     var allDownloaded: Bool {
-        !all.isEmpty && all.allSatisfy { collection.downloadedSongs.contains($0.id) }
+        !all.isEmpty && all.allSatisfy { placeholders.contains($0.id) || collection.downloadedSongs.contains($0.id) }
     }
 
     func setAllDownloaded(_ downloaded: Bool) {
-        if let downloader { downloader(all.map { collection.apply($0) }, downloaded) } else { collection.setDownloaded(all.map(\.id), downloaded) }
+        let songs = entireList()
+        if let downloader { downloader(songs, downloaded) } else { collection.setDownloaded(songs.map(\.id), downloaded) }
     }
 }

@@ -25,6 +25,47 @@ enum GlowScrim {
         return Array(UnsafeBufferPointer(start: raw.assumingMemoryBound(to: UInt8.self), count: grid * grid * 4))
     }
 
+    static func loadPixels(_ url: URL?) async -> [UInt8]? {
+        guard let url else { return nil }
+        var delay = 1.0
+        while !Task.isCancelled {
+            if let image = await ArtworkLoader.shared.load(url, pixels: 240) { return pixels(image) }
+            guard url.scheme == CoreArt.scheme else { return nil }
+            try? await Task.sleep(for: .seconds(delay))
+            delay = min(delay * 2, 30)
+        }
+        return nil
+    }
+
+    static func coverPeak(cover: [UInt8], fill: CGSize, rect: CGRect) -> Double {
+        let n = grid
+        guard cover.count >= n * n * 4, rect.width > 0, rect.height > 0 else { return 0 }
+        let cell = Double(max(fill.width, fill.height)) / Double(n)
+        guard cell > 0 else { return 0 }
+        let ox = (Double(fill.width) - cell * Double(n)) / 2
+        func span(_ lo: Double, _ hi: Double) -> Range<Int> {
+            let a = min(n, max(0, Int((lo / cell).rounded(.down)))), b = min(n, max(0, Int((hi / cell).rounded(.up))))
+            return a..<max(a, b)
+        }
+        var peak = 0.0
+        for y in span(Double(rect.minY), Double(rect.maxY)) {
+            for x in span(Double(rect.minX) - ox, Double(rect.maxX) - ox) {
+                let i = (y * n + x) * 4
+                peak = max(peak, RGBA(Double(cover[i]) / 255, Double(cover[i + 1]) / 255, Double(cover[i + 2]) / 255).luminance)
+            }
+        }
+        return peak
+    }
+
+    static func headAlpha(peak: Double, ink: RGBA = T.tOnArt, under: Double = 0) -> Double {
+        let target = (ink.luminance + 0.05) / headContrast - 0.05
+        guard peak * pow(1 - under, 2.2) > target else { return 0 }
+        let needed = 1 - pow(target / peak, 1 / 2.2)
+        return min(T.headShadeMax, ((1 - (1 - needed) / (1 - under)) * 100).rounded(.up) / 100)
+    }
+
+    static let headContrast = 3.1
+
     /// The brightest luminance the backdrop has under `rect`, in a window of `size` (points), glow blurred by `blur`.
     static func peak(cover: [UInt8], tint: Tint, size: CGSize, rect: CGRect, blur: Double) -> Double {
         let n = grid, W = Double(size.width), H = Double(size.height)
@@ -104,7 +145,38 @@ enum GlowScrim {
     }
 }
 
+struct HeadShade: View {
+    var base: RGBA? = nil
+    let extra: Double
+
+    var body: some View {
+        ZStack {
+            if let base { LinearGradient(colors: [base.color, base.opacity(0).color], startPoint: .top, endPoint: .bottom) }
+            if extra > 0 {
+                LinearGradient(stops: [.init(color: .black.opacity(extra), location: 0), .init(color: .black.opacity(extra), location: T.headShadeHold),
+                                       .init(color: .black.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .frame(height: T.headShadeH)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(false)
+    }
+}
+
 extension EnvironmentValues {
     /// The player's dimmer ink for the artist, the times and the volume row. Nil outside the player.
     @Entry var playerDim: Color? = nil
+    @Entry var playerInk: Color? = nil
+}
+
+extension View {
+    func playerInks(_ tint: Tint) -> some View {
+        playerInk(tint.playerFg.color)
+            .environment(\.playerDim, tint.playerFgDim.color)
+            .environment(\.hoverInk, tint.playerFg.color)
+    }
+
+    func playerInk(_ color: Color) -> some View {
+        foregroundStyle(color).environment(\.playerInk, color)
+    }
 }

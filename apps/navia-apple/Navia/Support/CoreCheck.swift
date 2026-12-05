@@ -123,11 +123,11 @@ import NaviaCoreFFI
             case "activate":
                 NSApp.activate(ignoringOtherApps: true)
                 window?.makeKeyAndOrderFront(nil)
-            // `peek[=show]`: the window on the second display, in front without focus, so it draws; with one display, see-through.
             case "peek":
                 if let window {
-                    if let second = NSScreen.screens.dropFirst().first {
-                        guard value.isEmpty else { break }
+                    let onMain = value == "main"
+                    if let second = onMain ? NSScreen.screens.first : NSScreen.screens.dropFirst().first {
+                        guard value.isEmpty || onMain else { break }
                         let room = second.visibleFrame
                         let size = NSSize(width: min(window.frame.width, room.width), height: min(window.frame.height, room.height))
                         window.setFrame(NSRect(origin: NSPoint(x: room.minX, y: room.maxY - size.height), size: size), display: true)
@@ -136,7 +136,7 @@ import NaviaCoreFFI
                         window.alphaValue = value == "show" ? 1 : 0.01
                     }
                     // on whichever Space the second display shows now, a full-screen one too, so it's really on screen.
-                    if value.isEmpty { window.collectionBehavior.formUnion([.canJoinAllSpaces, .fullScreenAuxiliary]); window.orderFrontRegardless() }
+                    if value.isEmpty || onMain { window.collectionBehavior.formUnion([.canJoinAllSpaces, .fullScreenAuxiliary]); window.orderFrontRegardless() }
                     // A launch can still make the check app active: hand the focus straight back.
                     if NSApp.isActive { NSApp.deactivate() }
                 }
@@ -169,7 +169,17 @@ import NaviaCoreFFI
                                 "meanMs": times.reduce(0, +) / Double(max(1, times.count))])
             case "windowinfo": recordWindow()
             case "mode": shell.playerMode = value == "bar" ? .bar : .dock
+            case "topNav":
+                shell.topNav = TopNav(rawValue: value) ?? .always
+                results.append(["topNav": value, "sidebarShown": shell.sidebarShown, "pill": shell.topPillShown])
+            case "sidebar":
+                if shell.sidebarShown != (value == "1") { shell.toggleSidebar() }
+                results.append(["sidebar": value, "fits": shell.sidebarFits, "pill": shell.topPillShown])
             case "playerview": shell.playerView = PlayerView(rawValue: value) ?? .artwork
+            case "interfaceSize":
+                shell.setInterfaceSize(Int(value) ?? 100)
+                results.append(["interfaceSize": shell.interfaceSize, "zoom": T.zoom, "rebased": UserDefaults.standard.bool(forKey: "interfaceSizeRebased")])
+            case "roundup": if value == "off" { shell.closeRoundup() } else { shell.openRoundup(year: Int(value) ?? 0) }
             case "expanded": shell.expanded = value != "0"
             // `mini=open|close|toggle|large|compact|switch`, `miniSize=W:H`, `miniMove=X:Y` (bottom-left screen points),
             // `miniClick=X:Y` (from its top left), `miniReport=NAME`, `miniMenu`.
@@ -397,7 +407,7 @@ import NaviaCoreFFI
                 results.append(["menuShow": value, "width": menu.size.width,
                                 "quick": quick?.debugButtons.map { "\($0.title) x=\(Int($0.frame.minX)) w=\(Int($0.frame.width))" } ?? [],
                                 "quickRowWidth": quick?.bounds.width ?? 0,
-                                "rows": menu.items.filter { $0.view == nil }.map { $0.isSeparatorItem ? "—" : ($0.attributedTitle?.string ?? $0.title).trimmingCharacters(in: .whitespaces) + ($0.isEnabled ? "" : " (off)") }])
+                                "rows": menu.items.filter { $0.view == nil }.map { $0.isSeparatorItem ? "—" : ($0.attributedTitle?.string ?? $0.title).trimmingCharacters(in: .whitespaces) + ($0.isEnabled ? "" : " (off)") + ($0.state == .on ? " (on)" : "") }])
             // `findSnap=light|dark:TEXT:PATH`: drawn in an off-screen window, so nothing pops up over the user's screen.
             case "findSnap":
                 let p = value.split(separator: ":", maxSplits: 2).map(String.init)
@@ -499,7 +509,7 @@ import NaviaCoreFFI
             // `searchPlay=QUERY:N` plays the Nth song of the search results.
             case "searchPlay":
                 let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
-                let found = await library.searchResults(parts[0], sort: .relevance, favoritesOnly: false)
+                let found = await library.searchResults(parts[0], sort: .relevance, favoritesOnly: false, limit: nil)
                 let n = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
                 if found.songs.indices.contains(n) {
                     results.append(["searchPlay": ["song": found.songs[n].title, "artist": found.songs[n].artist, "results": found.songs.map(\.title)]])
@@ -570,6 +580,64 @@ import NaviaCoreFFI
                 results.append(["listenReport": ["active": player.listen?.active ?? false, "listed": listed, "following": player.followingUser ?? "",
                                                  "ended": player.listen?.ended ?? "", "current": player.current?.title ?? "", "waiting": player.waitingSong?.title ?? "",
                                                  "position": player.position, "playing": player.isPlaying] as [String: Any]])
+            case "notRecommend":
+                let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2 else { break }
+                if parts[0] == "song", let song = library.core?.songById(id: parts[1]).map({ SongRow(core: $0) }) {
+                    shell.toggleRecommending(.song, id: song.id, name: song.title)
+                } else if let artist = library.artist(id: parts[1]) {
+                    shell.toggleRecommending(.artist, id: artist.id, name: artist.name)
+                }
+                try? await Task.sleep(for: .milliseconds(800))
+                results.append(["notRecommend": value, "toast": shell.toast ?? "", "action": shell.toastAction?.label ?? ""])
+            case "notRecommendedOpen": shell.openNotRecommended()
+            case "notRecommendedClose": shell.closeNotRecommended()
+            case "notRecommendedReport":
+                let essentials = library.essentialsArtists(limit: 12).map { artist in
+                    ["artist": artist.name, "id": artist.id, "plays": library.essentialsSongs(for: artist).map { "\($0.title) [\($0.artist)]" }] as [String: Any]
+                }
+                results.append(["notRecommended": library.notRecommended?.rows.map { "\($0.kind == .song ? "song" : "artist") \($0.id) \($0.name) / \($0.artist)" } ?? [],
+                                "essentials": essentials,
+                                "autoplay": (0..<player.autoplayCount).compactMap { player.autoplay(at: $0).map { "\($0.song.title) [\($0.song.artist)]" } }])
+            case "tileMenu":
+                let p = value.split(separator: ":", maxSplits: 2).map(String.init)
+                guard p.count >= 2 else { break }
+                let index = Int(p[1]) ?? -1
+                var entries: [MenuEntry] = []
+                switch p[0] {
+                case "artist":
+                    if let artist = library.artist(id: p[1]) { entries = ArtistMenu.radio(artist, shell: shell) }
+                case "songs":
+                    let songs = p[1].split(separator: "+").compactMap { library.core?.songById(id: String($0)).map { SongRow(core: $0) } }
+                    entries = SongMenu.several(songs, shell: shell, list: SongList(source: PlaySource(name: "Check Mix", link: nil), saves: true))
+                case "mix":
+                    if let mixes = library.forYou()?.mixes, mixes.indices.contains(index) {
+                        let mix = mixes[index]
+                        entries = SongMenu.several(mix.songs, shell: shell, list: SongList(source: PlaySource(name: mix.title, link: .mix(mix.id)), saves: true))
+                    }
+                case "genre": entries = GenreMenu.entries(p[1], shell: shell)
+                case "internet":
+                    if case let stations = library.stations, stations.indices.contains(index) { entries = StationMenu.entries(stations[index], shell: shell) }
+                case "upcoming":
+                    if case let albums = library.upcomingHome(), albums.indices.contains(index) { entries = UpcomingMenu.entries(albums[index], shell: shell) }
+                case "roundup": entries = RoundupMenu.entries(index, shell: shell)
+                case "inspired":
+                    if case let songs = library.mixesInspired(), songs.indices.contains(index) {
+                        entries = SongMenu.single(songs[index], shell: shell)
+                    }
+                default:
+                    if case let stations = library.artistStations(), stations.indices.contains(index) {
+                        let station = stations[index]
+                        entries = ArtistMenu.radio(station.seed, shell: shell)
+                    }
+                }
+                if p.count == 3, let pick = entries.first(where: { $0.title == p[2] }) {
+                    pick.action()
+                    try? await Task.sleep(for: .seconds(4))
+                }
+                results.append(["tileMenu": value, "rows": entries.map { $0.isDivider ? "—" : ($0.quick ? "[quick] " : "") + $0.title }, "toast": shell.toast ?? "",
+                                "upcoming": (0..<player.upcomingCount).compactMap { player.upcoming(at: $0)?.song.title }.prefix(5).map { $0 },
+                                "current": player.current?.title ?? "", "source": player.queueSource?.title ?? ""])
             case "toastUndo":
                 results.append(["toast": shell.toast ?? "", "action": shell.toastAction?.label ?? ""])
                 shell.runToastAction()
@@ -806,8 +874,19 @@ import NaviaCoreFFI
                 results.append(["hovered": table.hoveredRow, "selected": Array(table.selectedRowIndexes), "downs": SongsNSTableView.debugMouseDowns,
                                 "key": window.isKeyWindow, "mouse": [Int(m.x), Int(content.bounds.height - m.y)], "scrollY": scroll.contentView.bounds.origin.y])
             case "route": applyRoute(value, shell: shell)
+            case "update": AppUpdates.shared.openNotice(shell: shell)
+            case "updateLater": AppUpdates.shared.putOff()
+            case "checkUpdates": AppUpdates.shared.checkFromMenu(shell: shell)
+            case "updateReport":
+                let updates = AppUpdates.shared
+                results.append(["update": updates.newer ?? "none", "pill": updates.pillShown,
+                                "open": updates.noticeShown, "account": AccountMenu.entries(shell: shell).map(\.title).filter { !$0.isEmpty }])
             case "tableGeom": if let window { results.append(TableCheck.geometry(window)) }
             case "account": if let window { results.append(await AccountCheck.run(value, shell: shell, window: window)) }
+            case "menus": if let window { results.append(MenuCheck.menus(window)) }
+            case "menuPick": if let window { results.append(MenuCheck.pick(value, window: window)) }
+            case "menuOpen": if let window { results.append(await MenuCheck.open(value, window: window)) }
+            case "popovers": if let window { results.append(MenuCheck.popovers(window)) }
             case "tableDragProbe": if let window { results.append(TableCheck.dragProbe(window)) }
             case "headerClick": if let window { results.append(await TableCheck.headerClick(value, window: window)) }
             case "linkClick": if let window { results.append(await TableCheck.linkClick(value, window: window) { "\(shell.route)" }) }
@@ -1043,7 +1122,7 @@ import NaviaCoreFFI
             // `lyricsDump=FROM:TO`: start, end, word count and text of each lyric row, gap rows included.
             case "lyricsDump":
                 let v = value.split(separator: ":").compactMap { Int($0) }
-                let lines = player.lyrics.withGaps()
+                let lines = player.lyrics.withGaps(paced: shell.lyricPaceOn)
                 let upper = min(lines.count, (v.last ?? lines.count - 1) + 1)
                 let range = min(v.first ?? 0, upper)..<upper
                 results.append(["lyricsDump": range.map { i in "\(i) \(lines[i].start ?? -1) end \(lines[i].endMs ?? -1) words \(lines[i].words.count) \(lines[i].text)" },
@@ -1052,11 +1131,11 @@ import NaviaCoreFFI
             case "lyricBuilds": results.append(["lyricBuilds": LyricFillView.builds, "alive": LyricFillView.census()]); LyricFillView.builds = []
             // `lyricOrder`: reports where the line shown goes backwards, skips, or never shows.
             case "lyricOrder":
-                let lines = player.lyrics.withGaps()
+                let lines = player.lyrics.withGaps(paced: shell.lyricPaceOn)
                 guard let last = lines.last?.start else { results.append(["lyricOrder": "no synced lyrics"]); break }
                 var shown = Set<Int>(), problems: [String] = [], previous = 0
                 for ms in stride(from: 0, through: last + 10_000, by: 10) {
-                    let index = lines.shownIndex(atMs: ms)
+                    let index = lines.shownIndex(atMs: ms, paced: shell.lyricPaceOn)
                     if index < previous { problems.append("back \(previous)->\(index) at \(ms)") }
                     if index > previous + 1 { problems.append("skip \(previous)->\(index) at \(ms)") }
                     previous = index
@@ -1067,6 +1146,21 @@ import NaviaCoreFFI
             // `dialogSubmit`.
             case "dialogSubmit": shell.dialogSubmit += 1
             case "wait": try? await Task.sleep(for: .milliseconds(Int(value) ?? 0))
+            case "trace":
+                let span = Int(value) ?? 5000
+                Task { @MainActor in
+                    let start = ContinuousClock.now
+                    var samples: [[String: Any]] = []
+                    while start.duration(to: .now) < .milliseconds(span) {
+                        let snap = player.debugSnapshot
+                        samples.append(["t": Int(start.duration(to: .now) / .milliseconds(1)), "status": snap.map { "\($0.status)" } ?? "", "positionMs": snap?.positionMs ?? 0,
+                                        "volume": snap?.volume ?? -1, "coreQueue": snap?.queue.count ?? 0, "current": player.current?.title ?? "", "upcoming": player.upcomingCount,
+                                        "source": player.queueSource?.title ?? "", "toast": shell.toast ?? ""])
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                    results.append(["trace": samples])
+                    write(path, ["results": results])
+                }
             case "syncReport":
                 let p = library.syncProgress
                 results.append(["syncReport": value, "state": "\(library.state)", "shown": p != nil, "stage": p?.stage.map { "\($0)" } ?? "none",
@@ -1138,7 +1232,7 @@ import NaviaCoreFFI
                 }
             case "storageLimit": library.storage?.setLimit(UInt64(value) ?? 0)
             case "storageConfirm":
-                shell.confirm(ConfirmRequest(title: L("Clear the cache?"), message: L("Cached songs, artwork and lyrics are removed from this device. Downloads and your library stay, and anything removed comes from the server again when it's needed."),
+                shell.confirm(ConfirmRequest(title: L("Clear the cache?"), message: L("Cached songs, artwork and lyrics are removed from this device. Downloads and the library stay, and anything removed comes from the server again when it's needed."),
                                              confirmTitle: L("Clear Cache"), compact: true) { library.storage?.clear() })
             case "storageClear": library.storage?.clear()
             case "report": report(library, player, value.isEmpty ? name : value, extra: [:], path, shell: shell)
@@ -1152,14 +1246,27 @@ import NaviaCoreFFI
             case "reduceMotion":
                 Motion.shared.force(value == "system" ? nil : value == "on")
                 results.append(["reduceMotion": Motion.isReduced])
+            case "lowPower":
+                LowPower.shared.force(value == "system" ? nil : value == "1")
+                results.append(["lowPower": LowPower.shared.on])
             case "motionSample": if let window { MotionCheck.start(value, window: window) }
+            case "lyricTap": results.append(await FrameCheck.tap(value, shell: shell, player: player, window: window))
+            case "lyricLayers": results.append(FrameCheck.layers(value))
             case "motionReport": results.append(MotionCheck.report(value))
             // `motionSeries=NAME:PROBE`.
             case "motionSeries":
                 let parts = value.split(separator: ":").map(String.init)
                 if parts.count == 2 { results.append(["motionSeries": value, "values": MotionCheck.series(parts[0], parts[1])]) }
-            // `windowShown=0|1` holds until the next occlusion change, so a check can run on a locked screen.
-            case "windowShown": shell.setWindowShown(value != "0")
+            case "windowShown": shell.setWindowShown(value == "1", putAway: value == "putAway")
+            case "memRelease":
+                switch value {
+                case "covers": ArtworkLoader.shared.clear()
+                case "library": library.releaseHidden()
+                case "relief": results.append(["memRelief": await MemoryRelief.now()])
+                default: break
+                }
+            case "displaySpace": ArtworkLoader.shared.setDisplaySpace(CGColorSpace(name: value == "p3" ? CGColorSpace.displayP3 : CGColorSpace.sRGB))
+            case "memPressure": results.append(["memPressure": MemoryRelief.pressured()])
             case "expandAnimated": MotionCheck.expand(shell, value != "0")
             case "visReport": visibilityReport(shell, player, name: value)
             // `watchWindow` logs every notification about the main window or the app as `windowEvents`.
@@ -1176,7 +1283,7 @@ import NaviaCoreFFI
 
     private static func connectReport(_ shell: ShellModel) {
         guard let form = shell.connect else { results.append(["connect": "closed", "signedIn": shell.activeLogin?.host ?? ""]); return }
-        results.append(["connect": "open", "mode": "\(form.mode)", "address": form.address, "user": form.user, "insecure": form.isInsecure, "canSubmit": form.canSubmit, "deezerStep": form.deezerStep, "rejected": form.rejected, "outcome": "\(form.outcome.map { "\($0)" } ?? "nil")"])
+        results.append(["connect": "open", "mode": "\(form.mode)", "address": form.address, "user": form.user, "insecure": form.isInsecure, "canSubmit": form.canSubmit, "step": form.step.map { "\($0)" } ?? "none", "rejected": form.rejected, "outcome": "\(form.outcome.map { "\($0)" } ?? "nil")"])
     }
 
     /// The song table's scroll view under `view`.
@@ -1273,7 +1380,8 @@ import NaviaCoreFFI
         results.append(["visReport": name, "t": CFAbsoluteTimeGetCurrent(),
                         "occlusionVisible": main.map { $0.occlusionState.contains(.visible) } ?? false,
                         "miniaturized": main?.isMiniaturized ?? false, "appHidden": NSApp.isHidden, "appActive": NSApp.isActive,
-                        "shellShown": shell.windowShown,
+                        "shellShown": shell.windowShown, "hiddenReleases": shell.hiddenReleases,
+                        "animatedReleased": HiddenMemory.shared.released,
                         "position": player.position, "heardPosition": player.heardPosition, "playing": player.isPlaying,
                         "lyricFrames": VisualStats.lyricFrames, "lyricsBodies": VisualStats.lyricsBodies,
                         "barBodies": VisualStats.barBodies, "lyricGlides": VisualStats.lyricGlides, "lyricJumps": VisualStats.lyricJumps, "writers": VisualStats.writers])
@@ -1310,15 +1418,12 @@ import NaviaCoreFFI
         try? await Task.sleep(for: .milliseconds(300))
     }
 
-    /// A screenshot of this window only, next to the report.
     private static func snap(_ name: String, path: String) {
-        guard let window else { return }
+        guard let view = window?.contentView?.superview ?? window?.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
         let dir = (path as NSString).deletingLastPathComponent
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-x", "-l", "\(window.windowNumber)", "\(dir)/\(name).png"]
-        try? process.run()
-        process.waitUntilExit()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
     }
 
     private static func applyRoute(_ name: String, shell: ShellModel) {
@@ -1338,6 +1443,7 @@ import NaviaCoreFFI
         entry["offline"] = library.isOffline
         entry["state"] = "\(library.state)"
         entry["route"] = "\(shell.route)"
+        entry["windowNumber"] = window?.windowNumber ?? -1
         entry["toast"] = shell.toast ?? ""
         entry["waiting"] = player.isWaitingForServer
         entry["volumeNow"] = player.volume
@@ -1345,6 +1451,8 @@ import NaviaCoreFFI
         entry["muted"] = player.isMuted
         entry["outputDevice"] = shell.outputDevice ?? ""
         entry["outputs"] = shell.outputOptions.map(\.name)
+        entry["duet"] = ["full": shell.duetLight.full ?? [], "dock": shell.duetLight.dock ?? [], "singers": shell.duetLight.inks?.singers ?? 0,
+                         "colors": shell.duetLight.inks?.hues.count ?? 0]
         if let current = player.current {
             entry["title"] = current.title
             entry["position"] = player.position

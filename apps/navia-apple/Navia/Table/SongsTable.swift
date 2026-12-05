@@ -1,14 +1,19 @@
 import AppKit
 import SwiftUI
 
-enum SongListVariant { case full, album }
+enum SongListVariant {
+    case full, album
+
+    func twoLine(compact: Bool) -> Bool { self == .album || !compact }
+}
 
 struct TableColors: Equatable {
     var accent: RGBA
     var accentSoft: RGBA
     var onAccent: RGBA
-    /// `--row-selected`.
-    var rowSelected: RGBA { Theme.rowSelected(accent) }
+    var ink = PageInk.neutral
+    var muted = false
+    var rowSelected: RGBA { muted ? T.rowSelectedMuted : Theme.rowSelected(accent) }
     /// `--row-flash-fill`.
     var rowFlash: RGBA { Theme.rowFlashFill(accent) }
 }
@@ -138,7 +143,7 @@ struct SongColumns {
             (timeCSS, actionsCSS, fr) = (T.timeColW / T.scale, 132, (298, 172, 228, 95))
             fixed = (shown.contains(.added) ? 122 : 0, shown.contains(.plays) ? T.playsColW / T.scale : 0)
         }
-        if !shown.contains(.artist) { fr.artist = 0 }
+        if !shown.contains(.artist) || variant.twoLine(compact: compact) { fr.artist = 0 }
         if !shown.contains(.album) { fr.album = 0 }
         if !shown.contains(.genre) { fr.genre = 0 }
         let parts: CGFloat = fr.title + fr.artist + fr.album + fr.genre
@@ -170,6 +175,8 @@ struct SongsTable: NSViewRepresentable {
     var pageHeader: AnyView? = nil
     /// Read here, not passed in, so a table beside the split list gets the split's context rather than the page's.
     @Environment(\.pageContext) private var ctx
+    @Environment(\.pageTone) private var tone
+    @Environment(\.underCover) private var covered
     var bottomInset: CGFloat = T.px(48)
     /// The list's sort, so its column header is emphasized. Orders with no column emphasize none.
     var sort: SongSort? = nil
@@ -184,30 +191,88 @@ struct SongsTable: NSViewRepresentable {
     /// otherwise.
     var discs: [Int: String]? = nil
     var trailing: TrailingSongs? = nil
+    var insert: (([SongRow], Int) -> Void)? = nil
     /// so what follows the list is asked for only when it nears view.
     var nearEnd: (() -> Void)? = nil
     /// an album's Heat column: its songs' Deezer ranks and the cover's tint.
     var heat: AlbumHeat? = nil
     /// song ids the server doesn't have: playing a row plays the others.
     var unavailable: Set<String> = []
+    var missing: MissingRows? = nil
+    var keep = "table"
+    @Environment(\.pageMemory) private var memory
 
     func makeCoordinator() -> SongsTableController { SongsTableController() }
 
-    func makeNSView(context: Context) -> NSScrollView { context.coordinator.scrollView }
+    func makeNSView(context: Context) -> TableRoom { context.coordinator.room }
 
-    func updateNSView(_ nsView: NSScrollView, context: Context) {
+    func updateNSView(_ nsView: TableRoom, context: Context) {
+        let tone = tone
+        let ctx = ctx
+        func toned(_ view: AnyView) -> AnyView { AnyView(view.environment(\.pageTone, tone).environment(\.pageContext, ctx)) }
+        var trailing = trailing
+        if let heading = trailing?.heading { trailing?.heading = toned(heading) }
         context.coordinator.update(songs: songs, shell: shell, revision: revision, editRevision: editRevision, nowPlayingID: nowPlayingID,
-                                   colors: TableColors(accent: shell.theme.accent, accentSoft: shell.theme.accentSoft, onAccent: shell.theme.onAccent),
-                                   variant: variant, compact: compact, offline: shell.library.isOffline, pageHeader: pageHeader,
+                                   colors: TableColors(accent: shell.theme.accent, accentSoft: shell.theme.accentSoft, onAccent: shell.theme.onAccent, ink: tone?.ink ?? .neutral, muted: covered),
+                                   variant: variant, compact: compact, offline: shell.library.isOffline, pageHeader: pageHeader.map(toned),
+                                   backdropHeight: tone == nil ? T.pageTintH : PageBackdrop.reach(windowHeight: ctx.windowHeight),
                                    leadingInset: ctx.tableLeading, trailingInset: ctx.tableTrailing, bottomInset: bottomInset, discs: discs)
         context.coordinator.setSort(sort, descending: descending)
-        context.coordinator.setReorder(reorder)
+        context.coordinator.setDrops(reorder: reorder, insert: insert)
         context.coordinator.remove = remove
         context.coordinator.nearEnd = nearEnd
         context.coordinator.setTrailing(trailing)
         context.coordinator.setHeat(heat)
         context.coordinator.unavailable = unavailable
+        context.coordinator.missing = missing
+        context.coordinator.keepScroll(in: memory ?? .discarding, key: keep)
     }
+}
+
+final class TableRoom: NSView {
+    let scrollView: NSScrollView
+    private(set) var reach: CGFloat = 0
+    var reachChanged: (() -> Void)?
+
+    init(_ scrollView: NSScrollView) {
+        self.scrollView = scrollView
+        super.init(frame: .zero)
+        addSubview(scrollView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let next = covered()
+        scrollView.frame = NSRect(x: -next, y: 0, width: bounds.width + next, height: bounds.height)
+        if next != reach {
+            reach = next
+            reachChanged?()
+        }
+    }
+
+    private func covered() -> CGFloat {
+        var view = superview
+        while let v = view {
+            if v.safeAreaInsets.left > 0.5 {
+                let edge = v.convert(v.safeAreaRect, to: self).minX
+                return abs(edge) < 0.5 ? edge - v.convert(v.bounds, to: self).minX : 0
+            }
+            view = v.superview
+        }
+        return 0
+    }
+}
+
+struct MissingRows {
+    let note: String
+    let menu: (SongRow) -> [MenuEntry]
 }
 
 /// an album's songs' Deezer ranks by song id, and the tint the hottest song's bars start from.
@@ -216,19 +281,19 @@ struct AlbumHeat: Equatable {
     var tint: RGBA
 }
 
-/// They aren't part of the list: they don't select, reorder or drag, and they play, add and open menus on their own.
 struct TrailingSongs {
     var heading: AnyView
     var songs: [SongRow]
     var revision: Int
-    var dimmed: Bool
+    var placeholders = 0
     var play: (Int) -> Void
     var add: (SongRow) -> Void
     /// Show the heading even with no songs, for a closing section with no rows of its own.
     var keepsHeading = false
+    var headingKey: String? = nil
 
-    static func section(_ view: AnyView) -> TrailingSongs {
-        TrailingSongs(heading: view, songs: [], revision: 0, dimmed: false, play: { _ in }, add: { _ in }, keepsHeading: true)
+    static func section(_ view: AnyView, key: String? = nil) -> TrailingSongs {
+        TrailingSongs(heading: view, songs: [], revision: 0, play: { _ in }, add: { _ in }, keepsHeading: true, headingKey: key)
     }
 }
 
@@ -239,6 +304,7 @@ extension NSPasteboard.PasteboardType {
 
 final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let scrollView = NSScrollView()
+    let room: TableRoom
     let table = SongsNSTableView()
     private let header = SongHeaderView()
     private var pageHost: NSHostingView<AnyView>?
@@ -248,7 +314,9 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private(set) var colors = TableColors(accent: Theme.defaultAccent, accentSoft: Theme.defaultAccent, onAccent: RGBA(0, 0, 0))
     private(set) var compact = false
     private(set) var variant: SongListVariant = .full
+    var twoLine: Bool { variant.twoLine(compact: compact) }
     private(set) var leadingInset: CGFloat = 0
+    private var pageLeading: CGFloat = 0
     private(set) var trailingInset: CGFloat = 0
     /// Offline, rows for songs not on this device are dimmed.
     private(set) var offline = false
@@ -256,9 +324,17 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         didSet { if unavailable != oldValue { refreshVisibleRows() } }
     }
 
-    func isUnavailable(_ index: Int) -> Bool {
-        !unavailable.isEmpty && songs?.song(at: index).map { unavailable.contains($0.id) } == true
+    var missing: MissingRows? {
+        didSet { if (missing == nil) != (oldValue == nil) { refreshVisibleRows() } }
     }
+
+    func isUnavailable(_ index: Int) -> Bool {
+        guard !unavailable.isEmpty || hasPlaceholders, let song = songs?.song(at: index) else { return false }
+        return unavailable.contains(song.id) || isMissing(song)
+    }
+
+    func isMissing(_ song: SongRow) -> Bool { missing != nil && LocalSongsModel.isPlaceholder(song.id) }
+    private var hasPlaceholders: Bool { missing != nil && (songs as? LocalSongsModel)?.placeholders.isEmpty == false }
     private var nowPlayingID: String?
     private var lastRevision = -1
     private var lastEdit = -1
@@ -272,12 +348,14 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private static let rowID = NSUserInterfaceItemIdentifier("songRow")
     private static let spacerID = NSUserInterfaceItemIdentifier("spacerRow")
     private static let discID = NSUserInterfaceItemIdentifier("disc")
+    private static let placeholderID = NSUserInterfaceItemIdentifier("placeholder")
 
-    /// so the hosted header is tall enough to paint the tint behind the rows.
-    private let tintHeight = T.px(460)
+    private var backdropHeight = T.pageTintH
 
     override init() {
+        room = TableRoom(scrollView)
         super.init()
+        room.reachChanged = { [weak self] in self?.reachChanged() }
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
@@ -309,8 +387,11 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+        table.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(grew), name: NSView.frameDidChangeNotification, object: table)
         NotificationCenter.default.addObserver(self, selector: #selector(columnsChanged), name: .naviaSongColumnsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(flashRows), name: RowFlash.didFlash, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(liveResizeEnded), name: NSWindow.didEndLiveResizeNotification, object: nil)
 
         // menus run their own event loop, so using one doesn't clear the selection.
         clickAway = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
@@ -328,8 +409,8 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func update(songs: any SongsViewModel, shell: ShellModel, revision: Int, editRevision: Int, nowPlayingID: String?, colors: TableColors,
-                variant: SongListVariant, compact: Bool, offline: Bool, pageHeader: AnyView?, leadingInset: CGFloat, trailingInset: CGFloat, bottomInset: CGFloat,
-                discs: [Int: String]? = nil) {
+                variant: SongListVariant, compact: Bool, offline: Bool, pageHeader: AnyView?, backdropHeight: CGFloat = T.pageTintH,
+                leadingInset: CGFloat, trailingInset: CGFloat, bottomInset: CGFloat, discs: [Int: String]? = nil) {
         self.songs = songs
         let discsChanged = discs != self.discs
         self.discs = discs
@@ -338,7 +419,12 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         self.offline = offline
         let compactChanged = compact != self.compact
         let colorsChanged = colors != self.colors
+        let inkChanged = colors.ink != self.colors.ink
+        let backdropChanged = backdropHeight != self.backdropHeight
+        self.backdropHeight = backdropHeight
         let nowChanged = nowPlayingID != self.nowPlayingID
+        pageLeading = leadingInset
+        let leadingInset = leadingInset + room.reach
         let insetsChanged = leadingInset != self.leadingInset || trailingInset != self.trailingInset
         let variantChanged = variant != self.variant
         self.colors = colors
@@ -355,15 +441,19 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
         if let pageHeader {
             lastPageHeader = pageHeader
+            pageHeaderNew = true
             applyPageHeader()
+        } else if backdropChanged {
+            layoutPageHost()
         }
+        if inkChanged { header.ink = colors.ink }
         let bottomChanged = bottomInset != self.bottomInset
         self.bottomInset = bottomInset
         header.leadingInset = leadingInset
         header.trailingInset = trailingInset
         if compactChanged || insetsChanged || variantChanged { header.needsLayout = true; header.needsDisplay = true }
         if bottomChanged || !didLayout || compactChanged || insetsChanged { applyLayout() }
-        if revision != lastRevision || compactChanged || variantChanged || discsChanged {
+        if revision != lastRevision || compactChanged || variantChanged || discsChanged || inkChanged {
             lastRevision = revision
             lastEdit = editRevision
             findDiscBreaks()
@@ -377,7 +467,9 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     private var lastPageHeader: AnyView?
-    private var columnHeaderHeight: CGFloat { variant == .album ? songRowHeight : compact ? T.rowCompactH : T.rowH }
+    private var pageHeaderNew = false
+    private var hostedHeight: CGFloat = 0
+    private var columnHeaderHeight: CGFloat { songRowHeight }
     private var showsColumnHeader: Bool { variant == .full || albumHeader }
     /// album tables label their columns only with one other than Time, at the table's width.
     private var albumHeader = false
@@ -438,15 +530,20 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     var nearEnd: (() -> Void)?
     private var trailingHeadHeight: CGFloat = 0
     private var trailingHeadWidth: CGFloat = 0
+    private var trailingHeadKey: String?
+    private var trailingCount: Int {
+        guard let trailing else { return 0 }
+        return trailing.songs.isEmpty ? trailing.placeholders : trailing.songs.count
+    }
     private var trailingRows: Int {
         guard let trailing else { return 0 }
-        return trailing.songs.isEmpty ? (trailing.keepsHeading ? 1 : 0) : 1 + trailing.songs.count
+        return trailingCount > 0 ? 1 + trailingCount : (trailing.keepsHeading ? 1 : 0)
     }
     private var trailingHeadRow: Int? { trailingRows > 0 ? listEnd : nil }
     private static let trailingHeadID = NSUserInterfaceItemIdentifier("trailingHead")
 
     func trailingIndex(_ row: Int) -> Int? {
-        guard let head = trailingHeadRow, let count = trailing?.songs.count, row > head, row - head - 1 < count else { return nil }
+        guard let head = trailingHeadRow, row > head, row - head - 1 < trailingCount else { return nil }
         return row - head - 1
     }
 
@@ -455,24 +552,24 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     func setTrailing(_ new: TrailingSongs?) {
         let old = trailing
         trailing = new
-        measureTrailingHead()
-        if old?.revision != new?.revision || (old == nil) != (new == nil) || old?.songs.count != new?.songs.count {
+        if new?.headingKey == nil || new?.headingKey != trailingHeadKey || abs(table.bounds.width - trailingHeadWidth) > 0.5 {
+            measureTrailingHead()
+        }
+        if old?.revision != new?.revision || (old == nil) != (new == nil) || old?.songs.count != new?.songs.count || old?.placeholders != new?.placeholders {
             table.reloadData()
-        } else if old?.dimmed != new?.dimmed {
-            refreshVisibleRows()
         }
         if let head = trailingHeadRow, let view = table.view(atColumn: 0, row: head, makeIfNecessary: false) as? NSHostingView<AnyView>, let new {
-            view.rootView = new.heading
+            view.rootView = roomed(new.heading)
         }
         checkNearEnd()
     }
 
     private func measureTrailingHead() {
         guard let heading = trailing?.heading else { return }
-        let width = max(1, table.bounds.width)
-        let probe = NSHostingView(rootView: heading.frame(width: width).fixedSize(horizontal: false, vertical: true))
-        let height = probe.fittingSize.height
+        let width = max(1, table.bounds.width - room.reach)
+        let height = Self.measure(AnyView(heading), width: width, in: Self.trailingProbe)
         trailingHeadWidth = width
+        trailingHeadKey = trailing?.headingKey
         if abs(height - trailingHeadHeight) > 0.5 {
             trailingHeadHeight = height
             if let head = trailingHeadRow { table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: head)) }
@@ -491,12 +588,12 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         return makeMenu(SongMenu.single(song, shell: shell, remove: nil))
     }
 
-    func playTrailing(_ index: Int) { trailing?.play(index) }
+    func playTrailing(_ index: Int) { if trailingSong(index) != nil { trailing?.play(index) } }
 
     func addTrailing(_ index: Int) { trailingSong(index).map { trailing?.add($0) } }
 
     /// the rows that hover and take links and menus.
-    func isSongRow(_ row: Int) -> Bool { songIndex(row) != nil || trailingIndex(row) != nil }
+    func isSongRow(_ row: Int) -> Bool { songIndex(row) != nil || trailingIndex(row).flatMap(trailingSong) != nil }
 
     private var discs: [Int: String]?
     /// header k is table row `leadRows + index + k`.
@@ -566,10 +663,17 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// the first frame never draws the header over the rows.
     private var measuredWidth: CGFloat = 0
 
-    /// Hosts the SwiftUI page header as the bottom layer, so the page tint can run behind the first rows.
+    private static let headerProbe = NSHostingView(rootView: AnyView(EmptyView()))
+    private static let trailingProbe = NSHostingView(rootView: AnyView(EmptyView()))
+
+    private static func measure(_ view: AnyView, width: CGFloat, in probe: NSHostingView<AnyView>) -> CGFloat {
+        probe.rootView = AnyView(view.frame(width: width).fixedSize(horizontal: false, vertical: true))
+        return probe.fittingSize.height
+    }
+
     private func applyPageHeader() {
         guard let view = lastPageHeader else { return }
-        let width = max(1, table.bounds.width)
+        let width = max(1, table.bounds.width - room.reach)
         if pageHost == nil {
             let host = NSHostingView(rootView: AnyView(EmptyView()))
             host.sizingOptions = []
@@ -577,11 +681,10 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             pageHost = host
             scrollView.alphaValue = 0
         }
-        // Measured here in the same pass. The geometry callback reports a frame late, so the header would draw over the
-        // first rows for a frame.
-        if width > 1, abs(width - measuredWidth) > 0.5 {
-            let probe = NSHostingView(rootView: view.frame(width: width).fixedSize(horizontal: false, vertical: true))
-            let height = probe.fittingSize.height
+        // measured in the same pass: the geometry callback reports a frame later, drawing the header over the first rows.
+        // while the window is dragged to a new size that one frame is let go, and the header is measured when it ends.
+        if width > 1, abs(width - measuredWidth) > 0.5, !(shell?.liveResizing == true && measuredWidth > 1) {
+            let height = Self.measure(view, width: width, in: Self.headerProbe)
             measuredWidth = width
             if height > 1, abs(height - pageHeaderHeight) > 0.5 {
                 pageHeaderHeight = height
@@ -590,14 +693,17 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             // No fade. With `animator()` the page drew, went blank for a frame, then faded in.
             if scrollView.alphaValue == 0 { scrollView.alphaValue = 1 }
         }
-        let hostHeight = max(headersHeight, tintHeight)
+        let hostHeight = max(headersHeight, backdropHeight)
         layoutPageHost()
-        pageHost?.rootView = AnyView(
-            view.frame(width: width, alignment: .top)
+        guard pageHeaderNew || hostHeight != hostedHeight else { return }
+        pageHeaderNew = false
+        hostedHeight = hostHeight
+        pageHost?.rootView = roomed(
+            view.frame(maxWidth: .infinity, alignment: .top)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { [weak self] height in
                     DispatchQueue.main.async { self?.pageHeaderDidResize(height) }
                 }
-                .frame(width: width, height: hostHeight, alignment: .top)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         )
     }
 
@@ -610,13 +716,18 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// Places the hosted page header at the top row as the bottom layer. Its row is empty and lets clicks through.
     private func layoutPageHost() {
-        pageHost?.frame = NSRect(x: 0, y: 0, width: max(1, table.bounds.width), height: max(headersHeight, tintHeight))
+        pageHost?.frame = NSRect(x: 0, y: 0, width: max(1, table.bounds.width), height: max(headersHeight, backdropHeight))
     }
 
     func tableResized() {
         refreshAlbumHeader()
         applyPageHeader()
-        if abs(table.bounds.width - trailingHeadWidth) > 0.5 { measureTrailingHead() }
+        if abs(table.bounds.width - trailingHeadWidth) > 0.5, shell?.liveResizing != true { measureTrailingHead() }
+    }
+
+    @objc private func liveResizeEnded(_ note: Notification) {
+        guard (note.object as? NSWindow) === table.window else { return }
+        DispatchQueue.main.async { [weak self] in self?.tableResized() }
     }
 
     @objc private func flashRows() {
@@ -629,6 +740,25 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 (rowView as? SongRowView)?.flash(self.colors.rowFlash)
             }
         }
+    }
+
+    private func roomed(_ view: some View) -> AnyView { AnyView(view.safeAreaPadding(.leading, room.reach)) }
+
+    private func reachChanged() {
+        let leading = pageLeading + room.reach
+        guard leading != leadingInset else { return }
+        leadingInset = leading
+        header.leadingInset = leading
+        header.needsLayout = true
+        header.needsDisplay = true
+        if didLayout { applyLayout() }
+        pageHeaderNew = true
+        tableResized()
+        if let head = trailingHeadRow, let view = table.view(atColumn: 0, row: head, makeIfNecessary: false) as? NSHostingView<AnyView>,
+           let heading = trailing?.heading {
+            view.rootView = roomed(heading)
+        }
+        refreshVisibleRows()
     }
 
     func refreshVisibleRows() {
@@ -651,8 +781,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         view?.leadingInset = leadingInset
         view?.trailingInset = trailingInset
         view?.isDownloaded = variant == .full && (songs?.song(at: index)?.isDownloaded ?? false)
-        // The disc header below draws its own rule.
-        view?.hidesSeparator = discTitle(tableRow(index) + 1) != nil
+        view?.hidesSeparator = index + 1 == (songs?.count ?? 0) || discTitle(tableRow(index) + 1) != nil
         // Rows being dragged stay in place, dimmed, while the gap opens where they'll land.
         view?.alphaValue = draggedSongs.contains(index) ? T.dragOutDim : 1
     }
@@ -660,6 +789,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private func refreshDraggedRows() {
         table.enumerateAvailableRowViews { view, row in
             if let index = self.songIndex(row) { self.applyRowState(view as? SongRowView, index: index) }
+            if let index = self.trailingIndex(row) { self.applyTrailingState(view as? SongRowView, index: index) }
         }
     }
 
@@ -673,8 +803,8 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         view?.leadingInset = leadingInset
         view?.trailingInset = trailingInset
         view?.isDownloaded = false
-        view?.hidesSeparator = false
-        view?.alphaValue = trailing?.dimmed == true ? T.disabledOpacity : 1
+        view?.hidesSeparator = index + 1 == trailingCount || trailingSong(index) == nil
+        view?.alphaValue = draggedTrailing.contains(index) ? T.dragOutDim : 1
     }
 
     private func configure(_ cell: SongCell, index: Int) {
@@ -694,13 +824,12 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         if row == columnHeaderRow { return aligned(columnHeaderHeight) }
         if row == bottomRow { return aligned(max(1, bottomInset)) }
         if row == trailingHeadRow { return aligned(max(1, trailingHeadHeight)) }
-        if trailingIndex(row) != nil { return aligned(T.rowH) }
+        if trailingIndex(row) != nil { return aligned(T.miniRowH) }
         if discTitle(row) != nil { return aligned(T.px(52)) }
         return aligned(songRowHeight)
     }
 
-    /// Album tracks are two lines, title over artists, at the compact row height.
-    private var songRowHeight: CGFloat { variant == .album ? T.px(65) : compact ? T.rowCompactH : T.rowH }
+    private var songRowHeight: CGFloat { twoLine ? T.miniRowH : T.rowCompactH }
 
     /// `rowHeight` is also NSTableView's estimate for rows it hasn't measured, so it must be the same aligned value.
     func aligned(_ h: CGFloat) -> CGFloat {
@@ -727,7 +856,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 new.identifier = Self.discID
                 return new
             }()
-            view.configure(title: title, leadingInset: leadingInset, trailingInset: trailingInset)
+            view.configure(title: title, ink: colors.ink, leadingInset: leadingInset, trailingInset: trailingInset)
             return view
         }
         if row == trailingHeadRow, let heading = trailing?.heading {
@@ -737,8 +866,17 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 new.sizingOptions = []
                 return new
             }()
-            view.rootView = heading
+            view.rootView = roomed(heading)
             return view
+        }
+        if let index = trailingIndex(row), trailingSong(index) == nil {
+            let cell = (tableView.makeView(withIdentifier: Self.placeholderID, owner: self) as? PlaceholderCell) ?? {
+                let new = PlaceholderCell()
+                new.identifier = Self.placeholderID
+                return new
+            }()
+            cell.configure(controller: self)
+            return cell
         }
         if let index = trailingIndex(row) {
             let cell = (tableView.makeView(withIdentifier: Self.cellID, owner: self) as? SongCell) ?? {
@@ -769,8 +907,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 return new
             }()
             view.colors = colors
-            view.compact = false
-            view.album = false
+            view.twoLine = true
             applyTrailingState(view, index: index)
             view.isHovered = row == table.hoveredRow
             return view
@@ -789,8 +926,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             return new
         }()
         view.colors = colors
-        view.compact = compact
-        view.album = variant == .album
+        view.twoLine = twoLine
         applyRowState(view, index: index)
         view.isHovered = row == table.hoveredRow
         return view
@@ -809,7 +945,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     func play(row: Int) {
         guard row >= 0, let songs, let shell, !isUnavailable(row) else { return }
-        if unavailable.isEmpty {
+        if unavailable.isEmpty && !hasPlaceholders {
             shell.player.play(songAt: row, in: songs)
         } else if let song = songs.song(at: row) {
             let playable = songs.allSongs().filter { !unavailable.contains($0.id) }
@@ -829,15 +965,58 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         let selected = IndexSet(table.selectedRowIndexes.compactMap { songIndex($0) })
         let removing = { (rows: [Int]) in self.remove.map { remove in SongMenu.remove(count: rows.count) { remove(rows) } } }
         if selected.count > 1, selected.contains(row) {
-            return makeMenu(SongMenu.several(selected.compactMap { songs.song(at: $0) }, shell: shell, remove: removing(Array(selected))))
+            return makeMenu(SongMenu.several(selected.compactMap { songs.song(at: $0) }.filter { !isMissing($0) }, shell: shell, remove: removing(Array(selected))))
         }
         guard let song = songs.song(at: row) else { return nil }
+        if isMissing(song), let missing { return makeMenu(missing.menu(song)) }
         return makeMenu(SongMenu.single(song, shell: shell, remove: removing([row]), play: { [weak self] in self?.play(row: row) }))
     }
 
     @objc private func scrolled() {
         table.refreshHover()
         checkNearEnd()
+        noteScroll()
+    }
+
+    // MARK: Back and Forward
+
+    private var keptIn: (memory: PageMemory, key: String)?
+    private var pendingY: CGFloat?
+    private var pendingSince = Date.distantPast
+    private var restoring = false
+
+    func keepScroll(in memory: PageMemory, key: String) {
+        if keptIn?.memory !== memory || keptIn?.key != key {
+            keptIn = (memory, key)
+            let target: CGFloat? = memory.value(key)
+            pendingY = (target ?? 0) > 1 ? target : nil
+            pendingSince = Date()
+        }
+        restoreScroll()
+    }
+
+    @objc private func grew() { restoreScroll() }
+
+    private func noteScroll() {
+        guard !restoring, let keptIn else { return }
+        let y = scrollView.contentView.bounds.origin.y
+        if pendingY != nil {
+            guard y > 1 else { restoreScroll(); return }
+            pendingY = nil
+        }
+        keptIn.memory.set(keptIn.key, y)
+    }
+
+    private func restoreScroll() {
+        guard let target = pendingY, didLayout else { return }
+        let clip = scrollView.contentView
+        let reach = table.frame.height - clip.bounds.height
+        guard reach >= target || Date().timeIntervalSince(pendingSince) > T.scrollRestoreWait else { return }
+        pendingY = nil
+        restoring = true
+        clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: NSPoint(x: clip.bounds.minX, y: min(target, max(0, reach))), size: clip.bounds.size)).origin)
+        scrollView.reflectScrolledClipView(clip)
+        restoring = false
     }
 
     /// for ⌘I's Get Info.
@@ -869,18 +1048,20 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     func open(_ route: Route) { shell?.go(route) }
 
     private(set) var reorder: (([Int], Int) -> Void)?
+    private(set) var insert: (([SongRow], Int) -> Void)?
     var remove: (([Int]) -> Void)?
     private(set) var draggedSongs: [Int] = []
+    private(set) var draggedTrailing: [Int] = []
 
-    func setReorder(_ reorder: (([Int], Int) -> Void)?) {
-        let was = self.reorder != nil
+    func setDrops(reorder: (([Int], Int) -> Void)?, insert: (([SongRow], Int) -> Void)?) {
+        let was = self.reorder != nil || self.insert != nil
         self.reorder = reorder
-        // Songs drag out of any list onto a playlist or the queue as a copy, and within a reorderable list as a move.
-        // Never out of the app.
+        self.insert = insert
         table.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
         table.setDraggingSourceOperationMask([], forLocal: false)
-        guard was != (reorder != nil) else { return }
-        if reorder != nil {
+        let takes = reorder != nil || insert != nil
+        guard was != takes else { return }
+        if takes {
             table.registerForDraggedTypes([.naviaSongRow])
             // Rows slide apart to leave a gap where the drop lands, with no insertion line. `slot` marks the gap.
             table.draggingDestinationFeedbackStyle = .gap
@@ -921,6 +1102,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         shell?.songDrag.end()
         draggedSongs = []
+        draggedTrailing = []
         table.setHoverSuppressed(false)
         hideSlot()
         refreshDraggedRows()
@@ -933,8 +1115,20 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         return min(max(row, leadRows), leadRows + count)
     }
 
+    func insertRow(proposed row: Int) -> Int? {
+        guard insert != nil, let count = songs?.count, row <= leadRows + count else { return nil }
+        return max(row, leadRows)
+    }
+
     func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
-        guard (info.draggingSource as? NSTableView) === table, !draggedSongs.isEmpty, let target = dropRow(proposed: row) else { return [] }
+        guard (info.draggingSource as? NSTableView) === table else { return [] }
+        if !draggedTrailing.isEmpty {
+            guard let target = insertRow(proposed: row) else { hideSlot(); return [] }
+            if target != row || dropOperation != .above { tableView.setDropRow(target, dropOperation: .above) }
+            showSlot(aboveRow: target)
+            return .copy
+        }
+        guard !draggedSongs.isEmpty, let target = dropRow(proposed: row) else { return [] }
         if target != row || dropOperation != .above { tableView.setDropRow(target, dropOperation: .above) }
         showSlot(aboveRow: target)
         return .move
@@ -953,7 +1147,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// AppKit slides the rows from `row` down by the dragged rows' height, leaving the gap above that row's new place.
     func gapRect(aboveRow row: Int) -> NSRect? {
-        let count = max(1, draggedSongs.count)
+        let count = max(1, draggedSongs.count + draggedTrailing.count)
         let height = aligned(songRowHeight) * CGFloat(count)
         guard row < table.numberOfRows else { return nil }
         let logical = table.rect(ofRow: row)
@@ -967,7 +1161,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         slotRow = row
         if slot.superview !== table { table.addSubview(slot, positioned: .below, relativeTo: nil) }
         guard let rect = gapRect(aboveRow: row) else { hideSlot(); return }
-        let pill = rect.insetBy(dx: 0, dy: T.px(album ? 6.5 : 9))
+        let pill = rect.insetBy(dx: 0, dy: T.px(twoLine ? 6.5 : 9))
         if slot.isHidden {
             slot.frame = pill
             slot.alphaValue = 0
@@ -978,8 +1172,6 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             slot.animator().alphaValue = 1
         }
     }
-
-    private var album: Bool { variant == .album }
 
     func hideSlot() {
         slotRow = nil
@@ -1015,7 +1207,34 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
         guard (info.draggingSource as? NSTableView) === table else { return false }
+        if !draggedTrailing.isEmpty {
+            let carried = draggedTrailing.compactMap(trailingSong)
+            guard let insert, let target = insertRow(proposed: row), !carried.isEmpty else { return false }
+            insert(carried, target - leadRows)
+            return true
+        }
         return drop(songs: draggedSongs, aboveRow: row)
+    }
+
+    func beginTrailingDrag(_ index: Int, event: NSEvent) {
+        guard let song = trailingSong(index), let theme = shell?.theme, let head = trailingHeadRow else { return }
+        let item = NSPasteboardItem()
+        item.setString(song.id, forType: .naviaSongs)
+        let dragging = NSDraggingItem(pasteboardWriter: item)
+        let point = table.convert(event.locationInWindow, from: nil)
+        if let card = SongDragCard.dragImage(lead: song, count: 1, at: point, in: table, theme: theme) {
+            dragging.setDraggingFrame(card.frame, contents: card.image)
+        } else {
+            dragging.setDraggingFrame(table.rect(ofRow: head + 1 + index), contents: nil)
+        }
+        draggedSongs = []
+        draggedTrailing = [index]
+        shell?.beginSongDrag([song])
+        table.setHoverSuppressed(true)
+        refreshDraggedRows()
+        let session = table.beginDraggingSession(with: [dragging], event: event, source: table)
+        session.animatesToStartingPositionsOnCancelOrFail = T.dragSlidesBack
+        session.draggingFormation = .none
     }
 
     /// `songs` are song indexes; selects them in their new places. false when nothing moves.
@@ -1149,9 +1368,15 @@ final class SongsNSTableView: NSTableView {
 
     private var onLink = false
     private func setLinkCursor(_ on: Bool) {
-        guard on != onLink else { return }
-        onLink = on
-        (on ? NSCursor.pointingHand : NSCursor.arrow).set()
+        defer { onLink = on }
+        if on {
+            NSCursor.pointingHand.set()
+            #if DEBUG
+            LinkPointerLog.note("table")
+            #endif
+        } else if onLink {
+            NSCursor.arrow.set()
+        }
     }
 
     /// The link at a point in this table's coordinates, on a song row.
@@ -1235,6 +1460,11 @@ final class SongsNSTableView: NSTableView {
         // A press held still for 180 ms lifts the row, or the selection it's in, for reordering or dragging to a playlist.
         // A release or move sooner goes to the table as usual.
         let plain = event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty
+        if plain, event.clickCount == 1, let controller, let window,
+           let index = controller.trailingIndex(row(at: convert(event.locationInWindow, from: nil))), controller.trailingSong(index) != nil {
+            if Self.lifts(event, in: window) { controller.beginTrailingDrag(index, event: event) } else { super.mouseDown(with: event) }
+            return
+        }
         if plain, event.clickCount == 1, let controller, (controller.songs?.count ?? 0) > 0 {
             let row = songRow(at: convert(event.locationInWindow, from: nil))
             if row >= 0, let window,
@@ -1253,7 +1483,18 @@ final class SongsNSTableView: NSTableView {
         super.mouseDown(with: event)
     }
 
-    /// A row counts as visible only clear of the top bar and bottom margin, so arrow keys never select a hidden row.
+    private static func lifts(_ down: NSEvent, in window: NSWindow) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: RowHold.holdSeconds)
+        while true {
+            guard let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged], until: deadline, inMode: .eventTracking, dequeue: false) else {
+                return NSEvent.pressedMouseButtons & 1 == 1
+            }
+            if next.type == .leftMouseUp { return false }
+            _ = window.nextEvent(matching: .leftMouseDragged, until: .distantPast, inMode: .eventTracking, dequeue: true)
+            if hypot(next.locationInWindow.x - down.locationInWindow.x, next.locationInWindow.y - down.locationInWindow.y) >= RowHold.movePoints { return true }
+        }
+    }
+
     override func scrollRowToVisible(_ row: Int) {
         #if DEBUG
         TableCheck.scrollRowCalls += 1
@@ -1302,8 +1543,7 @@ final class SpacerRowView: NSTableRowView {
 /// Draws the inset rounded selection and hover pills, and the row separator.
 final class SongRowView: NSTableRowView {
     var colors = TableColors(accent: Theme.defaultAccent, accentSoft: Theme.defaultAccent, onAccent: RGBA(0, 0, 0))
-    var compact = false { didSet { if compact != oldValue { needsDisplay = true } } }
-    var album = false { didSet { if album != oldValue { needsDisplay = true } } }
+    var twoLine = false { didSet { if twoLine != oldValue { needsDisplay = true } } }
     var isDownloaded = false { didSet { if isDownloaded != oldValue { needsDisplay = true } } }
     var isHovered = false { didSet { if isHovered != oldValue { needsDisplay = true } } }
     var leadingInset: CGFloat = 0
@@ -1315,19 +1555,19 @@ final class SongRowView: NSTableRowView {
     }
 
     private var pillRect: NSRect {
-        let vertical = album ? T.px(6.5) : compact ? T.px(3) : T.px(13)
+        let vertical = twoLine ? T.px(6.5) : T.px(3)
         return innerRect.insetBy(dx: 0, dy: vertical)
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
         var fill: RGBA?
-        if isDownloaded { fill = isHovered ? T.hover : T.row } else if isHovered { fill = T.row }
+        if isDownloaded { fill = isHovered ? T.hover : colors.ink.row } else if isHovered { fill = colors.ink.row }
         if let fill, !isSelected {
             fill.ns.setFill()
             NSBezierPath(roundedRect: pillRect, xRadius: T.rRow, yRadius: T.rRow).fill()
         }
         guard !hidesSeparator else { return }
-        T.line.ns.setFill()
+        colors.ink.line.ns.setFill()
         NSRect(x: innerRect.minX, y: bounds.maxY - 1, width: innerRect.width, height: 1).fill()
     }
 
@@ -1358,6 +1598,7 @@ final class SongHeaderView: NSView {
     var sortedColumn: Int? { didSet { if sortedColumn != oldValue { applyEmphasis() } } }
     var descending = false { didSet { if descending != oldValue { applyEmphasis() } } }
     var sortable: [Bool] = []
+    var ink = PageInk.neutral { didSet { if ink != oldValue { applyEmphasis(); needsDisplay = true } } }
     weak var controller: SongsTableController?
     private let titles = [L("Song Name"), L("Time"), L("Artist name"), L("Album name"), L("Genre"), L("Date Added"), L("Plays"), L("Heat")]
     private let labels: [NSTextField] = (0..<8).map { i in
@@ -1379,7 +1620,7 @@ final class SongHeaderView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard variant == .full else { return makeMenu(AlbumColumn.menu(deezer: controller?.shell?.deezerChoice == true)) }
         let shown = SongColumn.shown
-        return makeMenu(SongColumn.allCases.map { column in
+        return makeMenu(SongColumn.allCases.filter { $0 != .artist || compact }.map { column in
             MenuEntry(title: column.label, checked: shown.contains(column)) { SongColumn.toggle(column) }
         })
     }
@@ -1393,7 +1634,7 @@ final class SongHeaderView: NSView {
     private func applyEmphasis() {
         for (i, label) in labels.enumerated() {
             let on = i == sortedColumn
-            label.textColor = (on ? T.tEm : T.t2).ns
+            label.textColor = (on ? T.tEm : ink.t2).ns
             label.font = .systemFont(ofSize: T.textMD, weight: on ? .medium : .regular)
             label.stringValue = on ? "\(titles[i]) \(descending ? "▼" : "▲")" : titles[i]
         }
@@ -1460,7 +1701,7 @@ final class SongHeaderView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        T.line.ns.setFill()
+        ink.line.ns.setFill()
         NSRect(x: T.gutter + leadingInset, y: bounds.maxY - 1, width: bounds.width - 2 * T.gutter - leadingInset - trailingInset, height: 1).fill()
     }
 }
@@ -1483,6 +1724,7 @@ final class SongCell: NSTableCellView {
     private var hovered = false
     private let explicit = ExplicitBadgeView()
     private var isExplicit = false
+    private var missingNote: (title: String, note: String)?
     private let download = SongCell.makeAction("arrow.down", label: L("Download"))
     private let star = SongCell.makeAction("heart", label: L("Favorite"))
     private let more = SongCell.makeAction("ellipsis", label: L("More"))
@@ -1528,9 +1770,15 @@ final class SongCell: NSTableCellView {
     }
 
     fileprivate static func symbolImage(_ symbol: String, label: String, weight: NSFont.Weight = .regular, size: CGFloat = T.px(17)) -> NSImage? {
-        NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+        let key = "\(symbol)|\(label)|\(weight.rawValue)|\(size)"
+        if let made = symbolImages[key] { return made }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
             .withSymbolConfiguration(.init(pointSize: size, weight: weight))
+        symbolImages[key] = image
+        return image
     }
+
+    private static var symbolImages: [String: NSImage?] = [:]
 
     init() {
         super.init(frame: .zero)
@@ -1610,9 +1858,11 @@ final class SongCell: NSTableCellView {
         if !song.genre.isEmpty { links.append((genre, NSRange(location: 0, length: (song.genre as NSString).length), .songs(genre: song.genre))) }
         hoveredLink = nil
         let unavailable = controller.isUnavailable(row) && !trailing
+        let missing = !trailing && controller.isMissing(song)
+        missingNote = missing ? controller.missing.map { (song.title, $0.note) } : nil
         download.isHidden = song.isDownloaded || trailing || unavailable
         star.isHidden = trailing || unavailable
-        more.isHidden = unavailable
+        more.isHidden = unavailable && !missing
         let dim = unavailable || (controller.offline && controller.shell?.library.playsOffline(song: song) != true)
         [thumb, number, name, explicit, time, artist, album, genre, added, plays, heat].forEach { $0.alphaValue = dim ? T.rowUnavailableOpacity : 1 }
         download.image = Self.symbolImage(controller.shell?.library.isDownloading(song: song) == true ? "arrow.down.circle.dotted" : "arrow.down", label: L("Download"))
@@ -1630,6 +1880,7 @@ final class SongCell: NSTableCellView {
         self.row = row
         [name, artist, album, genre, added, plays, time, number].forEach { $0.stringValue = "" }
         isExplicit = false
+        missingNote = nil
         links = []
         hoveredLink = nil
         star.image = nil
@@ -1650,11 +1901,11 @@ final class SongCell: NSTableCellView {
         thumb.image = nil
         guard let url else { return }
         let pixels = Int(T.thumb * 2)
-        if let hit = ArtworkLoader.shared.cached(url, pixels: pixels) { thumb.image = hit; return }
+        if let hit = ArtworkLoader.shared.cached(url, pixels: pixels, row: true) { thumb.image = hit; return }
         Task { [weak self] in
             var delay = 2.0
             for _ in 0..<8 {
-                let image = await ArtworkLoader.shared.load(url, pixels: pixels)
+                let image = await ArtworkLoader.shared.load(url, pixels: pixels, row: true)
                 guard let self, self.artworkURL == url else { return }
                 if let image {
                     self.thumb.image = image
@@ -1722,7 +1973,7 @@ final class SongCell: NSTableCellView {
         for field in [artist, album, genre] {
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
-            let text = NSMutableAttributedString(string: field.stringValue, attributes: [.font: field.font ?? .systemFont(ofSize: T.textMD), .foregroundColor: T.t2.ns, .paragraphStyle: style])
+            let text = NSMutableAttributedString(string: field.stringValue, attributes: [.font: field.font ?? .systemFont(ofSize: T.textMD), .foregroundColor: colors.ink.t2.ns, .paragraphStyle: style])
             if let hoveredLink, links[hoveredLink].field === field {
                 text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: links[hoveredLink].range)
                 text.addAttribute(.foregroundColor, value: T.t1.ns, range: links[hoveredLink].range)
@@ -1750,7 +2001,13 @@ final class SongCell: NSTableCellView {
 
     private func applyColors() {
         name.textColor = (isNow ? colors.accentSoft : T.t1).ns
-        [time, artist, album, genre, added, plays, number].forEach { $0.textColor = T.t2.ns }
+        if let missingNote, let font = name.font {
+            let text = NSMutableAttributedString(string: missingNote.title, attributes: [.font: font, .foregroundColor: T.t1.ns])
+            text.append(NSAttributedString(string: " ", attributes: [.font: font, .kern: T.missingTagGap]))
+            text.append(NSAttributedString(string: missingNote.note, attributes: [.font: NSFont.systemFont(ofSize: T.textSM), .foregroundColor: T.t3.ns]))
+            name.attributedStringValue = text
+        }
+        [time, artist, album, genre, added, plays, number].forEach { $0.textColor = colors.ink.t2.ns }
         let icon = T.t1.ns
         [download, more].forEach { $0.restTint = icon.withAlphaComponent(T.iconRest) }
         star.restTint = isFavorite ? icon : icon.withAlphaComponent(T.iconRest)
@@ -1777,7 +2034,7 @@ final class SongCell: NSTableCellView {
             x += w
         }
         place(name, columns.title, pad: T.nameCellPad)
-        let twoLine = variant == .album
+        let twoLine = variant.twoLine(compact: compact)
         if twoLine {
             let line = T.textMD * 1.32
             let top = (h - 2 * line) / 2
@@ -1920,6 +2177,7 @@ final class DiscHeaderView: NSView {
     private let label = SongCell.makeLabel()
     private var leadingInset: CGFloat = 0
     private var trailingInset: CGFloat = 0
+    private var ink = PageInk.neutral
 
     override var isFlipped: Bool { true }
 
@@ -1936,8 +2194,11 @@ final class DiscHeaderView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func configure(title: String, leadingInset: CGFloat, trailingInset: CGFloat) {
+    func configure(title: String, ink: PageInk, leadingInset: CGFloat, trailingInset: CGFloat) {
         label.stringValue = title
+        self.ink = ink
+        icon.contentTintColor = ink.t2.ns
+        label.textColor = ink.t2.ns
         setAccessibilityLabel(title)
         self.leadingInset = leadingInset
         self.trailingInset = trailingInset
@@ -1961,8 +2222,41 @@ final class DiscHeaderView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        T.line.ns.setFill()
+        ink.line.ns.setFill()
         let x = T.gutter + leadingInset
         NSRect(x: x, y: bounds.maxY - 1, width: bounds.width - 2 * T.gutter - leadingInset - trailingInset, height: 1).fill()
+    }
+}
+
+final class PlaceholderCell: NSView {
+    private let host = NSHostingView(rootView: RowPlaceholder(artLead: 0, gap: 0))
+    private weak var controller: SongsTableController?
+    private var placed: (CGFloat, CGFloat, CGFloat)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        host.sizingOptions = []
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(controller: SongsTableController) {
+        self.controller = controller
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        host.frame = bounds
+        guard let c = controller else { return }
+        let left = T.gutter + c.leadingInset
+        let columns = c.columns(width: bounds.width - 2 * T.gutter - c.leadingInset - c.trailingInset)
+        let artX = left + T.px(5) + T.px(21) - T.thumb / 2
+        let next = (artX, left + columns.lead - artX - T.thumb, max(0, columns.title - T.nameCellPad))
+        guard placed.map({ $0 != next }) ?? true else { return }
+        placed = next
+        host.rootView = RowPlaceholder(artLead: next.0, gap: next.1, linesWidth: next.2)
     }
 }

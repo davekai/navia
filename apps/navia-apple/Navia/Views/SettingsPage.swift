@@ -9,15 +9,15 @@ private let equalizerTerms = [N_("Equalizer mode"), N_("Graphic"), N_("Parametri
 /// rows without a backend on the Mac are disabled and say why.
 struct SettingsPage: View {
     let shell: ShellModel
-    @Environment(\.pageContext) private var ctx
     @State private var openAtLogin = OpenAtLogin()
-    @State private var query = ""
+    @State private var sizePreview: Int?
+    @PageState("query") private var query = ""
 
     private var theme: Theme { shell.theme }
 
     var body: some View {
         PageFrame(shell: shell, nav: .none, title: L("Settings"), hasRight: true) {
-            SearchPill(placeholder: L("Search Settings"), text: $query, accent: theme.accent, width: pillSearchWidth(ctx))
+            SearchPill(placeholder: L("Search Settings"), text: $query, accent: theme.accent)
         } content: {
             PageScroll { content }
         }
@@ -49,6 +49,8 @@ struct SettingsPage: View {
         player
         startup
         library
+        SpotifySection(shell: shell)
+        ImportedPlaylistsSection(shell: shell)
         StorageSection(shell: shell)
         connections
         if let listen = shell.player.listen { SpotifyFriendsSection(listen: listen, theme: theme) }
@@ -84,17 +86,17 @@ struct SettingsPage: View {
                 ToggleSwitch(isOn: Binding(get: { shell.player.autoplayEnabled }, set: { shell.player.autoplayEnabled = $0 }), accent: theme.accent, label: L("Autoplay"))
             }
             if shell.player.autoplayEnabled {
-                SettingsRow(label: L("Autoplay mode"), hint: shell.player.autoplayMode == .navia ? L(autoplayNaviaHint) : L(autoplayServerHint)) {
+                SettingsRow(label: L("Autoplay mode"), hint: shell.player.autoplayMode == .navia ? L(spotifyRecommends ? autoplayNaviaSpotifyHint : autoplayNaviaHint) : L(autoplayServerHint)) {
                     SegmentedChoice(look: .settings, value: shell.player.autoplayMode,
                                     options: [.init(value: .navia, label: L("Navia")), .init(value: .server, label: L("Server"))],
                                     accent: theme.accent, label: L("Autoplay mode")) { shell.player.autoplayMode = $0 }
                 }
             }
-            // The Deezer switch is never dimmed.
-            SettingsRow(label: L("Use Deezer for recommendations"),
+            SettingsRow(label: L("Use Deezer and ListenBrainz for recommendations"),
                         hint: L("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")) {
-                ToggleSwitch(isOn: Binding(get: { shell.deezerChoice == true }, set: { shell.setDeezerChoice($0) }), accent: theme.accent, label: L("Use Deezer for recommendations"))
+                ToggleSwitch(isOn: Binding(get: { shell.deezerChoice == true }, set: { shell.setDeezerChoice($0) }), accent: theme.accent, label: L("Use Deezer and ListenBrainz for recommendations"))
             }
+            NotRecommendedSettingsRow(shell: shell)
             VolumeLevelingRow(shell: shell)
             StreamingQualityRow(shell: shell)
             MeteredQualityRow(shell: shell)
@@ -119,10 +121,15 @@ struct SettingsPage: View {
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { DiagnosticsRunner.translucencySwitchFrame = $0 }
                     #endif
             }
+            SettingsRow(label: L("Top navigation"), hint: L("The page buttons in the top bar. Auto shows them only while the sidebar is hidden.")) {
+                SegmentedChoice(look: .settings, value: shell.topNav,
+                                options: [.init(value: .always, label: L("Always")), .init(value: .auto, label: L("Auto")), .init(value: .off, label: L("Off"))],
+                                accent: theme.accent, label: L("Top navigation")) { shell.topNav = $0 }
+            }
             SettingsRow(label: L("Language"), hint: L("Follows your system's language unless you pick one.")) {
                 GlassSelect(shell: shell, label: L("Language"), value: shell.language,
                             options: [SelectOption(value: "system", label: L("System"))] + Language.names.map { SelectOption(value: $0.code, label: $0.name) },
-                            width: T.px(240)) { shell.language = $0 }
+                            width: T.settingsChoiceW) { shell.language = $0 }
             }
         }
     }
@@ -135,9 +142,10 @@ struct SettingsPage: View {
 
     private var player: some View {
         SettingsSection(title: L("Player")) {
-            SettingsRow(label: L("Interface size"), hint: L("{percent}%. Command and plus or minus also changes it, and Command-0 resets it.", ["percent": String(shell.interfaceSize)])) {
-                PlainSlider(label: L("Interface size"), value: Double(shell.interfaceSize), min: 70, max: 130, step: 5, look: .native(accent: theme.accent), valueText: "\(shell.interfaceSize)%",
-                            onChange: { shell.setInterfaceSize(Int($0)) })
+            let size = sizePreview ?? shell.interfaceSize
+            SettingsRow(label: L("Interface size"), hint: L("{percent}%. Command and plus or minus also changes it, and Command-0 resets it.", ["percent": String(size)])) {
+                PlainSlider(label: L("Interface size"), value: Double(shell.interfaceSize), min: 70, max: 130, step: 5, look: .native(accent: theme.accent), valueText: "\(size)%",
+                            onChange: { sizePreview = nil; shell.setInterfaceSize(Int($0)) }, onPreview: { sizePreview = Int($0) })
             }
             SettingsRow(label: L("Position"), hint: L("On narrow windows the dock becomes the bottom bar until there's room.")) {
                 SegmentedChoice(look: .settings, value: shell.playerMode, options: [.init(value: .dock, label: L("Right Dock")), .init(value: .bar, label: L("Bottom Bar"))],
@@ -146,8 +154,10 @@ struct SettingsPage: View {
             SettingsRow(label: L("Lyric effects"), hint: L("Glow, rising words and moving lines. Off shows plain synced lyrics.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.lyricEffects }, set: { shell.lyricEffects = $0 }), accent: theme.accent, label: L("Lyric effects"))
             }
-            SettingsRow(label: L("Lyric sweep"), hint: L("Lights up the lyrics as they're sung. Off highlights the whole line.")) {
-                ToggleSwitch(isOn: Binding(get: { shell.lyricSweep }, set: { shell.lyricSweep = $0 }), accent: theme.accent, label: L("Lyric sweep"))
+            GatedSettingsRow(label: L("Lyric sweep"), hint: L("Fills each word as it's sung. On lyrics timed per line, the sweep is estimated."), blocked: settingsNeeds(shell.lyricEffects, L("Needs Lyric effects on."))) { _ in
+                SegmentedChoice(look: .settings, value: shell.lyricSweep,
+                                options: [.init(value: .off, label: L("Off")), .init(value: .words, label: L("Word-timed")), .init(value: .all, label: L("All||lyric sweep"))],
+                                accent: theme.accent, label: L("Lyric sweep")) { shell.lyricSweep = $0 }
             }
             SettingsRow(label: L("Backing vocals on their own line"), hint: L("Moves words in parentheses to a smaller line under the lyric.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.backingVocalsLine }, set: { shell.backingVocalsLine = $0 }), accent: theme.accent, label: L("Backing vocals on their own line"))
@@ -165,6 +175,10 @@ struct SettingsPage: View {
         SettingsSection(title: L("Startup")) {
             SettingsRow(label: L("Show the mini player when Navia is minimized"), hint: nil) {
                 ToggleSwitch(isOn: Binding(get: { shell.miniOnMinimize }, set: { shell.miniOnMinimize = $0 }), accent: theme.accent, label: L("Show the mini player when Navia is minimized"))
+            }
+            SettingsRow(label: L("Mini player shows"), hint: L("Songs without lyrics show the album.")) {
+                SegmentedChoice(look: .settings, value: shell.miniLine, options: [.init(value: .lyrics, label: L("Lyrics")), .init(value: .album, label: L("Album"))],
+                                accent: theme.accent, label: L("Mini player shows")) { shell.miniLine = $0 }
             }
             SettingsRow(label: L("Open at login"), hint: openAtLogin.needsApproval ? L("Allow Navia in System Settings, under General > Login Items.") : nil) {
                 ToggleSwitch(isOn: Binding(get: { openAtLogin.isOn }, set: { openAtLogin.set($0) }), accent: theme.accent, label: L("Open at login"))
@@ -215,6 +229,11 @@ struct SettingsPage: View {
         shell.player.privateMode ? L("Show what you're listening to on your profile. Hidden while Private mode is on.") : L("Show what you're listening to on your profile.")
     }
 
+    private var discordReason: String? {
+        if shell.player.privateMode { return L("Paused while Private mode is on.") }
+        return settingsNeeds(shell.discordStatus, L("Used while Discord status is on."))
+    }
+
     private var scrobbleLocked: Bool { CoreLogin.reportOverride || CoreMode.useSample || shell.activeLogin == nil }
 
     private var scrobbleHint: String {
@@ -234,6 +253,8 @@ struct SettingsPage: View {
     }
 
     private let autoplayNaviaHint = N_("Picks from the server's suggestions, your plays and favorites, and Deezer and ListenBrainz when they're on.")
+    private let autoplayNaviaSpotifyHint = N_("Picks from the server's suggestions, your plays and favorites, Spotify, and Deezer and ListenBrainz when they're on.")
+    private var spotifyRecommends: Bool { shell.library.spotify.map { $0.isOn && $0.forRecommendations } ?? false }
     private let autoplayServerHint = N_("The server's similar songs, as they come.")
 
     // MARK: Connections
@@ -247,10 +268,8 @@ struct SettingsPage: View {
             SettingsRow(label: L("Private Mode"), hint: L("Plays aren't counted or sent to scrobbling, others on the server can't see what you're playing, and Discord status is hidden.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.player.privateMode }, set: { shell.player.privateMode = $0 }), accent: theme.accent, label: L("Private Mode"))
             }
-            // Opt-in, and dimmed in Private mode.
-            SettingsRow(label: L("Share what I'm playing"), hint: shell.player.privateMode ? L("Paused while Private mode is on.") : L(shareHint), dim: shell.player.privateMode) {
+            GatedSettingsRow(label: L("Share what I'm playing"), hint: L(shareHint), blocked: settingsNeeds(!shell.player.privateMode, L("Paused while Private mode is on."))) { _ in
                 ToggleSwitch(isOn: Binding(get: { shell.player.shareListening }, set: { shell.player.shareListening = $0 }), accent: theme.accent, label: L("Share what I'm playing"))
-                    .disabled(shell.player.privateMode)
             }
             // Only while sharing and not private.
             if shell.player.shareListening, !shell.player.privateMode, let listen = shell.player.listen {
@@ -261,15 +280,15 @@ struct SettingsPage: View {
             SettingsRow(label: L("Discord status"), hint: discordHint) {
                 ToggleSwitch(isOn: Binding(get: { shell.discordStatus }, set: { shell.discordStatus = $0 }), accent: theme.accent, label: L("Discord status"))
             }
-            SettingsRow(label: L("Discord album art"), hint: L("Can't be changed yet. Which source to use is still undecided."), dim: true) {
+            SettingsRow(label: L("Discord album art"), hint: discordReason ?? L("Can't be changed yet. Which source to use is still undecided."), dim: true) {
                 DisabledPill(value: L("Match public covers"))
             }
-            SettingsRow(label: L("Covers from"), hint: L("If covers show up blank in Discord, choose External sources.")) {
+            GatedSettingsRow(label: L("Covers from"), hint: L("If covers show up blank in Discord, choose External sources."), blocked: discordReason) { _ in
                 GlassSelect(shell: shell, label: L("Covers from"), value: shell.discordCoversFrom,
                             options: [SelectOption(value: "auto", label: L("Automatic")), SelectOption(value: "server", label: L("My server")), SelectOption(value: "search", label: L("External sources"))],
-                            width: T.px(240)) { shell.discordCoversFrom = $0 }
+                            width: T.settingsChoiceW) { shell.discordCoversFrom = $0 }
             }
-            DiscordAddressRow(shell: shell)
+            DiscordAddressRow(shell: shell, blocked: discordReason)
             SettingsRow(label: L("Scrobble plays"), hint: scrobbleHint, dim: scrobbleLocked) {
                 ToggleSwitch(isOn: Binding(get: { shell.scrobblePlays || CoreLogin.reportOverride }, set: { shell.chooseScrobble($0) }), accent: theme.accent, label: L("Scrobble plays"))
                     .disabled(scrobbleLocked)
@@ -313,20 +332,18 @@ struct SettingsPage: View {
         let reason = playThresholdReason(settings)
         let percent = settings?.current.percent ?? 60
         let cap = settings?.current.capAtFourMinutes ?? true
-        SettingsRow(label: L("Count a play after"), hint: reason ?? L("Only the time you actually hear counts, and songs under 30 seconds never count."), dim: reason != nil) {
-            if let settings, reason == nil {
+        GatedSettingsRow(label: L("Count a play after"), hint: L("Only the time you actually hear counts, and songs under 30 seconds never count."), blocked: reason) { enabled in
+            if let settings, enabled {
                 GlassSelect(shell: shell, label: L("Count a play after"), value: String(percent),
-                            options: settings.choices.map { SelectOption(value: String($0), label: PlayThresholdSettings.percentLabel($0)) }, width: T.px(240)) { value in
+                            options: settings.choices.map { SelectOption(value: String($0), label: PlayThresholdSettings.percentLabel($0)) }, width: T.settingsChoiceW) { value in
                     if let p = UInt32(value) { settings.setPercent(p) }
                 }
             } else {
-                DisabledPill(value: PlayThresholdSettings.percentLabel(percent))
+                DisabledPill(value: PlayThresholdSettings.percentLabel(percent), dimmed: false)
             }
         }
-        SettingsRow(label: L("Or after 4 minutes"), hint: reason ?? L("Long songs also count once you've heard 4 minutes of them."), dim: reason != nil) {
+        GatedSettingsRow(label: L("Or after 4 minutes"), hint: L("Long songs also count once you've heard 4 minutes of them."), blocked: reason) { _ in
             ToggleSwitch(isOn: Binding(get: { cap }, set: { settings?.setCap($0) }), accent: theme.accent, label: L("Or after 4 minutes"))
-                .disabled(reason != nil)
-                .opacity(reason != nil ? T.disabledOpacity : 1)
         }
     }
 }
@@ -335,6 +352,7 @@ struct SettingsPage: View {
 /// address is used, with a button that opens the field. Hidden for external sources.
 private struct DiscordAddressRow: View {
     let shell: ShellModel
+    let blocked: String?
     @State private var open = false
 
     private var theme: Theme { shell.theme }
@@ -360,13 +378,13 @@ private struct DiscordAddressRow: View {
     var body: some View {
         if shell.discordCoversFrom != "search" {
             if open || !shell.discordPublicAddress.trimmingCharacters(in: .whitespaces).isEmpty {
-                SettingsRow(label: L("Public server address"), hint: fieldHint) {
+                GatedSettingsRow(label: L("Public server address"), hint: fieldHint, blocked: blocked) { _ in
                     PillTextField(placeholder: "https://music.example.org", text: Binding(get: { shell.discordPublicAddress }, set: { shell.discordPublicAddress = $0 }),
-                                  accent: theme.accent, width: T.px(240), onSubmit: { shell.applyDiscordPublicAddress() },
+                                  accent: theme.accent, width: T.settingsChoiceW, onSubmit: { shell.applyDiscordPublicAddress() },
                                   onBlur: { shell.applyDiscordPublicAddress(); open = false }, autoFocus: open)
                 }
             } else {
-                SettingsRow(label: L("Public server address"), hint: status) {
+                GatedSettingsRow(label: L("Public server address"), hint: status, blocked: blocked) { _ in
                     TextPillButton(symbol: nil, title: L("Use a different address")) { open = true }
                 }
                 .onAppear { shell.checkServerAddressPublic() }
@@ -384,8 +402,7 @@ private struct SpotifyFriendsSection: View {
     @State private var draftID = ""
     @State private var draftName = ""
 
-    /// The section's hint and the id field's hint.
-    private let friendsHint = N_("Follow friends who listen on Spotify and hear the same songs from your library. For their Spotify activity to be readable, they need to join Lanyard’s Discord server.")
+    private let friendsHint = N_("Follow friends who listen on Spotify and hear the same songs from the library. For their Spotify activity to be readable, they need to join Lanyard’s Discord server.")
     private let idHint = N_("Their Discord user ID. In Discord, turn on Developer Mode, then right-click them and choose Copy User ID.")
 
     private func status(_ id: String) -> String {
@@ -397,7 +414,7 @@ private struct SpotifyFriendsSection: View {
         case .readable:
             guard f.listening else { return L("Not listening on Spotify right now.") }
             let vars = ["song": f.title, "artist": f.artist]
-            return f.song != nil ? L("Listening to “{song}” by {artist}.", vars) : L("Listening to “{song}” by {artist}. Not in your library.", vars)
+            return f.song != nil ? L("Listening to “{song}” by {artist}.", vars) : L("Listening to “{song}” by {artist}. Not in the library.", vars)
         }
     }
 
@@ -430,7 +447,7 @@ private struct SpotifyFriendsSection: View {
             }
             SettingsRow(label: L("Lanyard address"), hint: addressOK ? L("Lanyard’s public service, or the address of your own.") : L("Enter the address as https://lanyard.example.org.")) {
                 PillTextField(placeholder: lanyardPublicAddress(), text: Binding(get: { listen.lanyardAddress }, set: { listen.lanyardAddress = $0 }),
-                              accent: theme.accent, width: T.px(240),
+                              accent: theme.accent, width: T.settingsChoiceW,
                               onSubmit: { listen.applyAddress() }, onBlur: { listen.applyAddress() })
             }
         }

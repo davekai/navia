@@ -13,7 +13,7 @@ enum AboutArt {
 
     @ViewBuilder var view: some View {
         switch self {
-        case let .artwork(url, kind): ArtworkView(url: url, kind: kind, pixels: 1200, focusY: T.sheetCoverFocusY)
+        case let .artwork(url, kind): ArtworkView(url: url, kind: kind, focusY: T.sheetCoverFocusY)
         case let .cover(cover): cover.asBand()
         }
     }
@@ -87,7 +87,7 @@ struct AboutBody: View {
                 case .ended: hovered = nil
                 }
             }
-            .pointerStyle(hovered == nil ? nil : .link)
+            .linkPointer(hovered != nil)
             .onTapGesture { point in
                 if let i = drawn.link(at: point), links.indices.contains(i), let url = URL(string: String(text[links[i]])) {
                     NSWorkspace.shared.open(url)

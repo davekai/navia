@@ -13,12 +13,13 @@ struct NaviaApp: App {
         _shell = State(initialValue: ShellModel())
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
         _ = Motion.shared // before anything animates.
+        _ = LowPower.shared
     }
 
     var body: some Scene {
         Window("Navia", id: "main") {
             RootView(shell: shell)
-                .frame(minWidth: 620, minHeight: 480)
+                .frame(minWidth: T.windowMinW, minHeight: T.windowMinH - shell.titleAreaH)
                 #if DEBUG
                 .background(DiagnosticsRunner(shell: shell))
                 #endif
@@ -177,29 +178,33 @@ struct WindowConfigurator: NSViewRepresentable {
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
             applyBackground()
-            // An empty unified toolbar gives the taller title area, so the window buttons sit lower and the corners are larger.
-            if window.toolbar == nil {
-                let toolbar = NSToolbar(identifier: "main")
-                toolbar.showsBaselineSeparator = false
-                window.toolbar = toolbar
-                window.toolbarStyle = .unified
-            }
-            placeButtons(in: window)
+            noteTitleArea(of: window)
             TitlebarDoubleClick.install(in: window)
-            // AppKit focuses a window's first text field on open, which draws its focus ring and takes Space from play and pause.
+            PointerGate.install()
+            // AppKit gives a window's first text field focus on open, which draws its focus ring and takes Space away from play and pause.
             DispatchQueue.main.async { [weak window] in
                 guard let window, window.firstResponder is NSText else { return }
                 window.makeFirstResponder(nil)
             }
             guard observers.isEmpty else { return }
             let center = NotificationCenter.default
+            // the split view's toolbar arrives after the window and moves the buttons down into its taller title row.
+            if let close = window.standardWindowButton(.closeButton) {
+                close.postsFrameChangedNotifications = true
+                observers.append(center.addObserver(forName: NSView.frameDidChangeNotification, object: close, queue: .main) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let window else { return }
+                        self.noteTitleArea(of: window)
+                    }
+                })
+            }
             for name in [NSWindow.didResizeNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                          NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
                 observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] note in
                     let entering = note.name == NSWindow.willEnterFullScreenNotification
                     MainActor.assumeIsolated {
                         guard let self, let window else { return }
-                        self.placeButtons(in: window)
+                        self.noteTitleArea(of: window)
                         TitlebarDoubleClick.install(in: window)
                         // The style mask isn't updated yet when entering starts, and going solid first keeps the transition clean.
                         let full = entering || window.styleMask.contains(.fullScreen)
@@ -212,6 +217,12 @@ struct WindowConfigurator: NSViewRepresentable {
                 let starting = name == NSWindow.willStartLiveResizeNotification
                 observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.shell?.liveResizing = starting }
+                })
+            }
+            ArtworkLoader.shared.setDisplaySpace(window.screen?.colorSpace?.cgColorSpace)
+            for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeScreenProfileNotification] {
+                observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+                    MainActor.assumeIsolated { ArtworkLoader.shared.setDisplaySpace(window?.screen?.colorSpace?.cgColorSpace) }
                 })
             }
             // Occlusion covers minimized, fully covered, another Space and a hidden app, and has the final say.
@@ -278,8 +289,9 @@ struct WindowConfigurator: NSViewRepresentable {
         /// Whether anyone can see the window. Nothing visual runs while they can't.
         private func updateShown() {
             guard let window, let shell else { return }
-            let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized && !NSApp.isHidden
-            shell.setWindowShown(visible || revealing)
+            let putAway = window.isMiniaturized || NSApp.isHidden
+            let visible = window.occlusionState.contains(.visible) && !putAway
+            shell.setWindowShown(visible || revealing, putAway: putAway)
         }
 
         func applyBackground() {
@@ -291,14 +303,13 @@ struct WindowConfigurator: NSViewRepresentable {
 
         private var background: NSColor { translucent ? .clear : T.bg.ns }
 
-        /// Lines the window buttons up with the top bar's controls.
-        private func placeButtons(in window: NSWindow) {
-            let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
-            for (index, kind) in kinds.enumerated() {
-                guard let button = window.standardWindowButton(kind), let parent = button.superview else { continue }
-                let y = parent.bounds.height - 34 - button.frame.height / 2
-                button.setFrameOrigin(NSPoint(x: 26 + CGFloat(index) * 23, y: y))
-            }
+        private func noteTitleArea(of window: NSWindow) {
+            let titleArea = window.frame.height - window.contentLayoutRect.height
+            if shell?.titleAreaH != titleArea { shell?.titleAreaH = titleArea }
+            // in full screen the buttons live in the system's own toolbar window, so measure in theirs.
+            guard let close = window.standardWindowButton(.closeButton), let home = close.window else { return }
+            let mid = home.frame.height - close.convert(close.bounds, to: nil).midY
+            if shell?.windowButtonsMidY != mid { shell?.windowButtonsMidY = mid }
         }
     }
 }

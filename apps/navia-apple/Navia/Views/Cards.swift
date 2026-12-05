@@ -13,6 +13,7 @@ private struct CardBody<Art: View>: View {
     /// A kept playlist's or album's download mark, before the subtitle.
     var download: (kind: CollectionKind, id: String)? = nil
     @ViewBuilder var art: Art
+    @Environment(\.pageInk) private var ink
 
     var body: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 0) {
@@ -21,9 +22,9 @@ private struct CardBody<Art: View>: View {
             HStack(spacing: T.downloadMarkGap) {
                 if let download, let shell { DownloadMark(kind: download.kind, id: download.id, shell: shell) }
                 if let subLinks, let shell, !subLinks.isEmpty {
-                    LinkedText(pieces: subLinks, shell: shell).font(.navia(T.textMD)).foregroundStyle(T.t2.color)
+                    LinkedText(pieces: subLinks, shell: shell).font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
                 } else if let sub, !sub.isEmpty {
-                    Text(sub).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(3).multilineTextAlignment(centered ? .center : .leading).fullTextHelp(sub)
+                    Text(sub).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(3).multilineTextAlignment(centered ? .center : .leading).fullTextHelp(sub)
                 }
             }
         }
@@ -32,16 +33,18 @@ private struct CardBody<Art: View>: View {
     }
 }
 
-/// The plain card, lifted on hover with no pressed look.
-private struct HoverCard<Label: View>: View {
+struct HoverCard<Label: View>: View {
     let action: () -> Void
+    var hoverKey: String? = nil
+    var menu: (() -> [MenuEntry])? = nil
     @ViewBuilder let label: (Bool) -> Label
     @State private var hovering = false
 
     var body: some View {
-        Button(action: action) { label(hovering) }
+        let card = Button(action: action) { label(hovering || HoverDebug.forced(hoverKey)) }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
+        if let menu { card.rightClickMenu(menu) } else { card }
     }
 }
 
@@ -49,24 +52,25 @@ struct AlbumCard: View {
     let album: AlbumRow
     var width: CGFloat = T.cardW
     var byArtist = false
-    var shell: ShellModel? = nil
-    /// Another album in the list has the same name, so the subtitle names this one's edition.
+    var released = false
+    let shell: ShellModel
     var showEdition = false
     let open: () -> Void
 
     var body: some View {
-        HoverCard(action: open) { hovering in
+        HoverCard(action: open, menu: { AlbumMenu.entries(album, shell: shell) }) { hovering in
             let edition = showEdition ? album.edition : nil
+            let when = released ? album.releaseDay.map(fmtDay) ?? album.year.map(String.init) : album.year.map(String.init)
             let parts: [String] = byArtist
-                ? [album.year.map(String.init), edition, songCount(album.songCount)].compactMap { $0 }
-                : [album.artist, album.year.map(String.init), edition].compactMap { $0 }
-            // Each artist is its own link. The year stays plain.
+                ? [when, edition, songCount(album.songCount)].compactMap { $0 }
+                : [album.artist, when, edition].compactMap { $0 }
             let links: [LinkPiece]? = byArtist ? nil
-                : LinkPiece.joined([LinkPiece.artist(album), LinkPiece.plain(album.year.map(String.init) ?? ""), LinkPiece.plain(edition ?? "")], separator: " • ")
+                : LinkPiece.joined([LinkPiece.artist(album), LinkPiece.plain(when ?? ""), LinkPiece.plain(edition ?? "")], separator: " • ")
             CardBody(width: width, title: album.name, sub: parts.joined(separator: " • "), explicit: album.isExplicit, subLinks: links, shell: shell, download: (.album, album.id)) {
                 CoverArt(url: album.artworkURL, width: width, label: album.isNewRelease ? L("New||release") : nil, lifted: hovering)
             }
         }
+        .collectionDrag({ .album(album, shell: shell) }, shell: shell)
     }
 }
 
@@ -75,11 +79,13 @@ struct UpcomingCard: View {
     let album: UpcomingAlbum
     var tag = false
     var width: CGFloat = T.cardW
+    let shell: ShellModel
     let open: () -> Void
+    @Environment(\.motionLive) private var live
 
     var body: some View {
-        HoverCard(action: open) { hovering in
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+        HoverCard(action: open, menu: { UpcomingMenu.entries(album, shell: shell) }) { hovering in
+            TimelineView(.seconds(live: live)) { context in
                 let left = TimeLeft(album, now: context.date)
                 CardBody(width: width, title: album.title, sub: releaseLine(album, left: left, short: true), explicit: album.isExplicit) {
                     CoverArt(url: album.coverURL, width: width, label: tag ? left.tag : left.short, lifted: hovering)
@@ -96,8 +102,7 @@ private struct CoverArt: View {
     let lifted: Bool
 
     var body: some View {
-        ArtworkView(url: url, pixels: Int(width * 2))
-            .frame(width: width, height: width)
+        ArtworkView(url: url, size: .square(width))
             .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
             .overlay(alignment: .bottomLeading) { if let label { CoverLabel(text: label).monospacedDigit() } }
     }
@@ -106,13 +111,13 @@ private struct CoverArt: View {
 struct ArtistCard: View {
     let artist: ArtistRow
     var width: CGFloat = T.cardW
+    let shell: ShellModel
     let open: () -> Void
 
     var body: some View {
-        HoverCard(action: open) { _ in
+        HoverCard(action: open, menu: { ArtistMenu.entries(artist, shell: shell) }) { _ in
             CardBody(width: width, title: artist.name, centered: true) {
-                ArtworkView(url: artist.photoURL, kind: .artist, pixels: Int(width * 2))
-                    .frame(width: width, height: width)
+                ArtworkView(url: artist.photoURL, kind: .artist, size: .square(width))
                     .clipShape(Circle())
             }
         }
@@ -123,29 +128,157 @@ struct PlaylistCard: View {
     let playlist: PlaylistRow
     var width: CGFloat = T.gridCard
     var shell: ShellModel? = nil
+    var subtitle: String? = nil
+    var menu: (() -> [MenuEntry])? = nil
     let open: () -> Void
 
     var body: some View {
-        HoverCard(action: open) { _ in
-            CardBody(width: width, title: playlist.name, sub: playlistSubtitle(playlist), shell: shell, download: (.playlist, playlist.id)) {
-                PlaylistCover(playlist: playlist).frame(width: width, height: width)
+        HoverCard(action: open, menu: menu ?? shell.map { shell in { PlaylistMenu.entries(playlist, shell: shell) } }) { _ in
+            CardBody(width: width, title: playlist.name, sub: subtitle ?? playlistSubtitle(playlist), shell: shell, download: (.playlist, playlist.id)) {
+                PlaylistCover(playlist: playlist).sized(width)
             }
         }
+        .collectionDrag({ shell.map { .playlist(playlist, shell: $0) } }, shell: shell)
     }
 }
 
 struct MixCard: View {
     let mix: MixInfo
     var width: CGFloat = T.cardW
+    let shell: ShellModel
     let open: () -> Void
 
     var body: some View {
-        HoverCard(action: open) { hovering in
-            CardBody(width: width, title: mix.title, sub: mix.artistsLine) {
-                PlaylistCover(mix: mix)
-                    .frame(width: width, height: width)
+        let photo = mix.seed?.photoURL
+        VividRead(picture: photo ?? mix.covers.first) { bottom in
+            HoverCard(action: open, hoverKey: "mixTile", menu: { SongMenu.several(mix.songs, shell: shell, list: SongList(source: PlaySource(name: mix.title, link: .mix(mix.id)), saves: true)) }) { hovering in
+                VStack(alignment: .leading, spacing: 0) {
+                    tile(photo: photo, bottom: bottom, hovering: hovering && !LowPower.shared.on)
+                    Text(mix.artistsLine).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.top, T.cardTextGap)
+                }
+                .frame(width: width, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(mix.title)
+        }
+        .collectionDrag({ .mix(mix) }, shell: shell)
+    }
+
+    private func tile(photo: URL?, bottom: RGBA?, hovering: Bool) -> some View {
+        let pad = width * T.stationPad
+        return ZStack(alignment: .bottomLeading) {
+            VividGradient(bottom: bottom)
+            if let photo { wash(photo, bottom: bottom, hovering: hovering) } else { fan(hovering: hovering && !Motion.isReduced) }
+            Text(mix.name).font(.navia(width * T.stationName, .bold)).tracking(-0.01 * width * T.stationName)
+                .foregroundStyle(T.tEm.color).lineLimit(1).truncationMode(.tail).fullTextHelp(mix.title)
+                .frame(width: width - pad * 2, alignment: .leading)
+                .padding(.leading, pad).padding(.bottom, width * T.stationNameBottom)
+        }
+        .frame(width: width, height: width)
+        .overlay(alignment: .topLeading) { CoverLabel(text: L("Mix"), style: .mark(symbol: "shuffle", width: width)) }
+        .overlay(alignment: .topTrailing) { BrandCorner(width: width) }
+        .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
+        .animation(T.ease(T.med), value: hovering)
+    }
+
+    private func wash(_ photo: URL, bottom: RGBA?, hovering: Bool) -> some View {
+        let inset = hovering ? width * T.stationInset : 0
+        let side = width - inset * 2
+        return ZStack {
+            ArtworkView(url: photo, kind: .artist, size: .square(side)).grayscale(1).contrast(T.mixWashContrast)
+            VividGradient(bottom: bottom).blendMode(.color)
+            VividGradient(bottom: bottom).opacity(T.mixWashTint)
+            LinearGradient(stops: [.init(color: T.scrim.color, location: 0), .init(color: T.scrim.color.opacity(0), location: T.stationMarkShadeEnd)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(stops: [.init(color: T.scrim.color, location: 0), .init(color: T.scrim.color.opacity(0), location: T.mixWashShadeEnd)], startPoint: .bottom, endPoint: .top)
+        }
+        .compositingGroup()
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: hovering ? inset : T.rMD, style: .continuous))
+        .frame(width: width, height: width)
+    }
+
+    private func fan(hovering: Bool) -> some View {
+        CoverFan(covers: mix.covers, side: width * T.mixFanSize, rest: T.mixFan, spread: T.mixFanHover, single: T.mixFanSingle, hovering: hovering)
+            .position(x: width / 2, y: width * T.mixFanMid)
+            .frame(width: width, height: width)
+            .allowsHitTesting(false)
+    }
+}
+
+struct CoverFan: View {
+    let covers: [URL]
+    let side: CGFloat
+    let rest: [T.FanCard]
+    let spread: [T.FanCard]
+    let single: T.FanCard
+    let hovering: Bool
+
+    var body: some View {
+        let cards = covers.prefix(rest.count)
+        ZStack {
+            ForEach(Array(cards.enumerated()), id: \.element) { index, url in
+                let card = cards.count == 1 ? single : (hovering ? spread : rest)[index]
+                ArtworkView(url: url, size: .square(side))
+                    .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
+                    .artShadow()
+                    .rotationEffect(.degrees(card.degrees), anchor: .bottom)
+                    .offset(x: card.x * side, y: card.y * side)
+                    .zIndex(Double(cards.count - index))
             }
         }
+        .frame(width: side, height: side)
+    }
+}
+
+struct VividGradient: View {
+    let bottom: RGBA?
+
+    var body: some View {
+        if let bottom {
+            LinearGradient(colors: [PictureColors.vividTop(bottom).color, bottom.color], startPoint: .top, endPoint: .bottom)
+        } else {
+            T.panel2.color
+        }
+    }
+}
+
+struct VividRead<Content: View>: View {
+    let picture: URL?
+    @ViewBuilder let content: (RGBA?) -> Content
+    @State private var read: (picture: URL, color: RGBA)?
+
+    var body: some View {
+        content(picture.flatMap { PlaylistTints.shared.cachedVivid($0) ?? (read?.picture == $0 ? read?.color : nil) })
+            .task(id: picture) {
+                guard let picture else { return }
+                var delay: Double = 2
+                while !Task.isCancelled {
+                    if let found = await PlaylistTints.shared.readVivid(picture) {
+                        read = (picture, found)
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(delay))
+                    delay = min(60, delay * 2)
+                }
+            }
+    }
+}
+
+struct BrandCorner: View {
+    let width: CGFloat
+    var ink: RGBA = T.tOnArt
+
+    var body: some View {
+        let mark = width * T.coverBrandLockup
+        ZStack(alignment: .topTrailing) {
+            Color.clear
+            NaviaLockup(mark: mark, color: ink)
+                .alignmentGuide(.top) { $0[VerticalAlignment.center] - mark / 2 }
+        }
+        .padding(.top, width * T.coverBrandTop)
+        .padding(.trailing, width * T.coverBrandEnd)
+        .frame(width: width, height: width)
+        .allowsHitTesting(false)
     }
 }
 
@@ -209,14 +342,14 @@ struct TileFill: View {
 /// One Artist Radio station on Home, with the seed artist and its neighbors that have photos.
 struct ArtistStation: Identifiable, Equatable, Sendable {
     let seed: ArtistRow
-    let neighbours: [ArtistRow]
+    let neighbors: [ArtistRow]
     var id: String { seed.id }
 
     /// "With A, B, C and more", naming up to three neighbors. Empty when there are none.
     var line: String {
-        guard !neighbours.isEmpty else { return "" }
-        let names = neighbours.prefix(3).map(\.name).joined(separator: ", ")
-        return neighbours.count > 3 ? L("With {names} and more", ["names": names]) : L("With {names}", ["names": names])
+        guard !neighbors.isEmpty else { return "" }
+        let names = neighbors.prefix(3).map(\.name).joined(separator: ", ")
+        return neighbors.count > 3 ? L("With {names} and more", ["names": names]) : L("With {names}", ["names": names])
     }
 }
 
@@ -225,13 +358,14 @@ struct ArtistStation: Identifiable, Equatable, Sendable {
 struct ArtistStationCard: View {
     let station: ArtistStation
     var width: CGFloat = T.cardW
+    let shell: ShellModel
     let play: () -> Void
     @State private var hex: String?
 
     var body: some View {
-        HoverCard(action: play) { hovering in
+        HoverCard(action: play, hoverKey: "stationTile", menu: { ArtistMenu.radio(station.seed, shell: shell) }) { hovering in
             VStack(alignment: .leading, spacing: 0) {
-                tile(hovering: hovering)
+                tile(hovering: hovering && !LowPower.shared.on)
                 if !station.line.isEmpty {
                     Text(station.line).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.top, T.cardTextGap)
                 }
@@ -252,19 +386,20 @@ struct ArtistStationCard: View {
         let inset = hovering ? width * T.stationInset : 0
         let ink = (tint?.playerVivid ?? T.panel2).mixed(with: RGBA(0, 0, 0), amount: T.stationShade)
         let pad = width * T.stationPad
+        let photo = width - inset * 2
         return ZStack(alignment: .bottomLeading) {
             TileFill(tint: tint, width: width, height: width)
             ZStack {
-                ArtworkView(url: station.seed.photoURL, kind: .artist, pixels: Int(width * 2))
+                ArtworkView(url: station.seed.photoURL, kind: .artist, size: .square(photo))
                 LinearGradient(stops: [.init(color: ink.color, location: 0), .init(color: ink.color.opacity(0), location: T.stationShadeEnd)],
                                startPoint: .bottom, endPoint: .top)
                 LinearGradient(stops: [.init(color: T.scrim.color, location: 0), .init(color: T.scrim.color.opacity(0), location: T.stationMarkShadeEnd)],
                                startPoint: .top, endPoint: .bottom)
             }
-            .frame(width: width - inset * 2, height: width - inset * 2)
+            .frame(width: photo, height: photo)
             .clipShape(RoundedRectangle(cornerRadius: hovering ? inset : T.rMD, style: .continuous))
             .frame(width: width, height: width)
-            if !station.neighbours.isEmpty { faces(hovering: hovering).padding(.leading, pad).padding(.bottom, width * T.stationFacesBottom) }
+            if !station.neighbors.isEmpty { faces(hovering: hovering).padding(.leading, pad).padding(.bottom, width * T.stationFacesBottom) }
             Text(station.seed.name).font(.navia(width * T.stationName, .bold)).tracking(-0.01 * width * T.stationName)
                 .foregroundStyle(T.tEm.color).lineLimit(1).truncationMode(.tail).fullTextHelp(station.seed.name)
                 .frame(width: width - pad * 2, alignment: .leading)
@@ -272,19 +407,18 @@ struct ArtistStationCard: View {
         }
         .frame(width: width, height: width)
         .overlay(alignment: .topLeading) { CoverLabel(text: L("Radio"), style: .mark(symbol: "dot.radiowaves.left.and.right", width: width)) }
+        .overlay(alignment: .topTrailing) { BrandCorner(width: width) }
         .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
         .animation(T.ease(T.med), value: hovering)
     }
 
     /// each face grows from its bottom-left corner; a later one also shifts right by its place times the spread.
     private func faces(hovering: Bool) -> some View {
-        let face = width * T.stationFace, ring = width * T.stationRing
+        let face = width * T.stationFace
         return HStack(spacing: width * T.stationFaceGap) {
-            ForEach(Array(station.neighbours.prefix(3).enumerated()), id: \.element.id) { index, n in
-                ArtworkView(url: n.photoURL, kind: .artist, pixels: Int(face * T.stationFaceHover * 2))
-                    .frame(width: face, height: face)
+            ForEach(Array(station.neighbors.prefix(3).enumerated()), id: \.element.id) { index, n in
+                ArtworkView(url: n.photoURL, kind: .artist, size: .square(face))
                     .clipShape(Circle())
-                    .background(Circle().fill(T.stationRingInk.color).padding(-ring))
                     .scaleEffect(hovering ? T.stationFaceHover : 1, anchor: .bottomLeading)
                     .offset(x: hovering ? CGFloat(index) * width * T.stationFaceSpread : 0)
             }
@@ -298,28 +432,34 @@ struct PlayTile: View {
     let title: String
     let subtitle: String
     var width: CGFloat = T.cardW
-    let play: () -> Void
+    let shell: ShellModel
+    let songs: () -> [SongRow]
 
     var body: some View {
-        HoverCard(action: play) { hovering in
+        HoverCard(action: { shell.player.play(songs(), at: 0, shuffle: false) },
+                  menu: { SongMenu.several(songs(), shell: shell, list: SongList(source: PlaySource(name: title), saves: true,
+                                                                                 artist: MenuEntry(title: L("Go to Artist")) { shell.go(.artist(artist.id)) })) }) { hovering in
             let tint = artist.tintHex.flatMap(RGBA.init(hex:)) ?? RGBA(0.33, 0.33, 0.33)
+            let bandH = width * 0.31
             CardBody(width: width, title: title, sub: subtitle) {
                 ZStack(alignment: .top) {
                     tint.color
                     VStack(spacing: 0) {
                         ZStack(alignment: .bottomLeading) {
-                            tint.mixed(with: RGBA(hex: "c9c9c9")!, amount: 0.32).color
+                            tint.mixed(with: T.essentialsPaper, amount: 0.32).color
                             Text(band).font(.system(size: width * 0.136, weight: .semibold)).tracking(-0.025 * width * 0.136)
-                                .foregroundStyle(Color(red: 0.067, green: 0.067, blue: 0.067))
+                                .foregroundStyle(T.essentialsInk.color)
                                 .padding(.horizontal, width * 0.036)
                                 .padding(.bottom, width * 0.03)
                         }
-                        .frame(height: width * 0.31)
-                        ArtworkView(url: artist.photoURL, kind: .artist, pixels: Int(width * 2), focusY: 0.2)
+                        .frame(height: bandH)
+                        ArtworkView(url: artist.photoURL, kind: .artist, focusY: 0.2, size: CGSize(width: width, height: width - bandH))
                     }
                 }
                 .frame(width: width, height: width)
+                .overlay(alignment: .topTrailing) { BrandCorner(width: width, ink: T.essentialsInk) }
                 .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
+                .compositingGroup()
             }
         }
         .accessibilityLabel(L("Play {title}", ["title": title]))
@@ -327,7 +467,7 @@ struct PlayTile: View {
 }
 
 /// an image set in `Assets.xcassets`, sized for page headers.
-enum BundledCover {
+nonisolated enum BundledCover: Hashable, Sendable {
     case likedSongs
     var asset: String { "LikedSongs" }
 }
@@ -344,6 +484,7 @@ struct PlaylistCover: View {
     var animates = false
     /// fills the frame it's given, cells cropped at `focusY`, square-cornered and unmarked: a sheet's cover band.
     var band = false
+    var side: CGFloat? = nil
 
     /// Navia's bundled cover, so it's the same on every server.
     static var likedSongs: PlaylistCover {
@@ -356,7 +497,7 @@ struct PlaylistCover: View {
 
     /// its albums' grid with the "Mix" chip.
     init(mix: MixInfo) {
-        collage = mix.collage
+        collage = mix.covers
         label = L("Mix")
     }
 
@@ -380,18 +521,20 @@ struct PlaylistCover: View {
                     .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                     .clipped()
             }
+        } else if let side {
+            square(side)
         } else {
-            GeometryReader { geo in
-                let side = geo.size.width
-                serverCover(CGSize(width: side, height: side))
-                    .frame(width: side, height: side, alignment: .topLeading)
-                    .overlay(alignment: .bottomLeading) {
-                        if let label, !small { CoverLabel(text: label) }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: small ? T.sidebarCoverR : T.rMD, style: .continuous))
-            }
-            .aspectRatio(1, contentMode: .fit)
+            GeometryReader { square($0.size.width) }.aspectRatio(1, contentMode: .fit)
         }
+    }
+
+    private func square(_ side: CGFloat) -> some View {
+        serverCover(.square(side))
+            .frame(width: side, height: side, alignment: .topLeading)
+            .overlay(alignment: .bottomLeading) {
+                if let label, !small { CoverLabel(text: label) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: small ? T.sidebarCoverR : T.rMD, style: .continuous))
     }
 
     func asBand() -> PlaylistCover {
@@ -400,22 +543,33 @@ struct PlaylistCover: View {
         return cover
     }
 
+    func sized(_ side: CGFloat) -> PlaylistCover {
+        var cover = self
+        cover.side = side
+        return cover
+    }
+
     private var focusY: CGFloat? { band ? T.sheetCoverFocusY : nil }
 
     /// the server's image, else the album grid, else a plain placeholder.
     @ViewBuilder private func serverCover(_ size: CGSize) -> some View {
-        let pixels = Int(max(size.width, size.height) * 2)
         if let bundled {
             // pre-sized for the page header, decoded once and cached by the system.
             Image(bundled.asset).resizable().interpolation(.high).aspectRatio(contentMode: .fill).frame(width: size.width, height: size.height).clipped()
         } else if let coverURL {
-            ArtworkView(url: coverURL, pixels: pixels, focusY: focusY, animates: animates).frame(width: size.width, height: size.height)
-        } else if collage.count == 1 {
-            ArtworkView(url: collage[0], pixels: pixels, focusY: focusY).frame(width: size.width, height: size.height)
+            ArtworkView(url: coverURL, focusY: focusY, animates: animates, standIn: AnyView(albumCover(size)), size: size)
+        } else {
+            albumCover(size)
+        }
+    }
+
+    @ViewBuilder private func albumCover(_ size: CGSize) -> some View {
+        if collage.count == 1 {
+            ArtworkView(url: collage[0], focusY: focusY, size: size)
         } else if !collage.isEmpty {
             collageGrid(size)
         } else {
-            ArtworkView(url: nil).frame(width: size.width, height: size.height)
+            ArtworkView(url: nil, size: size)
         }
     }
 
@@ -436,7 +590,7 @@ struct PlaylistCover: View {
             ForEach(0..<2, id: \.self) { row in
                 HStack(spacing: 0) {
                     ForEach(0..<2, id: \.self) { col in
-                        ArtworkView(url: cells[row * 2 + col], pixels: Int(max(size.width, size.height)), focusY: focusY).frame(width: size.width / 2, height: size.height / 2)
+                        ArtworkView(url: cells[row * 2 + col], focusY: focusY, size: CGSize(width: size.width / 2, height: size.height / 2))
                     }
                 }
             }

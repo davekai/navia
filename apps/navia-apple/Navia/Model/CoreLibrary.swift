@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import NaviaCoreFFI
 import Observation
@@ -41,8 +42,18 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     @ObservationIgnored private var outdated = Set<String>()
     @ObservationIgnored private var bumpPending = false
     @ObservationIgnored private var liveLists = NSHashTable<AnyObject>.weakObjects()
+    @ObservationIgnored private var allAlbums: CoreAlbumsModel?
     @ObservationIgnored private var albumCache: [String: AlbumRow] = [:]
     @ObservationIgnored private var artistCache: [String: ArtistRow] = [:]
+    @ObservationIgnored private var albumUse = RecentUse<String>(limit: CoreLibraryModel.rowsKept)
+    @ObservationIgnored private var artistUse = RecentUse<String>(limit: CoreLibraryModel.rowsKept)
+    private static let rowsKept = 2000
+    @ObservationIgnored private var pageUse = RecentUse<String>(limit: 400)
+    private static let pageKeys = ["notes:", "info:", "top:", "albums:", "discography:", "artistSongs:", "artistSongs2:", "similar:",
+                                   "similarArtists:", "moreBy:", "albumHeat:", "upcoming:", "upcomingPage:", "rules:"]
+    @ObservationIgnored private var openedAt = (page: 0, album: 0, artist: 0)
+    @ObservationIgnored private var filterRelease: Task<Void, Never>?
+    private static let filterIndexKeep: Duration = .seconds(300)
     @ObservationIgnored private let isTestRun = CoreMode.isTestRun
     /// Test runs skip artist biographies and top songs unless `NAVIA_TEST_EXTERNAL=1` is set. The core checks the
     /// same variable.
@@ -68,6 +79,12 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         if next?.stage != syncProgress?.stage || next?.done != syncProgress?.done || next?.total != syncProgress?.total || (next == nil) != (syncProgress == nil) {
             syncProgress = next
         }
+    }
+
+    private(set) var deezerOn = false
+
+    func setDeezerOn(_ on: Bool) {
+        if on != deezerOn { deezerOn = on }
     }
 
     var isOffline: Bool { core != nil && (connected == false || offlineSwitch) }
@@ -122,6 +139,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
     /// Songs in the song cache as of the last check, so rows that play offline aren't dimmed.
     private(set) var cachedSongs: Set<String> = []
+    private(set) var sources: PlaylistSources?
+    private(set) var spotify: SpotifyAccountModel?
+    private(set) var notRecommended: NotRecommendedModel?
 
     /// Asks the core which songs are cached, off the main thread. Called when the server goes away.
     private func refreshCachedSongs() {
@@ -182,7 +202,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         songsModel = CoreSongsModel(core: opened, collection: collection)
         AppTimeline.mark("coreOpened")
         CoreArt.shared.reset(core: opened)
-        CoreArt.shared.onTint = { [weak self] in self?.scheduleBump() }
+        CoreArt.shared.onTint = { [weak self] in self?.scheduleTintBump() }
         songsModel.toggle = { [weak self] id in self?.toggleStar(song: id) }
         songsModel.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
         // Clears a setting older builds left behind.
@@ -191,23 +211,41 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         loadFavorites()
         guard let opened else { return }
         synced = SyncedDownloads(core: opened)
+        let sources = PlaylistSources(core: opened)
+        sources.onChange = { [weak self] in self?.playlistChanged() }
+        self.sources = sources
+        let spotify = SpotifyAccountModel(core: opened, sources: sources)
+        spotify.onFavorites = { [weak self] in self?.loadFavorites() }
+        self.spotify = spotify
+        let notRecommended = NotRecommendedModel(core: opened)
+        notRecommended.onChange = { [weak self] in self?.recommendationsChanged() }
+        self.notRecommended = notRecommended
         watchDay()
         opened.setDownloadListener(listener: DownloadEvents { [weak self] event in
             Task { @MainActor in self?.onDownloadEvent(event) }
         })
         refreshDownloads()
+        deezerOn = opened.deezerRecommendations() == true
         // before the background starts, so a launch with the switch on never tries the server
         offlineSwitch = UserDefaults.standard.bool(forKey: AccountPrefs.key("offline"))
         opened.setOffline(on: offlineSwitch)
         opened.startBackground(listener: CoreBackgroundEvents { [weak self] event in
             Task { @MainActor in self?.onCoreEvent(event) }
         })
+        spotify.startLive()
+        Task { await sources.refreshLinked() }
+        activeWatch = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.sources?.refreshLinked() }
+        }
     }
 
     /// Stops this account's background work before another account takes over.
     func shutdown() {
         retryTask?.cancel()
         retryTask = nil
+        if let activeWatch { NotificationCenter.default.removeObserver(activeWatch) }
+        activeWatch = nil
+        spotify?.stopLive()
         core?.shutdown()
         CoreArt.shared.reset(core: nil)
     }
@@ -220,7 +258,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     @ObservationIgnored var onLoginRejected: (() -> Void)?
     @ObservationIgnored private var probing = false
     @ObservationIgnored private var retryTask: Task<Void, Never>?
-    /// The launch ping failed, so the sync and refresh schedule never started.
+    @ObservationIgnored private var activeWatch: NSObjectProtocol?
     @ObservationIgnored private var backgroundNeedsRestart = false
 
     /// Checks the server after a failure that could mean it's gone, and goes offline if so.
@@ -323,6 +361,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         case .forYouChanged:
             refreshMemo("forYou:\(Self.localDay())")
             scheduleBump()
+        case .homeChanged:
+            refreshHomeRows()
+            scheduleBump()
         case .syncDone:
             refreshSyncProgress()
             AppTimeline.mark("syncDone")
@@ -330,6 +371,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             forgetMemo()
             albumCache.removeAll()
             artistCache.removeAll()
+            albumUse.removeAll()
+            artistUse.removeAll()
             loadFavorites()
             reloadLists()
             scheduleBump()
@@ -376,6 +419,20 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         UserDefaults.standard.set(localStars, forKey: AccountPrefs.key("localStars"))
     }
 
+    private(set) var tintRevision = 0
+    @ObservationIgnored private var tintBumpPending = false
+
+    private func scheduleTintBump() {
+        guard !tintBumpPending else { return }
+        tintBumpPending = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(24))
+            guard let self else { return }
+            self.tintBumpPending = false
+            self.tintRevision &+= 1
+        }
+    }
+
     private func scheduleBump() {
         guard !bumpPending else { return }
         bumpPending = true
@@ -396,6 +453,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// While `refreshMemo` reloads a value, the old one is the fallback.
     private func memoized<T: Sendable>(_ key: String, fallback: T, _ load: @escaping @Sendable () -> T) -> T {
         _ = dataRevision
+        usedMemo(key)
         if let hit = memo[key] as? T { return hit }
         let fallback = (stale[key] as? T) ?? fallback
         guard let core, loading.insert(key).inserted else { return fallback }
@@ -409,8 +467,21 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     @ObservationIgnored private var stale: [String: Any] = [:]
 
-    /// Reloads a cached value while the old one keeps showing. A playlist change must not empty the sidebar, even
-    /// briefly, or its scroll jumps to the top.
+    private static let homeKeys = ["worldOf", "because", "artistStations", "essentials", "essentialsStored", "essential:", "onRepeat", "mixesInspired", "rotation", "taste:", "topAlbums:"]
+
+    private func refreshHomeRows() {
+        let isHome = { (key: String) in Self.homeKeys.contains { $0.hasSuffix(":") ? key.hasPrefix($0) : key == $0 } }
+        for key in Set(memo.keys).union(loading) where isHome(key) { refreshMemo(key) }
+    }
+
+    func setHomeOnScreen(_ on: Bool) { core?.setHomeOnScreen(on: on) }
+
+    private func recommendationsChanged() {
+        refreshHomeRows()
+        refreshMemo("forYou:\(Self.localDay())")
+        scheduleBump()
+    }
+
     private func refreshMemo(_ key: String) {
         if let old = memo.removeValue(forKey: key) { stale[key] = old }
         if loading.contains(key) { outdated.insert(key) }
@@ -418,6 +489,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     private func memoizedRemote<T: Sendable>(_ key: String, fallback: T, _ load: @escaping @Sendable () async -> T) -> T {
         _ = dataRevision
+        usedMemo(key)
         if let hit = memo[key] as? T { return hit }
         let fallback = (stale[key] as? T) ?? fallback
         guard core != nil, loading.insert(key).inserted else { return fallback }
@@ -445,19 +517,75 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             memo[key] = value
             stale[key] = nil
         }
+        dropPages(pageUse.overflow())
         scheduleBump()
+    }
+
+    private func usedMemo(_ key: String) {
+        if Self.pageKeys.contains(where: key.hasPrefix) { pageUse.touch(key) }
+    }
+
+    private func dropPages(_ keys: [String]) {
+        for key in keys where !loading.contains(key) {
+            memo[key] = nil
+            stale[key] = nil
+        }
+    }
+
+    private func keepRow<Row>(_ id: String, _ row: Row, in cache: inout [String: Row], use: inout RecentUse<String>) {
+        cache[id] = row
+        use.touch(id)
+        use.overflow().forEach { cache[$0] = nil }
+    }
+
+    func pageOpened(_ route: Route) {
+        openedAt = (pageUse.now, albumUse.now, artistUse.now)
+        let filterPage: Bool = switch route {
+        case .songs, .artists: true
+        default: false
+        }
+        filterRelease?.cancel()
+        filterRelease = nil
+        guard !filterPage, let core else { return }
+        filterRelease = Task { [weak self] in
+            try? await Task.sleep(for: Self.filterIndexKeep)
+            guard !Task.isCancelled else { return }
+            self?.filterRelease = nil
+            Task.detached(priority: .utility) { core.releaseFilterIndexes() }
+        }
+    }
+
+    func releaseHidden() {
+        dropPages(pageUse.unused(since: openedAt.page))
+        albumUse.unused(since: openedAt.album).forEach { albumCache[$0] = nil }
+        artistUse.unused(since: openedAt.artist).forEach { artistCache[$0] = nil }
+        if filterRelease != nil, let core {
+            filterRelease?.cancel()
+            filterRelease = nil
+            Task.detached(priority: .utility) { core.releaseFilterIndexes() }
+        }
     }
 
     // MARK: Rows
 
     func applied(_ album: AlbumRow) -> AlbumRow {
+        _ = tintRevision
+        return inList(album)
+    }
+
+    func applied(_ artist: ArtistRow) -> ArtistRow {
+        _ = tintRevision
+        return inList(artist)
+    }
+
+    func inList(_ album: AlbumRow) -> AlbumRow {
         var out = album
         out.isFavorite = collection.favoriteAlbums.contains(album.id)
         out.tintHex = CoreArt.shared.tints[album.id]
         return out
     }
 
-    func applied(_ artist: ArtistRow) -> ArtistRow {
+    func inList(_ artist: ArtistRow) -> ArtistRow {
         var out = artist
         out.isFavorite = collection.favoriteArtists.contains(artist.id)
         return ArtistRow(id: out.id, name: out.name, photoURL: out.photoURL, tintHex: CoreArt.shared.tints["ar-\(artist.id)"], bio: out.bio, isFavorite: out.isFavorite)
@@ -466,7 +594,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func album(id: String) -> AlbumRow? {
         _ = dataRevision
         if albumCache[id] == nil, let core, let row = core.album(id: id).map({ AlbumRow(core: $0) }) {
-            albumCache[id] = row
+            keepRow(id, row, in: &albumCache, use: &albumUse)
+        } else {
+            albumUse.touch(id)
         }
         guard var row = albumCache[id].map(applied) else { return nil }
         let notes = albumNotes(id)
@@ -482,7 +612,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func artist(id: String) -> ArtistRow? {
         _ = dataRevision
         if artistCache[id] == nil, let core, let row = core.artist(id: id).map({ ArtistRow(core: $0) }) {
-            artistCache[id] = row
+            keepRow(id, row, in: &artistCache, use: &artistUse)
+        } else {
+            artistUse.touch(id)
         }
         guard let row = artistCache[id] else { return nil }
         return withBio(applied(row))
@@ -491,7 +623,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func artist(named name: String) -> ArtistRow? {
         guard let core, let row = core.artistByName(name: name) else { return nil }
         let artist = ArtistRow(core: row)
-        artistCache[artist.id] = artist
+        keepRow(artist.id, artist, in: &artistCache, use: &artistUse)
         return applied(artist)
     }
 
@@ -507,8 +639,13 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     // MARK: Lists
 
     func albums(scope: AlbumScope) -> any AlbumsViewModel {
+        if scope == .all, let allAlbums {
+            allAlbums.reset()
+            return allAlbums
+        }
         let model = CoreAlbumsModel(core: core, library: self, scope: scope)
         liveLists.add(model)
+        if scope == .all { allAlbums = model }
         return model
     }
 
@@ -538,7 +675,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
                 // would re-evaluate a smart playlist on the server. So an unopened smart playlist without a cover stays a
                 // placeholder.
                 let cover = p.coverArt.flatMap { $0.isEmpty ? nil : CoreArt.url(for: $0) }
-                let collage = cover != nil ? [] : Self.collage(core.playlistSongs(id: p.id).map { SongRow(core: $0) })
+                let collage = core.playlistCoverAlbums(id: p.id).compactMap { CoreArt.url(for: $0) }
                 return PlaylistRow(id: p.id, name: p.name, songCount: Int(p.songCount ?? 0), duration: Int(p.durationSeconds ?? 0),
                                    summary: p.comment ?? "", isSmart: isSmart,
                                    isPublic: p.public ?? false, rules: nil, isOwned: p.owner.map { $0.lowercased() == me.lowercased() } == true || admin, ownerName: p.owner ?? "", isMine: PlaylistSection.owns(p.owner, me: me),
@@ -590,9 +727,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func songs(forAlbum id: String) -> any SongsViewModel {
         let model = localSongs()
         guard let core else { return model }
+        model.startLoading()
         Task.detached(priority: .userInitiated) {
             let rows = core.albumSongs(albumId: id).map { SongRow(core: $0) }
-            await MainActor.run { model.setRows(rows) }
+            await MainActor.run { model.setRows(rows); model.finishLoading() }
         }
         return model
     }
@@ -600,16 +738,24 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func songs(forPlaylist id: String) -> any SongsViewModel {
         let model = localSongs()
         guard let core else { return model }
+        model.startLoading()
         Task.detached(priority: .userInitiated) { [weak self] in
             let stored = core.playlistSongs(id: id).map { SongRow(core: $0) }
-            await MainActor.run { model.setRows(stored); self?.notePlaylistCollage(id, stored) }
-            // Test runs never fetch the songs, because fetching a smart playlist changes its stamp on the shared server.
+            await MainActor.run { self?.setPlaylistRows(model, id, stored, loaded: !stored.isEmpty); self?.notePlaylistCollage(id, stored) }
+            // test runs never fetch: fetching a smart playlist changes its stamp on the shared server.
             if (try? await core.refreshPlaylist(id: id)) != nil {
                 let refreshed = core.playlistSongs(id: id).map { SongRow(core: $0) }
-                await MainActor.run { model.setRows(refreshed); self?.notePlaylistCollage(id, refreshed) }
+                await MainActor.run { self?.setPlaylistRows(model, id, refreshed, loaded: true); self?.notePlaylistCollage(id, refreshed) }
+            } else {
+                await MainActor.run { model.finishLoading() }
             }
         }
         return model
+    }
+
+    func setPlaylistRows(_ model: LocalSongsModel, _ id: String, _ stored: [SongRow], loaded: Bool = false) {
+        model.setRows(spotify?.rows(id, stored: stored) ?? stored)
+        if loaded { model.finishLoading() }
     }
 
     private func notePlaylistCollage(_ id: String, _ rows: [SongRow]) {
@@ -643,15 +789,6 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     // MARK: Shelves
 
-    private func ranked(limit: UInt32) -> [CoreRanked] {
-        guard let core else { return [] }
-        return memoized("ranked:\(limit)", fallback: [CoreRanked]()) {
-            core.rankedArtists(query: nil, limit: limit).map { CoreRanked(artist: ArtistRow(core: $0.artist), plays: Int($0.plays), ownAlbums: Int($0.ownAlbums)) }
-        }
-    }
-
-    /// Artists this user has played, best lately first, by the core's recent-taste score. Rows built on play
-    /// history use these, so a new user gets no alphabetical filler.
     private func playedArtists(limit: UInt32) -> [CoreRanked] {
         guard let core else { return [] }
         return memoized("taste:\(limit)", fallback: [CoreRanked]()) {
@@ -674,20 +811,22 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// keeps each answer for the day, so a relaunch shows today's tiles at once.
     func essentialsArtists(limit: Int) -> [ArtistRow] {
         guard !isTestRun, let core else { return [] }
-        let day = Self.localDay()
-        let stored = memoized("essentialsStored:\(day)", fallback: [String]()) { core.essentialArtists() }
-        let ids = memoizedRemote("essentials:\(day)", fallback: stored) { await core.refreshEssentialArtists() }
+        let stored = memoized("essentialsStored", fallback: [String]()) { core.essentialArtists() }
+        let ids = memoizedRemote("essentials", fallback: stored) { await core.refreshEssentialArtists() }
         let byID = Dictionary(playedArtists(limit: 200).map { ($0.artist.id, $0.artist) }, uniquingKeysWith: { first, _ in first })
         return ids.compactMap { byID[$0] }.prefix(limit).map(applied)
     }
 
-    func essentialsSongs(for artist: ArtistRow) -> [SongRow] { topSongRows(artist).map { collection.apply($0) } }
-    func topSongs(for artist: ArtistRow) -> [SongRow] { essentialsSongs(for: artist) }
+    func essentialsSongs(for artist: ArtistRow) -> [SongRow] {
+        guard let core else { return [] }
+        return memoized("essential:\(artist.id)", fallback: [SongRow]()) { core.essentialSongs(artistId: artist.id).map { SongRow(core: $0) } }.map { collection.apply($0) }
+    }
+    func topSongs(for artist: ArtistRow) -> [SongRow] { topSongRows(artist).map { collection.apply($0) } }
 
     /// Rotates daily among the top five recent artists with four or more albums. The core picks by local date.
     func worldOf() -> (artist: ArtistRow, albums: [AlbumRow])? {
         guard let core else { return nil }
-        let picked = memoized("worldOf:\(Self.localDay())", fallback: [ArtistRow]()) { core.worldOfArtist().map { [ArtistRow(core: $0.artist)] } ?? [] }
+        let picked = memoized("worldOf", fallback: [ArtistRow]()) { core.worldOfArtist().map { [ArtistRow(core: $0.artist)] } ?? [] }
         guard let world = picked.first else { return nil }
         let artist = applied(world)
         return (artist, albums(for: artist))
@@ -696,6 +835,11 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     func onRepeat() -> [SongRow] {
         guard let core else { return [] }
         return memoized("onRepeat", fallback: [SongRow]()) { core.onRepeat().map { SongRow(core: $0) } }.map { collection.apply($0) }
+    }
+
+    func mixesInspired() -> [SongRow] {
+        guard let core else { return [] }
+        return memoized("mixesInspired", fallback: [SongRow]()) { core.mixesInspired().map { SongRow(core: $0) } }.map { collection.apply($0) }
     }
 
     func backInRotation() -> [ArtistRow] {
@@ -707,7 +851,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// first and the row arrives later.
     func becauseYouPlayed() -> (seed: ArtistRow, artists: [ArtistRow])? {
         guard let core else { return nil }
-        let found = memoizedRemote("because:\(Self.localDay())", fallback: [ArtistRow]()) {
+        let found = memoizedRemote("because", fallback: [ArtistRow]()) {
             guard let row = await core.refreshBecause() else { return [] }
             return [ArtistRow(core: row.seed)] + row.artists.map { ArtistRow(core: $0) }
         }
@@ -719,10 +863,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// per day, plus Deezer when enabled.
     func artistStations() -> [ArtistStation] {
         guard let core else { return [] }
-        let found = memoizedRemote("stations:\(Self.localDay())", fallback: [ArtistStation]()) {
-            await core.artistStations().map { ArtistStation(seed: ArtistRow(core: $0.seed), neighbours: $0.neighbours.map { ArtistRow(core: $0) }) }
+        let found = memoizedRemote("artistStations", fallback: [ArtistStation]()) {
+            await core.artistStations().map { ArtistStation(seed: ArtistRow(core: $0.seed), neighbors: $0.neighbors.map { ArtistRow(core: $0) }) }
         }
-        return found.map { ArtistStation(seed: applied($0.seed), neighbours: $0.neighbours.map(applied)) }
+        return found.map { ArtistStation(seed: applied($0.seed), neighbors: $0.neighbors.map(applied)) }
     }
 
     /// Days since 1970 in the user's time zone, from the core's clock.
@@ -732,7 +876,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         guard let core else { return [] }
         let id = artist.id
         return memoized("albums:\(id)", fallback: [AlbumRow]()) {
-            let list = core.albumOrder(order: .year, query: nil, genre: nil, artistId: id)
+            let list = core.albumOrder(order: .year, query: nil, filters: [], artistId: id)
             return core.albumsByRowid(rowids: list.rowids).map { AlbumRow(core: $0) }
         }.map(applied)
     }
@@ -762,9 +906,26 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }.map { collection.apply($0) }
     }
 
+    func playableSongsNow(for artist: ArtistRow) async -> [SongRow] {
+        let known = playableSongs(for: artist)
+        guard known.isEmpty, let core else { return known }
+        let id = artist.id
+        let rows = await Task.detached(priority: .userInitiated) { core.artistAlbumSongs(artistId: id, limit: 500).map { SongRow(core: $0) } }.value
+        return rows.map { collection.apply($0) }
+    }
+
     func recentAlbums(limit: Int) -> [AlbumRow] {
         guard let core else { return [] }
         return memoized("recent:\(limit)", fallback: [AlbumRow]()) { core.recentAlbums(limit: UInt32(limit)).map { AlbumRow(core: $0) } }.map(applied)
+    }
+
+    func newReleases() -> NewReleases {
+        guard let core else { return NewReleases() }
+        let found = memoized("newReleases:\(Self.localDay())", fallback: NewReleases()) {
+            let row = core.newReleases()
+            return NewReleases(albums: row.albums.map { AlbumRow(core: $0) }, year: row.year.map(Int.init))
+        }
+        return NewReleases(albums: found.albums.map(applied), year: found.year)
     }
 
     func topAlbums(limit: Int) -> [AlbumRow] {
@@ -784,7 +945,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         rows.onThisDay = rows.onThisDay.map(applied)
         rows.notPlayedRecently = rows.notPlayedRecently.map(applied)
         rows.forgotten = rows.forgotten.map { collection.apply($0) }
-        rows.mixes = rows.mixes.map { MixInfo(id: $0.id, isGenre: $0.isGenre, name: $0.name, songs: $0.songs.map { collection.apply($0) }, artists: $0.artists) }
+        rows.mixes = rows.mixes.map { MixInfo(id: $0.id, isGenre: $0.isGenre, name: $0.name, songs: $0.songs.map { collection.apply($0) }, artists: $0.artists, seed: $0.seed, covers: $0.covers) }
         return rows
     }
 
@@ -795,6 +956,13 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         model.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
         model.toggle = { [weak self] id in self?.toggleStar(song: id) }
         return model
+    }
+
+    func songRows(ids: [String]) async -> [SongRow] {
+        guard let core, !ids.isEmpty else { return [] }
+        let rows = await Task.detached(priority: .userInitiated) { core.songsById(ids: ids).map { SongRow(core: $0) } }.value
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byID[$0].map { collection.apply($0) } }
     }
 
     func songs(forArtistTop rows: [SongRow]) -> any SongsViewModel {
@@ -827,27 +995,11 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }.map { collection.apply($0) }
     }
 
-    func topSongs(limit: Int) -> [SongRow] {
-        guard let core else { return [] }
-        return memoized("topSongs:\(limit)", fallback: [SongRow]()) { core.topSongsLocal(limit: UInt32(limit)).map { SongRow(core: $0) } }.map { collection.apply($0) }
-    }
-
     var stations: [RadioStation] {
         guard let core else { return [] }
         return memoizedRemote("stations", fallback: [RadioStation]()) {
             ((try? await core.stations()) ?? []).map { RadioStation(name: $0.name, url: $0.url) }
         }
-    }
-
-    /// Radio tiles ask for similar songs one artist at a time, like Essentials.
-    func radioArtists(limit: Int) -> [ArtistRow] {
-        guard !isTestRun else { return [] }
-        _ = dataRevision
-        // Recently played artists first, then the rest in library order.
-        let lately = playedArtists(limit: 40)
-        let seen = Set(lately.map(\.artist.id))
-        let order = lately + ranked(limit: 40).filter { !seen.contains($0.artist.id) }
-        return order.prefix(40).filter { ($0.similarCount(in: memo) ?? 0) >= 5 }.prefix(limit).map { applied($0.artist) }
     }
 
     func similarSongs(for artist: ArtistRow) -> [SongRow] {
@@ -880,9 +1032,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
 
     func albumHeat(album: AlbumRow) -> [String: UInt64] {
-        guard let core, core.deezerRecommendations() == true else { return [:] }
-        let id = album.id
-        return memoizedRemote("albumHeat:\(id)", fallback: Self.ranks(core.keptAlbumHeat(albumId: id))) {
+        guard let core, deezerOn else { return [:] }
+        let id = album.id, key = "albumHeat:\(id)"
+        let kept = memo[key] == nil ? Self.ranks(core.keptAlbumHeat(albumId: id)) : [:]
+        return memoizedRemote(key, fallback: kept) {
             Self.ranks(await core.albumHeat(albumId: id))
         }
     }
@@ -900,23 +1053,127 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     /// test runs only read what's kept.
     func upcoming(for artist: ArtistRow) -> [UpcomingAlbum] {
-        guard let core, core.deezerRecommendations() == true else { return [] }
+        guard let core, deezerOn else { return [] }
         let id = artist.id
         return memoizedRemote("upcoming:\(id)", fallback: [UpcomingAlbum]()) { await core.upcomingForArtist(artistId: id).map(UpcomingAlbum.init(core:)) }
     }
 
     func upcomingHome() -> [UpcomingAlbum] {
-        guard let core, core.deezerRecommendations() == true else { return [] }
+        guard let core, deezerOn else { return [] }
         return memoizedRemote("upcomingHome", fallback: [UpcomingAlbum]()) { await core.upcomingHome().map(UpcomingAlbum.init(core:)) }
     }
 
+    func yourTop() -> [TopList] {
+        guard let core else { return [] }
+        return memoized("yourTop:\(Self.localDay())", fallback: [TopList]()) { core.yourTop().map(TopList.init(core:)) }
+            .map { TopList(range: $0.range, songs: $0.songs.map { collection.apply($0) }, albums: $0.albums.map(applied), artists: $0.artists.map(applied)) }
+    }
+
+    var artistPicksOffered: Bool {
+        guard let core else { return false }
+        return memoized(Self.picksKey, fallback: false) { core.artistPicksOffered() }
+    }
+
+    func artistOffer() -> [ArtistRow] {
+        guard let core else { return [] }
+        let limit = UInt32(T.pickOfferMax)
+        return memoized("artistOffer", fallback: [ArtistRow]()) { core.artistOffer(offset: 0, limit: limit).map { ArtistRow(core: $0) } }.map(applied)
+    }
+
+    func saveArtistPicks(_ artists: [ArtistRow]) {
+        guard let core else { return }
+        core.saveArtistPicks(ids: artists.map(\.id))
+        memoLanded(Self.picksKey, false)
+    }
+
+    func artistPicksLater() {
+        guard let core else { return }
+        core.artistPicksLater()
+        memoLanded(Self.picksKey, false)
+    }
+
+    private static var picksKey: String { "artistPicksOffered:\(localDay())" }
+
+    private var historyRevision = 0
+    @ObservationIgnored private var historyKept: (revision: Int, data: Int, history: SearchHistory)?
+
+    var searchHistory: SearchHistory {
+        let (revision, data) = (historyRevision, dataRevision)
+        guard let core else { return SearchHistory() }
+        if let kept = historyKept, kept.revision == revision, kept.data == data { return kept.history }
+        let row = core.searchHistory()
+        let genres = genrePage.all
+        let opened: [RecentItem] = row.opened.compactMap { item -> RecentItem? in
+            switch item {
+            case .artist(let a): .artist(applied(ArtistRow(core: a)))
+            case .album(let a): .album(applied(AlbumRow(core: a)))
+            case .song(let s): .song(collection.apply(SongRow(core: s)))
+            case .playlist(let p): playlist(id: p.id).map(RecentItem.playlist)
+            case .genre(let name): .genre(genres.first { $0.name == name } ?? GenreEntry(name: name, albums: 0, covers: []))
+            }
+        }
+        let history = SearchHistory(queries: row.queries, opened: opened)
+        historyKept = (revision, data, history)
+        return history
+    }
+
+    private func historyChanged(_ change: (NaviaCore) -> Void) {
+        guard let core else { return }
+        change(core)
+        historyRevision += 1
+    }
+
+    func rememberSearch(_ query: String) {
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        historyChanged { $0.rememberSearch(query: query) }
+    }
+
+    func forgetSearch(_ query: String) { historyChanged { $0.forgetSearch(query: query) } }
+
+    func rememberOpened(_ item: RecentItem, query: String) {
+        historyChanged { core in
+            if !query.trimmingCharacters(in: .whitespaces).isEmpty { core.rememberSearch(query: query) }
+            core.rememberOpened(kind: item.kind, id: item.key)
+        }
+    }
+
+    func forgetOpened(_ item: RecentItem) { historyChanged { $0.forgetOpened(kind: item.kind, id: item.key) } }
+
+    func clearSearchHistory() { historyChanged { $0.clearSearchHistory() } }
+
+    func roundupYears() -> [Int] {
+        guard let core else { return [] }
+        return memoized("roundupYears:\(Self.localDay())", fallback: RoundupYearsSlot(years: [])) {
+            RoundupYearsSlot(years: core.roundupYears().map(Int.init))
+        }.years
+    }
+
+    var roundupOffer: RoundupOffer? {
+        guard let core else { return nil }
+        return memoized("roundupOffer:\(Self.localDay())", fallback: RoundupOfferSlot(offer: nil)) {
+            RoundupOfferSlot(offer: core.roundupOffer().map { RoundupOffer(year: Int($0.year), banner: $0.banner) })
+        }.offer
+    }
+
+    func loadRoundup(year: Int) async -> Roundup? {
+        guard let core else { return nil }
+        return await Task.detached(priority: .userInitiated) { core.roundup(year: Int32(year)).map(Roundup.init(core:)) }.value
+    }
+
+    func roundup(year: Int) -> Roundup? {
+        guard let core else { return nil }
+        return memoized("roundup:\(year):\(Self.localDay())", fallback: RoundupSlot(roundup: nil)) {
+            RoundupSlot(roundup: core.roundup(year: Int32(year)).map(Roundup.init(core:)))
+        }.roundup
+    }
+
     func upcomingMatching(_ query: String) -> [UpcomingAlbum] {
-        guard let core, core.deezerRecommendations() == true else { return [] }
+        guard let core, deezerOn else { return [] }
         return core.upcomingMatching(query: query).map(UpcomingAlbum.init(core:))
     }
 
     func upcomingPage(_ id: UInt64) -> UpcomingPageState {
-        guard let core, core.deezerRecommendations() == true else { return .missing }
+        guard let core, deezerOn else { return .missing }
         let page = memoizedRemote("upcomingPage:\(id)", fallback: UpcomingPageState.loading) {
             switch await core.upcomingPage(id: id) {
             case .upcoming(let album)?: .upcoming(UpcomingAlbum(core: album))
@@ -952,28 +1209,43 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return similar.isEmpty ? nil : [song] + similar
     }
 
-    /// The query runs off the main thread. Only flags and ordering are applied here.
-    func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool) async -> SearchResults {
+    func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool, limit: Int?) async -> SearchResults {
         guard let core else { return SearchResults(topArtist: nil, topArtistSongs: [], artists: [], albums: [], songs: []) }
+        let perKind = limit ?? 20
         let found = await Task.detached(priority: .userInitiated) {
-            let found = core.search(query: query, limitPerKind: 20)
-            return (found.artists.map { ArtistRow(core: $0) }, found.albums.map { AlbumRow(core: $0) }, found.songs.map { SongRow(core: $0) }, found.best)
+            let found = core.search(query: query, limitPerKind: UInt32(perKind))
+            return (found.artists.map { ArtistRow(core: $0) }, found.albums.map { AlbumRow(core: $0) }, found.songs.map { SongRow(core: $0) }, found.best, found.playlists.map(\.id))
         }.value
+        var full: SearchFull = []
+        if found.0.count >= perKind { full.insert(.artists) }
+        if found.1.count >= perKind { full.insert(.albums) }
+        if found.2.count >= perKind { full.insert(.songs) }
+        if found.4.count >= perKind { full.insert(.playlists) }
         var artists = found.0.map(applied)
         var albums = found.1.map(applied)
         var songs = found.2.map { collection.apply($0) }
+        var playlists: [PlaylistRow] = []
         if favoritesOnly {
             artists = artists.filter(\.isFavorite)
             albums = albums.filter(\.isFavorite)
             songs = songs.filter(\.isFavorite)
+        } else if !found.4.isEmpty {
+            let rows = Dictionary(playlistRows().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            playlists = found.4.compactMap { id in
+                guard var row = rows[id] else { return nil }
+                row.collage = playlistCollage[id] ?? row.collage
+                return row
+            }
         }
         switch sort {
-        case .name: albums.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .name:
+            albums.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            playlists.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .year: albums.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .relevance: break
         }
         // The top result is an artist only when an artist is the best match overall.
-        return SearchResults(topArtist: found.3 == .artist ? artists.first : nil, topArtistSongs: [], artists: artists, albums: albums, songs: Array(songs.prefix(12)))
+        return SearchResults(topArtist: found.3 == .artist ? artists.first : nil, topArtistSongs: [], artists: artists, albums: albums, songs: limit == nil ? Array(songs.prefix(12)) : songs, playlists: playlists, full: full)
     }
 
 
@@ -1016,20 +1288,6 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     @ObservationIgnored private var noRadio = Set<String>()
     private(set) var downloadProgressByID: [String: Double] = [:]
 
-    func radioQueue(startingFrom song: SongRow) async -> [SongRow]? {
-        guard let core else { return nil }
-        #if DEBUG
-        // A slow fake lookup, to check what the app shows while waiting.
-        if isTestRun, UserDefaults.standard.integer(forKey: "naviaTestRadioMs") > 0 {
-            try? await Task.sleep(for: .milliseconds(UserDefaults.standard.integer(forKey: "naviaTestRadioMs")))
-            return [song] + core.albumSongs(albumId: song.albumID).map { SongRow(core: $0) }.filter { $0.id != song.id }.prefix(5).map { collection.apply($0) }
-        }
-        #endif
-        let rows = await radioSongs(after: song)
-        return rows.isEmpty ? nil : [song] + rows
-    }
-
-    /// Recommended songs under a playlist, ranked by the core. Read-only.
     func recommender(forPlaylist id: String) -> (() async -> [SongRow])? {
         guard let core else { return nil }
         let recommender = core.makeRecommender(playlistId: id)
@@ -1040,6 +1298,12 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// Read-only, so test runs may ask too.
     func radioSongs(after song: SongRow) async -> [SongRow] {
         guard let core else { return [] }
+        #if DEBUG
+        if isTestRun, UserDefaults.standard.integer(forKey: "naviaTestRadioMs") > 0 {
+            try? await Task.sleep(for: .milliseconds(UserDefaults.standard.integer(forKey: "naviaTestRadioMs")))
+            return core.albumSongs(albumId: song.albumID).map { SongRow(core: $0) }.filter { $0.id != song.id }.prefix(5).map { collection.apply($0) }
+        }
+        #endif
         let rows = await core.radioSongs(songId: song.id).map { collection.apply(SongRow(core: $0)) }
         if rows.isEmpty { noRadio.insert(song.id) }
         return rows
@@ -1137,7 +1401,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         do { result = try await core.savePlaylistOrder(id: id, expected: expected, order: order) } catch {
             return .failed(L("Couldn't save the new order: {error}", ["error": error.localizedDescription]))
         }
-        return edited(result, changed: L("This playlist changed on the server. Showing the latest order."), failed: { L("Couldn't save the new order: {error}", ["error": $0]) })
+        return edited(id, result, changed: L("This playlist changed on the server. Showing the latest order."), failed: { L("Couldn't save the new order: {error}", ["error": $0]) })
     }
 
     func playlistTargets() -> [PlaylistRef] {
@@ -1153,7 +1417,18 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             return .failed(L("Couldn't add to {name}: {error}", ["name": name, "error": error.localizedDescription]))
         }
         playlistChanged()
-        return edited(result, changed: "", failed: { L("Couldn't add to {name}: {error}", ["name": name, "error": $0]) })
+        return edited(id, result, changed: "", failed: { L("Couldn't add to {name}: {error}", ["name": name, "error": $0]) })
+    }
+
+    func insertIntoPlaylist(id: String, expected: [String], songs: [SongRow], at: Int) async -> PlaylistEdit {
+        guard let core else { return .failed(L("Playlists can't be changed without the server.")) }
+        let name = playlist(id: id)?.name ?? ""
+        let result: PlaylistEditResult
+        do { result = try await core.insertIntoPlaylist(id: id, expected: expected, songIds: songs.map(\.id), at: UInt32(max(0, at))) } catch {
+            return .failed(L("Couldn't add to {name}: {error}", ["name": name, "error": error.localizedDescription]))
+        }
+        playlistChanged()
+        return edited(id, result, changed: L("This playlist changed on the server, so nothing was added. Showing the latest songs."), failed: { L("Couldn't add to {name}: {error}", ["name": name, "error": $0]) })
     }
 
     func alreadyInPlaylist(id: String, songs: [SongRow]) -> Set<String> {
@@ -1169,7 +1444,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             return .failed(L("Couldn't remove from {name}: {error}", ["name": name, "error": error.localizedDescription]))
         }
         playlistChanged()
-        return edited(result, changed: L("This playlist changed on the server, so nothing was removed. Showing the latest songs."), failed: { L("Couldn't remove from {name}: {error}", ["name": name, "error": $0]) })
+        return edited(id, result, changed: L("This playlist changed on the server, so nothing was removed. Showing the latest songs."), failed: { L("Couldn't remove from {name}: {error}", ["name": name, "error": $0]) })
     }
 
     /// The stored playlist changed, so lists and pages read it again.
@@ -1178,8 +1453,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         scheduleBump()
     }
 
-    private func edited(_ result: PlaylistEditResult, changed: String, failed: (String) -> String) -> PlaylistEdit {
-        switch result {
+    private func edited(_ id: String, _ result: PlaylistEditResult, changed: String, failed: (String) -> String) -> PlaylistEdit {
+        if case .saved = result { spotify?.edited(id) }
+        return switch result {
         case .saved: .saved
         case .writesDisabled: .failed(L("Test and read-only runs can't change playlists."))
         case .readOnly: .failed(L("This playlist can't be changed."))
@@ -1222,6 +1498,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
 
     func playlistSongsNow(id: String) -> [SongRow] { core?.playlistSongs(id: id).map { SongRow(core: $0) } ?? [] }
+    func albumSongsNow(id: String) -> [SongRow] { core?.albumSongs(albumId: id).map { collection.apply(SongRow(core: $0)) } ?? [] }
 
     func playlistSongsToPlay(id: String) async -> [SongRow] {
         guard let core else { return [] }
@@ -1285,8 +1562,6 @@ nonisolated struct CoreRanked: Sendable {
     let artist: ArtistRow
     let plays: Int
     let ownAlbums: Int
-
-    func similarCount(in memo: [String: Any]) -> Int? { (memo["similar:\(artist.id)"] as? [SongRow])?.count }
 }
 
 nonisolated struct CoreArtistInfo: Sendable {

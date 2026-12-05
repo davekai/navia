@@ -339,9 +339,7 @@ private struct MiniCard: View {
             chrome
         }
         .frame(width: side.width, height: side.height)
-        .foregroundStyle(tint.playerFg.color)
-        .environment(\.playerDim, tint.playerFgDim.color)
-        .environment(\.hoverInk, tint.playerFg.color)
+        .playerInks(tint)
         .background(LinearGradient(colors: [tint.playerVivid.opacity(T.miniGlass).color, shade.opacity(T.miniGlass).color], startPoint: .top, endPoint: .bottom))
         .clipShape(shape)
         .overlay(shape.strokeBorder(T.glassEdge.color, lineWidth: 1).allowsHitTesting(false))
@@ -350,15 +348,18 @@ private struct MiniCard: View {
     }
 
     private var cover: some View {
-        ArtworkView(url: player.current?.artworkURL, kind: player.station == nil ? .album : .station, pixels: large ? 700 : 240)
+        ArtworkView(url: player.current?.artworkURL, kind: player.station == nil ? .album : .station)
             .gesture(WindowDragGesture())
     }
 
-    private var lyricLine: String? {
+    private struct ThirdLine: Equatable { let text: String; let rtl: Bool }
+
+    private func thirdLine(at seconds: Double) -> ThirdLine? {
+        guard player.station == nil, let song = player.current else { return nil }
         let lines = player.lyrics
-        guard player.station == nil, player.lyricsAreSynced(lines) else { return nil }
-        let text = lines[lines.activeIndex(atMs: Int(player.position * 1000))].text
-        return text.isEmpty ? nil : text
+        guard shell.miniLine == .lyrics, player.lyricsAreSynced(lines) else { return song.album.isEmpty ? nil : ThirdLine(text: song.album, rtl: false) }
+        let index = lines.activeIndex(atMs: Int(seconds * 1000))
+        return lines[index].text.isEmpty ? nil : ThirdLine(text: lines[index].text, rtl: LyricDirection.lines(lines.map(\.text))[index])
     }
 
     private func info(center: Bool) -> some View {
@@ -366,7 +367,7 @@ private struct MiniCard: View {
             if let song = player.current {
                 let titleSize = center ? T.textLG : T.textMD
                 MarqueeText {
-                    HStack(spacing: titleSize * 0.27) {
+                    HStack(spacing: titleSize * ExplicitMark.gap) {
                         LinkedText(pieces: player.station == nil ? [LinkPiece.title(song)] : LinkPiece.plain(song.title), shell: shell)
                             .font(.navia(titleSize, .medium)).foregroundStyle(T.tOnArt.color)
                         if song.isExplicit { ExplicitMark(size: titleSize) }
@@ -376,8 +377,11 @@ private struct MiniCard: View {
                     LinkedText(pieces: player.station == nil ? LinkPiece.artist(song) : LinkPiece.plain(song.artist), shell: shell)
                         .font(.navia(T.textSM)).foregroundStyle(tint.playerFgDim.color)
                 }
-                if let lyricLine {
-                    Text(lyricLine).font(.navia(T.textXS)).foregroundStyle(tint.playerFgDim.color)
+                PlayheadReader(playhead: player.playhead, key: thirdLine) { seconds in
+                    if let thirdLine = thirdLine(at: seconds) {
+                        Text(thirdLine.text).font(.navia(T.textXS)).foregroundStyle(tint.playerFgDim.color)
+                            .frame(maxWidth: thirdLine.rtl && !center ? .infinity : nil, alignment: .trailing)
+                    }
                 }
             }
         }
@@ -401,8 +405,8 @@ private struct MiniCard: View {
             Capsule().fill(.foreground).opacity(0.3).frame(height: T.scrubThin).frame(height: T.px(14))
         } else {
             let total = Double(player.current?.duration ?? 0)
-            TrackSlider(value: player.position, total: total, rest: T.playerTrack, thin: true,
-                        chip: "\(clock(player.position)) / \(ScrubTime.endText(shell))") { player.seek(to: $0) }
+            TrackSlider(playhead: player.playhead, total: total, rest: T.playerTrack, thin: true,
+                        chip: { "\(clock($0)) / \(ScrubTime.endText(shell, at: $0))" }) { player.seek(to: $0) }
         }
     }
 
@@ -434,7 +438,7 @@ private struct MiniCard: View {
     private var chrome: some View {
         HStack(spacing: large ? T.miniGap / 2 : T.px(2)) {
             let button = large ? T.controlH : T.miniChromeButton
-            IconButton(symbol: large ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            IconButton(symbol: large ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right",
                        label: large ? L("Smaller") : L("Larger"), size: T.px(large ? 17 : 15), weight: .bold,
                        width: button, height: button, onArt: large) { mini.switchSize() }
             IconButton(symbol: "macwindow", label: L("Back to Full Window"), size: T.px(large ? 19 : 17),

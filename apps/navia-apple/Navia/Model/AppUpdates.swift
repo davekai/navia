@@ -8,9 +8,14 @@ import Observation
 @MainActor @Observable final class AppUpdates {
     static let shared = AppUpdates()
 
-    enum Status: Equatable { case idle, checking, upToDate, available(version: String, url: String), failed }
+    enum Status: Equatable { case idle, checking, upToDate, available(version: String, url: String, download: String), failed }
+
+    private static let macImageSuffix = "-macOS.dmg"
 
     private(set) var status: Status = .idle
+    private(set) var later: String?
+    var noticeShown = false
+    @ObservationIgnored private weak var asker: ShellModel?
 
     var checkAutomatically: Bool {
         didSet { UserDefaults.standard.set(checkAutomatically, forKey: "checkUpdates") }
@@ -44,7 +49,7 @@ import Observation
         case .idle: nil
         case .checking: L("Checking…")
         case .upToDate: L("Navia is up to date")
-        case .available(let version, _): L("Navia {version} is available", ["version": version])
+        case .available(let version, _, _): L("Navia {version} is available", ["version": version])
         case .failed: L("Couldn't check for updates")
         }
     }
@@ -61,14 +66,50 @@ import Observation
     func check() {
         switch status {
         case .checking: return
-        case .available(_, let url):
-            if let link = URL(string: url) { NSWorkspace.shared.open(link) }
+        case .available:
+            download()
         default:
             run(automatic: false)
         }
     }
 
-    /// At launch and then every few hours, never in test runs, sample mode or the developer override.
+    var newer: String? {
+        if case .available(let version, _, _) = status { return version }
+        return nil
+    }
+
+    var pillShown: Bool { newer.map { $0 != later } ?? false }
+
+    var installedVersion: String { Self.versionForAgent }
+
+    func download() {
+        noticeShown = false
+        if case .available(_, _, let download) = status, let link = URL(string: download) { NSWorkspace.shared.open(link) }
+    }
+
+    func moreInfo() {
+        noticeShown = false
+        if case .available(_, let url, _) = status, let link = URL(string: url) { NSWorkspace.shared.open(link) }
+    }
+
+    func openNotice(shell: ShellModel) {
+        guard newer != nil else { return }
+        shell.expanded = false
+        later = nil
+        noticeShown = true
+    }
+
+    func putOff() {
+        later = newer
+        noticeShown = false
+    }
+
+    func checkFromMenu(shell: ShellModel) {
+        if newer != nil { openNotice(shell: shell); return }
+        asker = shell
+        if status != .checking { run(automatic: false) }
+    }
+
     func startAutomaticChecks() {
         guard automaticChecks == nil, automaticUpdateCheckAllowed(testRun: CoreMode.isTestRun || CoreMode.useSample) else { return }
         let interval = Duration.seconds(Int64(updateCheckIntervalSecs()))
@@ -93,13 +134,18 @@ import Observation
         let next: Status
         switch answer {
         case .upToDate: next = .upToDate
-        case .available(let version, let url): next = .available(version: version, url: url)
+        case .available(let version, let url, let downloads):
+            next = .available(version: version, url: url, download: downloads.first { $0.hasSuffix(Self.macImageSuffix) } ?? url)
         case .failed: next = .failed
         }
         if !automatic {
             status = next
         } else if case .available = next, status != next, status != .checking {
             status = next
+        }
+        if !automatic, let shell = asker {
+            asker = nil
+            if newer != nil { openNotice(shell: shell) } else if let note { shell.showToast(note) }
         }
     }
 }

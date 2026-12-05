@@ -16,7 +16,12 @@ struct ConnectScreen: View {
             VStack(spacing: T.sectionGap) {
                 NaviaLockup(mark: T.connectMark)
                 VStack(alignment: .leading, spacing: T.connectGap) {
-                    if model.deezerStep { deezerStep } else { form }
+                    switch model.step {
+                    case .deezer: deezerStep
+                    case .spotifyAccount:
+                        if let spotify = (shell.library as? CoreLibraryModel)?.spotify { SpotifyStep(spotify: spotify, shell: shell) }
+                    case nil: form
+                    }
                 }
                 .padding(T.connectCardPad)
                 .floatPanel(radius: T.rLG, tinted: true)
@@ -31,24 +36,18 @@ struct ConnectScreen: View {
         .background(LinearGradient(colors: [T.brandTop.color, T.brandBottom.color], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
     }
 
-    private func heading(_ title: String, _ lead: String) -> some View {
-        VStack(alignment: .leading, spacing: T.connectHeadingGap) {
-            Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.tEm.color)
-            Text(lead).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineSpacing(T.px(3)).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.bottom, T.connectHeadingGap)
-    }
+    private func heading(_ title: String, _ lead: String) -> some View { ConnectHeading(title: title, lead: lead) }
 
     @ViewBuilder private var form: some View {
         heading(model.title, L("Enter the Navidrome server’s address and the account you listen with."))
-        LabelledField(label: L("Server address")) {
+        LabeledField(label: L("Server address")) {
             PillTextField(placeholder: "https://music.example.org", text: Bindable(model).address, accent: theme.accent, invalid: model.problem(.address) != nil,
                           onSubmit: submit, autoFocus: model.mode == .firstRun, trailingRoom: T.iconW + T.fieldInset)
                 .overlay(alignment: .trailing) {
                     FieldAction(label: L("Test"), enabled: !(model.address.trimmingCharacters(in: .whitespaces).isEmpty || model.isChecking)) {
                         Task { await model.test() }
                     } content: {
-                        if model.isTesting { Spinner(color: T.t2).frame(width: T.px(18), height: T.px(18)) } else { Text(L("Test")) }
+                        if model.isTesting { Spinner(side: T.spinnerField) } else { Text(L("Test")) }
                     }
                 }
         } message: {
@@ -65,10 +64,10 @@ struct ConnectScreen: View {
                 .padding(.leading, T.fieldPad)
             }
         }
-        LabelledField(label: L("Username")) {
+        LabeledField(label: L("Username")) {
             PillTextField(placeholder: "", text: Bindable(model).user, accent: theme.accent, invalid: model.problem(.account) != nil, onSubmit: submit)
         } message: { EmptyView() }
-        LabelledField(label: L("Password")) { passwordField } message: {
+        LabeledField(label: L("Password")) { passwordField } message: {
             if let problem = model.problem(.account) {
                 ConnectStatus(kind: .bad, symbol: "exclamationmark.circle.fill", title: problem.title, detail: problem.detail, theme: theme)
             }
@@ -112,15 +111,12 @@ struct ConnectScreen: View {
     }
 
     @ViewBuilder private var deezerStep: some View {
-        heading(L("Use Deezer for recommendations?"), L("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server’s, and a Heat column showing each album’s most popular songs."))
-        VStack(alignment: .leading, spacing: T.statusGap) {
+        heading(L("Use Deezer and ListenBrainz for recommendations?"), L("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server’s, and a Heat column showing each album’s most popular songs."))
+        ConnectFacts {
             fact("paperplane", L("Sends artist and song names to Deezer and ListenBrainz from this computer."))
             fact("key", L("No Deezer account needed. Your login is never sent."))
         }
-        .padding(T.statusPadX)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(T.statusFill.color, in: RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
-        Text(L("You can change this any time in Settings > Playback.")).font(.navia(T.textSM)).foregroundStyle(T.t3.color).fixedSize(horizontal: false, vertical: true)
+        DialogNote(text: L("You can change this any time in Settings > Playback."))
         HStack(spacing: T.dialogActionsGap) {
             ActionButton(title: L("Not Now"), fill: true) { shell.answerDeezerStep(false) }
             ActionButton(title: L("Turn On"), kind: .prominent(tint: theme.accent), fill: true) { shell.answerDeezerStep(true) }
@@ -128,12 +124,7 @@ struct ConnectScreen: View {
         .padding(.top, T.dialogActionsTop)
     }
 
-    private func fact(_ symbol: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: T.statusGap) {
-            Image(systemName: symbol).font(.system(size: T.px(16))).foregroundStyle(T.t2.color).frame(width: T.px(20))
-            Text(text).font(.navia(T.textMD)).fixedSize(horizontal: false, vertical: true)
-        }
-    }
+    private func fact(_ symbol: String, _ text: String) -> some View { ConnectFact(symbol: symbol, text: text) }
 
     private var footer: some View {
         HStack(spacing: T.connectHeadingGap) {
@@ -149,8 +140,44 @@ struct ConnectScreen: View {
     }
 }
 
-/// A labeled field: the label, the field, and its message under it.
-struct LabelledField<Field: View, Message: View>: View {
+struct ConnectHeading: View {
+    let title: String
+    let lead: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: T.connectHeadingGap) {
+            Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.tEm.color)
+            Text(lead).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineSpacing(T.px(3)).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, T.connectHeadingGap)
+    }
+}
+
+
+struct ConnectFacts<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: T.statusGap) { content }
+            .padding(T.statusPadX)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(T.statusFill.color, in: RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
+    }
+}
+
+struct ConnectFact: View {
+    let symbol: String
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: T.statusGap) {
+            Image(systemName: symbol).font(.system(size: T.px(16))).foregroundStyle(T.t2.color).frame(width: T.px(20))
+            Text(text).font(.navia(T.textMD)).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct LabeledField<Field: View, Message: View>: View {
     let label: String
     @ViewBuilder let field: Field
     @ViewBuilder let message: Message
@@ -236,18 +263,3 @@ struct ConnectStatus: View {
     private var iconColor: Color { kind == .bad ? T.dangerInk.color : T.t2.color }
 }
 
-/// A plain turning ring, so none of the system spinner shows.
-struct Spinner: View {
-    var color: RGBA = T.t2
-
-    var body: some View {
-        TimelineView(T.spinSchedule) { context in
-            let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: T.spinPeriod) / T.spinPeriod
-            Circle()
-                .trim(from: 0, to: 0.72)
-                .stroke(color.color, style: StrokeStyle(lineWidth: T.px(2.4), lineCap: .round))
-                .rotationEffect(.degrees(turn * 360))
-                .padding(T.px(2))
-        }
-    }
-}

@@ -4,182 +4,36 @@ import SwiftUI
 struct RootView: View {
     let shell: ShellModel
     @Environment(\.isSnapshot) private var isSnapshot
+    @State private var dialogOpen = false
+    @State private var widths = PageWidths()
+
+    private var covered: Bool { dialogOpen || shell.expanded || shell.roundupStory != nil }
 
     var body: some View {
         GeometryReader { geo in
-            let width = geo.size.width
-            let sidebarFits = width >= T.sidebarMinWindow
-            let canDock = width >= T.dockMinWindow
-            let sidebarOpen = sidebarFits ? shell.sidebarPreferred : shell.drawerOpen
-            let inlineSidebar = sidebarOpen && sidebarFits
-            let mode: PlayerMode = shell.playerMode == .dock && !canDock ? .bar : shell.playerMode
-            let hasPlayer = shell.player.current != nil
-            let docked = hasPlayer && mode == .dock
-            // by mode alone, so a player appearing (a session restored at launch) is just there.
-            let target = PanelShown(sidebar: inlineSidebar ? 1 : 0, dock: mode == .dock ? 1 : 0, bar: mode == .bar ? 1 : 0)
-            PanelStage(target: target, live: shell.windowShown) { shown, staged, warming in
-                let sidebarIn = sidebarFits && (shown.sidebar > 0 || staged.sidebar > 0)
-                let dockIn = hasPlayer && (shown.dock > 0 || staged.dock > 0)
-                let barIn = hasPlayer && (shown.bar > 0 || staged.bar > 0)
-                let sidebarWidth = shell.sidebarPoints(windowWidth: width, docked: docked)
-                let settledSidebarWidth = shell.sidebarPoints(windowWidth: width, docked: docked, tokens: shell.sidebarWidthSaved)
-                let dockWidth = shell.dockPoints(windowWidth: width, sidebar: inlineSidebar ? sidebarWidth : nil)
-                let settledDockWidth = shell.dockPoints(windowWidth: width, sidebar: inlineSidebar ? settledSidebarWidth : nil, tokens: shell.dockWidthSaved)
-                let sidebarUnder = sidebarIn ? (sidebarWidth + T.windowInset) * shown.sidebar : 0
-                let dockUnder = dockIn ? (dockWidth + T.windowInset) * shown.dock : 0
-                let settledUnder = docked ? settledDockWidth + T.windowInset : 0
-                let settledSidebarUnder = inlineSidebar ? settledSidebarWidth + T.windowInset : 0
-                let context = PageContext(sidebarUnder: sidebarUnder, shelfUnder: sidebarIn ? sidebarWidth * shown.sidebar : 0, dockUnder: dockUnder,
-                                          dockShown: dockIn ? shown.dock : 0,
-                                          hasBar: hasPlayer && mode == .bar, sidebarOpen: sidebarOpen,
-                                          pageWidth: width - sidebarUnder - dockUnder,
-                                          layoutWidth: width - settledSidebarUnder - settledUnder,
-                                          windowHeight: geo.size.height,
-                                          pageSince: shell.pageEntry.since,
-                                          toggleSidebar: { shell.toggleSidebar() })
-
-                ZStack(alignment: .leading) {
-                    backdrop
-                    if let connect = shell.connect {
-                        ConnectScreen(shell: shell, model: connect, windowHeight: geo.size.height)
-                    } else {
-                    PageHost(shell: shell).environment(\.pageContext, context)
-
-                    if barIn {
-                        // keeps the centre it has without the dock's room, so it only moves down.
-                        PlayerBar(shell: shell, canDock: canDock, shown: max(shown.bar, warming.bar))
-                            .padding(.leading, sidebarUnder)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                            .allowsHitTesting(shown.bar >= 1)
-                            .panelWarming(warming.bar)
-                            .transition(.identity)
-                    }
-
-                    if sidebarIn {
-                        SidebarView(shell: shell, width: sidebarWidth, toggle: { shell.toggleSidebar() })
-                            .padding([.leading, .vertical], T.windowInset)
-                            .offset(x: -(sidebarWidth + T.windowInset) * (1 - max(shown.sidebar, warming.sidebar)))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .allowsHitTesting(inlineSidebar)
-                            .panelWarming(warming.sidebar)
-                            .transition(.identity)
-                            .overlay(alignment: .leading) {
-                                if !isSnapshot && shown.sidebar >= 1 {
-                                    SidebarResizeHandle(shell: shell, windowWidth: width, docked: docked)
-                                        .frame(width: T.sidebarGrabW)
-                                        .padding(.leading, T.windowInset + sidebarWidth - T.sidebarGrabW / 2)
-                                }
-                            }
-                    }
-
-                    if dockIn {
-                        PlayerDock(shell: shell, width: dockWidth, settledWidth: settledDockWidth, windowHeight: geo.size.height)
-                            .padding([.trailing, .vertical], T.windowInset)
-                            .offset(x: (dockWidth + T.windowInset) * (1 - max(shown.dock, warming.dock)))
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                            .allowsHitTesting(docked)
-                            .panelWarming(warming.dock)
-                            .transition(.identity)
-                            .overlay(alignment: .trailing) {
-                                if !isSnapshot && shown.dock >= 1 {
-                                    DockResizeHandle(shell: shell, windowWidth: width, sidebar: inlineSidebar ? sidebarWidth : nil)
-                                        .frame(width: T.dockGrabW)
-                                        .padding(.trailing, T.windowInset + dockWidth - T.dockGrabW / 2)
-                                }
-                            }
-                    }
-
-                    if sidebarOpen && !sidebarFits {
-                        T.scrim.color
-                            .contentShape(Rectangle())
-                            .onTapGesture { shell.drawerOpen = false }
-                        SidebarView(shell: shell, width: sidebarWidth, toggle: { shell.toggleSidebar() })
-                            .shadow(T.shadowFloat)
-                    }
-
-                    if shell.expanded {
-                        PlayerExpanded(shell: shell, windowSize: geo.size).transition(ExpandClip.transition(fromDock: docked))
-                    }
-
-                    if let toast = shell.toast {
-                        HStack(spacing: T.toastPad) {
-                            Text(toast).lineLimit(1).truncationMode(.tail)
-                            if let action = shell.toastAction {
-                                ActionButton(title: action.label, small: true) { shell.runToastAction() }
-                            }
+            ZStack {
+                if let connect = shell.connect {
+                    ZStack { backdrop; ConnectScreen(shell: shell, model: connect, windowHeight: geo.size.height) }
+                } else {
+                    SidebarSplit(shell: shell, narrow: geo.size.width < T.sidebarMinWindow) {
+                        GeometryReader { column in
+                            let under = max(0, column.frame(in: .global).minX)
+                            let lead = shell.inFullScreen ? 0 : max(0, T.windowControlsW - under)
+                            stage(width: column.size.width, window: geo.size, lead: lead, under: under).underCover()
                         }
-                        .font(.navia(T.textMD, .medium))
-                        // with an action, the button sits as far from the right edge as from the top and bottom.
-                        .padding(.leading, T.toastPad)
-                        .padding(.trailing, shell.toastAction == nil ? T.toastPad : (T.toastH - T.buttonSmallH) / 2)
-                        .frame(height: T.toastH)
-                        // centered in the visible content column (`.toastLane`), from the sidebar's right edge to the dock's left edge.
-                        .glassPill()
-                        .shadow(T.shadowFloat)
-                        .onHover { shell.holdToast(hovered: $0) }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.leading, sidebarUnder + T.windowInset * 2)
-                        .padding(.trailing, dockUnder + T.windowInset * 2)
-                        .padding(.bottom, (hasPlayer && mode == .bar ? T.barH + T.windowInset * 2 : T.windowInset) + T.toastGap)
+                        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minX }) { shell.pageLeading = $0 }
                     }
-
-                    }
-
-                    if let request = shell.popups.request {
-                        SelectPopupLayer(request: request, center: shell.popups, accent: shell.theme.accent, windowSize: geo.size)
-                    }
-                    if let rules = shell.popups.rules {
-                        SmartRulesLayer(request: rules, center: shell.popups, windowSize: geo.size)
-                    }
-                    if let filter = shell.popups.filter {
-                        FilterPopoverLayer(request: filter, center: shell.popups, accent: shell.theme.accent, windowSize: geo.size)
-                    }
-                    if let quality = shell.popups.quality {
-                        QualityPopoverLayer(shell: shell, request: quality, windowSize: geo.size)
-                    }
-                    if shell.newPlaylistOpen {
-                        NewPlaylistLayer(shell: shell)
-                    }
-                    if let request = shell.airplay.pin {
-                        AirPlayPinLayer(shell: shell, request: request).id(request.id)
-                    }
-                    if let playlist = shell.editingPlaylist {
-                        EditPlaylistLayer(playlist: playlist, shell: shell).id(playlist.id)
-                    }
-                    if let request = shell.shareRequest {
-                        ShareDialogLayer(request: request, shell: shell).id(request.id)
-                    }
-                    if let info = shell.info {
-                        GetInfoLayer(target: info, shell: shell)
-                    }
-                    switch shell.about {
-                    case let .artist(id): ArtistAboutLayer(id: id, shell: shell)
-                    case let .text(about): AboutTextLayer(about: about, shell: shell)
-                    case nil: EmptyView()
-                    }
-                    if let request = shell.stopDownload {
-                        StopDownloadLayer(request: request, shell: shell)
-                    }
-                    if let request = shell.duplicates {
-                        DuplicatesLayer(request: request, shell: shell)
-                    }
-                    if let user = shell.listenAlongAsk {
-                        ListenAlongLayer(user: user, shell: shell)
-                    }
-                    if let id = shell.listenAlongFriendAsk {
-                        ListenAlongFriendLayer(id: id, shell: shell)
-                    }
-                    if let request = shell.confirmation {
-                        ConfirmLayer(request: request) { shell.dismissConfirmation() }
-                    }
+                    .environment(\.underCover, covered)
                 }
-                .environment(\.theme, shell.theme)
-                .id("\(shell.interfaceSize)-\(shell.sessionEpoch)-\(shell.language)")
+                windowLayers(window: geo.size)
+                    .onPreferenceChange(WindowCoveredKey.self) { on in MainActor.assumeIsolated { dialogOpen = on } }
             }
-            .animation(shell.windowShown ? T.ease(T.panelSlide) : nil, value: target)
+            .environment(\.theme, shell.theme)
+            .id("\(shell.interfaceSize)-\(shell.sessionEpoch)-\(shell.language)")
             .onChange(of: geo.size) { _, _ in shell.popups.close() }
-            .onChange(of: sidebarFits, initial: true) { _, fits in shell.sidebarFits = fits }
-            .onChange(of: canDock, initial: true) { _, fits in shell.dockFits = fits }
+            .onChange(of: covered, initial: true) { _, on in PointerGate.covered = on }
+            .onChange(of: shell.library.state == .ready && shell.connect == nil, initial: true) { _, _ in shell.considerSpotifyAsk() }
+            .onChange(of: geo.size.width >= T.sidebarMinWindow, initial: true) { _, fits in shell.sidebarFits = fits }
         }
         .ignoresSafeArea()
         .environment(\.marqueeMoves, shell.windowShown && !shell.liveResizing)
@@ -192,12 +46,170 @@ struct RootView: View {
         .background { if !isSnapshot { WindowConfigurator(translucent: shell.translucencyActive, shell: shell) } }
     }
 
-    /// The window's surface, solid or the blurred desktop with the app's dark color over it.
+    private func stage(width: CGFloat, window: CGSize, lead: CGFloat, under: CGFloat) -> some View {
+        let canDock = window.width >= T.dockMinWindow
+        let mode: PlayerMode = shell.playerMode == .dock && !canDock ? .bar : shell.playerMode
+        let hasPlayer = shell.player.current != nil
+        let docked = hasPlayer && mode == .dock
+        let target = PanelShown(dock: mode == .dock ? 1 : 0, bar: mode == .bar ? 1 : 0)
+        return PanelStage(target: target, live: shell.windowShown) { shown, staged, warming in
+            let dockIn = hasPlayer && (shown.dock > 0 || staged.dock > 0)
+            let barIn = hasPlayer && (shown.bar > 0 || staged.bar > 0)
+            let dockWidth = shell.dockPoints(pageWidth: width)
+            let settledDockWidth = shell.dockPoints(pageWidth: width, tokens: shell.dockWidthSaved)
+            let dockUnder = dockIn ? (dockWidth + T.panelGap) * shown.dock : 0
+            let settledUnder = docked ? settledDockWidth + T.panelGap : 0
+            let _ = widths.set(page: width - dockUnder, layout: width - settledUnder)
+            let context = PageContext(dockUnder: dockUnder, dockShown: dockIn ? shown.dock : 0, hasBar: hasPlayer && mode == .bar,
+                                      controlsLead: lead, widths: widths, cssStep: PageContext.step(css: (width - dockUnder) / T.scale),
+                                      windowHeight: window.height, pageSince: shell.pageEntry.since)
+
+            ZStack(alignment: .leading) {
+                backdrop.ignoresSafeArea(.container, edges: .leading)
+                PageHost(shell: shell).frame(width: width).environment(\.pageContext, context)
+                Color.clear.contentShape(Rectangle()).frame(width: under).offset(x: -under)
+
+                if barIn {
+                    PlayerBar(shell: shell, canDock: canDock, shown: max(shown.bar, warming.bar))
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .allowsHitTesting(shown.bar >= 1)
+                        .panelWarming(warming.bar)
+                        .transition(.identity)
+                }
+
+                if dockIn {
+                    PlayerDock(shell: shell, width: dockWidth, settledWidth: settledDockWidth, windowHeight: window.height)
+                        .padding([.trailing, .vertical], T.panelGap)
+                        .offset(x: (dockWidth + T.panelGap) * (1 - max(shown.dock, warming.dock)))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .allowsHitTesting(docked)
+                        .panelWarming(warming.dock)
+                        .transition(.identity)
+                        .overlay(alignment: .trailing) {
+                            if !isSnapshot && shown.dock >= 1 {
+                                DockResizeHandle(shell: shell, pageWidth: width)
+                                    .frame(width: T.dockGrabW)
+                                    .padding(.trailing, T.panelGap + dockWidth - T.dockGrabW / 2)
+                            }
+                        }
+                }
+
+                if shell.toast != nil && !shell.expanded {
+                    toast
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.leading, T.panelGap * 2)
+                        .padding(.trailing, dockUnder + T.panelGap * 2)
+                        .padding(.bottom, (hasPlayer && mode == .bar ? T.barH + T.panelGap * 2 : T.panelGap) + T.toastGap)
+                }
+            }
+        }
+        .animation(shell.windowShown ? T.ease(T.panelSlide) : nil, value: target)
+        .onChange(of: canDock, initial: true) { _, fits in shell.dockFits = fits }
+    }
+
+    private func windowLayers(window: CGSize) -> some View {
+        let docked = shell.player.current != nil && shell.playerMode == .dock && window.width >= T.dockMinWindow
+        return ZStack {
+            if shell.expanded {
+                PlayerExpanded(shell: shell, windowSize: window).transition(ExpandClip.transition(fromDock: docked))
+            }
+            if let story = shell.roundupStory {
+                RoundupStoryLayer(shell: shell, story: story).transition(.opacity)
+            }
+            if shell.expanded && shell.toast != nil {
+                toast
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, T.panelGap + T.toastGap)
+            }
+            popups(window: window)
+        }
+    }
+
+    private var toast: some View {
+        HStack(spacing: T.toastPad) {
+            Text(shell.toast ?? "").lineLimit(1).truncationMode(.tail)
+            if let action = shell.toastAction {
+                ActionButton(title: action.label, small: true) { shell.runToastAction() }
+            }
+        }
+        .font(.navia(T.textMD, .medium))
+        .padding(.leading, T.toastPad)
+        .padding(.trailing, shell.toastAction == nil ? T.toastPad : (T.toastH - T.buttonSmallH) / 2)
+        .frame(height: T.toastH)
+        .glassPill()
+        .shadow(T.shadowFloat)
+        .onHover { shell.holdToast(hovered: $0) }
+    }
+
+    @ViewBuilder private func popups(window: CGSize) -> some View {
+        dialogs
+        floats(window: window)
+    }
+
+    @ViewBuilder private var dialogs: some View {
+        if shell.newPlaylistOpen {
+            NewPlaylistLayer(shell: shell)
+        }
+        if let flow = shell.playlistImport {
+            ImportPlaylistLayer(flow: flow, shell: shell)
+        }
+        if let request = shell.airplay.pin {
+            AirPlayPinLayer(shell: shell, request: request).id(request.id)
+        }
+        if let playlist = shell.editingPlaylist {
+            EditPlaylistLayer(playlist: playlist, shell: shell).id(playlist.id)
+        }
+        if let request = shell.shareRequest {
+            ShareDialogLayer(request: request, shell: shell).id(request.id)
+        }
+        if let info = shell.info {
+            GetInfoLayer(target: info, shell: shell)
+        }
+        switch shell.about {
+        case let .artist(id): ArtistAboutLayer(id: id, shell: shell)
+        case let .text(about): AboutTextLayer(about: about, shell: shell)
+        case nil: EmptyView()
+        }
+        if let request = shell.stopDownload {
+            StopDownloadLayer(request: request, shell: shell)
+        }
+        if let request = shell.duplicates {
+            DuplicatesLayer(request: request, shell: shell)
+        }
+        if shell.notRecommendedOpen, let list = shell.library.notRecommended {
+            NotRecommendedLayer(list: list, shell: shell)
+        }
+        if let user = shell.listenAlongAsk {
+            ListenAlongLayer(user: user, shell: shell)
+        }
+        if let id = shell.listenAlongFriendAsk {
+            ListenAlongFriendLayer(id: id, shell: shell)
+        }
+        if shell.spotifyAskOpen, let spotify = (shell.library as? CoreLibraryModel)?.spotify {
+            SpotifyAskLayer(spotify: spotify, shell: shell)
+        }
+        if let request = shell.confirmation {
+            ConfirmLayer(request: request) { shell.dismissConfirmation() }
+        }
+    }
+
+    @ViewBuilder private func floats(window: CGSize) -> some View {
+        if let rules = shell.popups.rules {
+            SmartRulesLayer(request: rules, center: shell.popups, windowSize: window)
+        }
+        if let quality = shell.popups.quality {
+            QualityPopoverLayer(shell: shell, request: quality, windowSize: window)
+        }
+        if let request = shell.popups.request {
+            SelectPopupLayer(request: request, center: shell.popups, accent: shell.theme.accent, windowSize: window)
+        }
+    }
+
     @ViewBuilder private var backdrop: some View {
         if isSnapshot {
             Color.clear
         } else if shell.translucencyActive {
-            WindowBlur().allowsHitTesting(false).overlay(T.windowTint.color)
+            WindowBlur(live: shell.windowShown).allowsHitTesting(false).overlay(T.windowTint.color)
         } else {
             T.bg.color
         }
@@ -205,18 +217,37 @@ struct RootView: View {
 
 }
 
-/// The system's blur of what's behind the window. `.active` keeps it when the window isn't key, since a player
-/// spends most of its time in the background.
+private struct PageTopBar: View {
+    let shell: ShellModel
+
+    var body: some View {
+        if let bar = shell.pageBar { TopBar(shell: shell, bar: bar) }
+    }
+}
+
+private struct ColumnPin: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for child in subviews { child.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size)) }
+    }
+}
+
 struct WindowBlur: NSViewRepresentable {
+    let live: Bool
+
     func makeNSView(context: Context) -> WindowBlurView {
         let view = WindowBlurView()
         view.material = T.windowMaterial
         view.blendingMode = .behindWindow
         view.state = .active
+        view.live = live
         return view
     }
 
-    func updateNSView(_ nsView: WindowBlurView, context: Context) {}
+    func updateNSView(_ nsView: WindowBlurView, context: Context) { nsView.live = live }
 }
 
 /// The behind-window blur, which also keeps the window's other backdrops rendered by the app.
@@ -227,6 +258,9 @@ struct WindowBlur: NSViewRepresentable {
 /// `InAppEffectView`. A macOS without the key keeps its default behavior.
 final class WindowBlurView: NSVisualEffectView {
     private var observer: CFRunLoopObserver?
+    var live = true {
+        didSet { if live != oldValue { watch() } }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Leaving the window, so drop the server blur.
@@ -237,10 +271,14 @@ final class WindowBlurView: NSVisualEffectView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let window { WindowServerBlur.set(window, radius: T.windowBlurRadius) }
+        watch()
+    }
+
+    private func watch() {
         if let observer { CFRunLoopObserverInvalidate(observer) }
         observer = nil
-        guard window != nil, InAppBackdrops.available else { return }
-        // Runs before Core Animation's commit at order 2,000,000, after the view updates.
+        guard window != nil, live, InAppBackdrops.available else { return }
+        // before Core Animation's commit (order 2,000,000), after the turn's view updates.
         let o = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 1_999_000) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.keepInApp() }
         }
@@ -265,7 +303,7 @@ final class WindowBlurView: NSVisualEffectView {
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
                 MainActor.assumeIsolated {
                     self?.sweepQueued = false
-                    self?.keepInApp()
+                    if self?.observer != nil { self?.keepInApp() }
                 }
             }
             return
@@ -350,17 +388,38 @@ enum InAppBackdrops {
 struct PageGlow: View {
     let url: URL
     let windowHeight: CGFloat
+    @Environment(\.pageTone) private var tone
+    @State private var read: (url: URL, peak: RGBA?)?
 
     var body: some View {
-        ArtworkView(url: url, kind: .artist, pixels: 400, focusY: 0.3)
-            .frame(height: windowHeight * 0.82 * T.scale)
-            .blur(radius: T.pageGlowBlur, opaque: true)
-            .saturation(T.pageGlowSaturation)
-            .colorMultiply(Color(white: T.pageGlowBrightness))
-            .opacity(T.pageGlowOpacity)
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-            .frame(maxHeight: .infinity, alignment: .top)
-            .allowsHitTesting(false)
+        let peak = PlaylistTints.shared.cachedGlowPeak(url) ?? (read?.url == url ? read?.peak : nil)
+        ZStack(alignment: .top) {
+            if let peak {
+                let legibility = tone?.legibility ?? .neutral
+                ArtworkView(url: url, kind: .artist, focusY: 0.3, blurred: true)
+                    .frame(height: windowHeight * 0.82 * T.scale)
+                    .blur(radius: T.pageGlowBlur, opaque: true)
+                    .saturation(T.pageGlowSaturation)
+                    .colorMultiply(Color(white: legibility.glowBrightness(peak: peak, over: tone?.lift ?? T.bg)))
+                    .opacity(T.pageGlowOpacity)
+                    .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                    .transition(.opacity)
+            }
+        }
+        .animation(T.easeOut(T.tintFade), value: peak)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .allowsHitTesting(false)
+        .task(id: url) {
+            var delay: Double = 2
+            while !Task.isCancelled {
+                if let found = await PlaylistTints.shared.readGlowPeak(url) {
+                    if read?.url != url || read?.peak != found { read = (url, found) }
+                    return
+                }
+                try? await Task.sleep(for: .seconds(delay))
+                delay = min(60, delay * 2)
+            }
+        }
     }
 }
 
@@ -369,7 +428,15 @@ struct PageHost: View {
     let shell: ShellModel
 
     var body: some View {
-        page.modifier(PageEntrance(entry: shell.pageEntry.count > 0 ? shell.pageEntry.direction : nil)).id(shell.route.pageKey)
+        ColumnPin {
+            PageMemoryScope(memory: shell.pageMemory) { page }
+                .modifier(PageEntrance(entry: shell.pageEntry.count > 0 ? shell.pageEntry.direction : nil))
+                .id("\(shell.pageMemory.serial)-\(shell.route.pageKey)")
+            PageTopBar(shell: shell)
+        }
+        .onPreferenceChange(PageBarKey.self) { next in
+            MainActor.assumeIsolated { if let next, next != shell.pageBar { shell.pageBar = next } }
+        }
     }
 
     @ViewBuilder private var page: some View {
@@ -390,6 +457,7 @@ struct PageHost: View {
         case .artistTop(let id): TopSongsPage(shell: shell, id: id)
         case .playlists: PlaylistsPage(shell: shell)
         case .playlist(let id): PlaylistPage(shell: shell, id: id)
+        case .publicPlaylist(let id): SpotifyPublicPage(shell: shell, id: id)
         case .mix(let id): MixPage(shell: shell, id: id)
         case .upcoming(let id): UpcomingPage(shell: shell, id: id)
         case .browse(genres: true): GenresPage(shell: shell)

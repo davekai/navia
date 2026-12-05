@@ -25,7 +25,7 @@ struct SplitView<List: View, Detail: View>: View {
     @Environment(\.pageContext) private var ctx
 
     var body: some View {
-        let stacked = ctx.cssWidth <= T.splitMinW
+        let stacked = ctx[atMost: T.splitMinW]
         HStack(alignment: .top, spacing: 0) {
             if !stacked {
                 ScrollView(.vertical) {
@@ -33,10 +33,11 @@ struct SplitView<List: View, Detail: View>: View {
                         .padding(.trailing, T.splitListPad)
                 }
                 .scrollIndicators(.never)
+                .keepsScroll("split")
                 .overlay(alignment: .trailing) { Rectangle().fill(T.line.color).frame(width: 1) }
                 .frame(width: T.splitListW)
                 .padding(.top, top)
-                .padding(.leading, ctx.sidebarUnder + T.gutter)
+                .padding(.leading, T.gutter)
             }
             // The page keeps `ctx.end` at its right itself.
             detail
@@ -50,12 +51,8 @@ struct SplitView<List: View, Detail: View>: View {
         context.gutter = T.splitGutter
         context.end = T.splitEnd
         let list = stacked ? T.splitEnd : T.gutter + T.splitListW + T.splitEnd
-        if !stacked {
-            context.sidebarUnder = 0
-            context.shelfUnder = 0
-        }
-        context.pageWidth = max(0, page.pageWidth - list)
-        context.layoutWidth = max(0, page.layoutWidth - list)
+        context.widthLess = page.widthLess + list
+        context.cssStep = PageContext.step(css: context.cssWidth)
         return context
     }
 }
@@ -63,6 +60,7 @@ struct SplitView<List: View, Detail: View>: View {
 /// One row of the split list, with a picture, a title and a quiet line. `on` while its page is showing.
 struct SplitItem<Art: View>: View {
     let on: Bool
+    var last = false
     let title: String
     let subtitle: String
     let action: () -> Void
@@ -85,7 +83,7 @@ struct SplitItem<Art: View>: View {
                     .fill(on ? T.hover.color : .clear)
                     .padding(.vertical, T.splitRowInset)
             }
-            .overlay(alignment: .bottomTrailing) { Rectangle().fill(T.line.color).frame(height: 1).padding(.leading, T.splitLineFrom) }
+            .overlay(alignment: .bottomTrailing) { if !last { Rectangle().fill(T.line.color).frame(height: 1).padding(.leading, T.splitLineFrom) } }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

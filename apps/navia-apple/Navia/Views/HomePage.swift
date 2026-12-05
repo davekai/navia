@@ -13,15 +13,28 @@ struct HomePage: View {
         let because = library.becauseYouPlayed()
         let rotation = library.backInRotation()
         let stations = library.artistStations()
+        let inspired = library.mixesInspired()
         let upcoming = library.upcomingHome()
+        let banner = library.roundupOffer.flatMap { $0.banner ? library.roundup(year: $0.year) : nil }
+        let picks = library.artistPicksOffered && !library.artistOffer().isEmpty
         PageFrame(shell: shell, nav: .icons, refresh: .rows) {
             PageScroll {
-                if essentials.isEmpty && world == nil && recent.isEmpty && top.isEmpty && repeating.isEmpty && because == nil && stations.isEmpty && rotation.isEmpty {
-                    LibraryEmptyState(library: library, symbol: "music.note.list", title: L("Nothing here yet"), hint: L("Home fills in once the server has music."))
+                if essentials.isEmpty && world == nil && recent.isEmpty && top.isEmpty && repeating.isEmpty && because == nil && stations.isEmpty && inspired.isEmpty && rotation.isEmpty && banner == nil && !picks {
+                    LibraryEmptyState(library: library, symbol: "music.note.list", title: L("Nothing here yet"))
                 } else {
+                    if let banner { RoundupBanner(shell: shell, roundup: banner) }
+                    if picks { ArtistPickCard(shell: shell) }
                     if !stations.isEmpty {
                         Shelf(title: L("Artist Radio"), note: L("Non-stop music from the artists you've been playing")) {
-                            ForEach(stations) { station in ArtistStationCard(station: station) { shell.startArtistRadio(station.seed) } }
+                            ForEach(stations) { station in
+                                ArtistStationCard(station: station, shell: shell) { shell.startArtistRadio(station.seed) }
+                            }
+                        }
+                    }
+                    if !inspired.isEmpty {
+                        PagedShelf(title: L("Mixes inspired by"), note: L("From songs you love and play lately"), count: inspired.count) { index in
+                            let song = inspired[index]
+                            WideSongRow(song: song, shell: shell) { shell.startSongRadio(song) }
                         }
                     }
                     SongShelf(title: L("On Repeat"), note: L("Last 4 weeks"), songs: repeating, shell: shell)
@@ -35,7 +48,7 @@ struct HomePage: View {
                     }
                     if let because {
                         Shelf(title: L("Because you've been playing {name}", ["name": because.seed.name]), action: { shell.go(.artist(because.seed.id)) }) {
-                            ForEach(because.artists) { artist in ArtistCard(artist: artist) { shell.go(.artist(artist.id)) } }
+                            ForEach(because.artists) { artist in ArtistCard(artist: artist, shell: shell) { shell.go(.artist(artist.id)) } }
                         }
                     }
                     albumShelf(L("Recently Added"), recent) { shell.openAlbums(sort: .recent) }
@@ -43,8 +56,8 @@ struct HomePage: View {
                     if !essentials.isEmpty {
                         Shelf(title: L("Essentials"), action: { shell.go(.artists) }) {
                             ForEach(essentials) { artist in
-                                PlayTile(artist: artist, band: L("Essentials"), title: L("{name} Essentials", ["name": artist.name]), subtitle: subtitle(artist)) {
-                                    shell.player.play(library.essentialsSongs(for: artist), at: 0, shuffle: false)
+                                PlayTile(artist: artist, band: L("Essentials"), title: L("{name} Essentials", ["name": artist.name]), subtitle: subtitle(artist), shell: shell) {
+                                    library.essentialsSongs(for: artist)
                                 }
                             }
                         }
@@ -52,7 +65,7 @@ struct HomePage: View {
                     albumShelf(L("Most Played"), top) { shell.go(.albums(.all)) }
                     if !rotation.isEmpty {
                         Shelf(title: L("Back in Rotation")) {
-                            ForEach(rotation) { artist in ArtistCard(artist: artist) { shell.go(.artist(artist.id)) } }
+                            ForEach(rotation) { artist in ArtistCard(artist: artist, shell: shell) { shell.go(.artist(artist.id)) } }
                         }
                     }
                 }

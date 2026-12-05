@@ -141,7 +141,7 @@ struct EqualizerPage: View {
                 Text(L("That name belongs to a built-in preset.")).font(.navia(T.textSM)).foregroundStyle(T.t2.color).frame(maxWidth: .infinity, alignment: .trailing)
             }
             EqGraphView(profile: profile, correction: state.correction(for: profile, sampleMode: sampleMode), foreground: tint.fg, accent: theme.accent, onAccent: theme.onAccent,
-                        narrow: ctx.cssWidth <= 760, activeFilter: $activeFilter, onBand: setBand, onFilter: setFilter, onEnd: saveAndApply)
+                        narrow: ctx[atMost: 760], activeFilter: $activeFilter, onBand: setBand, onFilter: setFilter, onEnd: saveAndApply)
             if !profile.headphone.isEmpty {
                 HStack(spacing: T.px(8)) {
                     Capsule().fill(T.t2.color).frame(width: T.px(22), height: 2).overlay(HStack(spacing: 3) { ForEach(0..<4, id: \.self) { _ in Rectangle().fill(T.panel.color).frame(width: 2, height: 3) } })
@@ -150,7 +150,7 @@ struct EqualizerPage: View {
             }
             if parametric { filterList }
         }
-        .padding(.horizontal, T.px(ctx.cssWidth <= 620 ? 12 : 20))
+        .padding(.horizontal, T.px(ctx[atMost: 620] ? 12 : 20))
         .padding(.top, T.px(16))
         .padding(.bottom, T.px(18))
         .background(LinearGradient(stops: [.init(color: top.color, location: 0), .init(color: T.panel.color, location: 0.9)], startPoint: .top, endPoint: .bottom),
@@ -174,7 +174,7 @@ struct EqualizerPage: View {
             if naming { savingControls } else { presetControls }
         }
         return Group {
-            if ctx.cssWidth <= 620 {
+            if ctx[atMost: 620] {
                 VStack(alignment: .leading, spacing: T.px(10)) { HStack(spacing: T.px(10)) { controls } }
             } else {
                 HStack(spacing: T.px(10)) { controls }
@@ -300,7 +300,7 @@ struct EqualizerPage: View {
 
     private func filterRow(_ filter: EqFilter, index: Int) -> some View {
         let active = filter.id == activeFilter
-        let narrow = ctx.cssWidth <= 620
+        let narrow = ctx[atMost: 620]
         let params = Group {
             param(L("Frequency"), formatFreq(filter.freq)) {
                 PlainSlider(label: L("Filter {index} frequency", ["index": String(index + 1)]), value: (freqToX(filter.freq) * 1000).rounded(), min: 0, max: 1000, look: fillLook(origin: nil), width: nil, valueText: formatFreq(filter.freq),
@@ -366,7 +366,7 @@ struct EqualizerPage: View {
 
     private var headphoneControls: some View {
         HStack(spacing: T.px(8)) {
-            GlassSelect(shell: shell, label: L("Headphone model"), placeholder: L("None"), value: profile.headphone, options: headphoneOptions, width: T.px(ctx.cssWidth <= 620 ? 220 : 280)) { value in
+            GlassSelect(shell: shell, label: L("Headphone model"), placeholder: L("None"), value: profile.headphone, options: headphoneOptions, width: T.px(ctx[atMost: 620] ? 220 : 280)) { value in
                 editAndSave { $0.headphone = value }
             }
             ActionButton(title: L("Load File"), symbol: "square.and.arrow.up") { importFile() }

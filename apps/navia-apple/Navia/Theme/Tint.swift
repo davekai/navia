@@ -21,11 +21,100 @@ struct Tint: Equatable, Sendable {
         vivid = OKLCH.rgb(l: min(0.6, max(0.27, l + 0.03)), c: min(0.15, c * 1.25), h: h)
         fg = OKLCH.rgb(l: 0.86, c: min(0.13, c * 1.5), h: h)
         fgDim = OKLCH.rgb(l: 0.88, c: 0.06, h: h)
-        barGlow = OKLCH.rgb(l: 0.62, c: min(0.15, max(0.05, c * 1.7)), h: h)
-        // Chroma follows the cover's, so a gray cover stays gray.
+        barGlow = Self.glow(c: c, h: h)
         playerVivid = OKLCH.rgb(l: min(T.tintTextSafeL, max(0.27, l + 0.03)), c: min(0.15, c * 1.25), h: h)
         playerFg = OKLCH.rgb(l: 0.90, c: min(0.13, c * 1.8), h: h)
         playerFgDim = OKLCH.rgb(l: 0.85, c: min(0.11, c * 1.6), h: h)
+    }
+
+    static func glow(c: Double, h: Double) -> RGBA { OKLCH.rgb(l: 0.62, c: min(0.15, max(0.05, c * 1.7)), h: h) }
+}
+
+struct PageInk: Equatable, Sendable {
+    var t2: RGBA
+    var t3: RGBA
+    var line: RGBA
+    var row: RGBA
+    var glass: RGBA?
+
+    static let neutral = PageInk(t2: T.t2, t3: T.t3, line: T.line, row: T.row, glass: nil)
+}
+
+struct PageLegibility: Equatable, Sendable {
+    let inks: [RGBA]
+    let glass: RGBA?
+
+    static let neutral = PageLegibility(inks: [T.t3], glass: nil)
+
+    func holds(over backdrop: RGBA) -> Bool {
+        let tinted = glass.map { $0.opacity(1).mixed(with: backdrop, amount: $0.a) } ?? backdrop
+        let pill = RGBA(1, 1, 1).mixed(with: tinted, amount: T.pageGlassLight)
+        return [backdrop, pill].allSatisfy { bg in inks.allSatisfy { $0.contrast(against: bg) >= T.pageToneContrast } }
+    }
+
+    func glowBrightness(peak: RGBA, over page: RGBA) -> Double {
+        let gray = 0.2126 * peak.r + 0.7152 * peak.g + 0.0722 * peak.b
+        func saturated(_ c: Double) -> Double { min(1, max(0, gray + (c - gray) * T.pageGlowSaturation)) }
+        let lit = RGBA(saturated(peak.r), saturated(peak.g), saturated(peak.b))
+        var m = T.pageGlowBrightness
+        while m > 0 && !holds(over: RGBA(lit.r * m, lit.g * m, lit.b * m).mixed(with: page, amount: T.pageGlowOpacity)) {
+            m -= T.pageGlowStep
+        }
+        return max(0, m)
+    }
+}
+
+struct PageTone: Equatable, Sendable {
+    let hex: String
+    let page: RGBA
+    let lift: RGBA
+    let ink: PageInk
+    let header: RGBA
+    let legibility: PageLegibility
+
+    private init(hex: String) {
+        self.hex = hex
+        let tint = Tint(hex: hex)
+        let art = RGBA(hex: hex) ?? T.tintFallback
+        let (_, c, h) = OKLCH.from(art)
+        let cc = min(T.pageToneChromaMax, c * T.pageToneChromaGain)
+        let t3 = OKLCH.rgb(l: T.pageInkT3.l, c: min(T.pageInkT3.cap, cc * T.pageInkT3.share), h: h)
+        func lift(of page: RGBA) -> RGBA {
+            let top = OKLCH.from(page)
+            return OKLCH.rgb(l: top.l + T.pageLiftL, c: top.c * T.pageLiftC, h: top.h)
+        }
+        func glass(_ l: Double) -> RGBA { OKLCH.rgb(l: l + T.pageGlassL, c: cc, h: h).opacity(T.pageGlassTint) }
+        func reading(_ l: Double) -> PageLegibility { PageLegibility(inks: [t3, tint.fgDim, tint.fg], glass: glass(l)) }
+        var l = T.pageToneL
+        var page = OKLCH.rgb(l: l, c: cc, h: h)
+        while l > T.pageToneFloorL && !reading(l).holds(over: lift(of: page)) {
+            l -= T.pageToneStep
+            page = OKLCH.rgb(l: l, c: cc, h: h)
+        }
+        self.page = page
+        self.lift = lift(of: page)
+        legibility = reading(l)
+        ink = PageInk(t2: OKLCH.rgb(l: T.pageInkT2.l, c: min(T.pageInkT2.cap, cc * T.pageInkT2.share), h: h), t3: t3,
+                      line: OKLCH.rgb(l: T.pageInkLine.l, c: cc * T.pageInkLine.share, h: h).opacity(T.pageInkLine.alpha),
+                      row: OKLCH.rgb(l: T.pageInkRow.l, c: cc * T.pageInkRow.share, h: h).opacity(T.pageInkRow.alpha),
+                      glass: glass(l))
+        let base = OKLCH.from(art)
+        var hl = base.l
+        var header = art
+        while hl > 0 && !legibility.holds(over: header.mixed(with: self.lift, amount: T.pageTintTop)) {
+            hl -= T.pageToneStep
+            header = OKLCH.rgb(l: max(0, hl), c: base.c, h: base.h)
+        }
+        self.header = header
+    }
+
+    private static var known: [String: PageTone] = [:]
+
+    static func of(hex: String) -> PageTone {
+        if let hit = known[hex] { return hit }
+        let tone = PageTone(hex: hex)
+        known[hex] = tone
+        return tone
     }
 }
 
@@ -57,7 +146,12 @@ enum OKLCH {
         return RGBA(clip(r), clip(g), clip(b))
     }
 
-    /// whether the colour is inside sRGB before any clipping.
+    static func fit(l: Double, c: Double, h: Double) -> RGBA {
+        var c = c
+        while c > T.gamutFitMinC && !inSRGB(l: l, c: c, h: h) { c -= T.gamutFitStep }
+        return rgb(l: l, c: c, h: h)
+    }
+
     static func inSRGB(l: Double, c: Double, h: Double) -> Bool {
         let A = c * Foundation.cos(h), B = c * Foundation.sin(h)
         let l1 = l + 0.3963377774 * A + 0.2158037573 * B
