@@ -35,14 +35,17 @@
 ## Features
 
 - **Listen along**: two ways, in sync. With someone on the same Navidrome server, or with a friend's Spotify through Discord.
-- **Custom Autoplay**: when your music ends, Navia keeps going with songs that match what you were playing, learned from your library and listening stored locally, with Deezer integration.
-- **AirPlay**: play to AirPlay 2 TVs and speakers including Linux and Windows.
-- **Mini player**: a compact player window.
-- **Gapless and crossfade**: gapless playback, crossfade, and a smart mode that keeps albums seamless.
-- **Synced lyrics**.
-- **Fuzzy search**, typo-tolerant.
-- **Smart playlists** with a rule editor.
+- **Custom Autoplay and radios**: when your music ends, Navia keeps going with songs that match what you were playing, from your listening, the server, Deezer, ListenBrainz and Spotify.
+- **Mixes and For You**: daily mixes, Smart Shuffle, new releases and upcoming albums.
+- **Roundup**: a year in review of your listening.
+- **Lyrics**: synced and word-by-word, with duets, backing vocals, translations and right-to-left scripts.
+- **Spotify**: connect an account to import playlists and Liked Songs, keep them in sync both ways, and get recommendations from Spotify.
+- **Playlist import**: from a Spotify or Deezer link, matched to the songs on the server. 
+- **AirPlay**: play to AirPlay 2 TVs and speakers, including from Linux and Windows.
+- **Gapless, crossfade and Mix**: gapless playback, crossfade, and transitions that blend songs on the beat.
 - **Offline**: download songs, albums and playlists, along with song caching.
+- **Mini player**, **sleep timer** and **fuzzy search** with history.
+- **Smart playlists** with a rule editor.
 - **Discord Rich Presence**: show what you're listening to on Discord.
 
 ## Install
@@ -51,7 +54,7 @@ Download the latest version from [Releases](../../releases).
 
 - **Windows**: installer, with automatic updates.
 - **macOS**: `.dmg`, for Apple Silicon and Intel.
-- **Linux**: `.rpm`, `.pkg.tar.zst` (Arch) and `.deb`. Flatpak, AppImage and the AUR are coming soon.
+- **Linux**: AppImage, with automatic updates, plus `.rpm`, `.pkg.tar.zst` (Arch) and `.deb`.
 
 ### Fedora
 
