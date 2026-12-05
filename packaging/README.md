@@ -1,7 +1,14 @@
 # Linux packaging
 
-Builds `.rpm` and `.deb` packages with nFPM, and an Arch package from a PKGBUILD. Flatpak and AppImage aren't set
-up yet.
+Builds `.rpm` and `.deb` packages with nFPM, an Arch package from a PKGBUILD, and an AppImage.
+
+The AppImage (`Navia-<version>-<arch>.AppImage`, with its `.zsync`) is made from the same binary by
+appimagetool, pinned with the type2 runtime and patchelf by version and sha256 in `build-release.sh`
+and cached in `target/package/appimage-tools/`. It bundles only libopus, found through the binary's
+rpath. glibc, libgcc_s, ALSA, libxkbcommon and the graphics and Wayland libraries come from the host,
+as the AppImage exclude list says. Its update information points at the GitHub releases
+(`gh-releases-zsync|davekai|navia|latest|Navia-*-<arch>.AppImage.zsync`), so upload both files to each
+release.
 
 Navia runs on Wayland only. Outside a Wayland session it says so and exits.
 

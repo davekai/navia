@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Builds the Linux release packages in containers: .deb and .rpm through nFPM, and an Arch package.
-# Output goes to packaging/dist/<arch>/. Needs only Docker and rsync on the host.
 #
 #   packaging/build-release.sh              build the binary, then package it
 #   packaging/build-release.sh --binary     only build the binary
@@ -17,6 +15,18 @@ NFPM_IMAGE=goreleaser/nfpm:v2.48.0@sha256:d57a1452e7a019896b355f7b1ec67262278f6c
 ARCH_IMAGE=archlinux:base-devel
 BUILDER=navia-pkg-builder:local
 BUILDER_AARCH64=navia-pkg-builder-aarch64:local
+APPIMAGETOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/20251108
+RUNTIME_X86_64_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+RUNTIME_AARCH64_SHA256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+PATCHELF_URL=https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3-x86_64.tar.gz
+PATCHELF_SHA256=38861b171079e440b25ac86483284f690d0ee7921dba98b0c8fe04a9b0a11667
+RELEASES_OWNER=davekai
+RELEASES_REPO=navia
+UPDATE_FEED="${NAVIA_UPDATE_FEED-https://github.com/$RELEASES_OWNER/$RELEASES_REPO/releases/latest/download}"
+WINTC="${NAVIA_WINTC:-$HOME/.local/share/navia-wintc}"
+VPK_VERSION=1.2.161
 
 ARCH=x86_64
 STEP=all
@@ -112,6 +122,7 @@ build_binary() {
         -e CARGO_INCREMENTAL=0 \
         -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
         -e NAVIA_PACKAGE_NAME="$APP_NAME" \
+        -e NAVIA_UPDATE_FEED="$UPDATE_FEED" \
         -e RUSTFLAGS="--remap-path-prefix=/build/navia=/navia --remap-path-prefix=/build/cargo-home=/cargo" \
         "${cross[@]}" \
         -w /build/navia "$image" \
@@ -185,8 +196,123 @@ package() {
             chown "$OWNER" /dist/*.pkg.tar.zst
         '
 
-    (cd "$DIST" && sha256sum ./*.deb ./*.rpm ./*.pkg.tar.zst ./*.tar.gz PKGBUILD > SHA256SUMS)
+    appimage
+
+    (cd "$DIST" && sha256sum ./*.deb ./*.rpm ./*.pkg.tar.zst ./*.tar.gz ./*.AppImage ./*.AppImage.zsync \
+        ./*.nupkg ./releases.*.json PKGBUILD > SHA256SUMS)
     ls -l "$DIST"
+}
+
+# the AppImage takes glibc, libgcc_s, ALSA and the graphics and Wayland stack (Vulkan, EGL,
+# libwayland-*) from the host, as the AppImage exclude list does, since those must match the
+# host's drivers and sound server. libxkbcommon comes from the host too: every Wayland desktop has
+# it, with keymap and compose data where it expects them. only libopus may be missing, so it is
+# bundled, found through the binary's rpath rather than LD_LIBRARY_PATH, which child processes
+# such as the browser would inherit.
+#
+# vpk adds its updater and version file to the AppDir and packs it with the runtime it finds in its
+# vendor folder. that is swapped for the pinned runtime with the update information written in, so
+# AppImageUpdate and AppImage managers can update it too. vpk then writes the full package and
+# releases.<channel>.json, the feed the app reads, and the channel keeps them apart from Windows'.
+appimage() {
+    local tools="$WORK/appimage-tools" appdir="$WORK/$APP_DISPLAY_NAME-$ARCH.AppDir" out="$WORK/vpk-$ARCH"
+    local image="$BUILDER" triple=x86_64-linux-gnu runtime_sha="$RUNTIME_X86_64_SHA256" channel=linux-x64
+    if [ "$ARCH" = aarch64 ]; then
+        image="$BUILDER_AARCH64" triple=aarch64-linux-gnu runtime_sha="$RUNTIME_AARCH64_SHA256" channel=linux-arm64
+    fi
+    local vpk_vendor="/opt/vpk/.store/vpk/$VPK_VERSION/vpk/$VPK_VERSION/vendor"
+    [ -x "$WINTC/vpk/vpk" ] && [ -d "$WINTC/vpk/.store/vpk/$VPK_VERSION" ] && [ -d "$WINTC/dotnet" ] \
+        || { echo "vpk $VPK_VERSION and dotnet are expected under $WINTC" >&2; exit 1; }
+    mkdir -p "$tools"
+    fetch "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$tools/appimagetool"
+    fetch "$RUNTIME_URL/runtime-$ARCH" "$runtime_sha" "$tools/runtime-$ARCH"
+    fetch "$PATCHELF_URL" "$PATCHELF_SHA256" "$tools/patchelf.tar.gz"
+    chmod 755 "$tools/appimagetool"
+
+    rm -rf "$appdir" "$out"
+    mkdir -p "$out"
+    install -Dm 755 "$STAGE/$APP_NAME" "$appdir/usr/bin/$APP_NAME"
+    mkdir -p "$appdir/usr/lib" "$appdir/usr/share"
+    cp -r "$STAGE/icons" "$appdir/usr/share/icons"
+    install -Dm 644 "$STAGE/$APP_ID.desktop" "$appdir/usr/share/applications/$APP_ID.desktop"
+    install -Dm 644 "$STAGE/$APP_ID.metainfo.xml" "$appdir/usr/share/metainfo/$APP_ID.metainfo.xml"
+    install -Dm 644 "$STAGE/LICENSE" "$appdir/usr/share/doc/$APP_NAME/LICENSE"
+    ln -s "usr/share/applications/$APP_ID.desktop" "$appdir/$APP_ID.desktop"
+    ln -s "usr/share/icons/hicolor/256x256/apps/$APP_ID.png" "$appdir/$APP_ID.png"
+    ln -s "$APP_ID.png" "$appdir/.DirIcon"
+    ln -s "usr/bin/$APP_NAME" "$appdir/AppRun"
+
+    docker run --rm --name navia-pkg-appimage --user "$OWNER" -v "$appdir:/AppDir" "$image" \
+        cp -L "/usr/lib/$triple/libopus.so.0" /AppDir/usr/lib/
+
+    mkdir -p "$tools/squash"
+    cat > "$tools/squash/mksquashfs" <<'SQUASH'
+#!/bin/sh
+prev=
+for arg; do
+    shift
+    [ "$prev" = -comp ] && arg=zstd
+    set -- "$@" "$arg"
+    prev=$arg
+done
+exec /tools/appimagetool-root/usr/bin/mksquashfs "$@"
+SQUASH
+    chmod 755 "$tools/squash/mksquashfs"
+    local file="$APP_DISPLAY_NAME-$VERSION-$ARCH.AppImage"
+    docker run --rm --name navia-pkg-appimage --user "$OWNER" \
+        -e HOME=/tmp -e ARCH="$ARCH" -e BIN="usr/bin/$APP_NAME" \
+        -e UPDATE="gh-releases-zsync|$RELEASES_OWNER|$RELEASES_REPO|latest|$APP_DISPLAY_NAME-*-$ARCH.AppImage.zsync" \
+        -v "$tools:/tools" -v "$appdir:/AppDir" "$ARCH_IMAGE" bash -euc '
+            tar -xzf /tools/patchelf.tar.gz -C /tmp ./bin/patchelf
+            /tmp/bin/patchelf --set-rpath "\$ORIGIN/../lib" "/AppDir/$BIN"
+            rm -rf /tools/appimagetool-root
+            (cd /tmp && /tools/appimagetool --appimage-extract >/dev/null && mv squashfs-root /tools/appimagetool-root)
+            cp "/tools/runtime-$ARCH" "/tools/runtime-$ARCH-update"
+            read -r offset size < <(readelf -SW "/tools/runtime-$ARCH-update" \
+                | sed -n "s/.*\.upd_info *PROGBITS *[0-9a-f]* *\([0-9a-f]*\) *\([0-9a-f]*\).*/\1 \2/p")
+            [ -n "$offset" ] && [ "${#UPDATE}" -lt "$((16#$size))" ]
+            printf "%s" "$UPDATE" | dd of="/tools/runtime-$ARCH-update" bs=1 seek="$((16#$offset))" conv=notrunc status=none
+        '
+
+    # dotnet runs without ICU in this image. vpk keeps the AppDir as it is (symlinks included) and adds
+    # usr/bin/UpdateNix and usr/bin/sq.version.
+    docker run --rm --name navia-pkg-vpk --user "$OWNER" \
+        -e HOME=/tmp -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+        -e DOTNET_ROOT=/opt/dotnet -e DOTNET_CLI_HOME=/tmp -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_NOLOGO=1 \
+        -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+        -e PATH=/tools/squash:/usr/bin:/bin \
+        -v "$WINTC/dotnet:/opt/dotnet:ro" -v "$WINTC/vpk:/opt/vpk:ro" \
+        -v "$tools/runtime-$ARCH-update:$vpk_vendor/appimagekit-runtime-$ARCH:ro" \
+        -v "$tools:/tools:ro" -v "$appdir:/pack/${appdir##*/}:ro" -v "$out:/out" "$ARCH_IMAGE" \
+        /opt/vpk/vpk "[linux]" pack \
+            --packId "$APP_DISPLAY_NAME" --packTitle "$APP_DISPLAY_NAME" --packAuthors "$APP_DISPLAY_NAME" \
+            --packVersion "$VERSION" --packDir "/pack/${appdir##*/}" --mainExe "$APP_NAME" \
+            --runtime "$channel" --channel "$channel" --delta None --compression gzip \
+            --outputDir /out
+    mv "$out/$APP_DISPLAY_NAME-$channel.AppImage" "$DIST/$file"
+    mv "$out/"*-"$channel"-full.nupkg "$out/releases.$channel.json" "$DIST/"
+
+    docker run --rm --name navia-pkg-appimage --user "$OWNER" \
+        -v "$tools:/tools:ro" -v "$DIST:/dist" -w /dist "$ARCH_IMAGE" \
+        /tools/appimagetool-root/usr/bin/zsyncmake -u "$file" "$file"
+    appimage_check "$DIST/$file"
+}
+
+fetch() { # url, sha256, file
+    if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --status; then return; fi
+    curl -fsSL --retry 3 -o "$3.part" "$1"
+    if ! echo "$2  $3.part" | sha256sum -c --status; then
+        echo "checksum mismatch for $1" >&2
+        rm -f "$3.part"
+        exit 1
+    fi
+    mv "$3.part" "$3"
+}
+
+appimage_check() {
+    [ -s "$1.zsync" ] || { echo "no zsync file next to $1" >&2; exit 1; }
+    grep -aq "gh-releases-zsync|$RELEASES_OWNER|$RELEASES_REPO|latest|" "$1" \
+        || { echo "$1 has no update information" >&2; exit 1; }
 }
 
 # Catches a broken desktop entry at build time.
