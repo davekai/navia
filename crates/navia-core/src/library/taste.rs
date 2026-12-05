@@ -16,10 +16,17 @@ use crate::error::Result;
 
 /// A play this old weighs half as much as one today: a quarter at 3 months, a sixteenth at 6.
 pub const HALF_LIFE_DAYS: f64 = 45.0;
+pub const NOW_HALF_LIFE_DAYS: f64 = 30.0;
+pub const RISING_HALF_LIFE_DAYS: f64 = 3.5;
+pub const RISING_FULL_GAIN: f64 = 0.10;
+pub const RISING_WEIGHT: f64 = 0.75;
+pub const RISING_NEW_ARTIST: f64 = 1.5;
+pub const RISING_LISTENING_DAYS: usize = 7;
+pub const RISING_MIN_DAYS: usize = 2;
+pub const RISING_MIN_PLAYS_IN_A_DAY: u32 = 5;
 /// A song counts at most this many times in one local day.
 pub const SONG_PLAYS_PER_DAY: u32 = 3;
-/// "World of" rotates among this many top artists.
-pub const WORLD_OF_CANDIDATES: usize = 5;
+pub const WORLD_OF_CANDIDATES: usize = 8;
 /// An artist needs this many albums of their own for a "World of" row.
 pub const WORLD_OF_MIN_ALBUMS: u32 = 4;
 /// Scores only move with new plays, which are writes, and the window's edge, so an hour is plenty.
@@ -36,13 +43,11 @@ pub const ROTATION_POOL: usize = 25;
 pub const ROTATION_MIN_OLD: u32 = 5;
 pub const ROTATION_LIMIT: usize = 12;
 /// Because you've been playing X: seeds come from the top artists, and the row needs this many
-/// similar library artists.
-pub const BECAUSE_SEEDS: usize = 5;
+pub const BECAUSE_SEEDS: usize = WORLD_OF_CANDIDATES;
+pub const BECAUSE_SKIPS_TOP: usize = 5;
 pub const BECAUSE_MIN: usize = 4;
 pub const BECAUSE_LIMIT: usize = 14;
 const DAY: i64 = 86_400;
-/// Home's rotation: "<turn>:<local day>".
-const META_HOME_TURN: &str = "home_turn";
 const WINDOW_SECS: i64 = TOP_SONGS_WINDOW_DAYS * DAY;
 
 /// Where the scores came from.
@@ -70,6 +75,8 @@ pub struct Scored {
     pub last_played: i64,
     /// Albums whose main artist this is. Artists only.
     pub own_albums: u32,
+    pub now: f64,
+    pub into_now: f64,
 }
 
 /// Songs, albums and artists with real plays, best first.
@@ -85,6 +92,7 @@ pub struct Taste {
     pub on_repeat: Vec<u32>,
     /// Artist rows for Back in Rotation, by their old plays.
     pub back_in_rotation: Vec<u32>,
+    hidden: std::collections::HashSet<u32>,
 }
 
 /// What "Because you've been playing X" can show right now.
@@ -101,17 +109,25 @@ pub enum Because {
 impl Taste {
     /// "Your Top Songs": songs with a play inside the window. Never padded with older ones.
     pub fn top_songs(&self, limit: usize) -> Vec<u32> {
-        let cutoff = self.computed_at - WINDOW_SECS;
-        let inside = |s: &&Scored| match self.source {
+        self.songs.iter().filter(|s| self.inside(s)).take(limit).map(|s| s.rowid).collect()
+    }
+
+    fn inside(&self, s: &Scored) -> bool {
+        match self.source {
             TasteSource::History => s.score > 0.0,
-            TasteSource::LastPlayed => s.last_played >= cutoff,
-        };
-        self.songs.iter().filter(inside).take(limit).map(|s| s.rowid).collect()
+            TasteSource::LastPlayed => s.last_played >= self.computed_at - WINDOW_SECS,
+        }
+    }
+
+    pub fn artists_now(&self) -> Vec<&Scored> {
+        let mut out: Vec<&Scored> = self.artists.iter().collect();
+        out.sort_by(|a, b| b.into_now.total_cmp(&a.into_now).then(b.fallback.total_cmp(&a.fallback)).then(b.plays.cmp(&a.plays)).then(a.rowid.cmp(&b.rowid)));
+        out
     }
 
     /// The "World of" candidates: the best artists with enough albums of their own.
     pub fn world_of_candidates(&self) -> Vec<&Scored> {
-        self.artists.iter().filter(|a| a.own_albums >= WORLD_OF_MIN_ALBUMS).take(WORLD_OF_CANDIDATES).collect()
+        self.artists.iter().filter(|a| a.own_albums >= WORLD_OF_MIN_ALBUMS && !self.hidden.contains(&a.rowid)).take(WORLD_OF_CANDIDATES).collect()
     }
 
     /// The "World of" artist for a turn. Candidates go in id order, so scores trading places in
@@ -122,18 +138,31 @@ impl Taste {
         let n = candidates.len() as i64;
         (n > 0).then(|| candidates[turn.rem_euclid(n) as usize])
     }
+
+    pub fn same_rows(&self, other: &Taste) -> bool {
+        let rows = |list: &[Scored]| list.iter().map(|s| s.rowid).collect::<Vec<_>>();
+        self.source == other.source
+            && rows(&self.songs) == rows(&other.songs)
+            && rows(&self.albums) == rows(&other.albums)
+            && rows(&self.artists) == rows(&other.artists)
+            && self.artists_now().iter().map(|a| a.rowid).eq(other.artists_now().iter().map(|a| a.rowid))
+            && self.on_repeat == other.on_repeat
+            && self.back_in_rotation == other.back_in_rotation
+            && self.hidden == other.hidden
+            && self.world_of_candidates().iter().map(|a| a.rowid).eq(other.world_of_candidates().iter().map(|a| a.rowid))
+    }
 }
 
 impl Taste {
     /// The top artists and Back in Rotation's, so Because never repeats an artist on Home.
     fn because_excluded(&self) -> std::collections::HashSet<u32> {
-        self.artists.iter().take(BECAUSE_SEEDS).map(|a| a.rowid).chain(self.back_in_rotation.iter().copied()).collect()
+        self.artists.iter().take(BECAUSE_SKIPS_TOP).map(|a| a.rowid).chain(self.back_in_rotation.iter().copied()).collect()
     }
 
     /// Seeds in the order to try this turn: the top artists except World of's, one step on each turn.
     pub fn because_seeds(&self, turn: i64) -> Vec<&Scored> {
         let world = self.world_of(turn).map(|w| w.rowid);
-        let mut seeds: Vec<&Scored> = self.artists.iter().take(BECAUSE_SEEDS).filter(|a| Some(a.rowid) != world).collect();
+        let mut seeds: Vec<&Scored> = self.artists.iter().filter(|a| !self.hidden.contains(&a.rowid)).take(BECAUSE_SEEDS).filter(|a| Some(a.rowid) != world).collect();
         seeds.sort_by(|a, b| a.id.cmp(&b.id));
         if seeds.is_empty() {
             return seeds;
@@ -150,7 +179,7 @@ impl Taste {
         for seed in self.because_seeds(turn) {
             let Some(found) = similar(seed) else { return Because::Ask(seed.id.clone()) };
             let mut seen = std::collections::HashSet::new();
-            let artists: Vec<u32> = found.into_iter().filter(|r| *r != seed.rowid && !excluded.contains(r) && seen.insert(*r)).take(BECAUSE_LIMIT).collect();
+            let artists: Vec<u32> = found.into_iter().filter(|r| *r != seed.rowid && !excluded.contains(r) && !self.hidden.contains(r) && seen.insert(*r)).take(BECAUSE_LIMIT).collect();
             if artists.len() >= BECAUSE_MIN {
                 return Because::Ready { seed: seed.rowid, artists };
             }
@@ -162,6 +191,10 @@ impl Taste {
 /// How much a play `age_secs` old counts.
 pub fn decay(age_secs: i64) -> f64 {
     0.5f64.powf(age_secs.max(0) as f64 / (HALF_LIFE_DAYS * DAY as f64))
+}
+
+pub fn decay_now(age_secs: i64) -> f64 {
+    0.5f64.powf(age_secs.max(0) as f64 / (NOW_HALF_LIFE_DAYS * DAY as f64))
 }
 
 /// The score of something with only a last-played date and an all-time count.
@@ -185,6 +218,9 @@ pub fn now_unix() -> i64 {
 /// Seconds added to the day clock from `NAVIA_TEST_CLOCK_OFFSET` in test runs, so a run can
 /// cross local midnight on cue. Zero otherwise.
 fn clock_offset() -> i64 {
+    if !cfg!(debug_assertions) {
+        return 0;
+    }
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| std::env::var("NAVIA_TEST_CLOCK_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
@@ -229,54 +265,30 @@ impl Library {
         self.read(|c| compute(c, now, offset, fetched_at, version))
     }
 
-    /// Artists by recent taste, best first, only ones with real plays.
     pub fn taste_artists(&self, limit: Option<u32>) -> Result<Vec<RankedArtist>> {
-        let taste = self.taste()?;
+        let taste = self.home_taste()?;
         let picked: Vec<&Scored> = taste.artists.iter().take(limit.map_or(usize::MAX, |l| l as usize)).collect();
         self.ranked_from(&picked)
     }
 
-    /// Albums by recent taste, best first, only ones with real plays.
     pub fn taste_albums(&self, limit: Option<u32>) -> Result<Vec<(u32, Album)>> {
-        let taste = self.taste()?;
+        let taste = self.home_taste()?;
         let rowids: Vec<u32> = taste.albums.iter().take(limit.map_or(usize::MAX, |l| l as usize)).map(|a| a.rowid).collect();
         self.albums_by_rowid(&rowids)
     }
 
-    /// Home's rotation step for "World of" and "Because". It moves by one on the first ask after
-    /// launch and at local midnight, and stays put in between so Home doesn't jump while browsing.
-    pub fn home_turn(&self, local_day: i64) -> Result<i64> {
-        let mut slot = self.inner.home_turn.lock().expect("home turn poisoned");
-        match *slot {
-            Some((day, turn)) if day >= local_day => Ok(turn),
-            _ => {
-                let saved: i64 = self.meta(META_HOME_TURN)?.and_then(|v| v.split(':').next()?.parse().ok()).unwrap_or(0);
-                let turn = saved + 1;
-                self.write_quiet(|tx| {
-                    tx.execute(
-                        "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![META_HOME_TURN, format!("{turn}:{local_day}")],
-                    )?;
-                    Ok(())
-                })?;
-                *slot = Some((local_day, turn));
-                Ok(turn)
-            }
-        }
-    }
-
     /// The "World of" artist for this turn, `None` until some artist qualifies.
-    pub fn world_of(&self, local_day: i64) -> Result<Option<RankedArtist>> {
-        let taste = self.taste()?;
-        let turn = self.home_turn(local_day)?;
+    pub fn world_of(&self) -> Result<Option<RankedArtist>> {
+        let taste = self.home_taste()?;
+        let turn = self.home_turn()?;
         let Some(pick) = taste.world_of(turn) else { return Ok(None) };
         Ok(self.ranked_from(&[pick])?.into_iter().next())
     }
 
     /// This turn's "Because you've been playing X" from what's stored, without asking the server.
     pub fn because(&self, local_day: i64) -> Result<Because> {
-        let taste = self.taste()?;
-        let turn = self.home_turn(local_day)?;
+        let taste = self.home_taste()?;
+        let turn = self.home_turn()?;
         let mut known: HashMap<String, Vec<u32>> = HashMap::new();
         for seed in taste.because_seeds(turn) {
             if let Some(ids) = crate::similar_artists::stored_for_day(self, &seed.id, local_day) {
@@ -354,6 +366,7 @@ impl Library {
 #[derive(Default)]
 struct Acc {
     score: f64,
+    now: f64,
     fallback: f64,
     plays: u64,
     last: i64,
@@ -361,7 +374,7 @@ struct Acc {
 
 impl Acc {
     fn into_scored(self, rowid: u32) -> Scored {
-        Scored { rowid, id: String::new(), score: self.score, fallback: self.fallback, plays: self.plays, last_played: self.last, own_albums: 0 }
+        Scored { rowid, id: String::new(), score: self.score, fallback: self.fallback, plays: self.plays, last_played: self.last, own_albums: 0, now: self.now, into_now: 0.0 }
     }
 }
 
@@ -401,7 +414,8 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
     }
 
     // Dated plays, a song at a time in time order, capped per local day.
-    let mut dated: HashMap<u32, (f64, i64)> = HashMap::new();
+    let mut dated: HashMap<u32, (f64, i64, f64)> = HashMap::new();
+    let mut rising = Rising::default();
     {
         let mut st = c.prepare_cached(WINDOW_PLAYS)?;
         let mut rows = st.query(params![cutoff])?;
@@ -416,9 +430,11 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
             if today > SONG_PLAYS_PER_DAY {
                 continue;
             }
-            let e = dated.entry(rowid).or_insert((0.0, 0));
+            let e = dated.entry(rowid).or_insert((0.0, 0, 0.0));
             e.0 += decay(now - at);
+            e.2 += decay_now(now - at);
             e.1 = e.1.max(at);
+            rising.add(facts.get(&rowid).and_then(|f| f.artist), now - at, d);
         }
     }
     let source = if dated.is_empty() { TasteSource::LastPlayed } else { TasteSource::History };
@@ -427,10 +443,12 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
         let since = fetched_at.unwrap_or(i64::MAX);
         for (rowid, f) in &facts {
             if let Some(played) = f.played.filter(|p| *p > since && *p <= now) {
-                let e = dated.entry(*rowid).or_insert((0.0, 0));
+                let e = dated.entry(*rowid).or_insert((0.0, 0, 0.0));
                 if played > e.1 + 30 {
                     e.0 += decay(now - played);
+                    e.2 += decay_now(now - played);
                     e.1 = played;
+                    rising.add(f.artist, now - played, (played + offset).div_euclid(DAY));
                 }
             }
         }
@@ -441,8 +459,9 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
     let mut artists: HashMap<u32, Acc> = HashMap::new();
     for (rowid, f) in facts {
         let fallback = fallback_score(f.played.map(|p| now - p), f.plays);
-        let (recent, newest) = dated.get(&rowid).copied().unwrap_or((0.0, 0));
+        let (recent, newest, recent_now) = dated.get(&rowid).copied().unwrap_or((0.0, 0, 0.0));
         let score = if source == TasteSource::History { recent } else { fallback };
+        let score_now = if source == TasteSource::History { recent_now } else { fallback };
         let last = newest.max(f.played.unwrap_or(0));
         let add = |acc: &mut Acc| {
             acc.score += score;
@@ -450,7 +469,9 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
             acc.plays += f.plays;
             acc.last = acc.last.max(last);
         };
-        add(songs.entry(rowid).or_default());
+        let song = songs.entry(rowid).or_default();
+        add(song);
+        song.now += score_now;
         if let Some(r) = f.album {
             add(albums.entry(r).or_default());
         }
@@ -477,9 +498,66 @@ fn compute(c: &Connection, now: i64, offset: i64, fetched_at: Option<i64>, versi
     for a in &mut artists {
         a.own_albums = own.get(&a.rowid).copied().unwrap_or(0);
     }
+    match source {
+        TasteSource::History => into_now(&mut artists, &rising),
+        TasteSource::LastPlayed => artists.iter_mut().for_each(|a| a.into_now = a.score),
+    }
     let on_repeat = on_repeat(c, now)?;
-    let back_in_rotation = back_in_rotation(c, now)?;
-    Ok(Taste { source, computed_at: now, version, songs, albums, artists, on_repeat, back_in_rotation })
+    let hidden = hidden_artists(c)?;
+    let mut back_in_rotation = back_in_rotation(c, now)?;
+    back_in_rotation.retain(|r| !hidden.contains(r));
+    Ok(Taste { source, computed_at: now, version, songs, albums, artists, on_repeat, back_in_rotation, hidden })
+}
+
+#[derive(Default)]
+struct ArtistRecent {
+    quick: f64,
+    days: HashMap<i64, u32>,
+}
+
+#[derive(Default)]
+struct Rising {
+    artists: HashMap<u32, ArtistRecent>,
+    listening: std::collections::BTreeSet<i64>,
+}
+
+impl Rising {
+    fn add(&mut self, artist: Option<u32>, age_secs: i64, day: i64) {
+        self.listening.insert(day);
+        let Some(artist) = artist else { return };
+        let a = self.artists.entry(artist).or_default();
+        a.quick += 0.5f64.powf(age_secs.max(0) as f64 / (RISING_HALF_LIFE_DAYS * DAY as f64));
+        *a.days.entry(day).or_default() += 1;
+    }
+}
+
+fn into_now(artists: &mut [Scored], rising: &Rising) {
+    let best = artists.iter().map(|a| a.score).fold(0.0, f64::max);
+    let total: f64 = artists.iter().map(|a| a.score).sum();
+    let quick_total: f64 = rising.artists.values().map(|a| a.quick).sum();
+    if best <= 0.0 || quick_total <= 0.0 {
+        return;
+    }
+    let since = rising.listening.iter().rev().nth(RISING_LISTENING_DAYS - 1).or(rising.listening.first()).copied().unwrap_or(i64::MIN);
+    for a in artists.iter_mut().filter(|a| a.score > 0.0) {
+        let standing = (a.score / best).sqrt();
+        let rise = rising.artists.get(&a.rowid).map_or(0.0, |r| {
+            let lately: Vec<u32> = r.days.iter().filter(|(d, _)| **d >= since).map(|(_, n)| *n).collect();
+            let qualifies = lately.len() >= RISING_MIN_DAYS || lately.iter().any(|n| *n >= RISING_MIN_PLAYS_IN_A_DAY);
+            let mut gain = r.quick / quick_total - a.score / total;
+            if r.days.keys().all(|d| *d >= since) {
+                gain *= RISING_NEW_ARTIST;
+            }
+            if qualifies { (gain / RISING_FULL_GAIN).clamp(0.0, 1.0) } else { 0.0 }
+        });
+        a.into_now = standing + RISING_WEIGHT * rise;
+    }
+}
+
+fn hidden_artists(c: &Connection) -> Result<std::collections::HashSet<u32>> {
+    let mut st = c.prepare_cached("SELECT a.rowid FROM not_recommended n JOIN artist a ON a.id = n.id WHERE n.kind = 'artist'")?;
+    let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+    Ok(rows.map(|r| r.map(|v| v as u32)).collect::<std::result::Result<_, _>>()?)
 }
 
 /// Best first: dated score, then the last-played score, then all-time plays, then the row.
@@ -666,6 +744,51 @@ mod tests {
         assert_eq!(t.albums.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["al-b", "al-a"]);
     }
 
+    fn staples_and(dir: &tempfile::TempDir, extra: &[(&str, i64, &[i64])]) -> Library {
+        let mut list: Vec<(String, i64)> = Vec::new();
+        for (artist, per_day) in [("a", 4), ("b", 3), ("c", 2), ("d", 1)] {
+            for day in 1..=40 {
+                list.extend((0..per_day).map(|i| (format!("{artist}{i}"), NOW - day * DAY - i * 60)));
+            }
+        }
+        for (artist, n, days) in extra {
+            for day in *days {
+                list.extend((0..*n).map(|i| (format!("{artist}{i}"), NOW - day * DAY - 3600 - i * 60)));
+            }
+        }
+        let names: std::collections::BTreeSet<&str> = ["a", "b", "c", "d"].into_iter().chain(extra.iter().map(|e| e.0)).collect();
+        let songs: Vec<Song> = names.iter().flat_map(|a| (0..8).map(move |i| song(&format!("{a}{i}"), a, 1, Some(NOW - DAY)))).collect();
+        let artists: Vec<(&str, u32)> = names.iter().map(|a| (*a, 1)).collect();
+        let lib = library(dir, &songs, &artists);
+        let refs: Vec<(&str, i64)> = list.iter().map(|(s, t)| (s.as_str(), *t)).collect();
+        plays(&lib, &refs);
+        lib
+    }
+
+    fn now_ids(t: &Taste) -> Vec<&str> {
+        t.artists_now().iter().map(|a| a.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_new_artist_played_on_two_days_climbs_the_now_order_and_quiet_days_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = staples_and(&dir, &[("n", 3, &[1, 2])]);
+        let t = lib.taste_at(NOW).unwrap();
+        assert_eq!(artist_ids(&t), ["a", "b", "c", "d", "n"], "the 45-day order behind Your Top is unchanged");
+        assert_eq!(now_ids(&t), ["a", "n", "b", "c", "d"]);
+        assert_eq!(now_ids(&lib.taste_at(NOW + 6 * DAY).unwrap()), now_ids(&t));
+    }
+
+    #[test]
+    fn one_day_with_an_artist_rises_only_as_a_binge_and_slides_back_unless_played_again() {
+        let fling = staples_and(&tempfile::tempdir().unwrap(), &[("f", 4, &[1])]);
+        assert_eq!(now_ids(&fling.taste_at(NOW).unwrap()), ["a", "b", "c", "d", "f"]);
+        let binge = staples_and(&tempfile::tempdir().unwrap(), &[("g", 8, &[1])]);
+        assert_eq!(now_ids(&binge.taste_at(NOW).unwrap()), ["g", "a", "b", "c", "d"]);
+        let after = staples_and(&tempfile::tempdir().unwrap(), &[("g", 8, &[7])]);
+        assert_eq!(now_ids(&after.taste_at(NOW).unwrap()), ["a", "b", "c", "d", "g"]);
+    }
+
     #[test]
     fn one_song_on_repeat_counts_three_times_a_day() {
         let dir = tempfile::tempdir().unwrap();
@@ -702,6 +825,7 @@ mod tests {
         // 500 plays seven months ago rank below a month-old habit and three plays this week.
         // An undated count comes last, and nothing unplayed appears.
         assert_eq!(artist_ids(&t), ["c", "b", "a", "e"]);
+        assert_eq!(now_ids(&t), artist_ids(&t), "into now follows the same order");
         assert!((t.artists[1].score - decay(2 * DAY) * (1.0 + 3f64.ln())).abs() < 1e-9);
         // Top Songs keeps its window: the seven-month-old habit and the undated song stay out.
         assert_eq!(song_ids(&lib, &t, 10), ["month", "lately"]);
@@ -741,7 +865,7 @@ mod tests {
         assert!(t.top_songs(16).is_empty());
         assert!(t.world_of(20_000).is_none());
         assert!(lib.taste_artists(None).unwrap().is_empty());
-        assert!(lib.world_of(20_000).unwrap().is_none());
+        assert!(lib.world_of().unwrap().is_none());
     }
 
     #[test]
@@ -753,34 +877,31 @@ mod tests {
         assert_eq!(artist_ids(&lib.taste_at(NOW).unwrap()), ["a"]);
     }
 
-    /// Artists `a`..`g`, `a` best. `c` and `f` have too few albums.
     fn world(dir: &tempfile::TempDir) -> Library {
-        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
         let songs: Vec<Song> = names.iter().enumerate().map(|(i, n)| song(&format!("s{n}"), n, 10, Some(NOW - (i as i64 + 1) * DAY))).collect();
-        let albums = [("a", 4), ("b", 5), ("c", 3), ("d", 4), ("e", 9), ("f", 1), ("g", 4)];
+        let albums = [("a", 4), ("b", 5), ("c", 3), ("d", 4), ("e", 9), ("f", 1), ("g", 4), ("h", 4), ("i", 5), ("j", 4), ("k", 4)];
         library(dir, &songs, &albums)
     }
 
     #[test]
-    fn world_of_takes_turns_among_the_top_five_with_four_albums() {
+    fn world_of_takes_turns_among_the_top_eight_with_four_albums() {
         let dir = tempfile::tempdir().unwrap();
         let lib = world(&dir);
         let t = lib.taste_at(NOW).unwrap();
         let candidates: Vec<&str> = t.world_of_candidates().iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(candidates, ["a", "b", "d", "e", "g"]);
-        let day = local_day(NOW);
-        // Five turns in a row show all five, then it starts over.
-        let week: Vec<&str> = (0..6).map(|d| t.world_of(day + d).unwrap().id.as_str()).collect();
-        let mut seen = week[..5].to_vec();
+        assert_eq!(candidates, ["a", "b", "d", "e", "g", "h", "i", "j"]);
+        let turns: Vec<&str> = (0..9).map(|n| t.world_of(n).unwrap().id.as_str()).collect();
+        let mut seen = turns[..8].to_vec();
         seen.sort();
-        assert_eq!(seen, ["a", "b", "d", "e", "g"]);
-        assert_eq!(week[5], week[0]);
-        for pair in week.windows(2) {
+        assert_eq!(seen, candidates);
+        assert_eq!(turns[8], turns[0]);
+        for pair in turns.windows(2) {
             assert_ne!(pair[0], pair[1]);
         }
         // The library's pick is the one for its first turn this launch.
-        assert_eq!(lib.world_of(day).unwrap().unwrap().artist.id, t.world_of(1).unwrap().id);
-        assert!(lib.world_of(day).unwrap().unwrap().own_albums >= WORLD_OF_MIN_ALBUMS);
+        assert_eq!(lib.world_of().unwrap().unwrap().artist.id, t.world_of(1).unwrap().id);
+        assert!(lib.world_of().unwrap().unwrap().own_albums >= WORLD_OF_MIN_ALBUMS);
     }
 
     #[test]
@@ -893,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn back_in_rotation_wants_old_favourites_gone_quiet() {
+    fn back_in_rotation_wants_old_favorites_gone_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let songs = [song("a1", "a", 30, Some(NOW - 200 * DAY)), song("b1", "b", 30, Some(NOW - DAY)), song("c1", "c", 4, Some(NOW - 300 * DAY)), song("d1", "d", 21, Some(NOW - 10 * DAY))];
         let lib = library(&dir, &songs, &[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
@@ -930,7 +1051,6 @@ mod tests {
         let seeds: Vec<String> = t.because_seeds(day).iter().map(|s| s.id.clone()).collect();
         assert_eq!(seeds.len(), 4);
         assert!(!seeds.contains(&world));
-        // Stable all day, and tomorrow starts somewhere else.
         assert_eq!(seeds, t.because_seeds(day).iter().map(|s| s.id.clone()).collect::<Vec<_>>());
         assert_ne!(seeds[0], t.because_seeds(day + 1)[0].id);
         // Nothing asked yet: ask the first seed.
@@ -946,32 +1066,14 @@ mod tests {
     }
 
     #[test]
-    fn home_turn_moves_on_each_launch_and_at_midnight_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = library(&dir, &[song("x", "a", 1, Some(NOW - DAY))], &[("a", 1)]);
-        // First ask this launch: one step on. Then steady for the session.
-        assert_eq!(lib.home_turn(10).unwrap(), 1);
-        assert_eq!(lib.home_turn(10).unwrap(), 1);
-        assert_eq!(lib.clone().home_turn(10).unwrap(), 1);
-        // Local midnight while running: one more.
-        assert_eq!(lib.home_turn(11).unwrap(), 2);
-        assert_eq!(lib.home_turn(11).unwrap(), 2);
-        // The next launch (the library opened again) moves on from the saved turn.
-        drop(lib);
-        let again = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
-        assert_eq!(again.home_turn(11).unwrap(), 3);
-        assert_eq!(again.home_turn(11).unwrap(), 3);
-    }
-
-    #[test]
     fn world_of_and_because_follow_the_turn() {
         let dir = tempfile::tempdir().unwrap();
         let lib = world(&dir);
         let t = lib.taste_at(NOW).unwrap();
-        let first = lib.world_of(5).unwrap().unwrap().artist.id;
+        let first = lib.world_of().unwrap().unwrap().artist.id;
         assert_eq!(first, t.world_of(1).unwrap().id);
         let next = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
-        let second = next.world_of(5).unwrap().unwrap().artist.id;
+        let second = next.world_of().unwrap().unwrap().artist.id;
         assert_eq!(second, t.world_of(2).unwrap().id);
         assert_ne!(first, second);
         assert!(!t.because_seeds(2).iter().any(|s| s.id == second));

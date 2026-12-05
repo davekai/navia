@@ -317,6 +317,15 @@ pub struct Artist {
     pub album: Vec<Album>,
 }
 
+pub const PERFORMER_ROLES: [&str; 3] = ["artist", "albumartist", "maincredit"];
+
+impl Artist {
+    pub fn is_performer(&self) -> bool {
+        let mut roles = self.roles.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).peekable();
+        roles.peek().is_none() || roles.any(|r| PERFORMER_ROLES.iter().any(|p| r.eq_ignore_ascii_case(p)))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ArtistIndex {

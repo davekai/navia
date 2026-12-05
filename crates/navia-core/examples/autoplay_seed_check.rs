@@ -45,7 +45,7 @@ impl Ctx {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut found = engine::deezer_src::seed_sources(db, dz, anchors).await;
             let mut names: Vec<String> = anchors.iter().map(|s| main_artist(s).to_string()).collect();
-            for (a, _) in plan::neighbours(Some(db), anchors, Some(&found)).into_iter().take(engine::deezer_src::TOP_ARTISTS) {
+            for (a, _) in plan::neighbors(Some(db), anchors, Some(&found)).into_iter().take(engine::deezer_src::TOP_ARTISTS) {
                 if let Some(a) = db.artist(&a).ok().flatten() {
                     names.push(a.name);
                 }
@@ -110,13 +110,13 @@ fn pick_seeds(ctx: &mut Ctx, given: &[String]) -> Vec<(String, String)> {
     out
 }
 
-fn neighbourhood(db: &Library, seed: &Song, similar: &[Song], found: Option<&engine::deezer_src::DeezerAnswers>) -> HashSet<String> {
+fn neighborhood(db: &Library, seed: &Song, similar: &[Song], found: Option<&engine::deezer_src::DeezerAnswers>) -> HashSet<String> {
     let mut artists: HashSet<String> = similar.iter().map(artist_key).collect();
     artists.insert(artist_key(seed));
     if let Some(f) = found {
         artists.extend(f.radio.iter().flat_map(|(_, songs)| songs.iter().map(artist_key)));
     }
-    artists.extend(plan::neighbours(Some(db), std::slice::from_ref(seed), found).into_iter().map(|(a, _)| a));
+    artists.extend(plan::neighbors(Some(db), std::slice::from_ref(seed), found).into_iter().map(|(a, _)| a));
     artists
 }
 
@@ -177,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(seed) = db.song(id)? else { continue };
             let similar = ctx.similar(id);
             let found = ctx.deezer(std::slice::from_ref(&seed));
-            let hood = neighbourhood(&db, &seed, &similar, found.as_ref());
+            let hood = neighborhood(&db, &seed, &similar, found.as_ref());
             let server = radio_songs(&seed, &[similar.iter().take(navia_core::autoplay::PER_SEED as usize).cloned().collect()]);
             let queue = taken(&db, std::slice::from_ref(id));
             let mut alone = Autoplay::new();
@@ -189,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let anchors = [seed.clone()];
             let sims = [similar.clone()];
             let none = HashSet::new();
-            let inputs = plan::Inputs { anchors: &anchors, similar: &sims, deezer: found.as_ref(), listenbrainz: &[], recent: &none, fatigue: &Default::default(), day: 0, provisional: false };
+            let inputs = plan::Inputs { anchors: &anchors, similar: &sims, deezer: found.as_ref(), listenbrainz: &[], spotify: &[], recent: &none, fatigue: &Default::default(), day: 0, provisional: false };
             let tiers: HashMap<String, (plan::Source, f32)> = plan::candidates(Some(&db), &inputs, &|_, _| false).into_iter().map(|p| (p.song.id.clone(), (p.tier, p.related))).collect();
             let why_line = |s: &Song| format!("{} {:?} {:.2}", line(s), tiers.get(&s.id).map(|t| t.0), tiers.get(&s.id).map_or(0.0, |t| t.1));
             // After an unrelated session of 5 much-played songs.
@@ -248,7 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("\n=== {} ({why}) {}", line(&seed), if pass { "PASS" } else { "FAIL" });
             println!(
-                "  neighbourhood {:.0}% (Server {:.0}%), alone = after session: {same_after}, leftovers {leftover}, median year gap {} (Server {}), outside & top-100 {famous_outside}, plan {} songs",
+                "  neighborhood {:.0}% (Server {:.0}%), alone = after session: {same_after}, leftovers {leftover}, median year gap {} (Server {}), outside & top-100 {famous_outside}, plan {} songs",
                 ns * 100.0,
                 ss * 100.0,
                 ny.map_or("-".into(), |v| v.to_string()),
@@ -261,7 +261,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  outside & top-100: {}", why_line(s));
             }
             for s in navia.iter().take(10).filter(|s| !hood.contains(&artist_key(s))) {
-                println!("  outside the neighbourhood: {}", why_line(s));
+                println!("  outside the neighborhood: {}", why_line(s));
             }
             if !same_after {
                 println!("  after:  {}", navia_after.iter().take(10).map(line).collect::<Vec<_>>().join(" | "));

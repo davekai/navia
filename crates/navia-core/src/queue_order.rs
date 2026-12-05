@@ -97,6 +97,7 @@ pub enum SourceLink {
     Mix(String),
     Liked,
     Songs,
+    PublicPlaylist(String),
 }
 
 /// What playing an upcoming queue entry does to the queue.

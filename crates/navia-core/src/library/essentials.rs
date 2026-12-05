@@ -1,5 +1,4 @@
 //! home's Essentials: an artist's top songs as the server's integrations rank them (`getTopSongs`),
-//! for the artists this user has really played, best lately first. each
 //! artist's answer is kept for the local day, so home shows what's stored at once and a relaunch
 //! doesn't ask again.
 
@@ -61,7 +60,8 @@ impl Library {
     /// Essentials from what's stored for today, without asking the server.
     pub fn essentials(&self, local_day: i64) -> Result<Vec<Essential>> {
         let mut out = Vec::new();
-        for a in self.taste()?.artists.iter().take(LOOK_AT) {
+        let no = self.not_recommended_filter();
+        for a in self.home_taste()?.artists_now().into_iter().filter(|a| !no.blocks_artist(&a.id)).take(LOOK_AT) {
             if out.len() == ESSENTIALS {
                 break;
             }
@@ -74,11 +74,23 @@ impl Library {
         Ok(out)
     }
 
+    pub fn essential_songs(&self, artist_id: &str, local_day: i64) -> Result<Vec<u32>> {
+        match self.top_songs_for_day(artist_id, local_day)? {
+            Some(ids) => self.essential_rows(&ids),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn essential(&self, artist_id: &str, ids: &[String]) -> Result<Option<Essential>> {
+        let songs = self.essential_rows(ids)?;
+        Ok((songs.len() >= ESSENTIALS_MIN).then(|| Essential { artist_id: artist_id.to_string(), songs }))
+    }
+
+    fn essential_rows(&self, ids: &[String]) -> Result<Vec<u32>> {
         let rows = self.top_song_rows(ids)?;
         let mut versions = HashSet::new();
-        let songs: Vec<u32> = self.songs_by_rowid(&rows)?.into_iter().filter(|(_, s)| versions.insert(song_version(s))).map(|(r, _)| r).collect();
-        Ok((songs.len() >= ESSENTIALS_MIN).then(|| Essential { artist_id: artist_id.to_string(), songs }))
+        let no = self.not_recommended_filter();
+        Ok(self.songs_by_rowid(&rows)?.into_iter().filter(|(_, s)| !no.blocks(s) && versions.insert(song_version(s))).map(|(r, _)| r).collect())
     }
 }
 
@@ -100,9 +112,10 @@ pub async fn top_songs(client: &Client, library: &Library, artist_id: &str, arti
 /// a time, until [`ESSENTIALS`] tiles are found or [`LOOK_AT`] artists were looked at. the tiles are
 /// the same as asking one artist at a time.
 pub async fn refresh_essentials(client: &Client, library: &Library, by_id: bool, local_day: i64) -> Result<Vec<Essential>> {
-    let taste = library.taste()?;
+    let taste = library.home_taste()?;
     let mut artists = Vec::new();
-    for a in taste.artists.iter().take(LOOK_AT) {
+    let no = library.not_recommended_filter();
+    for a in taste.artists_now().into_iter().filter(|a| !no.blocks_artist(&a.id)).take(LOOK_AT) {
         if let Some(artist) = library.artist(&a.id)? {
             artists.push((a.id.clone(), artist.name));
         }

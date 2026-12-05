@@ -510,7 +510,7 @@ pub fn preview_library(lib: &Library, st: &EditorState, max: usize) -> Preview {
             }
         }
     }
-    let order = lib.album_order(AlbumOrder::Name, None, None, None).map(|o| o.rowids).unwrap_or_default();
+    let order = lib.album_order(AlbumOrder::Name, None, &Default::default(), None).map(|o| o.rowids).unwrap_or_default();
     let albums: HashMap<String, AlbumFacts> = lib.albums_by_rowid(&order).unwrap_or_default().into_iter().map(|(_, a)| (a.id.clone(), AlbumFacts::of(&a))).collect();
     let mut eval = Evaluator::new(st, Source::Core, members, today_days());
     let rows = lib.song_order(SongOrder::Title, None).unwrap_or_default();

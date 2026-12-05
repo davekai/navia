@@ -35,6 +35,7 @@ use crate::client::native::SongUpdates;
 use crate::library::{Library, LibraryCounts, RefetchedAlbum};
 use crate::reporting::PlayReporter;
 
+const STAR_BATCH: usize = 100;
 const META_LAST_MARKER: &str = "last_scan_marker";
 const META_LAST_COMPLETED: &str = "last_completed_at";
 const META_NEEDS_RECONCILE: &str = "needs_reconcile";
@@ -91,7 +92,6 @@ pub struct SyncCursor {
     pub scan_marker: Option<String>,
     /// A scan was already running when this generation began.
     pub hold_removal: bool,
-    pub pending_shrink: bool,
 }
 
 /// What finishing a library did.
@@ -312,7 +312,7 @@ pub enum SyncStatus {
     /// Every library's pages were seen to the end.
     Complete,
     /// Stopped early. The next full sync resumes.
-    Cancelled,
+    Canceled,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -352,6 +352,7 @@ pub enum RefreshOutcome {
     Synced(SyncOutcome),
 }
 
+#[derive(Clone)]
 pub struct Syncer {
     client: Client,
     library: Library,
@@ -380,8 +381,7 @@ impl Syncer {
         };
         let status = match self.client.scan_status().await {
             Ok(s) => Some(s),
-            Err(e) if e.is_transient() => return Err(e),
-            // Not implemented here, so sync on schedule instead.
+            Err(e) if e.is_transient() || e.is_auth_failure() => return Err(e),
             Err(_) => None,
         };
         if status.as_ref().is_some_and(|s| s.scanning) {
@@ -507,7 +507,7 @@ impl Syncer {
         }
         let start_status = self.client.scan_status().await.ok();
         let marker = start_status.as_ref().and_then(|s| s.last_scan.clone());
-        let scanning = start_status.as_ref().is_some_and(|s| s.scanning);
+        let scanning = start_status.as_ref().is_none_or(|s| s.scanning);
 
         {
             let f = folders.clone();
@@ -522,7 +522,7 @@ impl Syncer {
         let mut tally = RunTally { songs_total: start_status.as_ref().and_then(|s| s.count).map(|c| c.min(u32::MAX as u64) as u32), libraries, ..Default::default() };
         for (index, folder) in folders.iter().enumerate() {
             let Some(result) = self.sync_library(folder, index, marker.as_deref(), scanning, &mut tally, on_progress).await? else {
-                return self.outcome(SyncPass::Full, SyncStatus::Cancelled, results, started);
+                return self.outcome(SyncPass::Full, SyncStatus::Canceled, results, started);
             };
             any_held |= result.removal_held.is_some();
             results.push(result);
@@ -566,7 +566,7 @@ impl Syncer {
         }
         let start_status = self.client.scan_status().await.ok();
         let marker = start_status.as_ref().and_then(|s| s.last_scan.clone());
-        let scanning = start_status.as_ref().is_some_and(|s| s.scanning);
+        let scanning = start_status.as_ref().is_none_or(|s| s.scanning);
         {
             let f = folders.clone();
             self.library.blocking(move |l| l.replace_libraries(&f)).await?;
@@ -601,7 +601,7 @@ impl Syncer {
                 }
             };
             let Some(result) = result else {
-                return self.outcome(SyncPass::Changes, SyncStatus::Cancelled, results, started);
+                return self.outcome(SyncPass::Changes, SyncStatus::Canceled, results, started);
             };
             any_held |= result.removal_held.is_some();
             results.push(result);
@@ -614,7 +614,6 @@ impl Syncer {
         self.outcome(SyncPass::Changes, SyncStatus::Complete, results, started)
     }
 
-    /// one library's change pass. returns `None` if cancelled: what was stored stays, and the next
     /// pass still finds the rest changed.
     #[allow(clippy::too_many_arguments)]
     async fn changes_in_library(&self, folder: &MusicFolder, generation: i64, updates: Option<SongUpdates>, marker: Option<&str>, scanning: bool, tally: &mut RunTally, on_progress: &(dyn Fn(SyncProgress) + Send + Sync)) -> Result<Option<LibrarySyncResult>> {
@@ -670,7 +669,7 @@ impl Syncer {
             let full = match self.client.album(&album_id).await {
                 Ok(full) => full,
                 // gone since the list was read, so the next pass won't list it either.
-                Err(Error::Subsonic { .. }) => continue,
+                Err(e @ Error::Subsonic { .. }) if !e.is_auth_failure() => continue,
                 Err(e) => return Err(e),
             };
             let song_ids: Vec<String> = full.song.iter().map(|s| s.id.clone()).collect();
@@ -714,13 +713,13 @@ impl Syncer {
             None
         };
 
-        let as_begun = SyncCursor { generation, active: true, phase: SyncPhase::Done, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning, pending_shrink: false };
+        let as_begun = SyncCursor { generation, active: true, phase: SyncPhase::Done, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning };
         let end_status = self.client.scan_status().await.ok();
         let hold = removal_hold(&as_begun, end_status.as_ref());
         let finish = {
             let id = folder.id.clone();
             let seen_count = seen_albums.len();
-            self.library.blocking(move |l| l.finish_changes(&id, generation, &refetched, &vanished, seen_count, seen_artists.as_ref(), hold)).await?
+            self.library.blocking(move |l| l.finish_changes(&id, generation, &refetched, &vanished, seen_count, seen_artists.as_ref(), as_begun.scan_marker.as_deref(), hold)).await?
         };
         Ok(Some(LibrarySyncResult { library_id: folder.id.clone(), removed: finish.removed, removal_held: finish.held }))
     }
@@ -862,9 +861,9 @@ fn has_image_hash(cover: &str) -> bool {
 /// just have shifted past a page boundary.
 fn removal_hold(cursor: &SyncCursor, end: Option<&crate::client::ScanStatus>) -> Option<String> {
     if cursor.hold_removal {
-        return Some("the server was scanning when this sync began".to_string());
+        return Some("the server was scanning, or didn't say, when this sync began".to_string());
     }
-    let end = end?;
+    let Some(end) = end else { return Some("the server's scan status couldn't be read".to_string()) };
     if end.scanning {
         return Some("the server started scanning during this sync".to_string());
     }
@@ -951,6 +950,7 @@ const FETCH_PAUSE: Duration = Duration::from_millis(20);
 /// How long to watch for a playlist's new cover id after an image change, in steps. Navidrome
 /// can take a few seconds to publish it.
 const COVER_FOLLOW_TRIES: usize = 30;
+const EVALUATING_PAUSES: [Duration; 3] = [Duration::from_millis(300), Duration::from_millis(800), Duration::from_millis(2000)];
 const COVER_FOLLOW_PAUSE: Duration = Duration::from_millis(500);
 /// Songs or positions per playlist write sent in the URL, on servers without `formPost`. Small
 /// enough for any server's URL limit with long ids.
@@ -1021,7 +1021,7 @@ impl Syncer {
                 // looks `readonly`, so with `synced_smart` off those aren't fetched either.
                 let may_be_smart = item.readonly.unwrap_or(true);
                 if (smart && self.options.synced_smart) || (!smart && (!current || unfetched) && (self.options.synced_smart || !may_be_smart)) {
-                    let full = self.client.playlist(&id).await?;
+                    let full = self.fetch_playlist(&id).await?;
                     self.library.blocking(move |l| l.store_playlist(&full)).await?;
                     refetched += 1;
                     tokio::time::sleep(FETCH_PAUSE).await;
@@ -1044,7 +1044,7 @@ impl Syncer {
                 updated += 1;
                 continue;
             }
-            let full = self.client.playlist(&id).await?;
+            let full = self.fetch_playlist(&id).await?;
             self.library.blocking(move |l| l.store_playlist(&full)).await?;
             refetched += 1;
             tokio::time::sleep(FETCH_PAUSE).await;
@@ -1083,6 +1083,20 @@ impl Syncer {
         if a != b {
             return Err(PlaylistEditError::Failed("the new order doesn't hold the same songs".to_string()));
         }
+        self.replace_checked(id, expected, order).await
+    }
+
+    pub async fn insert_into_playlist(&self, id: &str, expected: &[String], song_ids: &[String], at: usize) -> std::result::Result<(), PlaylistEditError> {
+        self.editable_header(id).await?;
+        if song_ids.is_empty() {
+            return Ok(());
+        }
+        let at = at.min(expected.len());
+        let order: Vec<String> = expected[..at].iter().chain(song_ids).chain(&expected[at..]).cloned().collect();
+        self.replace_checked(id, expected, &order).await
+    }
+
+    async fn replace_checked(&self, id: &str, expected: &[String], order: &[String]) -> std::result::Result<(), PlaylistEditError> {
         let current = self.client.playlist(id).await.map_err(PlaylistEditError::from)?;
         if !order_editable(&current) {
             let header = Playlist { entry: Vec::new(), ..current };
@@ -1197,6 +1211,10 @@ impl Syncer {
     pub async fn set_playlist_image(&self, id: &str, path: &std::path::Path) -> std::result::Result<Option<String>, PlaylistImageError> {
         let path = path.to_path_buf();
         let bytes = tokio::task::spawn_blocking(move || read_image_file(&path)).await.map_err(|e| PlaylistImageError::File(e.to_string()))??;
+        self.set_playlist_image_bytes(id, bytes).await
+    }
+
+    pub async fn set_playlist_image_bytes(&self, id: &str, bytes: Vec<u8>) -> std::result::Result<Option<String>, PlaylistImageError> {
         let before = self.stored_cover(id).await;
         self.client.set_playlist_image(id, bytes).await?;
         Ok(self.follow_cover(id, before).await)
@@ -1268,7 +1286,7 @@ impl Syncer {
         }
         let saved = self.client.save_smart_playlist(id, &name, &criteria, admin).await?;
         // The save stands even if this fails; opening the playlist fetches it again.
-        if let Ok(full) = self.client.playlist(&saved.id).await {
+        if let Ok(full) = self.fetch_playlist(&saved.id).await {
             let _ = self.library.blocking(move |l| l.store_playlist(&full)).await;
         }
         Ok(saved)
@@ -1308,8 +1326,20 @@ impl Syncer {
     /// Fetch one playlist now. Use when a playlist is opened: smart playlists are only
     /// re-evaluated by the server when fetched, so their stored copy can lag behind.
     pub async fn refresh_playlist(&self, id: &str) -> Result<()> {
-        let full = self.client.playlist(id).await?;
+        let full = self.fetch_playlist(id).await?;
         self.library.blocking(move |l| l.store_playlist(&full)).await
+    }
+
+    async fn fetch_playlist(&self, id: &str) -> Result<crate::client::models::Playlist> {
+        let mut full = self.client.playlist(id).await?;
+        for pause in EVALUATING_PAUSES {
+            if !full.entry.is_empty() || full.song_count.unwrap_or(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+            full = self.client.playlist(id).await?;
+        }
+        Ok(full)
     }
 
     /// asks the server what changed since the last look and brings only that in: the library
@@ -1340,6 +1370,21 @@ impl Syncer {
         out.stars = a.stars_changed > 0;
         out.plays = a.songs_changed > 0 || a.albums_refetched > 0 || a.history;
         Ok(out)
+    }
+
+    pub async fn refresh_stars(&self) -> Result<()> {
+        let starred = self.client.starred2().await?;
+        self.library.blocking(move |l| l.apply_starred(&starred)).await?;
+        Ok(())
+    }
+
+    pub async fn set_songs_starred(&self, ids: &[String], on: bool) -> Result<()> {
+        for chunk in ids.chunks(STAR_BATCH) {
+            self.client.star_songs(chunk, on).await?;
+            let chunk = chunk.to_vec();
+            self.library.blocking(move |l| chunk.iter().try_for_each(|id| l.set_starred(super::StarTable::Song, id, on))).await?;
+        }
+        Ok(())
     }
 
     /// Update stars and play counts without a catalog sync. Costs one `getStarred2` plus a page
@@ -1437,6 +1482,11 @@ impl BackgroundRefresh {
                 tokio::select! {
                     _ = stopped.notified() => break,
                     _ = tokio::time::sleep_until(wake) => {}
+                }
+                if syncer.client.login_refused() {
+                    next_tick = tokio::time::Instant::now() + interval;
+                    history_at = None;
+                    continue;
                 }
                 if tokio::time::Instant::now() < next_tick {
                     let (_, retry) = syncer.refresh_play_history().await;

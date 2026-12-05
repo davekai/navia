@@ -148,15 +148,23 @@ impl Title {
     }
 }
 
-/// An album's name for comparing: edition notes and " - Single" / " - EP" off.
-pub fn album_key(album: &str) -> String {
+fn album_title(album: &str) -> Title {
     let mut a = album.trim().to_string();
     for suffix in [" - Single", " - EP"] {
         if a.to_lowercase().ends_with(&suffix.to_lowercase()) {
             a.truncate(a.len() - suffix.len());
         }
     }
-    Title::parse(&a).core
+    Title::parse(&a)
+}
+
+pub fn album_key(album: &str) -> String {
+    album_title(album).core
+}
+
+pub fn same_album(a: &str, b: &str) -> bool {
+    let (a, b) = (album_title(a), album_title(b));
+    !a.core.is_empty() && a == b
 }
 
 /// a song title for comparing: feature credits and edition notes off, as [`key`].
@@ -416,6 +424,17 @@ mod tests {
         // Only the same remix by the same remixer matches.
         let remix = track("Song - Kygo Remix", "Main; Kygo", "Song (Remixes)", 200);
         assert_eq!(pick(&remix, vec![song("x", "Song (Other Remix)", "Main", "R", 200), song("k", "Song (Kygo Remix)", "Main", "R", 200)]).as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn same_album_ignores_edition_notes_only() {
+        assert!(same_album("ye (explicit)", "ye"));
+        assert!(same_album("Red (Deluxe Edition) (deluxe edition)", "Red (Deluxe Edition)"));
+        assert!(same_album("Starboy (Deluxe) (deluxe, explicit)", "Starboy"));
+        assert!(same_album("÷ (Deluxe)", "÷ (Deluxe)"));
+        assert!(!same_album("First Light (Live)", "First Light"));
+        assert!(!same_album("4: The Remix", "4"));
+        assert!(!same_album("?", "?"));
     }
 
     #[test]

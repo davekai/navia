@@ -77,7 +77,6 @@ impl Canvas {
         }
     }
 
-    /// a soft round patch of colour that fades to nothing at `r` (all in fractions of the side).
     fn blob(&mut self, x: f32, y: f32, r: f32, col: Rgb, a: f32) {
         let s = self.s;
         let stops = vec![
@@ -328,7 +327,6 @@ struct Art {
     ink: Color,
 }
 
-/// each style's art without a title, per size, with the title colour it takes; typing only redraws the title.
 fn art(id: &str, size: u32) -> Option<(Pixmap, Color)> {
     static CACHE: OnceLock<Mutex<HashMap<(String, u32), Art>>> = OnceLock::new();
     let key = (id.to_string(), size);
@@ -376,7 +374,7 @@ mod tests {
             assert_eq!(rgba.len(), 200 * 200 * 4, "{}", style.id);
             assert!(rgba.chunks_exact(4).all(|p| p[3] == 255), "{} is opaque", style.id);
             let first = &rgba[..4];
-            assert!(rgba.chunks_exact(4).any(|p| p != first), "{} is not one flat colour", style.id);
+            assert!(rgba.chunks_exact(4).any(|p| p != first), "{} is not one flat color", style.id);
         }
     }
 

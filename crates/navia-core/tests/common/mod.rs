@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod http;
+pub mod spotify;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,7 @@ pub struct State {
     pub cover_png: Option<Vec<u8>>,
     /// serve them as `Cache-Control: no-store`, as Navidrome does its placeholder.
     pub cover_no_store: bool,
+    pub cover_sizes: Vec<Option<u32>>,
     /// Every endpoint hit, in order.
     pub calls: Vec<String>,
     /// the album id of every `getAlbum`, in order.
@@ -69,6 +71,7 @@ pub struct State {
     pub playlist_creates: Vec<(String, String, Vec<String>)>,
     /// every request in order: how it was sent and where its parameters were.
     pub sent: Vec<Sent>,
+    pub starred_songs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +139,17 @@ fn album_entry(st: &State, first: &FakeSong) -> Value {
     v
 }
 
+fn fit_cover(png: &[u8], size: Option<u32>) -> Vec<u8> {
+    let Some(size) = size.filter(|s| *s > 0) else { return png.to_vec() };
+    let image = image::load_from_memory(png).unwrap();
+    if image.width().max(image.height()) <= size {
+        return png.to_vec();
+    }
+    let mut out = Vec::new();
+    image.resize(size, size, image::imageops::FilterType::CatmullRom).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
 struct Fake(Shared);
 
 impl Respond for Fake {
@@ -155,6 +169,19 @@ impl Respond for Fake {
         let os = st.open_subsonic;
         match endpoint.as_str() {
             "ping" => ok(json!({}), os),
+            "star" | "unstar" if st.starred_songs.is_some() => {
+                let ids: Vec<String> = every.iter().filter(|(k, _)| k == "id").map(|(_, v)| v.clone()).collect();
+                let starred = st.starred_songs.as_mut().unwrap();
+                starred.retain(|s| !ids.contains(s));
+                if endpoint == "star" {
+                    starred.extend(ids);
+                }
+                ok(json!({}), os)
+            }
+            "getStarred2" if st.starred_songs.is_some() => {
+                let songs: Vec<Value> = st.starred_songs.as_ref().unwrap().iter().map(|id| json!({"id": id, "title": id, "starred": "2026-03-01T00:00:00Z"})).collect();
+                ok(json!({"starred2": {"song": songs}}), os)
+            }
             "getOpenSubsonicExtensions" => {
                 let list: Vec<Value> = st.extensions.iter().map(|(n, v)| json!({"name": n, "versions": v})).collect();
                 ok(json!({"openSubsonicExtensions": list}), os)
@@ -178,7 +205,7 @@ impl Respond for Fake {
                     ok(json!({"shares": {}}), os)
                 }
             }
-            "getArtistInfo2" => ok(json!({"artistInfo2": {"biography": "Bio."}}), os),
+            "getArtistInfo2" if !st.canned.contains_key("getArtistInfo2") => ok(json!({"artistInfo2": {"biography": "Bio."}}), os),
             "getTopSongs" => ok(json!({"topSongs": {"song": [{"id": "x", "title": "T"}]}}), os),
             "search3" => {
                 st.search_calls += 1;
@@ -284,11 +311,15 @@ impl Respond for Fake {
                 Some(bytes) => ResponseTemplate::new(200).insert_header("Content-Type", "audio/wav").set_body_bytes(bytes),
                 None => ResponseTemplate::new(404),
             },
-            "getCoverArt" => match &st.cover_png {
-                Some(png) if st.cover_no_store => ResponseTemplate::new(200).insert_header("Content-Type", "image/png").insert_header("Cache-Control", "no-store").set_body_bytes(png.clone()),
-                Some(png) => ResponseTemplate::new(200).insert_header("Content-Type", "image/png").set_body_bytes(png.clone()),
-                None => ResponseTemplate::new(404),
-            },
+            "getCoverArt" => {
+                let size = param("size").and_then(|s| s.parse::<u32>().ok());
+                st.cover_sizes.push(size);
+                match &st.cover_png {
+                    Some(png) if st.cover_no_store => ResponseTemplate::new(200).insert_header("Content-Type", "image/png").insert_header("Cache-Control", "no-store").set_body_bytes(png.clone()),
+                    Some(png) => ResponseTemplate::new(200).insert_header("Content-Type", "image/png").set_body_bytes(fit_cover(png, size)),
+                    None => ResponseTemplate::new(404),
+                }
+            }
             other => {
                 let key = param("id").map(|id| format!("{other}:{id}"));
                 let turn = [key.clone(), Some(other.to_string())].into_iter().flatten().find(|k| st.turns.contains_key(k));
@@ -306,6 +337,20 @@ impl Respond for Fake {
     }
 }
 
+fn raise_open_files() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 4096 {
+                limit.rlim_cur = limit.rlim_max.min(4096);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        });
+    }
+}
+
 pub struct FakeServer {
     pub server: MockServer,
     pub state: Shared,
@@ -313,6 +358,7 @@ pub struct FakeServer {
 
 impl FakeServer {
     pub async fn start(state: State) -> Self {
+        raise_open_files();
         let state = Arc::new(Mutex::new(state));
         let server = MockServer::start().await;
         Mock::given(path_regex(r"^/rest/.*$")).respond_with(Fake(state.clone())).mount(&server).await;

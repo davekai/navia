@@ -118,7 +118,7 @@ mod tests {
             })
             .collect();
         let r = rhythm(&mono, rate).unwrap();
-        // aubio's own estimate is quantised to whole analysis steps (about 1% here).
+        // aubio's own estimate is quantized to whole analysis steps (about 1% here).
         assert!((r.bpm - 120.0).abs() < 3.0, "{} BPM", r.bpm);
         assert!(r.beats_ms.len() > 30, "{} beats", r.beats_ms.len());
         let late: Vec<f32> = r.beats_ms.iter().filter(|b| **b > 5_000.0).map(|b| (b % 500.0).min(500.0 - b % 500.0)).collect();

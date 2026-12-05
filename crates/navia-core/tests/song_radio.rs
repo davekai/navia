@@ -45,11 +45,22 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
-    let mut songs = vec![with(song("seed", "Seed Song", "Seed Band", "First", "1"), json!({"duration": 200, "genre": "Rock", "year": 1990}))];
+    setup_with("Seed Band", SIMILAR, &[]).await
+}
+
+fn similar_json(id: &str, title: &str, artist: &str, album: &str, secs: u64) -> Value {
+    json!({"id": id, "title": title, "artist": artist, "artistId": format!("ar-{artist}"), "artists": [{"id": format!("ar-{artist}"), "name": artist}], "album": album, "albumId": format!("al-{album}"), "duration": secs, "genre": "Rock", "year": 1991})
+}
+
+async fn setup_with(seed_artist: &str, similar_songs: &[(&str, &str, &str, &str, u64)], more: &[(&str, &str, &str, &str, u64)]) -> Setup {
+    let mut songs = vec![with(song("seed", "Seed Song", seed_artist, "First", "1"), json!({"duration": 200, "genre": "Rock", "year": 1990}))];
     let mut similar = Vec::new();
-    for (id, title, artist, album, secs) in SIMILAR {
+    for (id, title, artist, album, secs) in similar_songs {
         songs.push(with(song(id, title, artist, album, "1"), json!({"duration": secs, "genre": "Rock", "year": 1991})));
-        similar.push(json!({"id": id, "title": title, "artist": artist, "artistId": format!("ar-{artist}"), "artists": [{"id": format!("ar-{artist}"), "name": artist}], "album": album, "albumId": format!("al-{album}"), "duration": secs, "genre": "Rock", "year": 1991}));
+        similar.push(similar_json(id, title, artist, album, *secs));
+    }
+    for (id, title, artist, album, secs) in more {
+        songs.push(with(song(id, title, artist, album, "1"), json!({"duration": secs, "genre": "Rock", "year": 1991})));
     }
     let state = State { folders: vec![("1".into(), "Music".into())], open_subsonic: true, last_scan: Some("2026-01-01T00:00:00Z".into()), songs, ..Default::default() };
     let server = FakeServer::start(state).await;
@@ -78,7 +89,7 @@ async fn a_search_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_aut
     assert_eq!(engine::mode(&s.library), AutoplayMode::Navia, "Navia is the default");
     let client = s.server.read_only_client();
     for _ in 0..5 {
-        let radio = radio_with(&client, &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz() }, "seed").await;
+        let radio = radio_with(&client, &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz(), spotify: None }, "seed").await;
         let ids: Vec<&str> = radio.iter().map(|s| s.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort();
@@ -100,8 +111,32 @@ async fn a_search_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_aut
 async fn a_radio_in_the_server_mode_is_the_servers_order_as_before() {
     let s = setup().await;
     engine::set_mode(&s.library, AutoplayMode::Server).unwrap();
-    let radio = radio_with(&s.server.read_only_client(), &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz() }, "seed").await;
+    let radio = radio_with(&s.server.read_only_client(), &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz(), spotify: None }, "seed").await;
     let ids: Vec<&str> = radio.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, ["fa1", "fa2", "fa3", "inst", "short", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8"]);
     assert!(s.deezer.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_radio_the_server_names_nothing_for_widens_through_the_seed_artists_neighbors() {
+    let own: Vec<(String, String)> = (1..=6).map(|i| (format!("own{i}"), format!("Own {i}"))).collect();
+    let near: Vec<(String, String)> = (1..=12).map(|i| (format!("near{i}"), format!("Near {i}"))).collect();
+    let mut more: Vec<(&str, &str, &str, &str, u64)> = own.iter().map(|(id, t)| (id.as_str(), t.as_str(), "Lone Band", "First", 200)).collect();
+    more.extend(near.iter().map(|(id, t)| (id.as_str(), t.as_str(), "Near Act", "Near Album", 200)));
+    let s = setup_with("Lone Band", &[], &more).await;
+    {
+        let mut st = s.server.state.lock().unwrap();
+        st.canned.insert("getSimilarSongs2".into(), json!({"similarSongs2": {"song": []}}));
+        st.canned.insert("getArtistInfo2".into(), json!({"artistInfo2": {"similarArtist": [{"id": "ar-Near Act", "name": "Near Act"}]}}));
+    }
+    let client = s.server.read_only_client();
+    let (deezer, listenbrainz) = (fast(&s.deezer), no_listenbrainz());
+    let ext = || Externals { deezer: &deezer, listenbrainz: &listenbrainz, spotify: None };
+    let radio = radio_with(&client, &s.library, ext(), "seed").await;
+    let near_count = radio.iter().filter(|s| s.id.starts_with("near")).count();
+    assert!(near_count >= 5, "the neighbor's songs come in: {:?}", radio.iter().map(|s| s.id.as_str()).collect::<Vec<_>>());
+    let asked = |s: &Setup| s.server.state.lock().unwrap().calls.iter().filter(|c| c.as_str() == "getArtistInfo2").count();
+    assert_eq!(asked(&s), 1);
+    radio_with(&client, &s.library, ext(), "seed").await;
+    assert_eq!(asked(&s), 1, "asked once a day");
 }

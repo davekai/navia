@@ -252,7 +252,7 @@ async fn cancellation_stops_between_pages_and_resumes() {
     let s = syncer(&server, &fx.library);
     let flag = s.cancel_flag();
     let outcome = s.full_sync(&|p| if p.offset >= 25 { flag.store(true, Ordering::Release) }).await.unwrap();
-    assert_eq!(outcome.status, SyncStatus::Cancelled);
+    assert_eq!(outcome.status, SyncStatus::Canceled);
     assert!(outcome.counts.songs < 200);
     s.cancel_flag().store(false, Ordering::Release);
     assert_eq!(s.full_sync(&|_| {}).await.unwrap().status, SyncStatus::Complete);
@@ -410,7 +410,7 @@ async fn a_mass_vanishing_holds_removal_and_the_next_refresh_is_full() {
 /// a change pass stopped part-way keeps what it stored. a changed album's row is only written at the
 /// end, so the next pass still sees it changed and fetches it again, and nothing is lost.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_change_pass_leaves_the_rest_for_the_next() {
+async fn a_canceled_change_pass_leaves_the_rest_for_the_next() {
     let server = FakeServer::start(state(many(60, "1", "a"), &[("1", "Main")])).await;
     let fx = fixture();
     let s = syncer(&server, &fx.library);
@@ -425,7 +425,7 @@ async fn a_cancelled_change_pass_leaves_the_rest_for_the_next() {
     let flag = s.cancel_flag();
     let first = s.refresh(false, &|p| if p.phase == navia_core::library::sync::SyncPhase::Songs && p.offset > 0 { flag.store(true, Ordering::Release) }).await.unwrap();
     let RefreshOutcome::Synced(first) = first else { panic!("{first:?}") };
-    assert_eq!(first.status, SyncStatus::Cancelled);
+    assert_eq!(first.status, SyncStatus::Canceled);
     let fetched = album_calls(&server).len();
     assert!(fetched < 6, "{fetched}");
 
@@ -609,21 +609,80 @@ async fn a_scan_during_sync_holds_removal_until_the_next_sync() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sudden_mass_shrink_needs_a_second_sync_to_confirm() {
+async fn a_mass_shrink_is_kept_until_the_server_scans_again() {
     let server = FakeServer::start(state(many(200, "1", "a"), &[("1", "Main")])).await;
     let fx = fixture();
     let s = syncer(&server, &fx.library);
     s.full_sync(&|_| {}).await.unwrap();
-    {
-        let mut st = server.state.lock().unwrap();
-        st.songs.truncate(40);
+    let all = server.state.lock().unwrap().songs.clone();
+    server.state.lock().unwrap().songs.truncate(140);
+    new_scan(&server, "2026-02-02T00:00:00Z");
+    for _ in 0..3 {
+        let outcome = s.full_sync(&|_| {}).await.unwrap();
+        assert!(outcome.libraries[0].removal_held.is_some());
+        assert_eq!(fx.library.counts().unwrap().songs, 200);
     }
+    server.state.lock().unwrap().songs = all;
+    new_scan(&server, "2026-02-03T00:00:00Z");
     let outcome = s.full_sync(&|_| {}).await.unwrap();
-    assert!(outcome.libraries[0].removal_held.is_some());
+    assert!(outcome.libraries[0].removal_held.is_none());
+    assert_eq!(outcome.counts.songs, 200);
+    server.state.lock().unwrap().songs.truncate(40);
+    new_scan(&server, "2026-02-04T00:00:00Z");
+    assert!(s.full_sync(&|_| {}).await.unwrap().libraries[0].removal_held.is_some());
     assert_eq!(fx.library.counts().unwrap().songs, 200);
+    new_scan(&server, "2026-02-05T00:00:00Z");
     let outcome = s.full_sync(&|_| {}).await.unwrap();
     assert!(outcome.libraries[0].removal_held.is_none());
     assert_eq!(outcome.counts.songs, 40);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_artist_list_keeps_the_artists() {
+    use wiremock::matchers::{path_regex, query_param};
+    let server = FakeServer::start(state(many(60, "1", "a"), &[("1", "Main")])).await;
+    let fx = fixture();
+    let s = syncer(&server, &fx.library);
+    s.full_sync(&|_| {}).await.unwrap();
+    let artists = fx.library.counts().unwrap().artists;
+    assert!(artists > 0);
+    let empty = serde_json::json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "openSubsonic": true, "searchResult3": {}}});
+    wiremock::Mock::given(path_regex("search3"))
+        .and(query_param("songCount", "0"))
+        .and(query_param("albumCount", "0"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(empty))
+        .with_priority(1)
+        .mount(&server.server)
+        .await;
+    new_scan(&server, "2026-02-02T00:00:00Z");
+    let outcome = s.full_sync(&|_| {}).await.unwrap();
+    assert!(outcome.libraries[0].removal_held.is_some());
+    assert_eq!(fx.library.counts().unwrap().artists, artists);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_scan_status_holds_removal() {
+    use wiremock::matchers::path_regex;
+    let server = FakeServer::start(state(many(60, "1", "a"), &[("1", "Main")])).await;
+    let fx = fixture();
+    let s = syncer(&server, &fx.library);
+    s.full_sync(&|_| {}).await.unwrap();
+    server.state.lock().unwrap().songs.retain(|x| x.id != "a59");
+    struct While(Arc<std::sync::atomic::AtomicBool>);
+    impl wiremock::Match for While {
+        fn matches(&self, _: &wiremock::Request) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    wiremock::Mock::given(path_regex("getScanStatus")).and(While(failing.clone())).respond_with(wiremock::ResponseTemplate::new(500)).with_priority(1).mount(&server.server).await;
+    let outcome = s.full_sync(&|_| {}).await.unwrap();
+    assert!(outcome.libraries[0].removal_held.is_some());
+    assert_eq!(fx.library.counts().unwrap().songs, 60);
+    failing.store(false, Ordering::SeqCst);
+    let outcome = s.full_sync(&|_| {}).await.unwrap();
+    assert!(outcome.libraries[0].removal_held.is_none());
+    assert_eq!(outcome.counts.songs, 59);
 }
 
 #[tokio::test(flavor = "multi_thread")]

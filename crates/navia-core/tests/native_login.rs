@@ -102,7 +102,7 @@ async fn a_token_the_server_keeps_refusing_is_not_retried_in_a_loop() {
 }
 
 #[tokio::test]
-async fn retry_after_is_honoured_over_a_shorter_backoff() {
+async fn retry_after_is_honored_over_a_shorter_backoff() {
     let server = FakeServer::start(State::default()).await;
     login_refused(&server, 429, Some("1"), 1).await;
     login_gives(&server, "jwt", None, 2).await;

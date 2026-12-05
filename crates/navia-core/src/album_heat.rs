@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::client::Song;
 use crate::deezer::{AlbumTrack, Deezer, DeezerError, gate, store, stored, touch};
-use crate::lanyard::matching::key;
+use crate::lanyard::matching::{bare_title, first_credited, key, names, same_album};
 use crate::library::Library;
 
 const DAY_MS: i64 = 86_400_000;
@@ -21,6 +21,7 @@ const HEAT_MISS_KEEP_MS: i64 = DAY_MS;
 /// nothing waits on the answer, so the lookup takes its turn behind every other Deezer request.
 const LOOKUP_TIME: Duration = Duration::from_secs(600);
 const KEY_PREFIX: &str = "album_heat:";
+const ISRC_TRIES: usize = 3;
 
 fn cache_key(album_id: &str) -> String {
     format!("{KEY_PREFIX}{album_id}")
@@ -59,7 +60,10 @@ pub async fn album_heat(db: &Library, deezer: &Deezer, album_id: &str) -> HashMa
             store(db, &k, &serde_json::to_string(&heat).unwrap_or_default(), now);
             heat
         }
-        Err(_) => stale.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!("album heat for {album_id} failed: {e}");
+            stale.unwrap_or_default()
+        }
     }
 }
 
@@ -70,34 +74,60 @@ pub fn kept_album_heat(db: &Library, album_id: &str) -> Option<HashMap<String, u
 
 async fn look_up(db: &Library, deezer: &Deezer, album_id: &str, songs: &[Song], deadline: Instant) -> Result<HashMap<String, u64>, DeezerError> {
     let mut tried = HashSet::new();
-    if let Some(isrc) = songs.iter().find_map(|s| s.isrc.iter().find(|i| !i.trim().is_empty())) {
-        match deezer.track_by_isrc(isrc.trim(), deadline).await {
-            Ok(body) => {
-                if let Some(id) = body.pointer("/album/id").and_then(serde_json::Value::as_u64).filter(|id| *id > 0) {
-                    tried.insert(id);
-                    let heat = match_tracks(songs, &deezer.album_tracks(id, deadline).await?);
-                    if covers(&heat, songs) {
-                        return Ok(heat);
-                    }
-                }
-            }
-            Err(DeezerError::Api { .. }) => {}
+    let mut isrcs: Vec<&str> = Vec::new();
+    for isrc in songs.iter().flat_map(|s| s.isrc.first()).map(|i| i.trim()).filter(|i| !i.is_empty()) {
+        if !isrcs.contains(&isrc) {
+            isrcs.push(isrc);
+        }
+    }
+    for isrc in isrcs.into_iter().take(ISRC_TRIES) {
+        let body = match deezer.track_by_isrc(isrc, deadline).await {
+            Ok(body) => body,
+            Err(DeezerError::Api { .. }) => continue,
             Err(e) => return Err(e),
+        };
+        let Some(id) = body.pointer("/album/id").and_then(serde_json::Value::as_u64).filter(|id| *id > 0 && !tried.contains(id)) else {
+            continue;
+        };
+        tried.insert(id);
+        if let Some(heat) = album_heat_of(deezer, id, songs, deadline).await? {
+            return Ok(heat);
         }
     }
     let album = db.album(album_id).ok().flatten();
     let title = album.as_ref().map(|a| a.name.clone()).or_else(|| songs[0].album.clone()).unwrap_or_default();
     let artist = album.and_then(|a| a.artist).or_else(|| songs[0].artist.clone()).unwrap_or_default();
-    let (title_key, artist_key) = (key(&title), key(&artist));
-    if title_key.is_empty() || artist_key.is_empty() {
+    let artists = names(&artist);
+    if key(&title).is_empty() || artists.is_empty() {
         return Ok(HashMap::new());
     }
-    let found = deezer.search_album(&artist, &title, deadline).await?;
-    let Some(hit) = found.into_iter().find(|a| !tried.contains(&a.id) && key(&a.title) == title_key && key(&a.artist.name) == artist_key) else {
-        return Ok(HashMap::new());
+    // edition notes ("(explicit)", "(Deluxe Edition)") make Deezer's search find nothing, so the bare title goes first.
+    let mut queries = vec![bare_title(&title)];
+    if queries[0] != title.trim() {
+        queries.push(title.trim());
+    }
+    for query in queries.into_iter().filter(|q| !q.is_empty()) {
+        let found = deezer.search_album(first_credited(&artist), query, deadline).await?;
+        for hit in found.into_iter().filter(|a| same_album(&a.title, &title) && names(&a.artist.name).iter().any(|n| artists.contains(n))) {
+            if !tried.insert(hit.id) {
+                continue;
+            }
+            if let Some(heat) = album_heat_of(deezer, hit.id, songs, deadline).await? {
+                return Ok(heat);
+            }
+        }
+    }
+    Ok(HashMap::new())
+}
+
+async fn album_heat_of(deezer: &Deezer, id: u64, songs: &[Song], deadline: Instant) -> Result<Option<HashMap<String, u64>>, DeezerError> {
+    let tracks = match deezer.album_tracks(id, deadline).await {
+        Ok(tracks) => tracks,
+        Err(DeezerError::Api { .. }) => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let heat = match_tracks(songs, &deezer.album_tracks(hit.id, deadline).await?);
-    Ok(if covers(&heat, songs) { heat } else { HashMap::new() })
+    let heat = match_tracks(songs, &tracks);
+    Ok(covers(&heat, songs).then_some(heat))
 }
 
 /// at least half the album's songs found, so a single or another release isn't taken for it.
@@ -172,11 +202,15 @@ mod tests {
     }
 
     fn library(songs: &[Song], open: bool) -> (tempfile::TempDir, Library) {
+        library_as(songs, open, "First Light", "Seed Band")
+    }
+
+    fn library_as(songs: &[Song], open: bool, name: &str, artist: &str) -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
         lib.replace_libraries(&[MusicFolder { id: "1".into(), name: "L".into() }]).unwrap();
         let cur = lib.begin_sync("1", None, false).unwrap();
-        lib.apply_albums("1", &cur, 1, &[Album { id: "al".into(), name: "First Light".into(), artist: Some("Seed Band".into()), ..Default::default() }]).unwrap();
+        lib.apply_albums("1", &cur, 1, &[Album { id: "al".into(), name: name.into(), artist: Some(artist.into()), ..Default::default() }]).unwrap();
         lib.apply_songs("1", &cur, 2, songs).unwrap();
         crate::deezer::set_setting(&lib, Some(open)).unwrap();
         (dir, lib)
@@ -297,5 +331,39 @@ mod tests {
         let songs = [song("a", "Interlude", 2, 60, &[]), song("b", "Interlude", 4, 60, &[])];
         let tracks: Vec<AlbumTrack> = [(1, 2, 10), (2, 4, 40)].iter().map(|&(id, pos, rank)| AlbumTrack { id, title: "Interlude".into(), title_short: "Interlude".into(), duration: Some(60), rank, track_position: Some(pos), disk_number: Some(1), ..Default::default() }).collect();
         assert_eq!(match_tracks(&songs, &tracks), HashMap::from([("a".to_string(), 10), ("b".to_string(), 40)]));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_release_and_edition_notes_still_find_the_album() {
+        let songs = [song("a", "Opening", 1, 200, &["USAAA0000009"]), song("b", "Middle", 2, 210, &[])];
+        let (_d, db) = library_as(&songs, true, "First Light (explicit)", "Seed Band • Guest");
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/track/isrc:USAAA0000009")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 9, "album": {"id": 70, "title": "First Light"}}))).mount(&server).await;
+        let no_data = json!({"error": {"type": "DataException", "message": "no data", "code": 800}});
+        Mock::given(method("GET")).and(path("/album/70/tracks")).respond_with(ResponseTemplate::new(200).set_body_json(no_data)).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/search/album"))
+            .and(query_param("q", "artist:\"Seed Band\" album:\"First Light\""))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": 76, "title": "First Light (Live)", "artist": {"id": 1, "name": "Seed Band"}}, {"id": 77, "title": "First Light", "artist": {"id": 1, "name": "Seed Band"}}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/search/album")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []}))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/album/77/tracks")).respond_with(ResponseTemplate::new(200).set_body_json(tracks())).mount(&server).await;
+        let heat = album_heat(&db, &client(&server), "al").await;
+        assert_eq!(heat, HashMap::from([("a".to_string(), 500000), ("b".to_string(), 800000)]));
+        assert_eq!(paths(&server).await, ["/track/isrc:USAAA0000009", "/album/70/tracks", "/search/album", "/album/77/tracks"], "neither the live album nor the full title is asked");
+        assert_eq!(kept_album_heat(&db, "al"), Some(heat));
+    }
+
+    #[tokio::test]
+    async fn a_release_with_no_tracks_anywhere_is_kept_as_a_miss() {
+        let songs = [song("a", "Opening", 1, 200, &["USAAA0000009"])];
+        let (_d, db) = library_as(&songs, true, "First Light (explicit)", "Seed Band");
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/track/isrc:USAAA0000009")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 9, "album": {"id": 70}}))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/album/70/tracks")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"error": {"type": "DataException", "message": "no data", "code": 800}}))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/search/album")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []}))).mount(&server).await;
+        assert!(album_heat(&db, &client(&server), "al").await.is_empty());
+        assert_eq!(kept_album_heat(&db, "al"), Some(HashMap::new()), "the miss is kept, so the page isn't asked again on every visit");
     }
 }

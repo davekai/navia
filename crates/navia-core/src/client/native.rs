@@ -192,6 +192,7 @@ impl Client {
 
     fn native_hold(&self, endpoint: &str) -> Result<()> {
         self.offline_switch().check()?;
+        self.form_post().check_login(endpoint)?;
         match self.native_retry_in() {
             Some(wait) => Err(Error::Waiting { endpoint: endpoint.to_string(), seconds: wait.as_secs_f64().ceil() as u64 }),
             None => Ok(()),
@@ -250,6 +251,9 @@ impl Client {
         let body = json!({"username": config.credentials.username(), "password": config.credentials.password()});
         let response = self.native_send(self.inner.http.post(url).json(&body), "auth/login").await?;
         let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.form_post().settle(super::login::Verdict::Refused);
+        }
         if !status.is_success() {
             return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "auth/login".to_string() });
         }
@@ -678,8 +682,7 @@ impl Client {
     }
 }
 
-/// a `Retry-After` in seconds, the form Navidrome's limiter sends.
-fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     let value = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     value.trim().parse::<u64>().ok().map(Duration::from_secs)
 }

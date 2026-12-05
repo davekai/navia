@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use navia_core::audio::output::CaptureBuffer;
 use navia_core::audio::player::{OutputPolicy as CorePolicy, Player, PlayerConfig, PlayerEvent, PlayerStatus as CoreStatus, QueueItem as CoreQueueItem, Repeat as CoreRepeat};
+use navia_core::audio::sleep::SleepTimer;
 use navia_core::client::{Album, Artist, Credentials, Playlist, Song, WritePolicy};
 use navia_core::library::{AlbumSort as CoreAlbumSort, SongSort as CoreSongSort};
 use navia_core::session::{Session, SessionConfig};
@@ -23,6 +24,15 @@ mod queue_api;
 
 mod smart_api;
 mod upcoming_api;
+mod roundup_api;
+mod top_api;
+mod artist_picks_api;
+mod search_history_api;
+mod not_recommended_api;
+pub use roundup_api::*;
+mod import_api;
+mod spotify_connect_api;
+mod spotify_search_api;
 pub use upcoming_api::*;
 pub use queue_api::*;
 
@@ -131,6 +141,14 @@ pub struct AlbumRow {
     pub edition: Option<String>,
     /// by the first-release date, so a reissue isn't new.
     pub new_release: bool,
+    pub release_day: Option<i64>,
+    pub added_day: Option<i64>,
+}
+
+#[derive(uniffi::Record)]
+pub struct NewReleasesRow {
+    pub albums: Vec<AlbumRow>,
+    pub year: Option<i32>,
 }
 
 #[derive(uniffi::Record)]
@@ -141,11 +159,15 @@ pub struct DiscTitleRow {
 
 pub(crate) fn album_row(rowid: Option<u32>, a: Album) -> AlbumRow {
     let new_release = navia_core::upcoming::is_new_release(&a, navia_core::library::taste::local_day(navia_core::library::taste::now_unix()));
+    let release_day = navia_core::upcoming::release_day(&a);
+    let added_day = a.created.as_deref().and_then(navia_core::queue_sync::parse_iso8601_ms).map(|ms| navia_core::library::taste::local_day(ms as i64 / 1000));
     let genre = a.genre.or_else(|| a.genres.into_iter().next().map(|g| g.name));
     let explicit = navia_core::client::is_explicit(a.explicit_status.as_deref());
     let disc_titles = a.disc_titles.into_iter().filter(|d| !d.title.trim().is_empty()).map(|d| DiscTitleRow { disc: d.disc, title: d.title }).collect();
     AlbumRow {
         new_release,
+        release_day,
+        added_day,
         id: a.id,
         // Shown without the version Navidrome appends to the name. The version is `edition`.
         name: navia_core::display::album_name(&a.name, a.version.as_deref()).into_owned(),
@@ -222,7 +244,7 @@ pub struct SearchResultsRow {
     pub artists: Vec<ArtistRow>,
     pub albums: Vec<AlbumRow>,
     pub songs: Vec<SongRow>,
-    /// The list whose first item is the best overall match. Only an artist here makes the top result an artist.
+    pub playlists: Vec<PlaylistRow>,
     pub best: Option<SearchKind>,
 }
 
@@ -232,6 +254,7 @@ pub enum SearchKind {
     Artist,
     Album,
     Song,
+    Playlist,
 }
 
 impl From<navia_core::library::SearchKind> for SearchKind {
@@ -240,6 +263,7 @@ impl From<navia_core::library::SearchKind> for SearchKind {
             navia_core::library::SearchKind::Artist => SearchKind::Artist,
             navia_core::library::SearchKind::Album => SearchKind::Album,
             navia_core::library::SearchKind::Song => SearchKind::Song,
+            navia_core::library::SearchKind::Playlist => SearchKind::Playlist,
         }
     }
 }
@@ -260,6 +284,11 @@ pub struct CoverArtRow {
     /// the server's no-cover placeholder: show it, but ask again after `placeholder_ttl_seconds()`,
     /// since a real cover may have been added by then.
     pub placeholder: bool,
+}
+
+#[uniffi::export]
+pub fn cover_step(pixels: u32) -> u32 {
+    navia_core::artwork::cover_step(pixels)
 }
 
 /// how long a placeholder cover (`CoverArtRow.placeholder`) may be shown before it's asked for again.
@@ -349,6 +378,7 @@ pub enum SourceLink {
     Mix { id: String },
     Liked,
     Songs,
+    PublicPlaylist { id: String },
 }
 
 impl From<QueueSource> for navia_core::queue_order::QueueSource {
@@ -363,6 +393,7 @@ impl From<QueueSource> for navia_core::queue_order::QueueSource {
             SourceLink::Mix { id } => L::Mix(id),
             SourceLink::Liked => L::Liked,
             SourceLink::Songs => L::Songs,
+            SourceLink::PublicPlaylist { id } => L::PublicPlaylist(id),
         });
         Self { name: s.name, radio: s.radio, link }
     }
@@ -380,6 +411,7 @@ impl From<navia_core::queue_order::QueueSource> for QueueSource {
             L::Mix(id) => SourceLink::Mix { id },
             L::Liked => SourceLink::Liked,
             L::Songs => SourceLink::Songs,
+            L::PublicPlaylist(id) => SourceLink::PublicPlaylist { id },
         });
         Self { name: s.name, radio: s.radio, link }
     }
@@ -554,6 +586,40 @@ pub enum PlayerEventRow {
     Connection { waiting: bool, message: Option<String> },
     /// Next or Previous with Repeat one switched it to Repeat all.
     RepeatChanged { mode: RepeatMode },
+    SleepTimerChanged { timer: Option<SleepTimerChoice> },
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTimerChoice {
+    After { ms: u64 },
+    EndOfSong,
+    EndOfAlbum,
+}
+
+impl From<SleepTimer> for SleepTimerChoice {
+    fn from(t: SleepTimer) -> Self {
+        match t {
+            SleepTimer::After { ms } => Self::After { ms },
+            SleepTimer::EndOfSong => Self::EndOfSong,
+            SleepTimer::EndOfAlbum => Self::EndOfAlbum,
+        }
+    }
+}
+
+impl From<SleepTimerChoice> for SleepTimer {
+    fn from(t: SleepTimerChoice) -> Self {
+        match t {
+            SleepTimerChoice::After { ms } => Self::After { ms },
+            SleepTimerChoice::EndOfSong => Self::EndOfSong,
+            SleepTimerChoice::EndOfAlbum => Self::EndOfAlbum,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct SleepTimerRow {
+    pub timer: SleepTimerChoice,
+    pub remaining_ms: Option<u64>,
 }
 
 fn event_row(event: &PlayerEvent) -> Option<PlayerEventRow> {
@@ -574,7 +640,7 @@ fn event_row(event: &PlayerEvent) -> Option<PlayerEventRow> {
                 CoreRepeat::One => RepeatMode::One,
             },
         },
-        // The receiver's volume reaches the Mac as `AirPlayRemote::VolumeChanged`.
+        PlayerEvent::SleepTimer(t) => PlayerEventRow::SleepTimerChanged { timer: t.map(Into::into) },
         PlayerEvent::Heard { .. } | PlayerEvent::PlayEnded { .. } | PlayerEvent::DeviceVolume(_) => return None,
     })
 }
@@ -730,6 +796,14 @@ impl NaviaPlayer {
 
     pub fn set_repeat(&self, mode: RepeatMode) {
         self.inner.set_repeat(mode.into());
+    }
+
+    pub fn set_sleep_timer(&self, timer: Option<SleepTimerChoice>) {
+        self.inner.set_sleep_timer(timer.map(Into::into));
+    }
+
+    pub fn sleep_timer(&self) -> Option<SleepTimerRow> {
+        self.inner.sleep_timer().map(|s| SleepTimerRow { timer: s.timer.into(), remaining_ms: s.remaining_ms })
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) {
@@ -940,7 +1014,7 @@ impl NaviaSession {
 
     pub fn search(&self, query: String, limit_per_kind: u32) -> Result<SearchResultsRow, NaviaError> {
         let r = self.session.library().search(&query, limit_per_kind, None)?;
-        Ok(SearchResultsRow { artists: r.artists.into_iter().map(Into::into).collect(), albums: r.albums.into_iter().map(Into::into).collect(), songs: r.songs.into_iter().map(Into::into).collect(), best: r.best.map(Into::into) })
+        Ok(SearchResultsRow { artists: r.artists.into_iter().map(Into::into).collect(), albums: r.albums.into_iter().map(Into::into).collect(), songs: r.songs.into_iter().map(Into::into).collect(), playlists: r.playlists.into_iter().map(Into::into).collect(), best: r.best.map(Into::into) })
     }
 
     pub fn playlists(&self) -> Result<Vec<PlaylistRow>, NaviaError> {

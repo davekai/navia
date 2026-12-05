@@ -817,7 +817,7 @@ fn run_worker(inner: Arc<Inner>) {
             let mut state = inner.state.lock().expect("download state");
             state.active.remove(&id);
             let wanted = state.wanted_single.remove(&id);
-            if matches!(outcome, Err(ref e) if !matches!(e, Error::Cancelled)) && job.origin != Origin::Single {
+            if matches!(outcome, Err(ref e) if !matches!(e, Error::Canceled)) && job.origin != Origin::Single {
                 state.failed.insert(id.clone());
             }
             wanted
@@ -839,7 +839,7 @@ fn run_worker(inner: Arc<Inner>) {
                 inner.emit(DownloadEvent::Finished { id: id.clone(), size });
                 inner.after_song(&id);
             }
-            Err(Error::Cancelled) => {}
+            Err(Error::Canceled) => {}
             Err(e) => {
                 inner.emit(DownloadEvent::Failed { id: id.clone(), message: e.to_string() });
                 inner.after_song(&id);
@@ -887,13 +887,22 @@ fn fetch(inner: &Inner, request: &DownloadRequest, cancel: &AtomicBool, single: 
         fs::create_dir_all(parent)?;
     }
     let part = path.with_extension(format!("{suffix}.part"));
-    let mut resp = inner.client.form_post().request_blocking(&inner.http, &url).send().map_err(|e| Error::Network(e.without_url().to_string()))?;
+    let form = inner.client.form_post();
+    let mut resp = form.request_blocking(&inner.http, &url)?.send().map_err(|e| {
+        form.settle_reply(None, "");
+        Error::Network(e.without_url().to_string())
+    })?;
     let status = resp.status();
+    form.settle_reply(Some(status.as_u16()), &crate::client::content_type(resp.headers()));
     if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
         return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "stream".to_string() });
     }
     let content_type = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if content_type.contains("json") || content_type.contains("xml") {
+        let body = resp.bytes().map_err(|e| Error::Network(e.without_url().to_string()))?;
+        if let Some(e) = form.error_document("stream", &content_type, &body) {
+            return Err(e);
+        }
         return Err(Error::Subsonic { code: 0, endpoint: "stream".to_string(), message: "the server sent a document instead of the file".to_string() });
     }
     if let Some((codec, _)) = transcoded
@@ -918,7 +927,7 @@ fn fetch(inner: &Inner, request: &DownloadRequest, cancel: &AtomicBool, single: 
     loop {
         if cancel.load(Ordering::Acquire) {
             drop(file);
-            return finish(Err(Error::Cancelled));
+            return finish(Err(Error::Canceled));
         }
         let n = resp.read(&mut buf).map_err(|e| Error::Network(e.to_string()));
         let n = match n {

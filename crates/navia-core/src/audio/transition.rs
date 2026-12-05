@@ -46,7 +46,6 @@ const BEAT_TOLERANCE_MS: f64 = 25.0;
 const BASS_SWAP_HZ: f64 = 200.0;
 const BASS_CUT_DB: f64 = -24.0;
 const SHELF_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
-/// the bass swap takes this long, centred on the boundary.
 const BASS_SWAP_MS: f64 = 500.0;
 /// filter coefficients are recomputed every this many frames during a swap.
 const COEF_BLOCK: usize = 64;

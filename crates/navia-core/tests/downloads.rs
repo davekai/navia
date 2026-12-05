@@ -13,6 +13,7 @@ use navia_core::audio::player::{OutputPolicy, Player, PlayerConfig, PlayerStatus
 use navia_core::client::{Client, ClientConfig, Credentials};
 use navia_core::downloads::{DownloadEvent, DownloadManager, DownloadRequest};
 use navia_core::library::{Library, LibraryConfig};
+use navia_core::lyrics::{LyricsCache, LyricsKeeper};
 
 fn client(url: &str) -> Client {
     Client::new(ClientConfig::new(url.to_string(), Credentials::new("t".to_string(), "t".to_string()))).unwrap()
@@ -117,7 +118,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn cancelling_stops_at_once_and_removes_a_finished_download() {
+fn canceling_stops_at_once_and_removes_a_finished_download() {
     let data = vec![0x41u8; 40_000_000];
     let small = wav(0.9);
     let mut files = ServerFiles::default();
@@ -129,11 +130,11 @@ fn cancelling_stops_at_once_and_removes_a_finished_download() {
 
     downloads.enqueue(vec![req("big")]);
     assert!(wait_for(Duration::from_secs(5), || events.lock().unwrap().iter().any(|e| matches!(e, DownloadEvent::Progress { id, .. } if id == "big"))), "{:?}", events.lock().unwrap());
-    let cancelled_at = Instant::now();
+    let canceled_at = Instant::now();
     downloads.cancel(&["big".to_string()]);
     assert!(wait_for(Duration::from_secs(3), || downloads.in_progress().is_empty()), "cancel didn't stop the worker");
-    assert!(cancelled_at.elapsed() < Duration::from_secs(2), "took {:?} to stop", cancelled_at.elapsed());
-    assert!(downloads.local_path("big").is_none(), "cancelled download kept");
+    assert!(canceled_at.elapsed() < Duration::from_secs(2), "took {:?} to stop", canceled_at.elapsed());
+    assert!(downloads.local_path("big").is_none(), "canceled download kept");
     assert!(walk(&dir.path().join("downloads")).iter().all(|p| p.extension().is_none_or(|e| e != "part")), "partial left behind");
 
     downloads.enqueue(vec![req("small")]);
@@ -211,4 +212,43 @@ fn downloaded_songs_play_with_the_server_unreachable_and_stay_exact() {
     let first = samples.chunks_exact(2).position(|f| f[0] != 0.0 || f[1] != 0.0).unwrap_or(0);
     let expected = to_f32(&pcm);
     assert_eq!(&samples[first * 2..first * 2 + expected.len()], &expected[..], "bit-exact from the file on disk");
+}
+
+#[test]
+fn downloaded_songs_keep_their_lyrics() {
+    let mut files = ServerFiles::default();
+    files.raw.insert("a".into(), wav(0.5));
+    files.raw.insert("b".into(), wav(0.6));
+    files.json.insert("getLyricsBySongId".into(), include_str!("fixtures/lyrics_one_synced_main_layer.json").to_string());
+    let server = TestServer::start(files, Faults::default());
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (library, downloads, _) = manager(&server.url, dir.path());
+
+    downloads.enqueue(vec![req("b")]);
+    assert!(wait_for(Duration::from_secs(5), || downloads.local_path("b").is_some()));
+    let cache = LyricsCache::new(dir.path().join("lyrics"), 4_000);
+    let keeper = LyricsKeeper::new(cache.clone(), client(&server.url), library, &downloads, rt.handle().clone());
+    assert!(cache.is_pinned("b") && cache.get("b").is_none());
+    keeper.catch_up(None, downloads.downloaded_ids().unwrap());
+    assert!(wait_for(Duration::from_secs(5), || cache.get("b").is_some_and(|(l, _)| l.is_some_and(|l| l.lines.len() == 64))));
+
+    downloads.enqueue(vec![req("a")]);
+    assert!(wait_for(Duration::from_secs(5), || cache.get("a").is_some_and(|(l, _)| l.is_some())));
+    assert!(cache.is_pinned("a"));
+
+    let filler = navia_core::lyrics::Lyrics { synced: false, lines: vec![navia_core::lyrics::LyricLine::plain(None, "x".repeat(900))], layers: Vec::new() };
+    for i in 0..10 {
+        cache.put(&format!("other{i}"), Some(&filler));
+    }
+    assert!(cache.get("a").is_some() && cache.get("b").is_some(), "kept through a trim");
+    assert!(cache.get("other0").is_none(), "the rest trims");
+    cache.clear();
+    assert!(cache.get("a").is_some() && cache.get("b").is_some(), "kept through a clear");
+
+    downloads.remove(&["a".to_string()]).unwrap();
+    assert!(wait_for(Duration::from_secs(5), || !cache.is_pinned("a")));
+    cache.clear();
+    assert!(cache.get("a").is_none() && cache.get("b").is_some());
+    drop(keeper);
 }

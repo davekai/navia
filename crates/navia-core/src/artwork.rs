@@ -10,7 +10,7 @@ use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{ImageBuffer, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use crate::client::Client;
 use crate::error::{Error, Result};
@@ -31,12 +31,24 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// sends its no-cover placeholder that way, so a cover added later shows up within this.
 pub const NO_STORE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// remembers the images seen marked `no-store` (length and md5 per line), so copies cached before
-/// they were recognised are dropped when next read.
 const NO_STORE_LIST: &str = "no-store.txt";
 /// file name start of the shared copies of `no-store` images.
 const NO_STORE_PREFIX: &str = "no-store-";
 /// an original can be several megabytes, so it gets longer than a sized image.
 const ORIGINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const BUSY_WAITS: [std::time::Duration; 2] = [std::time::Duration::from_millis(400), std::time::Duration::from_millis(1200)];
+const BUSY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub const COVER_STEPS: [u32; 5] = [128, 256, 512, 1024, 2048];
+
+pub fn cover_step(pixels: u32) -> u32 {
+    let largest = COVER_STEPS[COVER_STEPS.len() - 1];
+    COVER_STEPS.into_iter().find(|step| *step >= pixels).unwrap_or(largest)
+}
+
+fn is_whole_source(cover: &CoverArt, step: u32) -> bool {
+    cover.width.max(cover.height) < step - step / 64
+}
 
 #[derive(Clone, Debug)]
 pub struct ArtworkConfig {
@@ -78,8 +90,7 @@ struct Inner {
     client: Client,
     config: ArtworkConfig,
     limit: Semaphore,
-    /// Per-key locks so two requests for one image share a single download.
-    keys: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    keys: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Bytes written since the folder was last measured. The first write measures it.
     since_trim: AtomicU64,
     /// images the server said not to store, by file base, until they expire.
@@ -92,6 +103,28 @@ struct Inner {
     decode: Semaphore,
 }
 
+struct KeyLock<'a> {
+    keys: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    key: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl<'a> KeyLock<'a> {
+    fn take(keys: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>, key: &str) -> Self {
+        let lock = keys.lock().unwrap().entry(key.to_string()).or_default().clone();
+        Self { keys, key: key.to_string(), lock }
+    }
+}
+
+impl Drop for KeyLock<'_> {
+    fn drop(&mut self) {
+        let mut keys = self.keys.lock().unwrap();
+        if Arc::strong_count(&self.lock) == 2 {
+            keys.remove(&self.key);
+        }
+    }
+}
+
 impl ArtworkCache {
     pub fn new(client: Client, config: ArtworkConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.dir)?;
@@ -101,7 +134,7 @@ impl ArtworkCache {
                 client,
                 config,
                 limit: Semaphore::new(MAX_CONCURRENT_FETCHES),
-                keys: Mutex::new(HashMap::new()),
+                keys: Default::default(),
                 since_trim: AtomicU64::new(u64::MAX / 2),
                 unstored: Default::default(),
                 no_store: std::sync::Mutex::new(no_store),
@@ -111,12 +144,8 @@ impl ArtworkCache {
         })
     }
 
-    fn key_lock(&self, key: &str) -> impl std::future::Future<Output = Arc<Mutex<()>>> + '_ {
-        let key = key.to_string();
-        async move {
-            let mut keys = self.inner.keys.lock().await;
-            keys.entry(key).or_default().clone()
-        }
+    fn key_lock(&self, key: &str) -> KeyLock<'_> {
+        KeyLock::take(&self.inner.keys, key)
     }
 
     fn file_base(&self, cover_art_id: &str, size: Option<u32>) -> PathBuf {
@@ -125,12 +154,12 @@ impl ArtworkCache {
         self.inner.config.dir.join(hash)
     }
 
-    /// The cover at `size` pixels (the original if `None`), from cache or the server.
     pub async fn cover(&self, cover_art_id: &str, size: Option<u32>) -> Result<CoverArt> {
+        let size = size.map(cover_step);
         let base = self.file_base(cover_art_id, size);
-        let lock = self.key_lock(&base.to_string_lossy()).await;
-        let _guard = lock.lock().await;
-        if let Some(found) = self.cached(&base) {
+        let lock = self.key_lock(&base.to_string_lossy());
+        let _guard = lock.lock.lock().await;
+        if let Some(found) = self.cached(&base).or_else(|| self.whole_source_below(cover_art_id, size)) {
             touch(&found.path);
             return Ok(found);
         }
@@ -141,6 +170,14 @@ impl ArtworkCache {
             tracing::warn!("cover {cover_art_id} at {size:?} failed: {e}");
         }
         fetched
+    }
+
+    fn whole_source_below(&self, cover_art_id: &str, size: Option<u32>) -> Option<CoverArt> {
+        COVER_STEPS
+            .into_iter()
+            .rev()
+            .filter(|step| size.is_none_or(|size| *step < size))
+            .find_map(|step| self.cached(&self.file_base(cover_art_id, Some(step))).filter(|c| !c.placeholder && is_whole_source(c, step)))
     }
 
     fn cached(&self, base: &Path) -> Option<CoverArt> {
@@ -156,7 +193,7 @@ impl ArtworkCache {
             }
         }
         let found = read_sidecar(base)?;
-        if self.is_no_store_copy(&found.path) {
+        if self.is_no_store_copy(&found.path) || !image_matches(&found) {
             let _ = std::fs::remove_file(sidecar_path(base));
             let _ = std::fs::remove_file(&found.path);
             return None;
@@ -177,16 +214,15 @@ impl ArtworkCache {
 
     async fn fetch(&self, cover_art_id: &str, size: Option<u32>, base: PathBuf) -> Result<CoverArt> {
         let (bytes, no_store) = {
-            let _permit = self.inner.limit.acquire().await.map_err(|e| Error::Audio(format!("artwork limiter: {e}")))?;
-            let url = self.inner.client.cover_art_url(cover_art_id, size)?;
-            // Bounded, so a stalled connection can't hold a slot and starve the images behind it.
-            let response = self.inner.client.fetch(&url).await.timeout(FETCH_TIMEOUT).send().await?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "getCoverArt".to_string() });
-            }
+            // bounded, so a stalled connection can't hold a slot and starve the images behind it.
+            let (_permit, response) = self.request(cover_art_id, size, FETCH_TIMEOUT).await?;
             let no_store = response.headers().get_all(reqwest::header::CACHE_CONTROL).iter().filter_map(|v| v.to_str().ok()).any(says_no_store);
-            (response.bytes().await?, no_store)
+            let content_type = crate::client::content_type(response.headers());
+            let bytes = response.bytes().await?;
+            if let Some(e) = self.inner.client.error_document("getCoverArt", &content_type, &bytes) {
+                return Err(e);
+            }
+            (bytes, no_store)
         };
         if no_store {
             return self.keep_unstored(base, bytes).await;
@@ -210,6 +246,29 @@ impl ArtworkCache {
         .map_err(|e| Error::DatabaseTask(e.to_string()))??;
         self.spawn_trim(cover.1);
         Ok(cover.0)
+    }
+
+    async fn request(&self, cover_art_id: &str, size: Option<u32>, timeout: std::time::Duration) -> Result<(SemaphorePermit<'_>, reqwest::Response)> {
+        let client = &self.inner.client;
+        let url = client.cover_art_url(cover_art_id, size)?;
+        let mut waits = BUSY_WAITS.into_iter();
+        loop {
+            let permit = self.inner.limit.acquire().await.map_err(|e| Error::Audio(format!("artwork limiter: {e}")))?;
+            let response = client.fetch_file(client.fetch(&url).await?.timeout(timeout)).await?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok((permit, response));
+            }
+            let busy = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            match waits.next().filter(|_| busy && !client.login_refused()) {
+                Some(wait) => {
+                    let wait = crate::client::native::retry_after(&response).map_or(wait, |r| r.min(BUSY_WAIT_CAP));
+                    drop((response, permit));
+                    tokio::time::sleep(wait).await;
+                }
+                None => return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "getCoverArt".to_string() }),
+            }
+        }
     }
 
     /// an image the server said not to store (Navidrome's placeholder for a missing cover). apps
@@ -239,13 +298,13 @@ impl ArtworkCache {
 
     /// A glow image for this cover at the given size, built once and cached.
     pub async fn glow(&self, cover_art_id: &str, width: u32, height: u32) -> Result<GlowImage> {
-        let source = self.cover(cover_art_id, Some(300)).await?;
+        let source = self.cover(cover_art_id, Some(COVER_STEPS[0])).await?;
         let glow_name = format!("glow.{width}x{height}.png");
         // a placeholder's glow belongs to the placeholder, so it isn't kept for this cover.
         let unstored = source.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(NO_STORE_PREFIX));
         let path = if unstored { source.path.with_extension(glow_name) } else { self.file_base(cover_art_id, Some(0)).with_extension(glow_name) };
-        let lock = self.key_lock(&path.to_string_lossy()).await;
-        let _guard = lock.lock().await;
+        let lock = self.key_lock(&path.to_string_lossy());
+        let _guard = lock.lock.lock().await;
         if path.exists() {
             touch(&path);
         } else {
@@ -275,9 +334,10 @@ impl ArtworkCache {
     /// for a cover fetches the sized image (as `cover` does) and, if that is still, starts the
     /// original and drops the connection as soon as its first bytes show it's still too.
     pub async fn animated_artwork(&self, cover_art_id: &str, size: u32) -> Result<Option<AnimatedArt>> {
+        let size = cover_step(size);
         let path = self.file_base(cover_art_id, Some(size)).with_extension("anim");
-        let lock = self.key_lock(&path.to_string_lossy()).await;
-        let _guard = lock.lock().await;
+        let lock = self.key_lock(&path.to_string_lossy());
+        let _guard = lock.lock.lock().await;
         let cached = {
             let path = path.clone();
             tokio::task::spawn_blocking(move || AnimatedArt::open(&path)).await.map_err(|e| Error::DatabaseTask(e.to_string()))?
@@ -341,12 +401,14 @@ impl ArtworkCache {
             touch(&kept);
             return Ok(Some(bytes));
         }
-        let _permit = self.inner.limit.acquire().await.map_err(|e| Error::Audio(format!("artwork limiter: {e}")))?;
-        let url = self.inner.client.cover_art_url(cover_art_id, None)?;
-        let mut response = self.inner.client.fetch(&url).await.timeout(ORIGINAL_TIMEOUT).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "getCoverArt".to_string() });
+        let (_permit, mut response) = self.request(cover_art_id, None, ORIGINAL_TIMEOUT).await?;
+        let content_type = crate::client::content_type(response.headers());
+        if content_type.contains("json") {
+            let body = response.bytes().await?;
+            return match self.inner.client.error_document("getCoverArt", &content_type, &body) {
+                Some(e) => Err(e),
+                None => Ok(None),
+            };
         }
         let mut bytes = Vec::new();
         let mut animated = false;
@@ -421,6 +483,11 @@ fn read_sidecar(base: &Path) -> Option<CoverArt> {
     cover.path.exists().then_some(cover)
 }
 
+fn image_matches(cover: &CoverArt) -> bool {
+    let size = image::ImageReader::open(&cover.path).and_then(|r| r.with_guessed_format()).ok().and_then(|r| r.into_dimensions().ok());
+    size == Some((cover.width, cover.height))
+}
+
 fn decode(bytes: &[u8]) -> Result<RgbaImage> {
     Ok(image::load_from_memory(bytes).map_err(|e| Error::Decode { endpoint: "getCoverArt".to_string(), detail: e.to_string() })?.into_rgba8())
 }
@@ -447,9 +514,14 @@ fn touch(path: &Path) {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    if let Err(e) = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -481,6 +553,58 @@ fn trim_dir(dir: &Path, max_bytes: u64) -> Result<u64> {
         }
     }
     Ok(removed)
+}
+
+pub const PALETTE_COLORS: usize = 3;
+pub const PALETTE_HUE_GAP: f32 = 45.0;
+pub const PALETTE_MIN_SHARE: f32 = 0.12;
+
+pub fn cover_palette(image: &RgbaImage) -> Vec<[u8; 3]> {
+    const SIDE: u32 = 32;
+    const BINS: usize = 24;
+    let small = resize_rgba(image, SIDE, SIDE, FilterType::Bilinear);
+    let mut weight = [0.0f32; BINS];
+    let mut color = [[0.0f32; 3]; BINS];
+    let mut across = [0.0f32; BINS];
+    for (x, _, px) in small.enumerate_pixels() {
+        if px.0[3] < 128 {
+            continue;
+        }
+        let [r, g, b] = [px.0[0] as f32, px.0[1] as f32, px.0[2] as f32];
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let chroma = max - min;
+        if chroma < 16.0 {
+            continue;
+        }
+        let hue = if max == r {
+            ((g - b) / chroma).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / chroma + 2.0
+        } else {
+            (r - g) / chroma + 4.0
+        } / 6.0;
+        let bin = ((hue * BINS as f32) as usize).min(BINS - 1);
+        let w = chroma / max.max(1.0) * (max / 255.0);
+        weight[bin] += w;
+        color[bin][0] += r * w;
+        color[bin][1] += g * w;
+        color[bin][2] += b * w;
+        across[bin] += x as f32 * w;
+    }
+    let gap = (PALETTE_HUE_GAP * BINS as f32 / 360.0).round() as usize;
+    let mut order: Vec<usize> = (0..BINS).filter(|&b| weight[b] > 0.0).collect();
+    order.sort_by(|a, b| weight[*b].total_cmp(&weight[*a]));
+    let mut picked: Vec<usize> = Vec::new();
+    for bin in order {
+        if picked.len() >= PALETTE_COLORS || picked.first().is_some_and(|&f| weight[bin] < weight[f] * PALETTE_MIN_SHARE) {
+            break;
+        }
+        if picked.iter().all(|&p| p.abs_diff(bin).min(BINS - p.abs_diff(bin)) >= gap) {
+            picked.push(bin);
+        }
+    }
+    picked.sort_by(|a, b| (across[*a] / weight[*a]).total_cmp(&(across[*b] / weight[*b])));
+    picked.into_iter().map(|b| color[b].map(|c| (c / weight[b]).round().clamp(0.0, 255.0) as u8)).collect()
 }
 
 /// The most prominent color: strongest hue bin weighted by saturation and brightness.
@@ -590,6 +714,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cover_palette_keeps_distinct_hues_left_to_right_and_none_for_gray() {
+        let two = RgbaImage::from_fn(64, 64, |x, _| if x < 32 { Rgba([30, 60, 220, 255]) } else { Rgba([230, 40, 40, 255]) });
+        let palette = cover_palette(&two);
+        assert_eq!(palette.len(), 2);
+        assert!(palette[0][2] > palette[0][0] && palette[1][0] > palette[1][2], "blue on the left first: {palette:?}");
+        assert!(cover_palette(&RgbaImage::from_pixel(16, 16, Rgba([120, 120, 120, 255]))).is_empty());
+    }
+
+    #[test]
     fn tint_finds_the_dominant_hue_in_mostly_gray_art() {
         let image = ImageBuffer::from_fn(100, 100, |x, _| if x < 60 { Rgba([200u8, 40, 30, 255]) } else { Rgba([128u8, 128, 128, 255]) });
         let [r, g, b] = dominant_tint(&image);
@@ -600,6 +733,54 @@ mod tests {
     fn grayscale_art_falls_back_to_the_average() {
         let image = ImageBuffer::from_pixel(50, 50, Rgba([90u8, 90, 90, 255]));
         assert_eq!(dominant_tint(&image), [90, 90, 90]);
+    }
+
+    #[test]
+    fn files_of_one_base_written_together_keep_their_own_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cover");
+        let (image, marker) = (base.with_extension("img"), base.with_extension("animated"));
+        let picture = vec![7u8; 64 * 1024];
+        for _ in 0..200 {
+            std::thread::scope(|s| {
+                s.spawn(|| atomic_write(&image, &picture));
+                s.spawn(|| atomic_write(&marker, b"0"));
+            });
+            assert_eq!(std::fs::read(&image).unwrap(), picture);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"0");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.path().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "temp files left: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_key_lock_leaves_the_map_with_its_last_holder() {
+        let keys = std::sync::Mutex::new(HashMap::new());
+        let first = KeyLock::take(&keys, "a");
+        let guard = first.lock.lock().await;
+        let second = KeyLock::take(&keys, "a");
+        assert!(Arc::ptr_eq(&first.lock, &second.lock), "one lock per key");
+        let waiting = tokio::spawn({
+            let lock = second.lock.clone();
+            async move { drop(lock.lock().await) }
+        });
+        drop(guard);
+        waiting.await.unwrap();
+        drop(first);
+        assert_eq!(keys.lock().unwrap().len(), 1, "still held by the second");
+        drop(second);
+        assert!(keys.lock().unwrap().is_empty());
+        drop(KeyLock::take(&keys, "b"));
+        assert!(keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_copy_clearly_short_of_its_step_is_the_whole_source() {
+        let cover = |width, height| CoverArt { path: PathBuf::new(), width, height, tint: [0; 3], placeholder: false };
+        assert!(is_whole_source(&cover(640, 640), 1024));
+        assert!(!is_whole_source(&cover(1024, 576), 1024));
+        assert!(!is_whole_source(&cover(1023, 1023), 1024), "a resize a pixel short");
+        assert!(!is_whole_source(&cover(512, 512), 512));
     }
 
     #[test]

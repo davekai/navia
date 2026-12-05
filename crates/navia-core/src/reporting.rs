@@ -513,8 +513,7 @@ impl PlayReporter {
                         store.played(&id, at);
                     }
                 }
-                // The server refused it, so it will never succeed. Drop it.
-                Err(Error::Subsonic { .. }) => self.forget(seq),
+                Err(e @ Error::Subsonic { .. }) if !e.is_auth_failure() => self.forget(seq),
                 Err(e) => return Err(e),
             }
         }

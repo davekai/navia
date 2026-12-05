@@ -10,7 +10,7 @@ use common::{FakeServer, State};
 use navia_core::capabilities::ServerFeatures;
 use navia_core::client::{Client, Extension};
 use navia_core::library::{Library, LibraryConfig};
-use navia_core::lyrics::lyrics_for;
+use navia_core::lyrics::{lyrics_for, refresh_lyrics, LayerKind, Lyrics, LyricLine, LyricsCache};
 use navia_core::queue_sync::{QueueState, QueueSync};
 use navia_core::reporting::{LiveEvent, PlayReporter};
 use navia_core::audio::player::PlayerStatus;
@@ -268,6 +268,108 @@ async fn lyrics_v2_carry_word_timing_and_v1_does_not_ask() {
     lyrics_for(&client, None, "s1", None, Some(v1)).await.unwrap();
     let asked = requests(&fake, "getLyricsBySongId").await;
     assert_eq!(get(&asked[1], "enhanced"), None);
+
+    let lyrics = lyrics_for(&client, None, "s1", None, None).await.unwrap();
+    assert!(!lyrics.lines[0].words.is_empty());
+    let asked = requests(&fake, "getLyricsBySongId").await;
+    assert_eq!(get(&asked[2], "enhanced"), Some("true"));
+}
+
+#[tokio::test]
+async fn a_failed_song_lyrics_request_is_not_stored_as_none() {
+    let mut state = State { open_subsonic: true, ..Default::default() };
+    state.canned.insert("getLyricsBySongId".into(), json!({"lyricsList": "broken"}));
+    state.canned.insert("getLyrics".into(), json!({"lyrics": {"artist": "A", "title": "T"}}));
+    let fake = FakeServer::start(state).await;
+    let client = fake.client();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = LyricsCache::new(dir.path().to_path_buf(), 1 << 20);
+
+    let offered = features(&[("songLyrics", &[1, 2])]);
+    assert!(lyrics_for(&client, Some(&cache), "s1", Some(("A", "T")), Some(offered)).await.is_none());
+    assert!(cache.get("s1").is_none(), "nothing stored, so the next play asks again");
+    assert!(lyrics_for(&client, Some(&cache), "s1", None, Some(offered)).await.is_none());
+    assert!(cache.get("s1").is_none());
+
+    assert!(lyrics_for(&client, Some(&cache), "s1", Some(("A", "T")), None).await.is_none());
+    assert!(cache.get("s1").is_none());
+
+    fake.state.lock().unwrap().canned.insert("getLyricsBySongId".into(), serde_json::from_str(include_str!("fixtures/lyrics_one_synced_main_layer.json")).unwrap());
+    let found = lyrics_for(&client, None, "s1", Some(("A", "T")), Some(offered)).await.unwrap();
+    assert_eq!(found.lines.len(), 64);
+}
+
+fn one_line(text: &str) -> serde_json::Value {
+    json!({"lyricsList": {"structuredLyrics": [{"kind": "main", "synced": true, "line": [{"start": 1000, "value": text}]}]}})
+}
+
+#[tokio::test]
+async fn a_song_start_refreshes_stored_lyrics_in_the_background() {
+    let mut state = State { open_subsonic: true, ..Default::default() };
+    state.canned.insert("getLyricsBySongId:edited".into(), one_line("Second take"));
+    state.canned.insert("getLyricsBySongId:same".into(), one_line("Same"));
+    state.canned.insert("getLyricsBySongId:new".into(), one_line("Found later"));
+    state.canned.insert("getLyricsBySongId:broken".into(), json!({"lyricsList": "broken"}));
+    let fake = FakeServer::start(state).await;
+    let client = fake.client();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = LyricsCache::new(dir.path().to_path_buf(), 1 << 20);
+    let offered = Some(features(&[("songLyrics", &[1, 2])]));
+    let line = |text: &str| Lyrics { synced: true, lines: vec![LyricLine::plain(Some(1000), text)], layers: Vec::new() };
+    for (id, text) in [("edited", "First take"), ("same", "Same"), ("broken", "Kept"), ("offline", "Kept")] {
+        cache.put(id, Some(&line(text)));
+    }
+    cache.put("new", None);
+
+    assert_eq!(lyrics_for(&client, Some(&cache), "edited", None, offered).await, Some(line("First take")));
+    assert_eq!(requests(&fake, "getLyricsBySongId").await.len(), 0);
+
+    assert_eq!(refresh_lyrics(&client, &cache, "edited", None, offered).await, Some(Some(line("Second take"))));
+    assert_eq!(cache.get("edited"), Some((Some(line("Second take")), true)));
+    assert_eq!(refresh_lyrics(&client, &cache, "edited", None, offered).await, None);
+    assert_eq!(requests(&fake, "getLyricsBySongId").await.len(), 1);
+
+    assert_eq!(refresh_lyrics(&client, &cache, "same", None, offered).await, None, "unchanged");
+    assert_eq!(refresh_lyrics(&client, &cache, "new", None, offered).await, Some(Some(line("Found later"))), "a stored none is asked again");
+    assert_eq!(refresh_lyrics(&client, &cache, "broken", None, offered).await, None);
+    assert_eq!(cache.get("broken"), Some((Some(line("Kept")), true)), "a failure changes nothing");
+    assert_eq!(requests(&fake, "getLyricsBySongId").await.len(), 4);
+
+    client.set_offline(true);
+    assert_eq!(refresh_lyrics(&client, &cache, "offline", None, offered).await, None);
+    assert_eq!(lyrics_for(&client, Some(&cache), "offline", None, offered).await, Some(line("Kept")));
+    assert_eq!(requests(&fake, "getLyricsBySongId").await.len(), 4, "nothing asked offline");
+    client.set_offline(false);
+
+    fake.state.lock().unwrap().canned.insert("getLyricsBySongId:fresh".into(), one_line("Fresh"));
+    assert_eq!(lyrics_for(&client, Some(&cache), "fresh", None, offered).await, Some(line("Fresh")));
+    assert_eq!(refresh_lyrics(&client, &cache, "fresh", None, offered).await, None);
+    assert_eq!(requests(&fake, "getLyricsBySongId").await.len(), 5);
+
+    fake.state.lock().unwrap().canned.insert("getLyricsBySongId:gone".into(), json!({"lyricsList": {"structuredLyrics": []}}));
+    cache.put("gone", Some(&line("Removed")));
+    assert_eq!(refresh_lyrics(&client, &cache, "gone", None, offered).await, Some(None));
+    assert_eq!(cache.get("gone"), Some((None, true)));
+}
+
+#[tokio::test]
+async fn every_translation_language_comes_through() {
+    let mut state = State { open_subsonic: true, ..Default::default() };
+    state.canned.insert("getLyricsBySongId".into(), serde_json::from_str(include_str!("fixtures/lyrics_layers_by_language.json")).unwrap());
+    let fake = FakeServer::start(state).await;
+    let client = fake.client();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = LyricsCache::new(dir.path().to_path_buf(), 1 << 20);
+    let offered = Some(features(&[("songLyrics", &[1, 2])]));
+
+    let l = lyrics_for(&client, Some(&cache), "s1", None, offered).await.unwrap();
+    let langs: Vec<(LayerKind, &str)> = l.layers.iter().map(|x| (x.kind, x.lang.as_str())).collect();
+    assert_eq!(langs, [(LayerKind::Translation, "en"), (LayerKind::Translation, "fr"), (LayerKind::Translation, "es"), (LayerKind::Pronunciation, "ja-latn")]);
+    let second: Vec<Vec<Option<&str>>> = l.lines.iter().map(|x| x.layers.iter().map(|t| t.as_deref()).collect()).collect();
+    assert_eq!(second[0], [Some("Hello"), Some("Bonjour"), Some("Hola"), Some("konnichiwa")]);
+    assert_eq!(second[1], [Some("Goodbye"), Some("Au revoir"), Some("Adiós"), Some("sayōnara")]);
+    assert_eq!(second[2], [None, None, None, None]);
+    assert_eq!(cache.get("s1"), Some((Some(l), true)));
 }
 
 // topSongsByArtistId

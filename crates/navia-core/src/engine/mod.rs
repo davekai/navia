@@ -13,6 +13,8 @@ pub mod plan;
 pub mod playlog;
 pub mod sequence;
 pub mod server_src;
+pub mod spotify_src;
+pub mod together;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -127,6 +129,9 @@ pub struct Shared {
     skips: Mutex<SkipRun>,
     /// the server's cleaned similar songs per anchor for this session (`server_src`), oldest first.
     cleaned: Mutex<Vec<(String, Vec<Song>)>>,
+    together: Mutex<Option<(together::Mark, std::sync::Arc<together::History>)>>,
+    spread: Mutex<Option<(spotify_src::SpreadMark, std::sync::Arc<spotify_src::Spread>)>>,
+    pub(crate) smart_recent: Mutex<std::collections::VecDeque<String>>,
 }
 
 /// After [`SKIP_RUN`] early skips of Autoplay's picks in a row, their artists are held back for
@@ -187,6 +192,26 @@ impl Shared {
         kept.drain(..over);
     }
 
+    pub(crate) fn together(&self, mark: together::Mark) -> Option<std::sync::Arc<together::History>> {
+        self.together.lock().expect("together").as_ref().filter(|(m, _)| *m == mark).map(|(_, h)| h.clone())
+    }
+
+    pub(crate) fn take_together(&self) -> Option<(together::Mark, std::sync::Arc<together::History>)> {
+        self.together.lock().expect("together").take()
+    }
+
+    pub(crate) fn keep_together(&self, mark: together::Mark, history: std::sync::Arc<together::History>) {
+        *self.together.lock().expect("together") = Some((mark, history));
+    }
+
+    pub(crate) fn spread(&self, mark: spotify_src::SpreadMark) -> Option<std::sync::Arc<spotify_src::Spread>> {
+        self.spread.lock().expect("spread").as_ref().filter(|(m, _)| *m == mark).map(|(_, s)| s.clone())
+    }
+
+    pub(crate) fn keep_spread(&self, mark: spotify_src::SpreadMark, spread: std::sync::Arc<spotify_src::Spread>) {
+        *self.spread.lock().expect("spread") = Some((mark, spread));
+    }
+
     /// Songs Autoplay is offering now, in `mode`.
     pub fn note_offered<'a>(&self, ids: impl Iterator<Item = &'a str>, mode: AutoplayMode) {
         let now = Instant::now();
@@ -231,6 +256,7 @@ pub struct Navia {
     deezer: Option<Option<DeezerAnswers>>,
     /// ListenBrainz's similar recordings per anchor as library songs, with Deezer's answer.
     listenbrainz: Vec<(String, Vec<Song>)>,
+    spotify: Vec<Song>,
     asking: Option<Vec<String>>,
     plan: Option<Plan>,
     /// Artists held back after early skips, as applied to the plan.
@@ -289,6 +315,7 @@ impl Navia {
         self.anchors = anchors;
         self.deezer = None;
         self.listenbrainz.clear();
+        self.spotify.clear();
         self.asking = None;
         self.plan = None;
         self.held.clear();
@@ -299,7 +326,14 @@ impl Navia {
         self.context
     }
 
-    /// The current context's id, 0 before the first.
+    pub fn restart(&mut self, db: Option<&Library>, anchors: Vec<String>) -> u64 {
+        if anchors.is_empty() {
+            return self.context;
+        }
+        self.anchors.clear();
+        self.set_context(db, anchors)
+    }
+
     pub fn context_id(&self) -> u64 {
         self.context
     }
@@ -338,6 +372,7 @@ impl Navia {
         if seeds == self.anchors && self.deezer.is_none() {
             self.deezer = Some(answers.deezer);
             self.listenbrainz = answers.listenbrainz;
+            self.spotify = answers.spotify;
             if self.plan.as_ref().is_some_and(|p| !p.sealed) {
                 self.plan = None;
             }
@@ -381,12 +416,13 @@ impl Navia {
             self.held = held;
         }
         let plan = self.plan.as_ref().expect("plan");
+        let no = db.map(|db| db.not_recommended_filter()).unwrap_or_default();
         let mut out = Vec::new();
         for (i, s) in plan.songs.iter().enumerate() {
             if out.len() >= limit {
                 break;
             }
-            if !skip.skips(s, &crate::autoplay::song_version(s)) && !queue.contains(&s.id) {
+            if !skip.skips(s, &crate::autoplay::song_version(s)) && !queue.contains(&s.id) && !no.blocks(s) {
                 out.push(s.clone());
                 self.shown_upto = self.shown_upto.max(i + 1);
             }
@@ -401,7 +437,7 @@ impl Navia {
         let lead = self.anchors[0].as_str();
         let recent = db.map(|db| recent_offers(db, lead, day)).unwrap_or_default();
         let fatigue = db.map(|db| fatigue::multipliers(db, playlog::now_ms())).unwrap_or_default();
-        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: self.deezer.as_ref().and_then(Option::as_ref), listenbrainz: &self.listenbrainz, recent: &recent, fatigue: &fatigue, day, provisional: !sealed };
+        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: self.deezer.as_ref().and_then(Option::as_ref), listenbrainz: &self.listenbrainz, spotify: &self.spotify, recent: &recent, fatigue: &fatigue, day, provisional: !sealed };
         let history = history(db, queue);
         let songs: Vec<Song> = plan::build(db, &inputs, &|s, v| skip.skips(s, v) || queue.contains(&s.id), &history).into_iter().map(|p| p.song).collect();
         if sealed && let Some(db) = db {
@@ -426,7 +462,7 @@ pub fn list_from(db: Option<&Library>, anchors: &[Song], answers: crate::autopla
     let day = now.div_euclid(86_400_000);
     let fatigue = db.map(|db| fatigue::multipliers(db, now)).unwrap_or_default();
     let recent = HashSet::new();
-    let inputs = plan::Inputs { anchors, similar: &answers.similar, deezer: answers.deezer.as_ref(), listenbrainz: &answers.listenbrainz, recent: &recent, fatigue: &fatigue, day, provisional: false };
+    let inputs = plan::Inputs { anchors, similar: &answers.similar, deezer: answers.deezer.as_ref(), listenbrainz: &answers.listenbrainz, spotify: &answers.spotify, recent: &recent, fatigue: &fatigue, day, provisional: false };
     let ids: HashSet<&str> = anchors.iter().map(|a| a.id.as_str()).collect();
     let versions: HashSet<String> = anchors.iter().map(crate::autoplay::song_version).collect();
     let junk = junk::Filter::after(anchors);

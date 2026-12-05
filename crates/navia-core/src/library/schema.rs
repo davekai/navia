@@ -216,6 +216,67 @@ fn migrations() -> Vec<String> {
         artist_id TEXT PRIMARY KEY,
         day INTEGER NOT NULL,
         ids TEXT NOT NULL
+    ) WITHOUT ROWID;".to_string(),
+    "CREATE TABLE song_isrc (isrc TEXT NOT NULL, song INTEGER NOT NULL, PRIMARY KEY (isrc, song)) WITHOUT ROWID;
+    CREATE INDEX idx_song_isrc_song ON song_isrc(song);
+    INSERT OR IGNORE INTO song_isrc(isrc, song) SELECT upper(trim(j.value)), s.rowid FROM song s, json_each(s.data, '$.isrc') j WHERE trim(j.value) <> '';
+    CREATE TRIGGER song_isrc_insert AFTER INSERT ON song BEGIN
+        INSERT OR IGNORE INTO song_isrc(isrc, song) SELECT upper(trim(j.value)), new.rowid FROM json_each(new.data, '$.isrc') j WHERE trim(j.value) <> '';
+    END;
+    CREATE TRIGGER song_isrc_update AFTER UPDATE OF data ON song BEGIN
+        DELETE FROM song_isrc WHERE song = old.rowid;
+        INSERT OR IGNORE INTO song_isrc(isrc, song) SELECT upper(trim(j.value)), new.rowid FROM json_each(new.data, '$.isrc') j WHERE trim(j.value) <> '';
+    END;
+    CREATE TRIGGER song_isrc_delete AFTER DELETE ON song BEGIN
+        DELETE FROM song_isrc WHERE song = old.rowid;
+    END;".to_string(),
+    "CREATE TABLE playlist_source (
+        playlist_id TEXT PRIMARY KEY,
+        service TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        owner_name TEXT NOT NULL DEFAULT '',
+        owner_picture TEXT,
+        profile_id TEXT,
+        sync INTEGER NOT NULL DEFAULT 0,
+        updated_ms INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE TABLE playlist_source_track (
+        playlist_id TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        PRIMARY KEY (playlist_id, track_id)
+    ) WITHOUT ROWID;".to_string(),
+    "ALTER TABLE playlist_source ADD COLUMN two_way INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE playlist_source ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE playlist_sync_base (
+        playlist_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        remote_id TEXT,
+        song_id TEXT,
+        title TEXT NOT NULL DEFAULT '',
+        artists TEXT NOT NULL DEFAULT '',
+        album TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER,
+        isrc TEXT,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (playlist_id, position)
+    ) WITHOUT ROWID;".to_string(),
+    "ALTER TABLE playlist_source DROP COLUMN reviewed;
+    ALTER TABLE playlist_source ADD COLUMN source_revision INTEGER;
+    CREATE TABLE liked_sync_base (
+        remote_id TEXT,
+        song_id TEXT
+    );
+    CREATE INDEX liked_sync_base_remote ON liked_sync_base(remote_id);
+    UPDATE playlist_source SET sync = 0, two_way = 0 WHERE source_id = 'liked';".to_string(),
+    "CREATE TABLE not_recommended (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        artist TEXT NOT NULL DEFAULT '',
+        version TEXT NOT NULL DEFAULT '',
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (kind, id)
     ) WITHOUT ROWID;".to_string()]
 }
 
@@ -235,4 +296,53 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 pub(crate) fn current_version() -> usize {
     migrations().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at_16(path: &std::path::Path, with_dev_revision: bool) {
+        let mut conn = Connection::open(path).unwrap();
+        for (i, sql) in migrations().iter().take(16).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+            tx.commit().unwrap();
+        }
+        if with_dev_revision {
+            conn.execute_batch("ALTER TABLE playlist_source ADD COLUMN revision TEXT").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO playlist (id, name, sort_name, data) VALUES ('p1', 'Road', 'road', '{}');
+             INSERT INTO playlist_source (playlist_id, service, source_id, name, sync, two_way, reviewed) VALUES ('p1', 'spotify', 'abc', 'Road', 1, 1, 1);
+             INSERT INTO playlist_source (playlist_id, service, source_id, name, sync) VALUES ('p2', 'spotify', 'liked', 'Liked', 1);
+             INSERT INTO playlist_sync_base (playlist_id, position, remote_id, song_id) VALUES ('p1', 0, 'r1', 's1');",
+        )
+        .unwrap();
+        if with_dev_revision {
+            conn.execute_batch("UPDATE playlist_source SET revision = 'AAAAAw' WHERE playlist_id = 'p1'").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_v16_library_with_imports_upgrades_and_opens() {
+        for dev in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("l.sqlite");
+            at_16(&path, dev);
+            let db = crate::library::Library::open(&crate::library::LibraryConfig { path: path.clone() }).unwrap();
+            drop(db);
+            let conn = Connection::open(&path).unwrap();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(version as usize, current_version());
+            let row: (String, bool, bool, Option<i64>) = conn.query_row("SELECT source_id, sync, two_way, source_revision FROM playlist_source WHERE playlist_id = 'p1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+            assert_eq!(row, ("abc".into(), true, true, None));
+            let liked: (bool, bool) = conn.query_row("SELECT sync, two_way FROM playlist_source WHERE playlist_id = 'p2'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(liked, (false, false), "an old Liked Songs import is a plain playlist now");
+            assert!(conn.prepare("SELECT reviewed FROM playlist_source").is_err(), "reviewed is gone");
+            let base: i64 = conn.query_row("SELECT count(*) FROM playlist_sync_base", [], |r| r.get(0)).unwrap();
+            assert_eq!(base, 1);
+        }
+    }
 }

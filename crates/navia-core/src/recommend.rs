@@ -3,9 +3,12 @@
 //! Each song's score weighs seed agreement, genre, era and artist affinity, see [`WEIGHTS`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::autoplay::song_version;
 use crate::client::{Client, Song};
+use crate::engine::spotify_src;
+use crate::playlist_import::spotify_library::SpotifyLibrary;
 
 /// Songs shown at once.
 pub const SHOWN: usize = 10;
@@ -29,6 +32,7 @@ pub const ERA_WINDOW: i32 = 5;
 pub const SIMILAR_FULL: f32 = 3.0;
 /// A part's value when the song has no genre or year.
 pub const UNKNOWN: f32 = 0.5;
+pub const BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Weights {
@@ -221,6 +225,7 @@ pub struct Recommender {
     answers: Vec<Vec<Song>>,
     shown: HashSet<String>,
     on_screen: HashSet<String>,
+    spotify: HashSet<String>,
 }
 
 impl Recommender {
@@ -246,7 +251,16 @@ impl Recommender {
         self.answers.extend(answers);
     }
 
-    /// The next batch, the best not shown this visit. Once all were shown, the best except those on screen.
+    pub fn answered_by_spotify(&mut self, seed: &str, songs: Vec<Song>) {
+        if self.spotify.insert(seed.to_string()) {
+            self.answers.push(songs);
+        }
+    }
+
+    pub fn without_spotify(&self) -> Vec<Song> {
+        self.seeds[..self.asked].iter().filter(|s| !self.spotify.contains(&s.id)).cloned().collect()
+    }
+
     pub fn take_batch(&mut self, playlist: &[Song], similar: &SimilarArtists) -> Vec<Song> {
         let ranked = rank(playlist, &self.answers, similar);
         let mut songs = pick(&ranked, &self.shown, 0.0);
@@ -268,18 +282,59 @@ pub async fn fetch(client: &Client, seeds: &[String]) -> Vec<Vec<Song>> {
 /// The next batch for a stored playlist, keeping the visit's recommender in `state`.
 /// The lock isn't held while the server answers.
 pub async fn batch_for_playlist(client: &Client, db: &crate::library::Library, playlist_id: &str, state: &std::sync::Mutex<Option<Recommender>>) -> Vec<Song> {
+    batch_for_playlist_with(client, db, spotify_src::reader(), playlist_id, state).await
+}
+
+pub async fn batch_for_playlist_with(client: &Client, db: &crate::library::Library, spotify: Option<Arc<SpotifyLibrary>>, playlist_id: &str, state: &std::sync::Mutex<Option<Recommender>>) -> Vec<Song> {
     let playlist = db.playlist(playlist_id).ok().flatten().map(|p| p.entry).unwrap_or_default();
     let artists: Vec<String> = playlist.iter().map(artist_key).collect::<HashSet<_>>().into_iter().collect();
     let similar = db.similar_stored(&artists).unwrap_or_default();
+    let spotify = spotify.filter(|r| spotify_src::usable(db, Some(r)));
+    let deadline = tokio::time::Instant::now() + BATCH_WAIT;
+    let no = db.not_recommended_filter();
+    let only_allowed = |songs: Vec<Song>| -> Vec<Song> { songs.into_iter().filter(|s| !no.blocks(s)).collect() };
+    if spotify.is_some() {
+        let late = state.lock().unwrap().as_ref().map(Recommender::without_spotify).unwrap_or_default();
+        for seed in late {
+            if let Some(ids) = spotify_src::kept(db, &seed.id) {
+                let songs = only_allowed(ids.iter().filter_map(|id| db.song(id).ok().flatten()).take(ANSWER_SIZE as usize).collect());
+                if let Some(rec) = state.lock().unwrap().as_mut() {
+                    rec.answered_by_spotify(&seed.id, songs);
+                }
+            }
+        }
+    }
     loop {
         let ids = {
             let mut guard = state.lock().unwrap();
             guard.get_or_insert_with(|| Recommender::new(&playlist)).wanted(&playlist, &similar)
         };
         let Some(ids) = ids else { break };
-        let answers = fetch(client, &ids).await;
+        let round = tokio::time::Instant::now();
+        let radios: Vec<(String, tokio::task::JoinHandle<Vec<Song>>)> = match &spotify {
+            Some(reader) => ids
+                .iter()
+                .filter_map(|id| db.song(id).ok().flatten())
+                .map(|seed| {
+                    let (db, reader) = (db.clone(), reader.clone());
+                    (seed.id.clone(), tokio::spawn(async move { spotify_src::radio(&db, &reader, &seed).await }))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let Ok(answered) = tokio::time::timeout_at(deadline, fetch(client, &ids)).await else { break };
+        let answers: Vec<Vec<Song>> = answered.into_iter().map(only_allowed).collect();
         if let Some(rec) = state.lock().unwrap().as_mut() {
             rec.answered(answers);
+        }
+        let until = deadline.min(round + spotify_src::TIMEOUT);
+        for (seed, radio) in radios {
+            if let Ok(Ok(songs)) = tokio::time::timeout_at(until, radio).await {
+                let songs = only_allowed(songs.into_iter().take(ANSWER_SIZE as usize).collect());
+                if let Some(rec) = state.lock().unwrap().as_mut() {
+                    rec.answered_by_spotify(&seed, songs);
+                }
+            }
         }
     }
     state.lock().unwrap().as_mut().map(|rec| rec.take_batch(&playlist, &similar)).unwrap_or_default()

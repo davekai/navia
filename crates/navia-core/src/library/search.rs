@@ -18,9 +18,10 @@ pub enum SearchKind {
     Artist,
     Album,
     Song,
+    Playlist,
 }
 
-const KINDS: [SearchKind; 3] = [SearchKind::Artist, SearchKind::Album, SearchKind::Song];
+const KINDS: [SearchKind; 4] = [SearchKind::Artist, SearchKind::Album, SearchKind::Song, SearchKind::Playlist];
 
 impl SearchKind {
     fn index(self) -> usize {
@@ -28,6 +29,7 @@ impl SearchKind {
             SearchKind::Artist => 0,
             SearchKind::Album => 1,
             SearchKind::Song => 2,
+            SearchKind::Playlist => 3,
         }
     }
 
@@ -36,6 +38,7 @@ impl SearchKind {
             SearchKind::Artist => "artist",
             SearchKind::Album => "album",
             SearchKind::Song => "song",
+            SearchKind::Playlist => "playlist",
         }
     }
 
@@ -44,6 +47,7 @@ impl SearchKind {
             "artist" => Some(SearchKind::Artist),
             "album" => Some(SearchKind::Album),
             "song" => Some(SearchKind::Song),
+            "playlist" => Some(SearchKind::Playlist),
             _ => None,
         }
     }
@@ -54,6 +58,14 @@ impl SearchKind {
             SearchKind::Artist => &[8],
             SearchKind::Album => &[8, 3],
             SearchKind::Song => &[8, 4, 2, 1],
+            SearchKind::Playlist => &[8],
+        }
+    }
+
+    fn hash_column(self) -> &'static str {
+        match self {
+            SearchKind::Playlist => "name",
+            _ => "content_hash",
         }
     }
 }
@@ -141,6 +153,7 @@ struct Doc {
     owner: Box<str>,
     /// Artists: albums credited to them.
     albums: i64,
+    listed: bool,
     /// Length of the first field's words, for "shorter names first".
     name_len: u16,
 }
@@ -155,6 +168,7 @@ struct Row {
     content_hash: String,
     owner: String,
     albums: i64,
+    listed: bool,
     fields: Vec<String>,
 }
 
@@ -249,6 +263,7 @@ impl KindIndex {
             text: text.into(),
             owner: row.owner.into(),
             albums: row.albums,
+            listed: row.listed,
         });
         self.by_rowid.insert(row.rowid, doc);
     }
@@ -259,6 +274,15 @@ impl KindIndex {
             d.alive = false;
             self.dead += 1;
             self.by_rowid.remove(&d.rowid);
+        }
+    }
+
+    fn shrink(&mut self) {
+        self.docs.shrink_to_fit();
+        self.terms.shrink_to_fit();
+        self.by_rowid.shrink_to_fit();
+        for term in &mut self.terms {
+            term.postings.shrink_to_fit();
         }
     }
 
@@ -308,7 +332,7 @@ impl Libraries {
 
 #[derive(Default)]
 struct Indexes {
-    kinds: [KindIndex; 3],
+    kinds: [KindIndex; 4],
     scratch: Scratch,
     libraries: Libraries,
     /// Plays of each album artist's albums, for artist popularity.
@@ -367,11 +391,12 @@ struct AlbumText {
     artists: Vec<crate::client::ArtistRef>,
 }
 
-fn row_sql(kind: SearchKind) -> &'static str {
+fn row_sql(kind: SearchKind) -> String {
     match kind {
-        SearchKind::Song => "SELECT rowid, library_id, play_count, starred IS NOT NULL, created, content_hash, '', 0, data FROM song",
-        SearchKind::Album => "SELECT rowid, library_id, play_count, starred IS NOT NULL, created, content_hash, ifnull(artist_id, ''), 0, data FROM album",
-        SearchKind::Artist => "SELECT rowid, NULL, 0, starred IS NOT NULL, NULL, content_hash, id, album_count, name FROM artist",
+        SearchKind::Song => "SELECT rowid, library_id, play_count, starred IS NOT NULL, created, content_hash, '', 0, data, 1 FROM song".into(),
+        SearchKind::Album => "SELECT rowid, library_id, play_count, starred IS NOT NULL, created, content_hash, ifnull(artist_id, ''), 0, data, 1 FROM album".into(),
+        SearchKind::Artist => format!("SELECT rowid, NULL, 0, starred IS NOT NULL, NULL, content_hash, id, album_count, name, {} FROM artist a", super::PERFORMER_SQL),
+        SearchKind::Playlist => "SELECT rowid, NULL, 0, 0, changed, name, '', song_count, name, 1 FROM playlist".into(),
     }
 }
 
@@ -388,7 +413,7 @@ fn read_row(kind: SearchKind, r: &rusqlite::Row) -> rusqlite::Result<Row> {
             let album = Album { name: a.name, artist: a.artist, display_artist: a.display_artist, artists: a.artists, ..Default::default() };
             album_fields(&album).to_vec()
         }
-        SearchKind::Artist => vec![data],
+        SearchKind::Artist | SearchKind::Playlist => vec![data],
     };
     Ok(Row {
         rowid: r.get(0)?,
@@ -399,6 +424,7 @@ fn read_row(kind: SearchKind, r: &rusqlite::Row) -> rusqlite::Result<Row> {
         content_hash: r.get(5)?,
         owner: r.get(6)?,
         albums: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        listed: r.get(9)?,
         fields,
     })
 }
@@ -409,14 +435,15 @@ fn build(path: &std::path::Path) -> Result<Indexes> {
     let mut ix = Indexes::default();
     // Albums before artists, so artist popularity is complete. One snapshot for all three.
     c.execute_batch("BEGIN")?;
-    for kind in [SearchKind::Album, SearchKind::Artist, SearchKind::Song] {
-        let mut st = c.prepare(row_sql(kind))?;
+    for kind in [SearchKind::Album, SearchKind::Artist, SearchKind::Song, SearchKind::Playlist] {
+        let mut st = c.prepare(&row_sql(kind))?;
         let mut cache = FieldCache::default();
         for row in st.query_map([], |r| read_row(kind, r))? {
             ix.insert(kind, row?, Some(&mut cache));
         }
     }
     c.execute_batch("COMMIT")?;
+    ix.kinds.iter_mut().for_each(KindIndex::shrink);
     Ok(ix)
 }
 
@@ -504,7 +531,7 @@ impl Hit {
 
 /// The best results of each kind, best first, and which kind holds the overall best.
 pub(crate) struct Ranked {
-    pub hits: [Vec<Hit>; 3],
+    pub hits: [Vec<Hit>; 4],
     pub best: Option<SearchKind>,
 }
 
@@ -517,7 +544,7 @@ impl SearchState {
         let ix = guard.as_mut().expect("built");
         self.apply_changes(ix, reader)?;
         let q = Query::parse(query);
-        let mut hits: [Vec<Hit>; 3] = Default::default();
+        let mut hits: [Vec<Hit>; 4] = Default::default();
         if q.words.is_empty() {
             return Ok(Ranked { hits, best: None });
         }
@@ -536,7 +563,8 @@ impl SearchState {
             let Indexes { kinds, scratch, artist_plays, .. } = &mut *ix;
             let k = &kinds[kind.index()];
             let allowed = |d: &Doc| match kind {
-                SearchKind::Artist => artist_rowids.as_ref().is_none_or(|set| set.contains(&d.rowid)),
+                SearchKind::Artist => d.listed && artist_rowids.as_ref().is_none_or(|set| set.contains(&d.rowid)),
+                SearchKind::Playlist => true,
                 _ => wanted_libraries.as_ref().is_none_or(|set| set.contains(&d.library)),
             };
             hits[kind.index()] = rank(k, scratch, kind, &q, limit, allowed, |d| popularity(kind, d, artist_plays));
@@ -547,7 +575,7 @@ impl SearchState {
                 h.retain(|h| h.key.missed == 0);
             }
         }
-        let best = KINDS.into_iter().filter_map(|kind| hits[kind.index()].first().map(|h| (h.cross_kind(kind), kind))).min_by_key(|(key, _)| *key).map(|(_, kind)| kind);
+        let best = KINDS.into_iter().filter(|k| *k != SearchKind::Playlist).filter_map(|kind| hits[kind.index()].first().map(|h| (h.cross_kind(kind), kind))).min_by_key(|(key, _)| *key).map(|(_, kind)| kind);
         Ok(Ranked { hits, best })
     }
 
@@ -560,9 +588,9 @@ impl SearchState {
             let rowids: Vec<i64> = changed.iter().filter(|(k, _)| *k == kind).map(|(_, r)| *r).collect();
             for chunk in rowids.chunks(500) {
                 let marks = vec!["?"; chunk.len()].join(",");
-                // A sync stamps every row it sees, so most changed rows have the same text.
-                // Check the content hash first and re-read only the rest.
-                let light = format!("SELECT rowid, content_hash, {} FROM {} WHERE rowid IN ({marks})", POPULARITY_COLUMNS[kind.index()], kind.table());
+                // a sync stamps every row it sees, so most changes are rows whose text didn't
+                // change: check the content hash first and re-read only the rest.
+                let light = format!("SELECT rowid, {}, {} FROM {} WHERE rowid IN ({marks})", kind.hash_column(), POPULARITY_COLUMNS[kind.index()], kind.table());
                 let mut reread: Vec<i64> = Vec::new();
                 let mut seen = HashSet::new();
                 {
@@ -607,7 +635,7 @@ impl SearchState {
 }
 
 /// Plays, starred and album count, in `row_sql`'s order, for the hash-only check.
-const POPULARITY_COLUMNS: [&str; 3] = ["0, starred IS NOT NULL, album_count", "play_count, starred IS NOT NULL, 0", "play_count, starred IS NOT NULL, 0"];
+const POPULARITY_COLUMNS: [&str; 4] = ["0, starred IS NOT NULL, album_count", "play_count, starred IS NOT NULL, 0", "play_count, starred IS NOT NULL, 0", "0, 0, song_count"];
 
 fn plays_bucket(plays: i64) -> u32 {
     64 - (plays.max(0) as u64).leading_zeros()
@@ -979,7 +1007,7 @@ mod tests {
 /// Search through a real [`super::Library`]: matching, ranking and keeping up with writes.
 #[cfg(test)]
 mod library_tests {
-    use crate::client::{Album, Artist, MusicFolder, Song};
+    use crate::client::{Album, Artist, MusicFolder, Playlist, Song};
     use crate::library::{Library, LibraryConfig, SearchKind, StarTable, sync};
 
     fn library() -> (tempfile::TempDir, Library, sync::SyncCursor) {
@@ -1038,6 +1066,24 @@ mod library_tests {
             song("fw", "ＦＵＬＬ ＷＩＤＴＨ", "Wide", "Ｗ"),
         ]).unwrap();
         (d, lib)
+    }
+
+    #[test]
+    fn playlists_are_found_by_name_and_follow_renames_and_removals() {
+        let (_d, lib) = sample();
+        let list = |id: &str, name: &str| Playlist { id: id.into(), name: name.into(), ..Default::default() };
+        lib.store_playlist(&list("p1", "Classic Japanese City Pop")).unwrap();
+        lib.store_playlist(&list("p2", "Popular Cities")).unwrap();
+        lib.store_playlist(&list("p3", "Gym")).unwrap();
+        let names = |q: &str| lib.search(q, 20, None).unwrap().playlists.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names("city pop"), ["Classic Japanese City Pop"]);
+        assert_eq!(names("ctiy pop"), ["Classic Japanese City Pop"], "a typo");
+        assert_eq!(lib.search("city pop", 20, None).unwrap().best, None, "a playlist is never the top result");
+        lib.store_playlist(&list("p1", "Night Drive")).unwrap();
+        assert!(names("city pop").is_empty(), "a rename is searched by its new name");
+        assert_eq!(names("night drive"), ["Night Drive"]);
+        lib.delete_playlist("p1").unwrap();
+        assert!(names("night drive").is_empty());
     }
 
     #[test]
@@ -1203,5 +1249,19 @@ mod library_tests {
         assert_eq!(only2.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b"]);
         assert!(only2.artists.is_empty());
         assert_eq!(lib.search("shared", 10, Some(&["1".to_string()])).unwrap().artists.len(), 1);
+    }
+
+    #[test]
+    fn songwriters_stay_out_of_artist_results() {
+        let (_d, lib, cur) = library();
+        let roled = |id: &str, name: &str, roles: &[&str]| Artist { id: id.into(), name: name.into(), roles: roles.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+        lib.apply_artists("1", &cur, 0, &[roled("be", "Billie Eilish", &["albumartist", "artist", "maincredit"]), roled("beo", "Billie Eilish O'Connell", &["lyricist", "composer"])]).unwrap();
+        assert_eq!(artists(&lib, "billie eilish"), ["Billie Eilish"]);
+        lib.apply_artists("1", &cur, 2, &[roled("beo", "Billie Eilish O'Connell", &["artist", "composer"])]).unwrap();
+        assert_eq!(artists(&lib, "billie eilish o'connell")[0], "Billie Eilish O'Connell");
+        lib.apply_artists("1", &cur, 3, &[roled("be", "Billie Eilish", &["producer"])]).unwrap();
+        assert_eq!(artists(&lib, "billie eilish"), ["Billie Eilish O'Connell"]);
+        lib.apply_artists("1", &cur, 4, &[roled("x", "No Roles Here", &[])]).unwrap();
+        assert_eq!(artists(&lib, "no roles here"), ["No Roles Here"], "a server without roles keeps everyone");
     }
 }

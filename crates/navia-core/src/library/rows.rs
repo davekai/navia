@@ -83,8 +83,20 @@ impl Library {
         self.songs_by_rowid(&rowids)
     }
 
-    /// Songs carrying any of these ISRCs, most played first, each with the ISRC it matched.
-    /// This is a full scan with no index, so ask for a whole batch at once.
+    pub fn songs_titled_by(&self, title: &str, artist: &str, limit: u32) -> Result<Vec<(u32, Song)>> {
+        let (Some(title), Some(artist)) = (fts_query(title), fts_query(artist)) else { return Ok(Vec::new()) };
+        let rowids = self.read(|c| {
+            let mut st = c.prepare_cached("SELECT s.rowid FROM fts_song f JOIN song s ON s.rowid = f.rowid WHERE fts_song MATCH ?1 ORDER BY s.play_count DESC, s.rowid LIMIT ?2")?;
+            let rows = st.query_map(rusqlite::params![format!("title : ({title}) AND artist : ({artist})"), limit], |r| r.get::<_, i64>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row? as u32);
+            }
+            Ok(out)
+        })?;
+        self.songs_by_rowid(&rowids)
+    }
+
     pub fn songs_with_isrc(&self, isrcs: &[String]) -> Result<Vec<(u32, Song, String)>> {
         let wanted: Vec<String> = isrcs.iter().map(|i| i.trim().to_ascii_uppercase()).filter(|i| !i.is_empty()).collect();
         if wanted.is_empty() {
@@ -93,8 +105,8 @@ impl Library {
         let found = self.read(|c| {
             let holders = vec!["?"; wanted.len()].join(",");
             let sql = format!(
-                "SELECT s.rowid, s.data, upper(j.value) FROM song s, json_each(s.data, '$.isrc') j \
-                 WHERE upper(j.value) IN ({holders}) ORDER BY s.play_count DESC, s.rowid"
+                "SELECT s.rowid, s.data, i.isrc FROM song_isrc i JOIN song s ON s.rowid = i.song \
+                 WHERE i.isrc IN ({holders}) ORDER BY s.play_count DESC, s.rowid"
             );
             let mut st = c.prepare(&sql)?;
             let rows = st.query_map(params_from_iter(wanted.iter()), |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
@@ -113,8 +125,6 @@ impl Library {
     }
 
     /// songs carrying any of these recording MBIDs (`musicBrainzId` on the stored song), most played
-    /// first, each with the MBID it matched in lowercase. one pass over the songs, like
-    /// [`Library::songs_with_isrc`].
     pub fn songs_with_mbid(&self, mbids: &[String]) -> Result<Vec<(u32, Song, String)>> {
         let wanted: Vec<String> = mbids.iter().map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()).collect();
         if wanted.is_empty() {
@@ -171,8 +181,39 @@ impl Library {
         Ok(index)
     }
 
-    /// What the Artists filters read about every artist, cached until the library is written to.
-    /// Songs are read in chunks.
+    pub fn release_filter_indexes(&self) {
+        *self.inner.song_filters.lock().expect("song filters cache") = None;
+        *self.inner.artist_filters.lock().expect("artist filters cache") = None;
+        *self.inner.album_filters.lock().expect("album filters cache") = None;
+    }
+
+    pub fn album_filters(&self) -> Result<std::sync::Arc<crate::album_filters::AlbumFilterIndex>> {
+        let version = self.version();
+        if let Some((v, index)) = self.inner.album_filters.lock().expect("album filters cache").as_ref()
+            && *v == version
+        {
+            return Ok(index.clone());
+        }
+        let mut index = crate::album_filters::AlbumFilterIndex::default();
+        let mut names = std::collections::HashMap::new();
+        let mut after = -1i64;
+        loop {
+            let chunk: Vec<(i64, String)> = self.read(|c| {
+                let mut st = c.prepare_cached("SELECT rowid, data FROM album WHERE rowid > ?1 ORDER BY rowid LIMIT 2000")?;
+                let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })?;
+            let Some(last) = chunk.last() else { break };
+            after = last.0;
+            for (_, data) in &chunk {
+                index.add(&parse::<crate::client::Album>(data)?, &mut names);
+            }
+        }
+        let index = std::sync::Arc::new(index);
+        *self.inner.album_filters.lock().expect("album filters cache") = Some((version, index.clone()));
+        Ok(index)
+    }
+
     pub fn artist_filters(&self) -> Result<std::sync::Arc<crate::artist_filters::ArtistFilterIndex>> {
         let version = self.version();
         if let Some((v, index)) = self.inner.artist_filters.lock().expect("artist filters cache").as_ref()

@@ -20,8 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseCheck {
     UpToDate,
-    /// `version` is plain ("0.1.2"); `url` is the release's page, for the Download button.
-    Available { version: String, url: String },
+    Available { version: String, url: String, downloads: Vec<String> },
 }
 
 #[derive(Deserialize)]
@@ -29,6 +28,18 @@ struct LatestRelease {
     tag_name: String,
     #[serde(default)]
     html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+pub fn release_page(version: &str) -> String {
+    format!("https://github.com/davekai/navia/releases/tag/v{version}")
 }
 
 /// A version as tags and builds write it: "v0.1.2", "0.1.0+672", or a label like "0.1.0+672 (f6e8534)".
@@ -49,7 +60,8 @@ pub fn compare(json: &str, running: &str) -> Result<ReleaseCheck> {
         return Ok(ReleaseCheck::UpToDate);
     }
     let url = release.html_url.filter(|url| url.starts_with("https://")).unwrap_or_else(|| RELEASES_PAGE.to_string());
-    Ok(ReleaseCheck::Available { version: Version { build: semver::BuildMetadata::EMPTY, ..latest }.to_string(), url })
+    let downloads = release.assets.into_iter().map(|a| a.browser_download_url).filter(|url| url.starts_with("https://")).collect();
+    Ok(ReleaseCheck::Available { version: Version { build: semver::BuildMetadata::EMPTY, ..latest }.to_string(), url, downloads })
 }
 
 /// Asks GitHub for the latest release, blocking: call it off the UI thread.
@@ -84,7 +96,14 @@ mod tests {
     const REPLY: &str = r#"{"url":"https://api.github.com/repos/davekai/navia/releases/1","html_url":"https://github.com/davekai/navia/releases/tag/v0.1.2","tag_name":"v0.1.2","name":"Navia 0.1.2","draft":false,"prerelease":false,"assets":[]}"#;
 
     fn available() -> ReleaseCheck {
-        ReleaseCheck::Available { version: "0.1.2".into(), url: "https://github.com/davekai/navia/releases/tag/v0.1.2".into() }
+        ReleaseCheck::Available { version: "0.1.2".into(), url: "https://github.com/davekai/navia/releases/tag/v0.1.2".into(), downloads: Vec::new() }
+    }
+
+    #[test]
+    fn the_releases_files_come_along_for_download() {
+        let reply = r#"{"tag_name":"v0.3.0","assets":[{"browser_download_url":"https://github.com/davekai/navia/releases/download/v0.3.0/Navia-0.3.0-macOS.dmg"},{"browser_download_url":"http://example.com/x"}]}"#;
+        let ReleaseCheck::Available { downloads, .. } = compare(reply, "0.2.0").unwrap() else { panic!("available") };
+        assert_eq!(downloads, ["https://github.com/davekai/navia/releases/download/v0.3.0/Navia-0.3.0-macOS.dmg"]);
     }
 
     #[test]
@@ -106,8 +125,8 @@ mod tests {
     #[test]
     fn a_reply_without_a_usable_page_link_opens_the_releases_page() {
         let reply = r#"{"tag_name":"0.3.0","html_url":"javascript:alert(1)"}"#;
-        assert_eq!(compare(reply, "0.1.1").unwrap(), ReleaseCheck::Available { version: "0.3.0".into(), url: RELEASES_PAGE.into() });
-        assert_eq!(compare(r#"{"tag_name":"v1.0.0"}"#, "0.1.1").unwrap(), ReleaseCheck::Available { version: "1.0.0".into(), url: RELEASES_PAGE.into() });
+        assert_eq!(compare(reply, "0.1.1").unwrap(), ReleaseCheck::Available { version: "0.3.0".into(), url: RELEASES_PAGE.into(), downloads: Vec::new() });
+        assert_eq!(compare(r#"{"tag_name":"v1.0.0"}"#, "0.1.1").unwrap(), ReleaseCheck::Available { version: "1.0.0".into(), url: RELEASES_PAGE.into(), downloads: Vec::new() });
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! A sync stamps every row it sees with a new generation, then removes rows with an older one.
 //! WAL mode and separate read and write connections keep the UI from waiting on a sync.
 
+pub mod artist_picks;
 pub mod browse;
 pub mod for_you;
 pub mod collections;
@@ -13,12 +14,19 @@ mod extras;
 pub use extras::StarTable;
 pub mod genres;
 pub mod info;
+pub mod inspired;
+pub mod new_releases;
+pub mod not_recommended;
 pub mod recent;
+pub mod roundup;
 mod rows;
 mod schema;
 pub mod search;
+pub mod search_history;
 pub mod sync;
 pub mod taste;
+pub mod top;
+pub mod home;
 pub mod text;
 
 pub use rows::SongOrder;
@@ -31,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 
-use crate::client::{Album, Artist, Credentials, MusicFolder, Song};
+use crate::client::{Album, Artist, Credentials, MusicFolder, Playlist, Song};
 use crate::error::{Error, Result};
 
 use search::{album_fields, song_fields};
@@ -45,8 +53,14 @@ pub(crate) struct RefetchedAlbum {
     pub song_ids: Vec<String>,
 }
 
+pub(crate) const PERFORMER_SQL: &str = "(NOT EXISTS (SELECT 1 FROM json_each(a.data, '$.roles') r WHERE trim(r.value) <> '') OR EXISTS (SELECT 1 FROM json_each(a.data, '$.roles') r WHERE lower(trim(r.value)) IN ('artist', 'albumartist', 'maincredit')))";
+
 /// fewer missing rows than this never count as a mass shrink, whatever the library's size.
 const MASS_SHRINK_MIN: i64 = 50;
+const MASS_SHRINK_MAX: i64 = 1000;
+const MASS_SHRINK_SHARE: i64 = 5;
+const SHRINK_CONFIRM_SECS: i64 = 24 * 3600;
+const META_SHRINK_HELD: &str = "shrink_held";
 
 /// Where the database file lives, injectable for tests.
 #[derive(Clone, Debug)]
@@ -85,14 +99,13 @@ pub struct SearchResults {
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
     pub songs: Vec<Song>,
-    /// The list whose first item is the best match overall. Artists and albums win ties with
-    /// songs, so "weekend" puts a song called "Weekend" ahead of The Weeknd only when it matches better.
+    pub playlists: Vec<Playlist>,
     pub best: Option<SearchKind>,
 }
 
 impl SearchResults {
     pub fn is_empty(&self) -> bool {
-        self.artists.is_empty() && self.albums.is_empty() && self.songs.is_empty()
+        self.artists.is_empty() && self.albums.is_empty() && self.songs.is_empty() && self.playlists.is_empty()
     }
 }
 
@@ -111,11 +124,12 @@ pub struct Library {
 struct Inner {
     path: PathBuf,
     writer: Mutex<Connection>,
-    reader: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
     /// Only one sync may run at a time.
     sync_gate: tokio::sync::Mutex<()>,
     /// only one build of For You's mixes, and one change check, at a time; a second caller waits.
     for_you_gate: tokio::sync::Mutex<()>,
+    mixes_wake: tokio::sync::Notify,
     check_gate: tokio::sync::Mutex<()>,
     /// Moves on every write, so derived caches such as the taste scores know they're stale.
     version: AtomicU64,
@@ -124,17 +138,22 @@ struct Inner {
     song_filters: Mutex<Option<(u64, Arc<crate::song_filters::FilterIndex>)>>,
     /// The Artists filters' facts, likewise.
     artist_filters: Mutex<Option<(u64, Arc<crate::artist_filters::ArtistFilterIndex>)>>,
-    /// Home's rotation this session as (local day, turn). `None` until Home first asks.
-    home_turn: Mutex<Option<(i64, i64)>>,
+    album_filters: Mutex<Option<(u64, Arc<crate::album_filters::AlbumFilterIndex>)>>,
+    artist_offer: Mutex<Option<(u64, bool, Arc<Vec<u32>>)>>,
+    home: home::HomeState,
     /// Called after a write that can change which songs a playlist or album holds.
     contents_hooks: Mutex<Vec<ContentsHook>>,
     /// The Autoplay engine's in-memory state shared by every holder of this library.
     engine: crate::engine::Shared,
+    not_recommended: Mutex<Option<Arc<not_recommended::NotRecommended>>>,
     /// The fuzzy search index, kept current from the writer's changes.
     search: search::SearchState,
+    roundup_today: Mutex<Option<(i32, u32, u32)>>,
 }
 
 type ContentsHook = Box<dyn Fn() + Send + Sync>;
+
+const READERS: usize = 3;
 
 fn configure(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -154,30 +173,42 @@ impl Library {
         schema::migrate(&mut writer)?;
         let search = search::SearchState::default();
         search.watch(&mut writer)?;
-        let reader = Connection::open(&config.path)?;
-        configure(&reader)?;
-        // Album versions, so songs show their album's name without the version Navidrome appends.
+        let readers = (0..READERS)
+            .map(|_| -> Result<Mutex<Connection>> {
+                let conn = Connection::open(&config.path)?;
+                configure(&conn)?;
+                Ok(Mutex::new(conn))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reader = readers[0].lock().expect("library reader poisoned");
+        // album versions, so songs show their album's name without Navidrome's appended version.
         {
             let mut st = reader.prepare("SELECT id, json_extract(data, '$.version') FROM album WHERE ifnull(json_extract(data, '$.version'), '') <> ''")?;
             let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
             crate::display::remember_versions(rows.iter().map(|(id, v)| (id.as_str(), Some(v.as_str()))));
         }
+        drop(reader);
         let lib = Self {
             inner: Arc::new(Inner {
                 path: config.path.clone(),
                 writer: Mutex::new(writer),
-                reader: Mutex::new(reader),
+                readers,
                 sync_gate: tokio::sync::Mutex::new(()),
                 for_you_gate: tokio::sync::Mutex::new(()),
+                mixes_wake: tokio::sync::Notify::new(),
                 check_gate: tokio::sync::Mutex::new(()),
                 version: AtomicU64::new(0),
                 taste: Mutex::new(None),
                 song_filters: Mutex::new(None),
                 artist_filters: Mutex::new(None),
-                home_turn: Mutex::new(None),
+                album_filters: Mutex::new(None),
+                artist_offer: Mutex::new(None),
+                home: home::HomeState::default(),
                 contents_hooks: Mutex::new(Vec::new()),
                 engine: Default::default(),
+                not_recommended: Mutex::new(None),
                 search,
+                roundup_today: Mutex::new(None),
             }),
         };
         // One-time setting changes, each run once per library.
@@ -246,7 +277,14 @@ impl Library {
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.inner.reader.lock().expect("library reader poisoned");
+        for reader in &self.inner.readers {
+            match reader.try_lock() {
+                Ok(conn) => return f(&conn),
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("library reader poisoned"),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        let conn = self.inner.readers[0].lock().expect("library reader poisoned");
         f(&conn)
     }
 
@@ -310,6 +348,14 @@ impl Library {
         self.list("album", order, offset, limit, libraries)
     }
 
+    pub fn albums_since_year(&self, from: i32, libraries: Option<&[String]>) -> Result<Vec<Album>> {
+        let filter = library_filter(libraries);
+        let sql = format!("SELECT data FROM album WHERE {filter} AND (year IS NULL OR year <= 0 OR year >= ?) ORDER BY created DESC");
+        let mut values: Vec<rusqlite::types::Value> = library_params(libraries);
+        values.push(rusqlite::types::Value::Integer(from as i64));
+        self.read(|c| fetch_list(c, &sql, rusqlite::params_from_iter(values)))
+    }
+
     pub fn list_artists(&self, offset: u32, limit: u32) -> Result<Vec<Artist>> {
         self.read(|c| fetch_list(c, "SELECT data FROM artist ORDER BY sort_name LIMIT ?1 OFFSET ?2", params![limit, offset]))
     }
@@ -329,11 +375,12 @@ impl Library {
         let limit = limit_per_kind.max(1) as usize;
         self.read(|c| {
             let ranked = self.inner.search.search(&self.inner.path, c, query, limit, libraries)?;
-            let [artists, albums, songs] = &ranked.hits;
+            let [artists, albums, songs, playlists] = &ranked.hits;
             Ok(SearchResults {
                 artists: search::load(c, SearchKind::Artist, artists)?,
                 albums: search::load(c, SearchKind::Album, albums)?,
                 songs: search::load(c, SearchKind::Song, songs)?,
+                playlists: search::load(c, SearchKind::Playlist, playlists)?,
                 best: ranked.best,
             })
         })
@@ -366,11 +413,11 @@ impl Library {
                     // against the state when the generation began.
                     return Ok(cur);
                 }
-                cur = sync::SyncCursor { generation: cur.generation + 1, active: true, phase: sync::SyncPhase::Artists, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning, pending_shrink: cur.pending_shrink };
+                cur = sync::SyncCursor { generation: cur.generation + 1, active: true, phase: sync::SyncPhase::Artists, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning };
                 write_cursor(tx, library_id, &cur)?;
                 return Ok(cur);
             }
-            let cur = sync::SyncCursor { generation: 1, active: true, phase: sync::SyncPhase::Artists, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning, pending_shrink: false };
+            let cur = sync::SyncCursor { generation: 1, active: true, phase: sync::SyncPhase::Artists, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning };
             write_cursor(tx, library_id, &cur)?;
             Ok(cur)
         })
@@ -418,23 +465,23 @@ impl Library {
     fn finish_library_rows(&self, library_id: &str, cursor: &sync::SyncCursor, hold_because: Option<String>) -> Result<sync::LibraryFinish> {
         self.write(|tx| {
             let generation = cursor.generation;
-            let stale: i64 = tx.query_row("SELECT COUNT(*) FROM song WHERE library_id=?1 AND generation<?2", params![library_id, generation], |r| r.get(0))?;
-            let seen: i64 = tx.query_row("SELECT COUNT(*) FROM song WHERE library_id=?1 AND generation=?2", params![library_id, generation], |r| r.get(0))?;
-            // require a second sync to confirm, so one bad scan can't wipe the local copy.
-            let shrinks = looks_like_mass_shrink(stale, seen);
             let mut hold = hold_because;
-            if hold.is_none() && shrinks && !cursor.pending_shrink {
-                hold = Some(format!("{stale} songs would be removed against {seen} found; waiting for a second sync to confirm"));
+            if hold.is_none() {
+                let mut shrinks = Vec::new();
+                for (table, name) in [("song", "songs"), ("album", "albums"), ("artist_library", "artists")] {
+                    let count = |op: &str| -> Result<i64> { Ok(tx.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE library_id=?1 AND generation{op}?2"), params![library_id, generation], |r| r.get(0))?) };
+                    let (stale, seen) = (count("<")?, count("=")?);
+                    if looks_like_mass_shrink(stale, seen) {
+                        shrinks.push(format!("{stale} {name} against {seen} found"));
+                    }
+                }
+                hold = shrink_hold(tx, library_id, &shrinks, cursor.scan_marker.as_deref())?;
             }
             let mut removed = LibraryCounts::default();
-            let pending_shrink = shrinks && hold.is_some();
             if hold.is_none() {
                 removed = prune_library(tx, library_id, generation)?;
             }
-            tx.execute(
-                "UPDATE sync_state SET active=0, phase='done', offset=0, hold_removal=0, pending_shrink=?2 WHERE library_id=?1",
-                params![library_id, pending_shrink],
-            )?;
+            tx.execute("UPDATE sync_state SET active=0, phase='done', offset=0, hold_removal=0, pending_shrink=0 WHERE library_id=?1", params![library_id])?;
             Ok(sync::LibraryFinish { removed, held: hold })
         })
     }
@@ -503,14 +550,25 @@ impl Library {
     /// read). songs that moved to another album were already re-pointed by that album's songs, so
     /// they stay. a list that suddenly lost most of its albums holds removal, as a full sync does.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_changes(&self, library_id: &str, generation: i64, changed: &[RefetchedAlbum], vanished: &[String], seen_albums: usize, seen_artists: Option<&std::collections::HashSet<String>>, hold_because: Option<String>) -> Result<sync::LibraryFinish> {
+    pub(crate) fn finish_changes(&self, library_id: &str, generation: i64, changed: &[RefetchedAlbum], vanished: &[String], seen_albums: usize, seen_artists: Option<&std::collections::HashSet<String>>, marker: Option<&str>, hold_because: Option<String>) -> Result<sync::LibraryFinish> {
         let finish = self.write(|tx| {
             for album in changed.iter().filter_map(|c| c.row.as_ref()) {
                 upsert_album(tx, library_id, generation, album)?;
             }
             let mut hold = hold_because;
-            if hold.is_none() && looks_like_mass_shrink(vanished.len() as i64, seen_albums as i64) {
-                hold = Some(format!("{} albums would be removed against {seen_albums} listed; waiting for a full sync to confirm", vanished.len()));
+            if hold.is_none() {
+                let mut shrinks = Vec::new();
+                if looks_like_mass_shrink(vanished.len() as i64, seen_albums as i64) {
+                    shrinks.push(format!("{} albums against {seen_albums} listed", vanished.len()));
+                }
+                if let Some(seen) = seen_artists {
+                    let linked: Vec<String> = tx.prepare("SELECT a.id FROM artist_library l JOIN artist a ON a.rowid = l.artist_rowid WHERE l.library_id=?1")?.query_map([library_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                    let gone = linked.iter().filter(|id| !seen.contains(*id)).count() as i64;
+                    if looks_like_mass_shrink(gone, seen.len() as i64) {
+                        shrinks.push(format!("{gone} artists against {} listed", seen.len()));
+                    }
+                }
+                hold = shrink_hold(tx, library_id, &shrinks, marker)?;
             }
             let mut removed = LibraryCounts::default();
             if hold.is_some() {
@@ -568,6 +626,10 @@ impl Library {
 
     pub(crate) async fn for_you_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.for_you_gate.lock().await
+    }
+
+    pub(crate) fn mixes_wake(&self) -> &tokio::sync::Notify {
+        &self.inner.mixes_wake
     }
 
     /// whether today's mixes are being made right now.
@@ -695,7 +757,7 @@ fn write_progress(tx: &Transaction, library_id: &str, phase: sync::SyncPhase, of
 
 fn read_cursor(c: &Connection, library_id: &str) -> Result<Option<sync::SyncCursor>> {
     Ok(c.query_row(
-        "SELECT generation, active, phase, offset, scan_marker, hold_removal, pending_shrink FROM sync_state WHERE library_id=?1",
+        "SELECT generation, active, phase, offset, scan_marker, hold_removal FROM sync_state WHERE library_id=?1",
         [library_id],
         |r| {
             Ok(sync::SyncCursor {
@@ -705,7 +767,6 @@ fn read_cursor(c: &Connection, library_id: &str) -> Result<Option<sync::SyncCurs
                 offset: r.get(3)?,
                 scan_marker: r.get(4)?,
                 hold_removal: r.get(5)?,
-                pending_shrink: r.get(6)?,
             })
         },
     )
@@ -714,9 +775,9 @@ fn read_cursor(c: &Connection, library_id: &str) -> Result<Option<sync::SyncCurs
 
 fn write_cursor(tx: &Transaction, library_id: &str, cur: &sync::SyncCursor) -> Result<()> {
     tx.execute(
-        "INSERT INTO sync_state(library_id, generation, active, phase, offset, scan_marker, hold_removal, pending_shrink) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(library_id) DO UPDATE SET generation=excluded.generation, active=excluded.active, phase=excluded.phase, offset=excluded.offset, scan_marker=excluded.scan_marker, hold_removal=excluded.hold_removal, pending_shrink=excluded.pending_shrink",
-        params![library_id, cur.generation, cur.active, cur.phase.as_str(), cur.offset, cur.scan_marker, cur.hold_removal, cur.pending_shrink],
+        "INSERT INTO sync_state(library_id, generation, active, phase, offset, scan_marker, hold_removal) VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(library_id) DO UPDATE SET generation=excluded.generation, active=excluded.active, phase=excluded.phase, offset=excluded.offset, scan_marker=excluded.scan_marker, hold_removal=excluded.hold_removal",
+        params![library_id, cur.generation, cur.active, cur.phase.as_str(), cur.offset, cur.scan_marker, cur.hold_removal],
     )?;
     Ok(())
 }
@@ -745,10 +806,41 @@ fn delete_rowids(tx: &Transaction, table: &str, fts: &str, rowids: &[i64]) -> Re
     Ok(rowids.len() as u64)
 }
 
-/// a library that suddenly looks mostly gone is more likely a server problem, for example a
-/// detached music folder, than a real mass deletion.
 fn looks_like_mass_shrink(stale: i64, seen: i64) -> bool {
-    (seen == 0 && stale > 0) || (stale >= MASS_SHRINK_MIN && stale > seen)
+    stale > 0 && (seen == 0 || stale >= MASS_SHRINK_MAX || (stale >= MASS_SHRINK_MIN && stale * MASS_SHRINK_SHARE > stale + seen))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShrinkHeld {
+    at: i64,
+    marker: Option<String>,
+}
+
+fn shrink_hold(tx: &Transaction, library_id: &str, shrinks: &[String], marker: Option<&str>) -> Result<Option<String>> {
+    shrink_hold_at(tx, library_id, shrinks, marker, taste::now_unix())
+}
+
+fn shrink_hold_at(tx: &Transaction, library_id: &str, shrinks: &[String], marker: Option<&str>, now: i64) -> Result<Option<String>> {
+    let key = format!("{META_SHRINK_HELD}:{library_id}");
+    if shrinks.is_empty() {
+        tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+        return Ok(None);
+    }
+    let held: Option<ShrinkHeld> = tx.query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get::<_, String>(0)).optional()?.and_then(|v| serde_json::from_str(&v).ok());
+    match held {
+        Some(h) => {
+            let rescanned = h.marker.is_some() && marker.is_some() && h.marker.as_deref() != marker;
+            if rescanned || now - h.at >= SHRINK_CONFIRM_SECS {
+                tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+                return Ok(None);
+            }
+        }
+        None => {
+            let value = serde_json::to_string(&ShrinkHeld { at: now, marker: marker.map(str::to_string) }).unwrap_or_default();
+            tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+        }
+    }
+    Ok(Some(format!("{} would be removed; kept until the server scans again", shrinks.join(", "))))
 }
 
 /// the catalog part of an album entry: what a scan changes, without this user's plays, stars and rating.
@@ -820,6 +912,32 @@ fn library_params(libraries: Option<&[String]>) -> Vec<rusqlite::types::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mass_shrink_is_a_fifth_or_a_thousand_or_everything() {
+        assert!(!looks_like_mass_shrink(0, 0));
+        assert!(looks_like_mass_shrink(3, 0), "everything");
+        assert!(!looks_like_mass_shrink(49, 51), "too few to matter");
+        assert!(looks_like_mass_shrink(60, 140));
+        assert!(!looks_like_mass_shrink(60, 300), "a fifth exactly");
+        assert!(looks_like_mass_shrink(1000, 1_000_000));
+        assert!(!looks_like_mass_shrink(999, 1_000_000));
+    }
+
+    #[test]
+    fn a_held_shrink_applies_after_another_scan_or_a_day() {
+        let (_dir, lib) = temp_library();
+        let shrink = vec!["60 songs against 140 found".to_string()];
+        let hold = |marker: &str, now: i64| lib.write(|tx| shrink_hold_at(tx, "1", &shrink, Some(marker), now)).unwrap();
+        assert!(hold("m1", 1000).is_some());
+        assert!(hold("m1", 1000 + SHRINK_CONFIRM_SECS - 1).is_some(), "same scan, within the day");
+        assert!(hold("m2", 1001).is_none(), "another scan");
+        assert!(hold("m3", 5000).is_some(), "a new hold after it applied");
+        assert!(hold("m3", 5000 + SHRINK_CONFIRM_SECS).is_none(), "a day on");
+        assert!(hold("m4", 9000).is_some());
+        lib.write(|tx| shrink_hold_at(tx, "1", &[], Some("m4"), 9001)).unwrap();
+        assert!(hold("m4", 9002).is_some(), "a sync without a shrink forgot the earlier one");
+    }
 
     fn temp_library() -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().unwrap();

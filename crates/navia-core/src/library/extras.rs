@@ -102,6 +102,24 @@ impl Library {
         })
     }
 
+    pub fn playlist_albums(&self, id: &str, limit: usize) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT coalesce(json_extract(s.data, '$.albumId'), json_extract(p.data, '$.albumId')) FROM playlist_song p
+                 LEFT JOIN song s ON s.id = p.song_id WHERE p.playlist_id = ?1 ORDER BY p.position",
+            )?;
+            let mut rows = st.query([id])?;
+            let mut out: Vec<String> = Vec::new();
+            while out.len() < limit {
+                let Some(row) = rows.next()? else { break };
+                if let Some(album) = row.get::<_, Option<String>>(0)?.filter(|a| !a.is_empty() && !out.contains(a)) {
+                    out.push(album);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// One playlist's list entry, without reading its songs.
     pub fn playlist_header(&self, id: &str) -> Result<Option<Playlist>> {
         self.read(|c| {
@@ -337,7 +355,7 @@ pub(super) fn iso8601_ms(ms: u64) -> String {
 }
 
 /// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

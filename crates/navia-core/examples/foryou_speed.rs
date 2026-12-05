@@ -37,12 +37,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let t = Instant::now();
             let lib = library.clone();
             let changed = move || {
-                let n = lib.mixes(day).map(|m| m.len()).unwrap_or(0);
+                let n = lib.mixes().map(|m| m.len()).unwrap_or(0);
                 println!("{:>6.2} s  {n} mixes stored", t.elapsed().as_secs_f32());
             };
             for_you::refresh_for_you_with(&client, &library, day, &changed).await?;
             println!("cold build {:.2} s", t.elapsed().as_secs_f32());
-            for m in library.mixes(day)? {
+            for m in library.mixes()? {
                 println!("  {} ({:?}) {} songs", m.name, m.kind, m.songs.len());
             }
         }
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("stored page {:.3} s: {} mixes, needs_refresh {}", t.elapsed().as_secs_f32(), page.mixes.len(), page.needs_refresh);
             let t = Instant::now();
             for_you::refresh_for_you(&client, &library, day).await?;
-            println!("build when done for the day {:.3} s", t.elapsed().as_secs_f32());
+            println!("build when not due {:.3} s", t.elapsed().as_secs_f32());
         }
         "essentials" => {
             sql.execute("DELETE FROM top_songs", [])?;

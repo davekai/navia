@@ -213,7 +213,8 @@ impl Decoder {
         let padding = track.padding;
         let time_base = track.time_base;
         let num_frames = track.num_frames;
-        // Streams cut from a longer one start at a non-zero timestamp, and packet times include it.
+        // streams cut from a longer one start at a non-zero timestamp, packet times include it.
+        #[cfg(feature = "opus")]
         let start_ts = track.start_ts.get().max(0) as u64;
         let sample_rate = params.sample_rate.ok_or_else(|| Error::Audio("no sample rate".to_string()))?;
         let channels = params.channels.as_ref().map(|c| c.count()).unwrap_or(2);
@@ -346,7 +347,7 @@ impl Decoder {
         let to = SeekTo::Timestamp { ts: self.ts_for_frame(want), track_id: self.track_id };
         // FLAC's seek reads frames, so it can block and be interrupted like any other read.
         let seeked = self.reader.seek(SeekMode::Accurate, to).map_err(|e| match e {
-            SymError::IoError(ref io) if io.kind() == std::io::ErrorKind::ConnectionAborted => Error::Cancelled,
+            SymError::IoError(ref io) if io.kind() == std::io::ErrorKind::ConnectionAborted => Error::Canceled,
             SymError::IoError(ref io) if io.kind() == std::io::ErrorKind::NotConnected => Error::Network(io.to_string()),
             e => audio_err("seek", e),
         })?;
@@ -400,8 +401,7 @@ impl Decoder {
                 Ok(Some(p)) => p,
                 Ok(None) => return Ok(false),
                 Err(SymError::ResetRequired) => return Ok(false),
-                // A canceled live stream. The engine has been told what to do next.
-                Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::ConnectionAborted => return Err(Error::Cancelled),
+                Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::ConnectionAborted => return Err(Error::Canceled),
                 // The server went away under a stream that can't wait in place.
                 Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::NotConnected => return Err(Error::Network(e.to_string())),
                 Err(e) => return Err(audio_err("read packet", e)),

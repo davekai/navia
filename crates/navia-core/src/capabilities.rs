@@ -201,7 +201,7 @@ async fn probe_top_songs(client: &Client, probe: &ExternalProbe) -> Capability {
 
 fn unknown_or_no(endpoint: &str, e: Error) -> Capability {
     match e {
-        Error::Subsonic { .. } | Error::HttpStatus { status: 501 | 404 | 410, .. } => Capability::no(format!("{endpoint} refused the request: {e}")),
+        Error::Subsonic { .. } | Error::HttpStatus { status: 501 | 404 | 410, .. } if !e.is_auth_failure() => Capability::no(format!("{endpoint} refused the request: {e}")),
         other => Capability::unknown(format!("{endpoint} could not be checked: {other}")),
     }
 }

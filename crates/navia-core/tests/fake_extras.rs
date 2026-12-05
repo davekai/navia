@@ -190,12 +190,12 @@ async fn artwork_is_fetched_once_cached_tinted_and_glowed() {
     let dir = tempfile::tempdir().unwrap();
     let cache = ArtworkCache::new(server.client(), ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX }).unwrap();
 
-    let cover = cache.cover("al-1", Some(300)).await.unwrap();
-    assert_eq!((cover.width, cover.height), (300, 300));
+    let cover = cache.cover("al-1", Some(100)).await.unwrap();
+    assert_eq!((cover.width, cover.height), (128, 128));
     assert!(cover.tint[0] > 150 && cover.tint[1] < 90, "tint {:?}", cover.tint);
     assert!(cover.path.exists());
 
-    let again = cache.cover("al-1", Some(300)).await.unwrap();
+    let again = cache.cover("al-1", Some(120)).await.unwrap();
     assert_eq!(again.path, cover.path);
     assert_eq!(server.calls("getCoverArt"), 1, "served from cache");
 
@@ -204,6 +204,71 @@ async fn artwork_is_fetched_once_cached_tinted_and_glowed() {
     let decoded = image::open(&glow.path).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (400, 400));
     assert_eq!(server.calls("getCoverArt"), 1, "the glow reuses the cached cover");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_cover_is_asked_again_and_arrives() {
+    let server = FakeServer::start(State { cover_png: Some(png(64, 64, [200, 60, 40])), ..state() }).await;
+    Mock::given(path("/rest/getCoverArt")).respond_with(ResponseTemplate::new(429)).up_to_n_times(1).with_priority(1).mount(&server.server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ArtworkCache::new(server.client(), ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX }).unwrap();
+
+    let cover = cache.cover("al-1", Some(128)).await.unwrap();
+    assert_eq!((cover.width, cover.height), (64, 64));
+    assert!(!cover.placeholder);
+    let asked = server.server.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/rest/getCoverArt").count();
+    assert_eq!(asked, 2, "one busy answer, then the image");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_cover_comes_at_the_step_drawn() {
+    let server = FakeServer::start(State { cover_png: Some(png(3000, 3000, [200, 60, 40])), ..state() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ArtworkCache::new(server.client(), ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX }).unwrap();
+
+    let dock = cache.cover("al-1", Some(764)).await.unwrap();
+    assert_eq!((dock.width, dock.height), (1024, 1024));
+    let mini = cache.cover("al-1", Some(1000)).await.unwrap();
+    assert_eq!(mini.path, dock.path, "same step, same file");
+    let full = cache.cover("al-1", Some(1400)).await.unwrap();
+    assert_eq!((full.width, full.height), (2048, 2048));
+    let grid = cache.cover("al-1", Some(300)).await.unwrap();
+    assert_eq!((grid.width, grid.height), (512, 512));
+    let row = cache.cover("al-1", Some(84)).await.unwrap();
+    assert_eq!((row.width, row.height), (128, 128));
+    let paths: std::collections::HashSet<_> = [&dock, &full, &grid, &row].iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths.len(), 4, "one file per step");
+    assert_eq!(server.state.lock().unwrap().cover_sizes, [Some(1024), Some(2048), Some(512), Some(128)]);
+    assert!(dock.tint[0] > 150 && row.tint[0] > 150, "tints {:?} {:?}", dock.tint, row.tint);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_source_is_kept_whole_and_never_upscaled() {
+    let server = FakeServer::start(State { cover_png: Some(png(600, 600, [40, 60, 200])), ..state() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ArtworkCache::new(server.client(), ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX }).unwrap();
+
+    let dock = cache.cover("al-1", Some(764)).await.unwrap();
+    assert_eq!((dock.width, dock.height), (600, 600));
+    let full = cache.cover("al-1", Some(1400)).await.unwrap();
+    assert_eq!(full.path, dock.path);
+    let original = cache.cover("al-1", None).await.unwrap();
+    assert_eq!(original.path, dock.path);
+    let grid = cache.cover("al-1", Some(400)).await.unwrap();
+    assert_eq!((grid.width, grid.height), (512, 512), "smaller steps are still resized");
+    assert_eq!(server.state.lock().unwrap().cover_sizes, [Some(1024), Some(512)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_cover_fills_its_step_on_the_long_side() {
+    let server = FakeServer::start(State { cover_png: Some(png(1600, 900, [40, 160, 60])), ..state() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ArtworkCache::new(server.client(), ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX }).unwrap();
+    let step = cache.cover("ar-1", Some(600)).await.unwrap();
+    assert_eq!((step.width, step.height), (1024, 576));
+    let bigger = cache.cover("ar-1", Some(1500)).await.unwrap();
+    assert_eq!((bigger.width, bigger.height), (1600, 900));
+    assert_eq!(server.state.lock().unwrap().cover_sizes, [Some(1024), Some(2048)]);
 }
 
 fn sidecars(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -236,10 +301,9 @@ async fn a_no_store_placeholder_isnt_kept_for_the_cover() {
     assert!(real.tint[0] > 150, "the real cover, tint {:?}", real.tint);
 }
 
-/// a placeholder cached before it was recognised is dropped once the same image comes marked
 /// `no-store`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_old_cached_placeholder_is_dropped_once_recognised() {
+async fn an_old_cached_placeholder_is_dropped_once_recognized() {
     let server = FakeServer::start(State { cover_png: Some(png(64, 64, [90, 90, 90])), ..state() }).await;
     let dir = tempfile::tempdir().unwrap();
     let config = ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX };
@@ -253,6 +317,20 @@ async fn an_old_cached_placeholder_is_dropped_once_recognised() {
     relaunched.cover("al-old", Some(300)).await.unwrap();
     assert_eq!(server.calls("getCoverArt"), 3, "asked again instead of served from the old copy");
     assert!(sidecars(&config.dir).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_image_that_doesnt_match_its_sidecar_is_fetched_again() {
+    let server = FakeServer::start(State { cover_png: Some(png(48, 48, [200, 60, 40])), ..state() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = ArtworkConfig { dir: dir.path().join("art"), max_bytes: u64::MAX };
+    let cache = ArtworkCache::new(server.client(), config.clone()).unwrap();
+    let cover = cache.cover("al-1", None).await.unwrap();
+    std::fs::write(&cover.path, b"0").unwrap();
+    let again = cache.cover("al-1", None).await.unwrap();
+    assert_eq!(server.calls("getCoverArt"), 2);
+    let decoded = image::load_from_memory(&std::fs::read(&again.path).unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (48, 48));
 }
 
 /// the image's path is derived from the cache's own file name, whatever a sidecar says.

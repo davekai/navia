@@ -17,6 +17,7 @@ use crate::audio::engine::{AlbumSpot, EngineConfig, EngineControl, EngineEvent, 
 use crate::audio::live::LiveOpener;
 use crate::audio::output::{CpalBackend, DeviceInfo, OutputBackend, OutputHandle};
 use crate::audio::render::{NO_TRACK, RenderCore, RenderShared};
+use crate::audio::sleep::{Armed, SleepState, SleepTimer, fade_gain};
 use crate::audio::stream::{CompleteSink, HttpFetcher, HttpStream, NetworkStatus, StreamConfig};
 use crate::client::{Client, ReplayGain, StreamOptions};
 use crate::error::{Error, Result};
@@ -152,6 +153,7 @@ pub enum PlayerEvent {
     /// stations. `heard_ms` excludes pauses and skipped parts, and `following` means it was
     /// heard while listening along with someone.
     PlayEnded { item: QueueItem, heard_ms: u64, end: PlayEnd, following: bool },
+    SleepTimer(Option<SleepTimer>),
 }
 
 /// The volume of an output that has its own, on the scale of [`Player::set_volume`].
@@ -213,6 +215,7 @@ pub struct PlayerSnapshot {
     pub error: Option<String>,
     /// What the queue plays from, for the "Next from" heading.
     pub source: Option<crate::queue_order::QueueSource>,
+    pub sleep: Option<SleepState>,
 }
 
 /// Makes the opener for a queue item.
@@ -357,10 +360,22 @@ enum Probe {
 /// Ask for one byte of the original file, for its `Last-Modified` and length.
 fn probe_original(probe: &reqwest::blocking::Client, form: &crate::client::FormPost, url: &str) -> Probe {
     use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, LAST_MODIFIED, RANGE};
-    let Ok(resp) = form.request_blocking(probe, url).header(RANGE, "bytes=0-0").send() else { return Probe::Unknown };
+    let Ok(request) = form.request_blocking(probe, url) else { return Probe::Unknown };
+    let Ok(resp) = request.header(RANGE, "bytes=0-0").send() else {
+        form.settle_reply(None, "");
+        return Probe::Unknown;
+    };
     let status = resp.status().as_u16();
     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(str::to_string);
     let content_type = header(CONTENT_TYPE).unwrap_or_default();
+    form.settle_reply(Some(status), &content_type);
+    if (200..300).contains(&status) && content_type.contains("json") {
+        let body = resp.bytes().unwrap_or_default();
+        return match form.error_document("stream", &content_type, &body) {
+            Some(e) if e.is_auth_failure() => Probe::Unknown,
+            _ => Probe::Gone,
+        };
+    }
     match status {
         200 | 206 if content_type.contains("json") || content_type.contains("xml") => Probe::Gone,
         206 => Probe::Current(FileStamp { last_modified: header(LAST_MODIFIED), size: header(CONTENT_RANGE).and_then(|r| r.rsplit('/').next()?.trim().parse().ok()) }),
@@ -651,7 +666,7 @@ impl ServerOpener {
             match self.open_quality(&control, codec, kbps, start_ms) {
                 Ok(Some(opened)) => return Ok(opened),
                 Ok(None) => {}
-                Err(e) if e.is_outage() || matches!(e, Error::Cancelled) => return Err(e),
+                Err(e) if e.is_outage() || matches!(e, Error::Canceled) => return Err(e),
                 Err(e) => {
                     tracing::warn!("can't play this song as {} {kbps}: {e}", codec.label());
                     self.set_delivered(Delivered::Fallback { wanted: codec, kbps, reason: e.to_string() });
@@ -674,7 +689,7 @@ impl ServerOpener {
             Err(e) => e,
         };
         // Network and auth failures won't be fixed by a transcode.
-        if matches!(err, Error::Network(_) | Error::HttpStatus { .. } | Error::Subsonic { .. }) {
+        if matches!(err, Error::Network(_) | Error::HttpStatus { .. } | Error::Subsonic { .. } | Error::LoginRefused { .. }) {
             return Err(err);
         }
         tracing::info!("falling back to a server transcode: {err}");
@@ -825,7 +840,32 @@ impl Queue {
         Some(index)
     }
 
-    /// Where Previous goes from `index`. With repeat, the first wraps to the last.
+    fn album_of(&self, index: usize) -> Option<String> {
+        let lookup = self.albums.as_ref()?;
+        let e = self.entries.get(index)?;
+        e.spot.get_or_init(|| lookup(&e.item.id)).as_ref().map(|s| s.album_id.clone())
+    }
+
+    fn ends_album_at(&self, index: usize) -> bool {
+        match self.after(Some(index)) {
+            Some(next) if next != index => self.album_of(index).is_none_or(|album| self.album_of(next).as_deref() != Some(album.as_str())),
+            _ => true,
+        }
+    }
+
+    fn album_rest_after(&self, index: usize) -> Option<u64> {
+        let mut total = 0u64;
+        let mut at = index;
+        for _ in 0..self.entries.len() {
+            if self.ends_album_at(at) {
+                return Some(total);
+            }
+            at = self.after(Some(at))?;
+            total += self.entries.get(at)?.item.duration_ms?;
+        }
+        Some(total)
+    }
+
     fn back_from(&self, index: usize) -> Option<usize> {
         if index > 0 {
             Some(index - 1)
@@ -902,6 +942,7 @@ enum Command {
     SetPolicy(OutputPolicy),
     RetryNow,
     PlayLive { item: QueueItem, opener: Arc<LiveOpener> },
+    SleepChanged(Option<SleepTimer>),
     Sync(Sender<()>),
     Shutdown,
     /// Kills the engine thread, to test that its death gets reported.
@@ -922,6 +963,7 @@ pub struct Player {
     thread: Mutex<Option<JoinHandle<()>>>,
     live: Arc<Mutex<Option<Arc<LiveOpener>>>>,
     source: Mutex<Option<crate::queue_order::QueueSource>>,
+    sleep: Arc<Mutex<Option<Armed>>>,
 }
 
 #[derive(Clone)]
@@ -949,7 +991,8 @@ impl Player {
         let net = resolver.network_status();
         let queue = Arc::new(Mutex::new(Queue::new(resolver)));
         let caps = backend.caps(config.device.as_deref())?;
-        let mut engine = EngineConfig::new(mode_for(&config.policy, &caps));
+        let mode = mode_for(&config.policy, &caps);
+        let mut engine = EngineConfig::new(mode.clone());
         engine.ring_frames = config.ring_frames;
         let parts = spawn_feed(Box::new(QueueFeed(queue.clone())), engine, None, false);
         let render = parts.shared.clone();
@@ -959,6 +1002,8 @@ impl Player {
         let (ctl_queue, ctl_shared, ctl_state, ctl_listeners, policy) = (queue.clone(), render.clone(), state.clone(), listeners.clone(), config.policy);
         let live: Arc<Mutex<Option<Arc<LiveOpener>>>> = Arc::new(Mutex::new(None));
         let ctl_live = live.clone();
+        let sleep: Arc<Mutex<Option<Armed>>> = Arc::new(Mutex::new(None));
+        let ctl_sleep = sleep.clone();
         let EngineParts { core, events, control: engine, worker, .. } = parts;
         let ctl_net = net.clone();
         let idle_close_after = config.idle_close_after;
@@ -1002,6 +1047,11 @@ impl Player {
                     left_seq: 0,
                     unacked: Vec::new(),
                     device_report: None,
+                    sleep: ctl_sleep,
+                    sleep_gain: 1.0,
+                    sleep_end: None,
+                    sleep_hold: None,
+                    mode,
                 };
                 // Nothing else notices if this thread dies, so catch and report it.
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| control.run(rx))) {
@@ -1009,7 +1059,7 @@ impl Player {
                 }
             })
             .map_err(Error::Io)?;
-        Ok(Self { tx, net, queue, render, state, listeners, thread: Mutex::new(Some(thread)), live, source: Mutex::new(None) })
+        Ok(Self { tx, net, queue, render, state, listeners, thread: Mutex::new(Some(thread)), live, source: Mutex::new(None), sleep })
     }
 
     pub fn add_listener(&self, listener: impl Fn(&PlayerEvent) + Send + 'static) {
@@ -1268,7 +1318,16 @@ impl Player {
         CpalBackend::default().list_devices()
     }
 
-    /// Status and position, without copying the queue. Cheap enough to call every frame.
+    pub fn set_sleep_timer(&self, timer: Option<SleepTimer>) {
+        *lock(&self.sleep) = timer.map(|t| Armed::new(t, Instant::now()));
+        self.send(Command::SleepChanged(timer));
+    }
+
+    pub fn sleep_timer(&self) -> Option<SleepState> {
+        let armed = *lock(&self.sleep);
+        armed.map(|a| sleep_state(a, &lock(&self.queue), self.render.position_ms(), lock(&self.live).is_some()))
+    }
+
     pub fn quick_state(&self) -> (PlayerStatus, u64) {
         (lock(&self.state).status, self.render.position_ms())
     }
@@ -1286,6 +1345,7 @@ impl Player {
         let audible = queue.audible_token.and_then(|t| queue.index_of(t));
         let item = audible.and_then(|i| queue.entries.get(i)).map(|e| e.item.clone());
         let delivered = audible.and_then(|i| queue.entries.get(i)).and_then(|e| e.opener.delivered());
+        let state_live = lock(&self.live).is_some();
         PlayerSnapshot {
             status: state.status,
             index: audible,
@@ -1302,11 +1362,12 @@ impl Player {
             underrun_frames: self.render.underrun_frames.load(Ordering::Acquire),
             rebuffer_frames: self.render.rebuffer_frames.load(Ordering::Acquire),
             xruns: state.xruns,
-            live: lock(&self.live).is_some(),
+            live: state_live,
             waiting_for_server: state.waiting,
             error: state.error,
             delivered,
             source: lock(&self.source).clone(),
+            sleep: lock(&self.sleep).map(|a| sleep_state(a, &queue, self.render.position_ms(), state_live)),
         }
     }
 
@@ -1322,6 +1383,23 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn sleep_state(armed: Armed, queue: &Queue, position_ms: u64, live: bool) -> SleepState {
+    let song = || -> Option<(usize, u64)> {
+        if live {
+            return None;
+        }
+        let index = queue.audible_token.and_then(|t| queue.index_of(t))?;
+        let duration = queue.entries.get(index)?.item.duration_ms?;
+        Some((index, duration.saturating_sub(position_ms)))
+    };
+    let remaining_ms = match armed.timer {
+        SleepTimer::After { .. } => armed.deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64),
+        SleepTimer::EndOfSong => song().map(|(_, left)| left),
+        SleepTimer::EndOfAlbum => song().and_then(|(index, left)| Some(left + queue.album_rest_after(index)?)),
+    };
+    SleepState { timer: armed.timer, remaining_ms }
 }
 
 fn mode_for(policy: &OutputPolicy, caps: &crate::audio::output::DeviceCaps) -> OutputMode {
@@ -1376,6 +1454,11 @@ struct Control {
     following: bool,
     /// The song being heard, until its [`PlayerEvent::PlayEnded`].
     play: Option<OpenPlay>,
+    sleep: Arc<Mutex<Option<Armed>>>,
+    sleep_gain: f32,
+    sleep_end: Option<(usize, u64)>,
+    sleep_hold: Option<usize>,
+    mode: OutputMode,
 }
 
 impl Control {
@@ -1534,7 +1617,8 @@ impl Control {
         // A device with its own volume gets the full signal. The control moves the device's
         // volume instead, and only when the listener moves it.
         let remote = self.handle.as_ref().is_some_and(|h| h.remote_volume());
-        self.shared.set_volume(if remote { 1.0 } else if st.muted { 0.0 } else { st.volume });
+        let fade = self.sleep_gain;
+        self.shared.set_volume(if remote { fade } else if st.muted { 0.0 } else { st.volume * fade });
     }
 
     /// Send a volume or mute change to a device with its own volume.
@@ -1628,6 +1712,13 @@ impl Control {
         if self.handle.is_some() {
             return;
         }
+        // the system default may be another device since the caps were read (one plugged in or
+        // unplugged), so what's decoded can be at a rate it lacks: start again here at one it has
+        if self.refresh_mode() && !self.mode.accepts(rate) {
+            tracing::info!(target: "navia_core::output", "the output now lacks {rate} Hz; starting again at its rates");
+            self.restart_here();
+            return;
+        }
         let device = self.device();
         match self.backend.open(device.as_deref(), rate, self.core.clone()) {
             Ok(h) => {
@@ -1698,6 +1789,7 @@ impl Control {
         let cmd = self.rebase(cmd);
         match cmd {
             Command::PlayLive { item, opener } => {
+                self.sleep_moved();
                 self.end_play(PlayEnd::Replaced);
                 self.unacked.clear();
                 self.end_live();
@@ -1722,7 +1814,7 @@ impl Control {
                 }
             }
             Command::SetQueue { items, start_index, start_ms, paused } => {
-                // The same song continuing from its position, in a rebuilt queue, is the same play.
+                self.sleep_moved();
                 let carries_on = start_ms > 0 && items.get(start_index).is_some_and(|i| self.play.as_ref().is_some_and(|p| p.item.id == i.id));
                 if !carries_on {
                     self.end_play(PlayEnd::Replaced);
@@ -1833,6 +1925,7 @@ impl Control {
                 self.engine.realign();
             }
             Command::Clear => {
+                self.end_sleep();
                 self.end_play(PlayEnd::Replaced);
                 self.unacked.clear();
                 self.end_live();
@@ -1848,6 +1941,7 @@ impl Control {
                 self.emit(PlayerEvent::QueueChanged);
             }
             Command::JumpTo(index) => {
+                self.sleep_moved();
                 self.end_play(PlayEnd::Replaced);
                 self.shared.paused.store(false, Ordering::Release);
                 self.set_status(PlayerStatus::Buffering);
@@ -1863,11 +1957,11 @@ impl Control {
                 }
                 PlayerStatus::Paused => {
                     self.shared.paused.store(false, Ordering::Release);
+                    self.set_status(PlayerStatus::Playing);
                     let rate = self.state.lock().expect("state").output_rate;
                     if rate != 0 {
                         self.ensure_stream(rate);
                     }
-                    self.set_status(PlayerStatus::Playing);
                 }
                 PlayerStatus::Stopped => {
                     let index = self.audible_index().unwrap_or(0);
@@ -1894,6 +1988,7 @@ impl Control {
                 return self.handle(cmd);
             }
             Command::Seek(ms) => {
+                self.sleep_end = None;
                 if !self.is_live() {
                     self.seek(ms);
                 }
@@ -1903,6 +1998,7 @@ impl Control {
                     let q = self.queue.lock().expect("queue");
                     self.audible_index_of(&q).and_then(|i| q.skip_from(i))
                 };
+                self.sleep_moved();
                 self.end_play(PlayEnd::Skipped);
                 match target {
                     Some(index) => {
@@ -1925,6 +2021,7 @@ impl Control {
                 };
                 match back {
                     Some((_, Some(to))) if position < PREVIOUS_RESTART_MS => {
+                        self.sleep_moved();
                         self.end_play(PlayEnd::Replaced);
                         self.leave_repeat_one();
                         self.shared.paused.store(false, Ordering::Release);
@@ -1936,6 +2033,7 @@ impl Control {
                 }
             }
             Command::Stop => {
+                self.end_sleep();
                 self.end_play(PlayEnd::Replaced);
                 self.end_live();
                 self.engine.stop();
@@ -2018,6 +2116,11 @@ impl Control {
                 self.rebuild_output();
             }
             Command::RetryNow => self.engine.retry_now(),
+            Command::SleepChanged(timer) => {
+                self.sleep_end = None;
+                self.sleep_hold = None;
+                self.emit(PlayerEvent::SleepTimer(timer));
+            }
             Command::AckLeft(seq) => self.unacked.retain(|(s, _)| *s > seq),
             Command::Sync(ack) => {
                 let _ = ack.send(());
@@ -2092,8 +2195,24 @@ impl Control {
                 return;
             }
         };
-        self.engine.set_output_mode(mode_for(&self.policy, &caps));
+        self.mode = mode_for(&self.policy, &caps);
+        self.engine.set_output_mode(self.mode.clone());
         self.handle = None;
+        self.restart_here();
+    }
+
+    fn refresh_mode(&mut self) -> bool {
+        let Ok(caps) = self.backend.caps(self.device().as_deref()) else { return false };
+        let mode = mode_for(&self.policy, &caps);
+        if mode == self.mode {
+            return false;
+        }
+        self.engine.set_output_mode(mode.clone());
+        self.mode = mode;
+        true
+    }
+
+    fn restart_here(&mut self) {
         // before anything is heard the decoder may already be past the queue's end; the song loaded last is then the one to restart
         let loaded = self.loaded.and_then(|t| self.queue.lock().expect("queue").index_of(t));
         if let Some(index) = self.audible_index().or(loaded)
@@ -2286,10 +2405,12 @@ impl Control {
         }
         self.follow_device_volume(false);
         self.track_changes();
+        self.tick_sleep();
         self.report_heard();
         self.update_waiting();
         self.close_idle_output();
         if self.shared.queue_ended.swap(false, Ordering::AcqRel) && !self.live_paused {
+            self.end_sleep();
             self.end_play(PlayEnd::Finished);
             self.end_live();
             self.set_status(PlayerStatus::Stopped);
@@ -2352,7 +2473,82 @@ impl Control {
         }
     }
 
-    /// End the song being heard, if any, with a [`PlayerEvent::PlayEnded`].
+    fn sleep_moved(&mut self) {
+        self.sleep_end = None;
+        self.sleep_hold = self.audible;
+    }
+
+    fn end_sleep(&mut self) {
+        self.sleep_end = None;
+        self.sleep_hold = None;
+        if lock(&self.sleep).take().is_some() {
+            self.emit(PlayerEvent::SleepTimer(None));
+        }
+        self.set_sleep_gain(1.0);
+    }
+
+    fn set_sleep_gain(&mut self, gain: f32) {
+        if (gain - self.sleep_gain).abs() > 1e-4 || (gain == 1.0 && self.sleep_gain != 1.0) {
+            self.sleep_gain = gain;
+            self.apply_volume();
+        }
+    }
+
+    fn tick_sleep(&mut self) {
+        let Some(armed) = *lock(&self.sleep) else {
+            self.sleep_end = None;
+            self.set_sleep_gain(1.0);
+            return;
+        };
+        let left = match armed.deadline {
+            Some(deadline) => Some(deadline.saturating_duration_since(Instant::now()).as_millis() as u64),
+            None => self.song_end_left(armed.timer),
+        };
+        match left {
+            Some(0) if armed.deadline.is_some() => self.sleep_ran_out(),
+            Some(left) => self.set_sleep_gain(fade_gain(left)),
+            None => self.set_sleep_gain(1.0),
+        }
+    }
+
+    fn song_end_left(&mut self, timer: SleepTimer) -> Option<u64> {
+        let token = self.audible?;
+        let now = (token, self.audible_run);
+        if self.sleep_end.is_some_and(|end| end != now) {
+            self.sleep_ran_out();
+            return None;
+        }
+        if self.is_live() || self.sleep_hold == Some(token) {
+            return None;
+        }
+        let (ends, duration) = {
+            let q = lock(&self.queue);
+            let index = q.index_of(token)?;
+            (timer == SleepTimer::EndOfSong || q.ends_album_at(index), q.entries.get(index)?.item.duration_ms)
+        };
+        if !ends {
+            self.sleep_end = None;
+            return None;
+        }
+        let Some(duration) = duration else {
+            self.sleep_end = Some(now);
+            return None;
+        };
+        let crossfade = u64::from(if self.following { 0 } else { lock(&self.state).crossfade_ms });
+        let left = duration.saturating_sub(self.shared.position_ms()).saturating_sub(crossfade);
+        if left < crate::audio::sleep::FADE_MS {
+            self.sleep_end = Some(now);
+        }
+        Some(left)
+    }
+
+    fn sleep_ran_out(&mut self) {
+        if matches!(self.status(), PlayerStatus::Playing | PlayerStatus::Buffering) {
+            self.handle(Command::Pause);
+        }
+        self.end_sleep();
+    }
+
     fn end_play(&mut self, end: PlayEnd) {
         let Some(play) = self.play.take() else { return };
         let frames = self.shared.heard_frames.load(Ordering::Acquire).saturating_sub(play.start_frames);
@@ -2440,6 +2636,136 @@ mod tests {
         // Count audible frames, not the first-to-last span. A capture that pulls as fast as it
         // can runs dry on a loaded machine, and those gaps aren't the joins being measured.
         capture.samples().chunks_exact(2).filter(|f| f[0] != 0.0 || f[1] != 0.0).count()
+    }
+
+    fn sleep_player(albums: &[&str], secs: f64, speed: f64) -> (tempfile::TempDir, Player, Arc<crate::audio::output::CaptureBuffer>, Arc<Mutex<Vec<PlayerEvent>>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        let mut spots = std::collections::HashMap::new();
+        for (i, album) in albums.iter().enumerate() {
+            let path = dir.path().join(format!("{i}.wav"));
+            level_wav(&path, (48_000.0 * secs) as usize, 8_000);
+            files.insert(format!("s{i}"), path);
+            spots.insert(format!("s{i}"), AlbumSpot { album_id: album.to_string(), disc: Some(1), track: Some(i as i32 + 1) });
+        }
+        let backend = CaptureBackend { speed, ..Default::default() };
+        let capture = backend.capture.clone();
+        let player = Player::with_backend(Arc::new(FileResolver(files)), Box::new(backend), PlayerConfig::default()).unwrap();
+        player.set_album_lookup(Arc::new(move |id: &str| spots.get(id).cloned()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        player.add_listener(move |e| {
+            if matches!(e, PlayerEvent::SleepTimer(_) | PlayerEvent::TrackChanged { .. } | PlayerEvent::StatusChanged(_)) {
+                sink.lock().unwrap().push(e.clone());
+            }
+        });
+        let ms = (secs * 1000.0) as u64;
+        player.set_queue((0..albums.len()).map(|i| QueueItem::new(format!("s{i}"), Some(ms))).collect(), 0, 0, false);
+        (dir, player, capture, events)
+    }
+
+    fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < limit, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn levels(capture: &crate::audio::output::CaptureBuffer) -> Vec<f32> {
+        capture.samples().chunks(9_600).map(|c| c.iter().step_by(2).fold(0.0f32, |m, v| m.max(v.abs()))).collect()
+    }
+
+    #[test]
+    fn a_timed_sleep_fades_out_then_pauses_and_turns_itself_off() {
+        let (_dir, player, capture, events) = sleep_player(&["a", "a"], 20.0, 1.0);
+        wait_until("playing", Duration::from_secs(5), || player.snapshot().status == PlayerStatus::Playing);
+        player.set_sleep_timer(Some(SleepTimer::After { ms: 2_000 }));
+        let shown = player.sleep_timer().expect("set");
+        assert_eq!(shown.timer, SleepTimer::After { ms: 2_000 });
+        assert!(shown.remaining_ms.is_some_and(|ms| ms <= 2_000 && ms > 1_500), "{shown:?}");
+        wait_until("the pause", Duration::from_secs(6), || player.snapshot().status == PlayerStatus::Paused);
+        assert!(player.sleep_timer().is_none(), "the timer turns itself off");
+        let seen = events.lock().unwrap().clone();
+        assert!(seen.iter().any(|e| matches!(e, PlayerEvent::SleepTimer(Some(_)))));
+        assert!(matches!(seen.iter().rev().find(|e| matches!(e, PlayerEvent::SleepTimer(_))), Some(PlayerEvent::SleepTimer(None))));
+        let snap = player.snapshot();
+        assert_eq!(snap.index, Some(0), "paused in the same song");
+        thread::sleep(Duration::from_millis(300));
+        let l = levels(&capture);
+        let audible: Vec<f32> = l.iter().copied().filter(|v| *v > 0.0005).collect();
+        assert!(audible.last().is_some_and(|v| *v < 0.01), "{l:?}");
+        let fade: Vec<f32> = audible.iter().copied().skip_while(|v| *v > 0.05).collect();
+        assert!(fade.len() >= 5 && fade.windows(2).all(|w| w[1] <= w[0] + 0.002), "{l:?}");
+        player.play();
+        thread::sleep(Duration::from_millis(400));
+        let after = levels(&capture);
+        assert!(after.last().is_some_and(|v| *v > 0.2), "{after:?}");
+    }
+
+    #[test]
+    fn end_of_song_pauses_before_the_next_song_is_heard() {
+        let (_dir, player, capture, events) = sleep_player(&["a", "a", "a"], 12.0, 4.0);
+        wait_until("playing", Duration::from_secs(5), || player.snapshot().status == PlayerStatus::Playing);
+        player.set_sleep_timer(Some(SleepTimer::EndOfSong));
+        assert!(player.sleep_timer().and_then(|s| s.remaining_ms).is_some_and(|ms| ms <= 12_000));
+        wait_until("the pause", Duration::from_secs(6), || player.snapshot().status == PlayerStatus::Paused);
+        let snap = player.snapshot();
+        assert_eq!(snap.index, Some(1), "paused at the start of the next song");
+        assert!(snap.sleep.is_none());
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, PlayerEvent::SleepTimer(None))));
+        let l = levels(&capture);
+        let loud: Vec<usize> = l.iter().enumerate().filter(|(_, v)| **v > 0.2).map(|(i, _)| i).collect();
+        assert!(loud.len() >= 30 && loud.last().is_some_and(|i| *i < 120), "only the first song's start is loud: {l:?}");
+        assert!(l.iter().rev().take(3).all(|v| *v < 0.01), "{l:?}");
+    }
+
+    #[test]
+    fn end_of_album_waits_for_the_albums_last_song() {
+        let (_dir, player, capture, _events) = sleep_player(&["a", "a", "b"], 10.0, 4.0);
+        wait_until("playing", Duration::from_secs(5), || player.snapshot().status == PlayerStatus::Playing);
+        player.set_sleep_timer(Some(SleepTimer::EndOfAlbum));
+        let left = player.sleep_timer().and_then(|s| s.remaining_ms).unwrap();
+        assert!(left > 10_000 && left <= 20_000, "the rest of the album: {left}");
+        wait_until("the pause", Duration::from_secs(8), || player.snapshot().status == PlayerStatus::Paused);
+        assert_eq!(player.snapshot().index, Some(2), "paused where the other album starts");
+        let l = levels(&capture);
+        let loud = l.iter().filter(|v| **v > 0.2).count();
+        assert!(loud >= 110, "the first song and the start of the second are heard in full: {l:?}");
+    }
+
+    #[test]
+    fn skipping_during_the_fade_moves_the_end_to_the_next_song() {
+        let (_dir, player, _capture, _events) = sleep_player(&["a", "a", "a"], 3.0, 1.0);
+        wait_until("playing", Duration::from_secs(5), || player.snapshot().status == PlayerStatus::Playing);
+        player.set_sleep_timer(Some(SleepTimer::EndOfSong));
+        thread::sleep(Duration::from_millis(500));
+        player.next();
+        wait_until("the second song", Duration::from_secs(5), || player.snapshot().index == Some(1) && player.snapshot().status == PlayerStatus::Playing);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(player.snapshot().status, PlayerStatus::Playing, "a skip isn't the end of the song");
+        assert!(player.sleep_timer().is_some());
+        wait_until("the pause", Duration::from_secs(6), || player.snapshot().status == PlayerStatus::Paused);
+        assert_eq!(player.snapshot().index, Some(2));
+    }
+
+    #[test]
+    fn stop_and_clear_turn_the_sleep_timer_off_and_a_new_list_keeps_it() {
+        let (_dir, player, _capture, _events) = sleep_player(&["a", "a"], 20.0, 1.0);
+        player.set_sleep_timer(Some(SleepTimer::minutes(30)));
+        player.set_queue(vec![QueueItem::new("s1".into(), Some(20_000))], 0, 0, false);
+        player.sync();
+        assert!(player.sleep_timer().is_some(), "a new list keeps it");
+        player.stop();
+        player.sync();
+        assert!(player.sleep_timer().is_none(), "stop turns it off");
+        player.set_sleep_timer(Some(SleepTimer::EndOfSong));
+        player.clear();
+        player.sync();
+        assert!(player.sleep_timer().is_none(), "clear turns it off");
+        player.set_sleep_timer(Some(SleepTimer::minutes(15)));
+        player.set_sleep_timer(None);
+        assert!(player.sleep_timer().is_none());
     }
 
     #[test]

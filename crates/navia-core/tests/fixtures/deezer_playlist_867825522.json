@@ -1,0 +1,1620 @@
+{
+"id": 867825522,
+"title": "80s Hits",
+"description": "Revivez les années 80 avec notre playlist 100% tubes.",
+"duration": 25616,
+"public": true,
+"nb_tracks": 100,
+"fans": 242890,
+"link": "https://www.deezer.com/playlist/867825522",
+"picture_big": "https://cdn-images.dzcdn.net/images/playlist/9103f288c270025230263354f24bfd0d/500x500-000000-80-0-0.jpg",
+"creation_date": "2014-05-15 05:43:51",
+"type": "playlist",
+"creator": {
+"id": 753546365,
+"name": "Laeti - Deezer Pop Editor",
+"type": "user"
+},
+"tracks": {
+"data": [
+{
+"id": 1079668,
+"title": "Africa",
+"title_short": "Africa",
+"title_version": "",
+"isrc": "USSM19801941",
+"duration": 296,
+"artist": {
+"id": 215,
+"name": "Toto"
+},
+"album": {
+"id": 116670,
+"title": "Toto IV"
+}
+},
+{
+"id": 561836,
+"title": "Sweet Dreams (Are Made of This) (2005 Remaster)",
+"title_short": "Sweet Dreams (Are Made of This)",
+"title_version": "(2005 Remaster)",
+"isrc": "GBARL0300589",
+"duration": 216,
+"artist": {
+"id": 175,
+"name": "Eurythmics"
+},
+"album": {
+"id": 73280,
+"title": "Sweet Dreams (Are Made Of This)"
+}
+},
+{
+"id": 4945407,
+"title": "I Wanna Dance with Somebody (Who Loves Me)",
+"title_short": "I Wanna Dance with Somebody (Who Loves Me)",
+"title_version": "",
+"isrc": "USAR18700121",
+"duration": 293,
+"artist": {
+"id": 174,
+"name": "Whitney Houston"
+},
+"album": {
+"id": 453465,
+"title": "Masters Series - 80's Club Party"
+}
+},
+{
+"id": 2525864,
+"title": "Every Breath You Take",
+"title_short": "Every Breath You Take",
+"title_version": "",
+"isrc": "GBAAM8300001",
+"duration": 252,
+"artist": {
+"id": 1981,
+"name": "The Police"
+},
+"album": {
+"id": 247629,
+"title": "The Very Best Of Sting And The Police"
+}
+},
+{
+"id": 625643,
+"title": "Don't Stop Believin'",
+"title_short": "Don't Stop Believin'",
+"title_version": "",
+"isrc": "USSM18100116",
+"duration": 249,
+"artist": {
+"id": 3381,
+"name": "Journey"
+},
+"album": {
+"id": 78200,
+"title": "The Essential Journey"
+}
+},
+{
+"id": 664107,
+"title": "Take on Me",
+"title_short": "Take on Me",
+"title_version": "",
+"isrc": "USWB19901214",
+"duration": 227,
+"artist": {
+"id": 3106,
+"name": "a-ha"
+},
+"album": {
+"id": 80521,
+"title": "Hunting High and Low"
+}
+},
+{
+"id": 4603408,
+"title": "Billie Jean",
+"title_short": "Billie Jean",
+"title_version": "",
+"isrc": "USSM19902991",
+"duration": 293,
+"artist": {
+"id": 259,
+"name": "Michael Jackson"
+},
+"album": {
+"id": 423368,
+"title": "Michael Jackson's This Is It"
+}
+},
+{
+"id": 2234314,
+"title": "Everybody Wants To Rule The World",
+"title_short": "Everybody Wants To Rule The World",
+"title_version": "",
+"isrc": "GBF088590110",
+"duration": 251,
+"artist": {
+"id": 1192,
+"name": "Tears for Fears"
+},
+"album": {
+"id": 223544,
+"title": "Classic 80's"
+}
+},
+{
+"id": 538660022,
+"title": "Livin' On A Prayer",
+"title_short": "Livin' On A Prayer",
+"title_version": "",
+"isrc": "USPR38619998",
+"duration": 249,
+"artist": {
+"id": 637,
+"name": "Bon Jovi"
+},
+"album": {
+"id": 70200002,
+"title": "Slippery When Wet"
+}
+},
+{
+"id": 92720046,
+"title": "Back In Black",
+"title_short": "Back In Black",
+"title_version": "",
+"isrc": "AUAP08000046",
+"duration": 253,
+"artist": {
+"id": 115,
+"name": "AC/DC"
+},
+"album": {
+"id": 9410100,
+"title": "Back In Black"
+}
+},
+{
+"id": 576431,
+"title": "Eye of the Tiger",
+"title_short": "Eye of the Tiger",
+"title_version": "",
+"isrc": "USVR19600010",
+"duration": 245,
+"artist": {
+"id": 39,
+"name": "Survivor"
+},
+"album": {
+"id": 74479,
+"title": "Rocky IV"
+}
+},
+{
+"id": 76057844,
+"title": "Girls Just Want to Have Fun",
+"title_short": "Girls Just Want to Have Fun",
+"title_version": "",
+"isrc": "USSM18300548",
+"duration": 235,
+"artist": {
+"id": 2025,
+"name": "Cyndi Lauper"
+},
+"album": {
+"id": 7538610,
+"title": "She's So Unusual: A 30th Anniversary Celebration (Deluxe Edition)"
+}
+},
+{
+"id": 1030221,
+"title": "Down Under",
+"title_short": "Down Under",
+"title_version": "",
+"isrc": "USSM18100058",
+"duration": 224,
+"artist": {
+"id": 8486,
+"name": "Men at Work"
+},
+"album": {
+"id": 112847,
+"title": "The Best Of Men At Work: Contraband"
+}
+},
+{
+"id": 14525086,
+"title": "Careless Whisper",
+"title_short": "Careless Whisper",
+"title_version": "",
+"isrc": "GBBBM8400003",
+"duration": 300,
+"artist": {
+"id": 3098,
+"name": "George Michael"
+},
+"album": {
+"id": 1335279,
+"title": "The Final"
+}
+},
+{
+"id": 912486,
+"title": "With Or Without You (Remastered 2007)",
+"title_short": "With Or Without You",
+"title_version": "(Remastered 2007)",
+"isrc": "GBUM70709792",
+"duration": 295,
+"artist": {
+"id": 163,
+"name": "U2"
+},
+"album": {
+"id": 102819,
+"title": "The Joshua Tree"
+}
+},
+{
+"id": 664444,
+"title": "Everywhere",
+"title_short": "Everywhere",
+"title_version": "",
+"isrc": "USWB19900202",
+"duration": 222,
+"artist": {
+"id": 169,
+"name": "Fleetwood Mac"
+},
+"album": {
+"id": 80548,
+"title": "Greatest Hits"
+}
+},
+{
+"id": 1171163,
+"title": "I'm Still Standing",
+"title_short": "I'm Still Standing",
+"title_version": "",
+"isrc": "GBALX8300190",
+"duration": 183,
+"artist": {
+"id": 413,
+"name": "Elton John"
+},
+"album": {
+"id": 125333,
+"title": "Too Low For Zero"
+}
+},
+{
+"id": 856124,
+"title": "Your Love",
+"title_short": "Your Love",
+"title_version": "",
+"isrc": "USSM18500264",
+"duration": 222,
+"artist": {
+"id": 7743,
+"name": "The Outfield"
+},
+"album": {
+"id": 97722,
+"title": "Super Hits"
+}
+},
+{
+"id": 675818,
+"title": "I Want to Know What Love Is (1999 Remaster)",
+"title_short": "I Want to Know What Love Is",
+"title_version": "(1999 Remaster)",
+"isrc": "USAT29900662",
+"duration": 304,
+"artist": {
+"id": 2310,
+"name": "Foreigner"
+},
+"album": {
+"id": 81722,
+"title": "Agent Provocateur"
+}
+},
+{
+"id": 3158150,
+"title": "Don't You (Forget About Me) (2001 Remastered Version)",
+"title_short": "Don't You (Forget About Me)",
+"title_version": "(2001 Remastered Version)",
+"isrc": "GBAAA0100587",
+"duration": 260,
+"artist": {
+"id": 2454,
+"name": "Simple Minds"
+},
+"album": {
+"id": 303638,
+"title": "Driving"
+}
+},
+{
+"id": 788457,
+"title": "Wicked Game (Remastered)",
+"title_short": "Wicked Game",
+"title_version": "(Remastered)",
+"isrc": "USRE10601455",
+"duration": 286,
+"artist": {
+"id": 1040,
+"name": "Chris Isaak"
+},
+"album": {
+"id": 92250,
+"title": "Best Of Chris Isaak"
+}
+},
+{
+"id": 541848,
+"title": "Footloose",
+"title_short": "Footloose",
+"title_version": "",
+"isrc": "USSM18400107",
+"duration": 221,
+"artist": {
+"id": 3855,
+"name": "Kenny Loggins"
+},
+"album": {
+"id": 71682,
+"title": "The Best Of The 80's"
+}
+},
+{
+"id": 13707572,
+"title": "Caribbean Queen (No More Love On the Run)",
+"title_short": "Caribbean Queen (No More Love On the Run)",
+"title_version": "",
+"isrc": "GBAHK9700109",
+"duration": 245,
+"artist": {
+"id": 4700,
+"name": "Billy Ocean"
+},
+"album": {
+"id": 1254430,
+"title": "Suddenly (Expanded Edition)"
+}
+},
+{
+"id": 2271563,
+"title": "Fast Car",
+"title_short": "Fast Car",
+"title_version": "",
+"isrc": "USEE10180719",
+"duration": 298,
+"artist": {
+"id": 971,
+"name": "Tracy Chapman"
+},
+"album": {
+"id": 226762,
+"title": "Tracy Chapman"
+}
+},
+{
+"id": 2535353,
+"title": "Wonderful Life",
+"title_short": "Wonderful Life",
+"title_version": "",
+"isrc": "GBAAM8700001",
+"duration": 289,
+"artist": {
+"id": 7344,
+"name": "Black"
+},
+"album": {
+"id": 248463,
+"title": "Wonderful Life"
+}
+},
+{
+"id": 92720048,
+"title": "You Shook Me All Night Long",
+"title_short": "You Shook Me All Night Long",
+"title_version": "",
+"isrc": "AUAP08000047",
+"duration": 208,
+"artist": {
+"id": 115,
+"name": "AC/DC"
+},
+"album": {
+"id": 9410100,
+"title": "Back In Black"
+}
+},
+{
+"id": 134036212,
+"title": "In the Air Tonight (2015 Remaster)",
+"title_short": "In the Air Tonight",
+"title_version": "(2015 Remaster)",
+"isrc": "USAT21502120",
+"duration": 335,
+"artist": {
+"id": 186,
+"name": "Phil Collins"
+},
+"album": {
+"id": 14285090,
+"title": "The Singles (Expanded)"
+}
+},
+{
+"id": 13130292,
+"title": "Maneater",
+"title_short": "Maneater",
+"title_version": "",
+"isrc": "USRC10900779",
+"duration": 206,
+"artist": {
+"id": 412785821,
+"name": "Daryl Hall & John Oates"
+},
+"album": {
+"id": 1205206,
+"title": "Haynes DAD - Ultimate Guide To Rock"
+}
+},
+{
+"id": 13130295,
+"title": "The Way It Is",
+"title_short": "The Way It Is",
+"title_version": "",
+"isrc": "USRC18507944",
+"duration": 297,
+"artist": {
+"id": 13078,
+"name": "Bruce Hornsby & The Range"
+},
+"album": {
+"id": 1205206,
+"title": "Haynes DAD - Ultimate Guide To Rock"
+}
+},
+{
+"id": 4763165,
+"title": "Beat It",
+"title_short": "Beat It",
+"title_version": "",
+"isrc": "USSM19902990",
+"duration": 258,
+"artist": {
+"id": 259,
+"name": "Michael Jackson"
+},
+"album": {
+"id": 423368,
+"title": "Michael Jackson's This Is It"
+}
+},
+{
+"id": 884035,
+"title": "The Winner Takes It All",
+"title_short": "The Winner Takes It All",
+"title_version": "",
+"isrc": "SEAYD8001020",
+"duration": 296,
+"artist": {
+"id": 180,
+"name": "ABBA"
+},
+"album": {
+"id": 100323,
+"title": "ABBA Gold"
+}
+},
+{
+"id": 698274,
+"title": "Forever Young",
+"title_short": "Forever Young",
+"title_version": "",
+"isrc": "DEA629260150",
+"duration": 226,
+"artist": {
+"id": 2580,
+"name": "Alphaville"
+},
+"album": {
+"id": 83855,
+"title": "Forever Young"
+}
+},
+{
+"id": 76376863,
+"title": "Lay All Your Love On Me",
+"title_short": "Lay All Your Love On Me",
+"title_version": "",
+"isrc": "SEAYD8001090",
+"duration": 274,
+"artist": {
+"id": 180,
+"name": "ABBA"
+},
+"album": {
+"id": 7573078,
+"title": "Abba Gold Anniversary Edition"
+}
+},
+{
+"id": 2674013,
+"title": "Tainted Love",
+"title_short": "Tainted Love",
+"title_version": "",
+"isrc": "GBF088100017",
+"duration": 153,
+"artist": {
+"id": 1668,
+"name": "Soft Cell"
+},
+"album": {
+"id": 215688,
+"title": "Non Stop Erotic Cabaret (Deluxe Edition)"
+}
+},
+{
+"id": 541852,
+"title": "Holding Out for a Hero (From \"Footloose\" Soundtrack)",
+"title_short": "Holding Out for a Hero",
+"title_version": "(From \"Footloose\" Soundtrack)",
+"isrc": "USSM19803326",
+"duration": 349,
+"artist": {
+"id": 220,
+"name": "Bonnie Tyler"
+},
+"album": {
+"id": 71682,
+"title": "The Best Of The 80's"
+}
+},
+{
+"id": 69962764,
+"title": "Should I Stay or Should I Go (Remastered)",
+"title_short": "Should I Stay or Should I Go",
+"title_version": "(Remastered)",
+"isrc": "GBARL1200670",
+"duration": 186,
+"artist": {
+"id": 2,
+"name": "The Clash"
+},
+"album": {
+"id": 6861104,
+"title": "Combat Rock (Remastered)"
+}
+},
+{
+"id": 7675055,
+"title": "Take My Breath Away (Love Theme from \"Top Gun\")",
+"title_short": "Take My Breath Away",
+"title_version": "(Love Theme from \"Top Gun\")",
+"isrc": "USSM19801613",
+"duration": 255,
+"artist": {
+"id": 171,
+"name": "Berlin"
+},
+"album": {
+"id": 708670,
+"title": "Top Gun - Motion Picture Soundtrack (Special Expanded Edition)"
+}
+},
+{
+"id": 674958,
+"title": "Black Velvet",
+"title_short": "Black Velvet",
+"title_version": "",
+"isrc": "USAT20103053",
+"duration": 287,
+"artist": {
+"id": 7950,
+"name": "Alannah Myles"
+},
+"album": {
+"id": 81637,
+"title": "Alannah Myles"
+}
+},
+{
+"id": 530300721,
+"title": "Redemption Song",
+"title_short": "Redemption Song",
+"title_version": "",
+"isrc": "USIR28000018",
+"duration": 227,
+"artist": {
+"id": 719,
+"name": "Bob Marley & The Wailers"
+},
+"album": {
+"id": 68685711,
+"title": "Legend - The Best Of Bob Marley And The Wailers"
+}
+},
+{
+"id": 5195736,
+"title": "Biggest Part of Me",
+"title_short": "Biggest Part of Me",
+"title_version": "",
+"isrc": "USWB10904156",
+"duration": 324,
+"artist": {
+"id": 6430,
+"name": "Ambrosia"
+},
+"album": {
+"id": 476336,
+"title": "Biggest Part Of Me / Livin' On My Own"
+}
+},
+{
+"id": 565656032,
+"title": "Let's Dance (2018 Remaster)",
+"title_short": "Let's Dance",
+"title_version": "(2018 Remaster)",
+"isrc": "USJT11800183",
+"duration": 249,
+"artist": {
+"id": 997,
+"name": "David Bowie"
+},
+"album": {
+"id": 75177902,
+"title": "Loving the Alien (1983 - 1988)"
+}
+},
+{
+"id": 428690122,
+"title": "Smalltown Boy",
+"title_short": "Smalltown Boy",
+"title_version": "",
+"isrc": "GBAAP0200005",
+"duration": 302,
+"artist": {
+"id": 15772,
+"name": "Bronski Beat"
+},
+"album": {
+"id": 51626502,
+"title": "The Age of Consent"
+}
+},
+{
+"id": 717534,
+"title": "Sweet Love",
+"title_short": "Sweet Love",
+"title_version": "",
+"isrc": "USAT20104367",
+"duration": 266,
+"artist": {
+"id": 4370,
+"name": "Anita Baker"
+},
+"album": {
+"id": 85772,
+"title": "Rapture"
+}
+},
+{
+"id": 3152709,
+"title": "(I Just) Died In Your Arms",
+"title_short": "(I Just) Died In Your Arms",
+"title_version": "",
+"isrc": "GBAAA8600046",
+"duration": 280,
+"artist": {
+"id": 3341,
+"name": "Cutting Crew"
+},
+"album": {
+"id": 303129,
+"title": "Broadcast"
+}
+},
+{
+"id": 2847482,
+"title": "When I See You Smile",
+"title_short": "When I See You Smile",
+"title_version": "",
+"isrc": "USSM18900255",
+"duration": 257,
+"artist": {
+"id": 3874,
+"name": "Bad English"
+},
+"album": {
+"id": 276592,
+"title": "Love Songs"
+}
+},
+{
+"id": 15586369,
+"title": "I'm On Fire",
+"title_short": "I'm On Fire",
+"title_version": "",
+"isrc": "USSM18400411",
+"duration": 156,
+"artist": {
+"id": 4762,
+"name": "Bruce Springsteen"
+},
+"album": {
+"id": 1440805,
+"title": "Born In The U.S.A."
+}
+},
+{
+"id": 546790,
+"title": "All Out of Love",
+"title_short": "All Out of Love",
+"title_version": "",
+"isrc": "USAR18000002",
+"duration": 241,
+"artist": {
+"id": 3876,
+"name": "Air Supply"
+},
+"album": {
+"id": 72065,
+"title": "Collections"
+}
+},
+{
+"id": 698260,
+"title": "Big in Japan",
+"title_short": "Big in Japan",
+"title_version": "",
+"isrc": "DEA629260037",
+"duration": 286,
+"artist": {
+"id": 2580,
+"name": "Alphaville"
+},
+"album": {
+"id": 83855,
+"title": "Forever Young"
+}
+},
+{
+"id": 1101960,
+"title": "Nightshift",
+"title_short": "Nightshift",
+"title_version": "",
+"isrc": "USMO18400528",
+"duration": 304,
+"artist": {
+"id": 173,
+"name": "Commodores"
+},
+"album": {
+"id": 118841,
+"title": "Soul Legends"
+}
+},
+{
+"id": 3616256,
+"title": "Wind Beneath My Wings",
+"title_short": "Wind Beneath My Wings",
+"title_version": "",
+"isrc": "USAT29900553",
+"duration": 293,
+"artist": {
+"id": 427,
+"name": "Bette Midler"
+},
+"album": {
+"id": 341033,
+"title": "Experience The Divine (Greatest Hits)"
+}
+},
+{
+"id": 134036248,
+"title": "Another Day in Paradise (2016 Remaster)",
+"title_short": "Another Day in Paradise",
+"title_version": "(2016 Remaster)",
+"isrc": "USRH11602150",
+"duration": 323,
+"artist": {
+"id": 186,
+"name": "Phil Collins"
+},
+"album": {
+"id": 14285090,
+"title": "The Singles (Expanded)"
+}
+},
+{
+"id": 619310,
+"title": "The Final Countdown",
+"title_short": "The Final Countdown",
+"title_version": "",
+"isrc": "USSM18600196",
+"duration": 310,
+"artist": {
+"id": 1903,
+"name": "Europe"
+},
+"album": {
+"id": 77691,
+"title": "Rock The Night - The Very Best Of Europe"
+}
+},
+{
+"id": 13141127,
+"title": "(I've Had) The Time of My Life (From \"Dirty Dancing\" Soundtrack)",
+"title_short": "(I've Had) The Time of My Life",
+"title_version": "(From \"Dirty Dancing\" Soundtrack)",
+"isrc": "USRC10300895",
+"duration": 287,
+"artist": {
+"id": 253322622,
+"name": "Bill Medley"
+},
+"album": {
+"id": 1205919,
+"title": "Platinum & Gold Collection"
+}
+},
+{
+"id": 2423898,
+"title": "Could You Be Loved",
+"title_short": "Could You Be Loved",
+"isrc": "USIR28000016",
+"duration": 237,
+"artist": {
+"id": 719,
+"name": "Bob Marley & The Wailers"
+},
+"album": {
+"id": 238939,
+"title": "Legend (The Definitive Remasters)"
+}
+},
+{
+"id": 88902737,
+"title": "Heaven",
+"title_short": "Heaven",
+"title_version": "",
+"isrc": "USAM18490004",
+"duration": 243,
+"artist": {
+"id": 170,
+"name": "Bryan Adams"
+},
+"album": {
+"id": 8986017,
+"title": "Reckless"
+}
+},
+{
+"id": 79542990,
+"title": "Every Woman in the World",
+"title_short": "Every Woman in the World",
+"title_version": "",
+"isrc": "USAR18000000",
+"duration": 205,
+"artist": {
+"id": 3876,
+"name": "Air Supply"
+},
+"album": {
+"id": 7921978,
+"title": "The Essential Air Supply"
+}
+},
+{
+"id": 532349,
+"title": "Total Eclipse of the Heart",
+"title_short": "Total Eclipse of the Heart",
+"title_version": "",
+"isrc": "GBBBN8300002",
+"duration": 267,
+"artist": {
+"id": 220,
+"name": "Bonnie Tyler"
+},
+"album": {
+"id": 70994,
+"title": "Heaven & Hell"
+}
+},
+{
+"id": 1581974,
+"title": "The Look Of Love, Pt.1",
+"title_short": "The Look Of Love, Pt.1",
+"title_version": "",
+"isrc": "GBF088200008",
+"duration": 207,
+"artist": {
+"id": 213,
+"name": "ABC"
+},
+"album": {
+"id": 162147,
+"title": "The Lexicon Of Love"
+}
+},
+{
+"id": 958021,
+"title": "You Spin Me Round (Like A Record) (Original 7\" Mix)",
+"title_short": "You Spin Me Round (Like A Record)",
+"title_version": "(Original 7\" Mix)",
+"isrc": "GBBBM9999987",
+"duration": 196,
+"artist": {
+"id": 4190,
+"name": "Dead or Alive"
+},
+"album": {
+"id": 107577,
+"title": "You Spin Me Round Promo CD"
+}
+},
+{
+"id": 503305952,
+"title": "Runaway (Broadcast 1984)",
+"title_short": "Runaway (Broadcast 1984)",
+"title_version": "",
+"isrc": "GBSMU5185657",
+"duration": 325,
+"artist": {
+"id": 637,
+"name": "Bon Jovi"
+},
+"album": {
+"id": 64204002,
+"title": "Live Broadcast - 17th March 1984 Agora Ballroom, Clevelamd, Ohio"
+}
+},
+{
+"id": 3152791,
+"title": "Karma Chameleon",
+"title_short": "Karma Chameleon",
+"title_version": "",
+"isrc": "GBAAA8300010",
+"duration": 238,
+"artist": {
+"id": 3183,
+"name": "Culture Club"
+},
+"album": {
+"id": 303135,
+"title": "Spin Dazzle - The Best Of Boy George And Culture Club"
+}
+},
+{
+"id": 5404589,
+"title": "Waiting for a Star to Fall",
+"title_short": "Waiting for a Star to Fall",
+"title_version": "",
+"isrc": "USRC18805429",
+"duration": 271,
+"artist": {
+"id": 7993,
+"name": "Boy Meets Girl"
+},
+"album": {
+"id": 494852,
+"title": "80s 100 Hits"
+}
+},
+{
+"id": 546004,
+"title": "You Make My Dreams (Come True)",
+"title_short": "You Make My Dreams (Come True)",
+"title_version": "",
+"isrc": "USRC10301828",
+"duration": 190,
+"artist": {
+"id": 69613,
+"name": "Daryl Hall & John Oates"
+},
+"album": {
+"id": 72006,
+"title": "Voices"
+}
+},
+{
+"id": 1158202,
+"title": "The Lady In Red",
+"title_short": "The Lady In Red",
+"title_version": "",
+"isrc": "GBAAM8600001",
+"duration": 254,
+"artist": {
+"id": 5333,
+"name": "Chris de Burgh"
+},
+"album": {
+"id": 124045,
+"title": "Notes From Planet Earth - The Collection"
+}
+},
+{
+"id": 68513610,
+"title": "Just Can't Get Enough",
+"title_short": "Just Can't Get Enough",
+"title_version": "",
+"isrc": "GBAJH0602196",
+"duration": 220,
+"artist": {
+"id": 545,
+"name": "Depeche Mode"
+},
+"album": {
+"id": 6709077,
+"title": "The Best of Depeche Mode, Vol. 1 (Deluxe)"
+}
+},
+{
+"id": 447552812,
+"title": "Love Bites",
+"title_short": "Love Bites",
+"title_version": "",
+"isrc": "GBF088700608",
+"duration": 346,
+"artist": {
+"id": 2557,
+"name": "Def Leppard"
+},
+"album": {
+"id": 54592642,
+"title": "Hysteria"
+}
+},
+{
+"id": 12206946,
+"title": "Another One Bites The Dust (Remastered 2011)",
+"title_short": "Another One Bites The Dust",
+"title_version": "(Remastered 2011)",
+"isrc": "GBUM71029605",
+"duration": 217,
+"artist": {
+"id": 412,
+"name": "Queen"
+},
+"album": {
+"id": 1121182,
+"title": "The Game (2011 Remaster)"
+}
+},
+{
+"id": 69417590,
+"title": "Hard to Say I'm Sorry (2009 Remaster)",
+"title_short": "Hard to Say I'm Sorry",
+"title_version": "(2009 Remaster)",
+"isrc": "USWB10905043",
+"duration": 222,
+"artist": {
+"id": 2592,
+"name": "Chicago"
+},
+"album": {
+"id": 6804530,
+"title": "Alan Partridge - Alpha Papa"
+}
+},
+{
+"id": 625398,
+"title": "Woman In Love",
+"title_short": "Woman In Love",
+"title_version": "",
+"isrc": "USSM18000362",
+"duration": 231,
+"artist": {
+"id": 5657,
+"name": "Barbra Streisand"
+},
+"album": {
+"id": 78176,
+"title": "The Essential Barbra Streisand"
+}
+},
+{
+"id": 70051871,
+"title": "Ride on Time",
+"title_short": "Ride on Time",
+"title_version": "",
+"isrc": "GBCMX0509001",
+"duration": 272,
+"artist": {
+"id": 987,
+"name": "Black Box"
+},
+"album": {
+"id": 6869740,
+"title": "Dreamland"
+}
+},
+{
+"id": 122757186,
+"title": "Ay Amor (En Vivo)",
+"title_short": "Ay Amor",
+"title_version": "(En Vivo)",
+"isrc": "QMFME1520336",
+"duration": 188,
+"artist": {
+"id": 5390,
+"name": "Ana Gabriel"
+},
+"album": {
+"id": 12850550,
+"title": "En Vivo"
+}
+},
+{
+"id": 14876006,
+"title": "The Longest Time",
+"title_short": "The Longest Time",
+"title_version": "",
+"isrc": "USSM18300236",
+"duration": 218,
+"artist": {
+"id": 423,
+"name": "Billy Joel"
+},
+"album": {
+"id": 1372031,
+"title": "Greatest Hits Volume I & Volume II"
+}
+},
+{
+"id": 447552822,
+"title": "Pour Some Sugar On Me",
+"title_short": "Pour Some Sugar On Me",
+"title_version": "",
+"isrc": "GBF088790147",
+"duration": 265,
+"artist": {
+"id": 2557,
+"name": "Def Leppard"
+},
+"album": {
+"id": 54592642,
+"title": "Hysteria"
+}
+},
+{
+"id": 950585552,
+"title": "Don't Dream It's Over",
+"title_short": "Don't Dream It's Over",
+"title_version": "",
+"isrc": "USCA28600048",
+"duration": 236,
+"artist": {
+"id": 1194,
+"name": "Crowded House"
+},
+"album": {
+"id": 146235172,
+"title": "80's Pop"
+}
+},
+{
+"id": 15388161,
+"title": "Coming Around Again",
+"title_short": "Coming Around Again",
+"title_version": "",
+"isrc": "USAR18600115",
+"duration": 218,
+"artist": {
+"id": 2910,
+"name": "Carly Simon"
+},
+"album": {
+"id": 1421076,
+"title": "Coming Around Again"
+}
+},
+{
+"id": 3872734,
+"title": "Arthur's Theme (Best That You Can Do)",
+"title_short": "Arthur's Theme (Best That You Can Do)",
+"title_version": "",
+"isrc": "USWB10800109",
+"duration": 234,
+"artist": {
+"id": 5661,
+"name": "Christopher Cross"
+},
+"album": {
+"id": 361765,
+"title": "Arthur - The Album [Original Soundtrack]"
+}
+},
+{
+"id": 3152785,
+"title": "Do You Really Want To Hurt Me",
+"title_short": "Do You Really Want To Hurt Me",
+"title_version": "",
+"isrc": "GBAAA8200005",
+"duration": 262,
+"artist": {
+"id": 3183,
+"name": "Culture Club"
+},
+"album": {
+"id": 303135,
+"title": "Spin Dazzle - The Best Of Boy George And Culture Club"
+}
+},
+{
+"id": 664507,
+"title": "Like a Prayer",
+"title_short": "Like a Prayer",
+"title_version": "",
+"isrc": "USWB10002775",
+"duration": 340,
+"artist": {
+"id": 290,
+"name": "Madonna"
+},
+"album": {
+"id": 80554,
+"title": "Like a Prayer"
+}
+},
+{
+"id": 10357261,
+"title": "Let's Hear It for the Boy (From \"Footloose\" Original Soundtrack)",
+"title_short": "Let's Hear It for the Boy",
+"title_version": "(From \"Footloose\" Original Soundtrack)",
+"isrc": "USSM10027607",
+"duration": 258,
+"artist": {
+"id": 70416,
+"name": "Deniece Williams"
+},
+"album": {
+"id": 947413,
+"title": "Essential - 80's Love"
+}
+},
+{
+"id": 664115,
+"title": "The Sun Always Shines on T.V.",
+"title_short": "The Sun Always Shines on T.V.",
+"title_version": "",
+"isrc": "USWB19901219",
+"duration": 302,
+"artist": {
+"id": 3106,
+"name": "a-ha"
+},
+"album": {
+"id": 80521,
+"title": "Hunting High and Low"
+}
+},
+{
+"id": 569559,
+"title": "I Can't Go for That (No Can Do)",
+"title_short": "I Can't Go for That (No Can Do)",
+"title_version": "",
+"isrc": "USRC10301819",
+"duration": 307,
+"artist": {
+"id": 69613,
+"name": "Daryl Hall & John Oates"
+},
+"album": {
+"id": 73925,
+"title": "The Essential Daryl Hall & John Oates"
+}
+},
+{
+"id": 6067352,
+"title": "True Colors",
+"title_short": "True Colors",
+"title_version": "",
+"isrc": "USSM18600150",
+"duration": 226,
+"artist": {
+"id": 2025,
+"name": "Cyndi Lauper"
+},
+"album": {
+"id": 373794,
+"title": "True Colors: The Best Of Cyndi Lauper"
+}
+},
+{
+"id": 18238317,
+"title": "You're the Inspiration",
+"title_short": "You're the Inspiration",
+"title_version": "",
+"isrc": "USA561094866",
+"duration": 229,
+"artist": {
+"id": 2592,
+"name": "Chicago"
+},
+"album": {
+"id": 1713563,
+"title": "I Love Chicago"
+}
+},
+{
+"id": 362497381,
+"title": "Ni Tú Ni Nadie",
+"title_short": "Ni Tú Ni Nadie",
+"title_version": "",
+"isrc": "ES5089800646",
+"duration": 216,
+"artist": {
+"id": 242244,
+"name": "Alaska Y Dinarama"
+},
+"album": {
+"id": 41669661,
+"title": "Pop Español De Los 80"
+}
+},
+{
+"id": 3140135,
+"title": "Rebel Yell (Remastered 1999)",
+"title_short": "Rebel Yell",
+"title_version": "(Remastered 1999)",
+"isrc": "USCH39900054",
+"duration": 285,
+"artist": {
+"id": 2111,
+"name": "Billy Idol"
+},
+"album": {
+"id": 302477,
+"title": "Idolize Yourself: The Very Best Of Billy Idol"
+}
+},
+{
+"id": 68514099,
+"title": "People Are People",
+"title_short": "People Are People",
+"title_version": "",
+"isrc": "GBAJH0602205",
+"duration": 224,
+"artist": {
+"id": 545,
+"name": "Depeche Mode"
+},
+"album": {
+"id": 6709077,
+"title": "The Best of Depeche Mode, Vol. 1 (Deluxe)"
+}
+},
+{
+"id": 568121052,
+"title": "Under Pressure",
+"title_short": "Under Pressure",
+"title_version": "",
+"isrc": "GBUM71029622",
+"duration": 247,
+"artist": {
+"id": 412,
+"name": "Queen"
+},
+"album": {
+"id": 75621062,
+"title": "Bohemian Rhapsody (The Original Soundtrack)"
+}
+},
+{
+"id": 3370926,
+"title": "A quién le importa",
+"title_short": "A quién le importa",
+"title_version": "",
+"isrc": "ES5088602056",
+"duration": 205,
+"artist": {
+"id": 242244,
+"name": "Alaska Y Dinarama"
+},
+"album": {
+"id": 320605,
+"title": "A Quién Le Importa"
+}
+},
+{
+"id": 765445,
+"title": "All Right",
+"title_short": "All Right",
+"title_version": "",
+"isrc": "USWB19903178",
+"duration": 258,
+"artist": {
+"id": 5661,
+"name": "Christopher Cross"
+},
+"album": {
+"id": 90133,
+"title": "Rhino Hi-Five: Christopher Cross"
+}
+},
+{
+"id": 420896342,
+"title": "Whip It",
+"title_short": "Whip It",
+"title_version": "",
+"isrc": "GBAAA8000030",
+"duration": 158,
+"artist": {
+"id": 1494,
+"name": "DEVO"
+},
+"album": {
+"id": 50414792,
+"title": "Stranger Things (Soundtrack from the Netflix Original Series)"
+}
+},
+{
+"id": 1115061,
+"title": "Come On Eileen",
+"title_short": "Come On Eileen",
+"isrc": "GBF088200006",
+"duration": 273,
+"artist": {
+"id": 2209,
+"name": "Dexys Midnight Runners"
+},
+"album": {
+"id": 120045,
+"title": "Too Rye Ay (Deluxe Edition)"
+}
+},
+{
+"id": 26598301,
+"title": "El Me Mintio",
+"title_short": "El Me Mintio",
+"title_version": "",
+"isrc": "USTC90968838",
+"duration": 219,
+"artist": {
+"id": 242336,
+"name": "Amanda Miguel"
+},
+"album": {
+"id": 2530191,
+"title": "El Sonido Vol I"
+}
+},
+{
+"id": 97098410,
+"title": "Jump (2015 Remaster)",
+"title_short": "Jump",
+"title_version": "(2015 Remaster)",
+"isrc": "USWB11403680",
+"duration": 241,
+"artist": {
+"id": 1168,
+"name": "Van Halen"
+},
+"album": {
+"id": 9884672,
+"title": "1984 (Remastered)"
+}
+},
+{
+"id": 3140136,
+"title": "Eyes Without A Face (Remastered 1999)",
+"title_short": "Eyes Without A Face",
+"title_version": "(Remastered 1999)",
+"isrc": "USCH39900056",
+"duration": 298,
+"artist": {
+"id": 2111,
+"name": "Billy Idol"
+},
+"album": {
+"id": 302477,
+"title": "Idolize Yourself: The Very Best Of Billy Idol"
+}
+},
+{
+"id": 626123,
+"title": "We Didn't Start the Fire",
+"title_short": "We Didn't Start the Fire",
+"title_version": "",
+"isrc": "USSM18900217",
+"duration": 288,
+"artist": {
+"id": 423,
+"name": "Billy Joel"
+},
+"album": {
+"id": 78425,
+"title": "Storm Front"
+}
+},
+{
+"id": 3103845,
+"title": "Modern Love (1999 Remaster)",
+"title_short": "Modern Love",
+"title_version": "(1999 Remaster)",
+"isrc": "USJT19900183",
+"duration": 288,
+"artist": {
+"id": 997,
+"name": "David Bowie"
+},
+"album": {
+"id": 300174,
+"title": "Let's Dance (1999 Remaster)"
+}
+},
+{
+"id": 118850726,
+"title": "Nothing's Gonna Stop Us Now",
+"title_short": "Nothing's Gonna Stop Us Now",
+"title_version": "",
+"isrc": "MXF171610764",
+"duration": 260,
+"artist": {
+"id": 7358,
+"name": "Starship"
+},
+"album": {
+"id": 12365358,
+"title": "Starship"
+}
+},
+{
+"id": 518458092,
+"title": "Welcome To The Jungle",
+"title_short": "Welcome To The Jungle",
+"title_version": "",
+"isrc": "USGF18714801",
+"duration": 271,
+"artist": {
+"id": 663,
+"name": "Guns N' Roses"
+},
+"album": {
+"id": 66644272,
+"title": "Appetite For Destruction (Super Deluxe Edition)"
+}
+},
+{
+"id": 3389903,
+"title": "Tarzan Boy",
+"title_short": "Tarzan Boy",
+"title_version": "",
+"isrc": "ITD008500001",
+"duration": 378,
+"artist": {
+"id": 12794,
+"name": "Baltimora"
+},
+"album": {
+"id": 322239,
+"title": "Living In The Background"
+}
+},
+{
+"id": 15177641,
+"title": "Dancing in the Dark",
+"title_short": "Dancing in the Dark",
+"title_version": "",
+"isrc": "USSM18400782",
+"duration": 242,
+"artist": {
+"id": 4762,
+"name": "Bruce Springsteen"
+},
+"album": {
+"id": 1398563,
+"title": "Greatest Hits"
+}
+}
+]
+}
+}
