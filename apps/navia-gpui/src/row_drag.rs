@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, FontWeight, ListState, MouseDownEvent, Pixels, Point, anchored, deferred, div, px, relative};
+use gpui::{AnyElement, Bounds, Context, FontWeight, ListState, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, px, relative};
 
-use crate::song_drop::{QueueTake, SongTarget};
+use crate::song_drop::{SongTarget, Take};
 
 use crate::i18n::trn;
 use crate::pages::Block;
@@ -57,8 +57,7 @@ impl Slide {
         motion::progress(now.saturating_duration_since(self.start).as_secs_f32(), motion::DRAG_SLIDE)
     }
 
-    fn value(&self, now: Instant) -> f32 {
-        // Ease out, approximating cubic-bezier(.2, .7, .3, 1).
+    pub fn value(&self, now: Instant) -> f32 {
         let t = 1.0 - (1.0 - self.progress(now)).powi(3);
         self.from + (self.to - self.from) * t
     }
@@ -86,6 +85,23 @@ pub enum DragList {
     Mini { list: usize },
     /// only drags out.
     Songs,
+    Collection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Carried {
+    Album(SharedString),
+    Playlist(SharedString),
+    Mix(std::rc::Rc<Vec<u32>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct DragCollection {
+    pub carried: Carried,
+    pub name: SharedString,
+    pub line: SharedString,
+    pub art: Option<SharedString>,
+    pub count: usize,
 }
 
 /// becomes a drag once held or moved.
@@ -126,10 +142,9 @@ pub struct RowDrag {
     pub out: bool,
     /// What the songs would drop on outside the list.
     pub target: Option<SongTarget>,
-    /// Over the queue from another list, where the gap opens there.
-    pub take: Option<QueueTake>,
-    /// The playlists that take songs, read when the rows lift.
+    pub take: Option<Take>,
     pub takers: std::collections::HashSet<gpui::SharedString>,
+    pub collection: Option<DragCollection>,
     seq: u64,
 }
 
@@ -137,7 +152,7 @@ impl Shell {
     fn drag_state(&self, list: DragList) -> ListState {
         match list {
             DragList::Queue => self.queue_list.clone(),
-            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => self.page.state.clone(),
+            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => self.page.state.clone(),
         }
     }
 
@@ -145,7 +160,7 @@ impl Shell {
         match list {
             DragList::Queue => Some(self.queue_item_ix(pos)),
             DragList::Page { first_block, .. } => Some(first_block + pos),
-            DragList::Mini { .. } | DragList::Songs => None,
+            DragList::Mini { .. } | DragList::Songs | DragList::Collection => None,
         }
     }
 
@@ -154,6 +169,7 @@ impl Shell {
             DragList::Queue => self.queue_view_list().0.as_ref().clone(),
             DragList::Page { list, .. } | DragList::Mini { list } => self.page.lists.get(list).map(|l| l.as_ref().clone()).unwrap_or_default(),
             DragList::Songs => self.order.clone(),
+            DragList::Collection => Vec::new(),
         }
     }
 
@@ -162,14 +178,16 @@ impl Shell {
             DragList::Queue => self.queue_view_list().0.get(pos).copied(),
             DragList::Page { list, .. } | DragList::Mini { list } => self.page.lists.get(list).and_then(|l| l.get(pos).copied()),
             DragList::Songs => self.order.get(pos).copied(),
+            DragList::Collection => None,
         }
     }
 
-    fn drag_list_id(list: DragList) -> ListId {
+    fn drag_list_id(list: DragList) -> Option<ListId> {
         match list {
-            DragList::Queue => ListId::Queue,
-            DragList::Page { list, .. } | DragList::Mini { list } => ListId::Page(list),
-            DragList::Songs => ListId::Songs,
+            DragList::Queue => Some(ListId::Queue),
+            DragList::Page { list, .. } | DragList::Mini { list } => Some(ListId::Page(list)),
+            DragList::Songs => Some(ListId::Songs),
+            DragList::Collection => None,
         }
     }
 
@@ -198,7 +216,7 @@ impl Shell {
     pub fn row_drag_shift(&self, list: DragList, pos: usize) -> Pixels {
         let now = Instant::now();
         let Some(d) = self.row_drag.as_ref().filter(|d| d.lifted) else { return px(0.0) };
-        let slide = if d.list == list { d.shifts.get(&pos) } else { d.take.as_ref().filter(|_| list == DragList::Queue).and_then(|t| t.shifts.get(&pos)) };
+        let slide = if d.list == list { d.shifts.get(&pos) } else { d.take.as_ref().filter(|t| t.list == list).and_then(|t| t.shifts.get(&pos)) };
         slide.map_or(px(0.0), |s| px(s.value(now)))
     }
 
@@ -207,7 +225,7 @@ impl Shell {
     pub fn row_drag_follow_shift(&self, list: DragList) -> Pixels {
         let now = Instant::now();
         let Some(d) = self.row_drag.as_ref().filter(|d| d.lifted) else { return px(0.0) };
-        let slide = if d.list == list { d.follow } else { d.take.as_ref().filter(|_| list == DragList::Queue).and_then(|t| t.follow) };
+        let slide = if d.list == list { d.follow } else { d.take.as_ref().filter(|t| t.list == list).and_then(|t| t.follow) };
         slide.map_or(px(0.0), |s| px(s.value(now)))
     }
 
@@ -215,7 +233,7 @@ impl Shell {
     pub fn row_drag_split_shift(&self, list: DragList) -> Pixels {
         let now = Instant::now();
         let Some(d) = self.row_drag.as_ref().filter(|d| d.lifted) else { return px(0.0) };
-        let slide = if d.list == list { d.split_shift } else { d.take.as_ref().filter(|_| list == DragList::Queue).and_then(|t| t.split) };
+        let slide = if d.list == list { d.split_shift } else { d.take.as_ref().filter(|t| t.list == list).and_then(|t| t.split) };
         slide.map_or(px(0.0), |s| px(s.value(now)))
     }
 
@@ -251,10 +269,13 @@ impl Shell {
                 (s.run + s.rest, (s.run > 0 && s.rest > 0).then_some(s.run), s.rest == 0, count > 1)
             }
             DragList::Page { list, .. } => (count, None, false, count > 1 && self.page_reorders(list)),
-            DragList::Mini { .. } | DragList::Songs => (count, None, false, false),
+            DragList::Mini { .. } | DragList::Songs | DragList::Collection => (count, None, false, false),
         };
-        self.row_drag = Some(RowDrag { list, pressed: pos, rows: vec![pos], start: event.position, pointer: event.position, grab: event.position.y - item.top(), lifted: false, before: None, slot_y: None, shifts: HashMap::new(), follow: None, fresh: true, item, count, limit, split, split_shift: None, into_first, reorder, out: false, target: None, take: None, takers: Default::default(), seq });
+        self.row_drag = Some(RowDrag { list, pressed: pos, rows: vec![pos], start: event.position, pointer: event.position, grab: event.position.y - item.top(), lifted: false, before: None, slot_y: None, shifts: HashMap::new(), follow: None, fresh: true, item, count, limit, split, split_shift: None, into_first, reorder, out: false, target: None, take: None, takers: Default::default(), collection: None, seq });
         self.dragging = Some(Drag::Rows);
+        if list == DragList::Collection {
+            return;
+        }
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             cx.background_executor().timer(HOLD).await;
             let _ = this.update(cx, |this, cx| {
@@ -266,23 +287,43 @@ impl Shell {
         .detach();
     }
 
+    pub fn collection_press(&mut self, collection: DragCollection, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if collection.count == 0 {
+            return;
+        }
+        self.row_press(DragList::Collection, 0, 1, event, cx);
+        if let Some(drag) = self.row_drag.as_mut().filter(|d| d.list == DragList::Collection) {
+            drag.collection = Some(collection);
+        }
+    }
+
+    pub fn take_card_click(&mut self) -> bool {
+        !std::mem::take(&mut self.suppress_row_click)
+    }
+
     fn lift_rows(&mut self, cx: &mut Context<Self>) {
         let Some(list) = self.row_drag.as_ref().map(|d| d.list) else { return };
         let songs = self.drag_songs(list);
         let id = Self::drag_list_id(list);
         let Some(drag) = self.row_drag.as_mut() else { return };
         let pressed = drag.pressed;
-        let selected: Vec<usize> = if self.selection_list == id { (0..songs.len()).filter(|i| self.selection.contains(songs[*i])).collect() } else { Vec::new() };
+        let selected: Vec<usize> = match id {
+            Some(id) if self.selection_list == id => (0..songs.len()).filter(|i| self.selection.contains(songs[*i])).collect(),
+            _ => Vec::new(),
+        };
         drag.rows = if selected.len() > 1 && selected.contains(&pressed) { selected } else { vec![pressed] };
         drag.lifted = true;
         drag.fresh = true;
         // Lists that can't be reordered start outside their list.
         drag.out = !drag.reorder;
         self.drop_marks.borrow_mut().clear();
-        let takers = self.song_takers();
+        let mut takers = self.song_takers();
         let Some(drag) = self.row_drag.as_mut() else { return };
+        if let Some(Carried::Playlist(own)) = drag.collection.as_ref().map(|c| &c.carried) {
+            takers.remove(own);
+        }
         drag.takers = takers;
-        if drag.rows.len() == 1 {
+        if let Some(id) = id.filter(|_| drag.rows.len() == 1) {
             self.select_in(id);
             self.selection.click(pressed, &songs, false, false);
         }
@@ -311,9 +352,13 @@ impl Shell {
         self.swallow_click(cx);
         cx.notify();
         if drag.out {
+            let take = drag.take.as_ref().filter(|t| t.slot_y.is_some()).map(|t| (t.at, t.queued));
+            if let Some(collection) = drag.collection {
+                self.drop_collection(collection.carried, drag.target, take, cx);
+                return;
+            }
             let songs = self.drag_songs(drag.list);
             let carried: Vec<u32> = drag.rows.iter().filter_map(|r| songs.get(*r).copied()).collect();
-            let take = drag.take.as_ref().filter(|t| t.slot_y.is_some()).map(|t| (t.at, t.queued));
             self.drop_songs_out(carried, drag.target, take, cx);
             return;
         }
@@ -325,7 +370,7 @@ impl Shell {
         match drag.list {
             DragList::Queue => self.queue_drop(&drag.rows, before, drag.into_first, cx),
             DragList::Page { list, .. } => self.move_playlist_rows(list, &drag.rows, before, cx),
-            DragList::Mini { .. } | DragList::Songs => {}
+            DragList::Mini { .. } | DragList::Songs | DragList::Collection => {}
         }
     }
 
@@ -360,8 +405,10 @@ impl Shell {
         let Some((list, pointer)) = self.row_drag.as_ref().filter(|d| d.lifted).map(|d| (d.list, d.pointer)) else { return };
         let state = self.drag_state(list);
         let view = state.viewport_bounds();
-        // Inside the list it reorders. Over a target or anywhere else, the songs are outside it.
-        let target = self.song_target_at(pointer, list);
+        let target = match self.song_target_at(pointer, list) {
+            None | Some(SongTarget::Surface) => self.playlist_rows_at(pointer, list).or(self.song_target_at(pointer, list)),
+            found => found,
+        };
         if let Some(drag) = self.row_drag.as_mut() {
             drag.out = !(drag.reorder && target.is_none() && view.contains(&pointer));
             drag.target = target;
@@ -373,7 +420,7 @@ impl Shell {
         // Each position's list item, since the queue's section headings sit between its rows.
         let sections = match list {
             DragList::Queue => Some(self.queue_sections()),
-            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => None,
+            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => None,
         };
         let first_item = self.drag_item(list, 0).unwrap_or(0);
         let item_of = move |pos: usize| sections.map_or(first_item + pos, |s| s.item(pos));
@@ -512,10 +559,9 @@ impl Shell {
         let view = self.drag_state(list).viewport_bounds();
         let (left, width, inset_y, card_h) = match list {
             DragList::Queue => (item.left() + t.s(18.0), item.size.width - t.s(36.0), t.s(2.0), t.s(58.0)),
-            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => {
+            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => {
                 let m = crate::pages::PageMetrics::of(layout);
-                let under = self.sidebar_under(layout);
-                (item.left() + under + t.s(m.gutter - 6.0), px(f32::from(layout.main_width) - f32::from(t.s(m.gutter - 6.0)) * 2.0), t.s(9.0), item.size.height - t.s(18.0))
+                (item.left() + t.s(m.gutter - 6.0), px(f32::from(layout.main_width) - f32::from(t.s(m.gutter - 6.0)) * 2.0), t.s(9.0), item.size.height - t.s(18.0))
             }
         };
         let song = self.drag_song(list, pressed)?;
@@ -533,14 +579,14 @@ impl Shell {
             // A second card peeks out under the first when several rows move together.
             let under: gpui::Hsla = match list {
                 DragList::Queue => crate::color::tint_vivid(self.tint()).mix(crate::color::Srgb::hex(0xffffff), 0.96).hsla(0.88),
-                DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => t.drag_card_under().into(),
+                DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => t.drag_card_under().into(),
             };
             layer = layer.child(div().absolute().left(x + t.s(8.0)).top(card_top + t.s(6.0)).w(width - t.s(16.0)).h(card_h).rounded(t.s(R_MD)).bg(under).border_1().border_color(t.drag_card_under_edge()));
         }
         // The table's float is the whole row with its card inset. The queue's float is the card itself.
         let float_top = match list {
             DragList::Queue => card_top,
-            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => card_top - (item.size.height - card_h) / 2.0,
+            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => card_top - (item.size.height - card_h) / 2.0,
         };
         layer = layer.child(div().absolute().left(x).top(float_top).child(floating));
         if rows > 1 {
@@ -553,10 +599,10 @@ impl Shell {
         let t = self.theme;
         let song = match list {
             DragList::Queue => self.song_by_rowid(song_ix),
-            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs => self.song_at(song_ix).unwrap_or_default(),
+            DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection => self.song_at(song_ix).unwrap_or_default(),
         };
-        if let DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs = list {
-            return self.render_lifted_table_row(song_ix, width, layout);
+        if let DragList::Page { .. } | DragList::Mini { .. } | DragList::Songs | DragList::Collection = list {
+            return self.render_lifted_table_row(list, song_ix, width, layout);
         }
         let thumb_size = 42.0;
         let thumb_px = (f32::from(t.s(thumb_size)) * layout.scale).round() as u32;
@@ -578,15 +624,14 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The lifted table row, its cells at the table's column widths over the drag card. The card
-    /// sits 9 tokens inside the row's height and 6 past its sides.
-    fn render_lifted_table_row(&mut self, song_ix: u32, width: Pixels, layout: &Layout) -> AnyElement {
+    fn render_lifted_table_row(&mut self, list: DragList, song_ix: u32, width: Pixels, layout: &Layout) -> AnyElement {
         let t = self.theme;
-        let copy = self.lifted_row_copy(song_ix, layout);
+        let compact = list == DragList::Songs && self.compact;
+        let copy = self.lifted_row_copy(song_ix, compact, layout);
         div()
             .relative()
             .w(width)
-            .h(t.s(ROW_H))
+            .h(t.s(if compact { ROW_COMPACT_H } else { MINI_ROW_H }))
             .text_size(t.text(TEXT_MD))
             .cursor(gpui::CursorStyle::ClosedHand)
             .child(div().absolute().left(px(0.0)).right(px(0.0)).top(t.s(9.0)).bottom(t.s(9.0)).rounded(t.s(R_MD)).bg(t.drag_card()).shadow(vec![crate::ui::shadow_lift(&t)]).border_1().border_color(t.drag_card_edge()))

@@ -1,0 +1,878 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -65,6 +65,9 @@
+     /// filter groups, in draw order once `finish` has run. each is drawn after every primitive
+     /// of its order: its own scene goes to an offscreen target that is filtered and composited.
+     pub filter_groups: Vec<FilterGroup>,
++    /// fields drawn by the app's own shaders, in draw order once `finish` has run. each runs, like
++    /// a backdrop blur, before every primitive of its order.
++    pub shader_fields: Vec<ShaderField>,
+     /// groups being painted, innermost last. primitives inserted now go to the last one's scene.
+     open_filter_groups: Vec<OpenFilterGroup>,
+ }
+@@ -258,6 +261,7 @@
+         self.polychrome_sprites.clear();
+         self.surfaces.clear();
+         self.backdrop_blurs.clear();
++        self.shader_fields.clear();
+         self.rounded_clips.clear();
+         self.current_rounded_clip = 0;
+         self.transform = None;
+@@ -342,6 +346,7 @@
+             && self.surfaces.is_empty()
+             && self.backdrop_blurs.is_empty()
+             && self.filter_groups.is_empty()
++            && self.shader_fields.is_empty()
+     }
+ 
+     /// `clip`, when one of its rounded corners or its fade (or its parents') reaches into `bounds`,
+@@ -452,6 +457,27 @@
+             .push(PaintOperation::BackdropBlur(blur));
+     }
+ 
++    /// records a field the app's shaders draw, at the current layer's draw order or above whatever
++    /// is beneath it, so what is painted after it draws over it.
++    pub fn insert_shader_field(&mut self, mut field: ShaderField) {
++        if let Some(transform) = self.transform {
++            field.bounds = transform.bounds(field.bounds);
++            field.content_mask = transform.mask(field.content_mask.clone());
++        }
++        let clipped_bounds = field.bounds.intersect(&field.content_mask.bounds);
++        if clipped_bounds.is_empty() {
++            return;
++        }
++        let target = self.target();
++        field.order = target
++            .layer_stack
++            .last()
++            .copied()
++            .unwrap_or_else(|| target.primitive_bounds.insert(clipped_bounds));
++        target.shader_fields.push(field.clone());
++        self.paint_operations.push(PaintOperation::ShaderField(field));
++    }
++
+     /// The draw order of the first primitive in `batch`.
+     pub fn batch_order(&self, batch: &PrimitiveBatch) -> DrawOrder {
+         match batch {
+@@ -572,6 +598,7 @@
+                     blur.rounded_clip = self.copy_rounded_clip(prev_scene, blur.rounded_clip, &mut copied);
+                     self.insert_backdrop_blur(blur);
+                 }
++                PaintOperation::ShaderField(field) => self.insert_shader_field(field.clone()),
+                 PaintOperation::PushFilterGroup(group) => {
+                     let mut group = group_params(group);
+                     group.rounded_clip = self.copy_rounded_clip(prev_scene, group.rounded_clip, &mut copied);
+@@ -599,6 +626,7 @@
+         self.surfaces.sort_by_key(|surface| surface.order);
+         self.backdrop_blurs.sort_by_key(|blur| blur.order);
+         self.filter_groups.sort_by_key(|group| group.order);
++        self.shader_fields.sort_by_key(|field| field.order);
+     }
+ 
+     #[cfg_attr(
+@@ -628,6 +656,7 @@
+             surfaces_iter: self.surfaces.iter().peekable(),
+             backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
+             filter_groups_iter: self.filter_groups.iter().peekable(),
++            shader_fields_iter: self.shader_fields.iter().peekable(),
+         }
+     }
+ }
+@@ -683,6 +712,62 @@
+     pub vivid: f32,
+ }
+ 
++/// how many floats a [`ShaderField`]'s uniform block holds: 256 bytes. the renderer fills the
++/// first four (the field's origin and size in device pixels), the app the rest.
++pub const SHADER_FIELD_FLOATS: usize = 64;
++
++/// a fragment program the app brings, in WGSL (Linux) and HLSL (Windows), for
++/// [`crate::Window::paint_shader_field`]. it runs in two passes: `field_low` into a float texture
++/// `down` times smaller than the field, then `field_main` over the field, which may sample that
++/// texture. both get the uniform block (`SHADER_FIELD_FLOATS` floats) at binding 0, the second
++/// the texture at binding 1 and a linear clamped sampler at binding 2 (registers b0, t0, s0 in
++/// HLSL). a full-window triangle's vertex entry is `field_vertex`. a renderer keeps the compiled
++/// program only while some frame draws it.
++#[derive(Debug)]
++pub struct ShaderProgram {
++    /// unique per program, so a renderer can keep its compiled passes.
++    pub id: u64,
++    /// the WGSL source, with `field_vertex`, `field_low` and `field_main`.
++    pub wgsl: std::borrow::Cow<'static, str>,
++    /// the HLSL source, with the same three entries (vs_5_0 and ps_5_0).
++    pub hlsl: std::borrow::Cow<'static, str>,
++    /// how many times smaller than the field the first pass's texture is.
++    pub down: f32,
++}
++
++impl ShaderProgram {
++    /// a program with a fresh id.
++    pub fn new(
++        wgsl: impl Into<std::borrow::Cow<'static, str>>,
++        hlsl: impl Into<std::borrow::Cow<'static, str>>,
++        down: f32,
++    ) -> std::sync::Arc<Self> {
++        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++        std::sync::Arc::new(Self {
++            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            wgsl: wgsl.into(),
++            hlsl: hlsl.into(),
++            down: down.max(1.),
++        })
++    }
++}
++
++/// a rect filled by a [`ShaderProgram`], opaque. painted with
++/// [`crate::Window::paint_shader_field`]. renderers without support draw nothing.
++#[derive(Clone, Debug)]
++pub struct ShaderField {
++    /// the draw order it runs at, before every primitive of this order.
++    pub order: DrawOrder,
++    /// the rect the program fills.
++    pub bounds: Bounds<ScaledPixels>,
++    /// the mask the rect is clipped to.
++    pub content_mask: ContentMask<ScaledPixels>,
++    /// what draws it.
++    pub program: std::sync::Arc<ShaderProgram>,
++    /// the uniform block, the first four floats are the renderer's.
++    pub uniforms: [f32; SHADER_FIELD_FLOATS],
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
+ #[cfg_attr(
+     all(
+@@ -706,6 +791,7 @@
+ pub(crate) enum PaintOperation {
+     Primitive(Primitive),
+     BackdropBlur(BackdropBlur),
++    ShaderField(ShaderField),
+     /// a group's settings; its content follows until the matching `PopFilterGroup`.
+     PushFilterGroup(FilterGroup),
+     PopFilterGroup,
+@@ -781,6 +867,7 @@
+     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+     backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
+     filter_groups_iter: Peekable<slice::Iter<'a, FilterGroup>>,
++    shader_fields_iter: Peekable<slice::Iter<'a, ShaderField>>,
+ }
+ 
+ impl<'a> Iterator for BatchIterator<'a> {
+@@ -827,6 +914,11 @@
+                 .next_if(|blur| blur.order <= first_order)
+                 .is_some()
+             {}
++            while self
++                .shader_fields_iter
++                .next_if(|field| field.order <= first_order)
++                .is_some()
++            {}
+             (first.1, (second.0.unwrap_or(u32::MAX), second.1))
+         } else {
+             return None;
+@@ -834,6 +926,9 @@
+         if let Some(blur) = self.backdrop_blurs_iter.peek() {
+             max_order_and_kind = max_order_and_kind.min((blur.order, PrimitiveKind::Shadow));
+         }
++        if let Some(field) = self.shader_fields_iter.peek() {
++            max_order_and_kind = max_order_and_kind.min((field.order, PrimitiveKind::Shadow));
++        }
+         // a group is drawn after everything of its order, so a batch may reach its order but not past it
+         if let Some(first_order) = first.0 {
+             while self
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5208,6 +5208,33 @@
+         });
+     }
+ 
++    /// fills `bounds` with `program`'s two passes (see [`crate::ShaderProgram`]), opaque, under
++    /// whatever is painted after it. `uniforms` follow the four floats the renderer fills (the
++    /// field's origin and size in device pixels), at most `SHADER_FIELD_FLOATS - 4` are used.
++    /// renderers without support draw nothing, so keep a fill under it.
++    ///
++    /// this method should only be called as part of the paint phase of element drawing.
++    pub fn paint_shader_field(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        program: &std::sync::Arc<crate::ShaderProgram>,
++        uniforms: &[f32],
++    ) {
++        self.invalidator.debug_assert_paint();
++
++        let mut block = [0.; crate::SHADER_FIELD_FLOATS];
++        for (slot, value) in block[4..].iter_mut().zip(uniforms) {
++            *slot = *value;
++        }
++        self.next_frame.scene.insert_shader_field(crate::ShaderField {
++            order: 0,
++            bounds: self.cover_bounds(bounds),
++            content_mask: self.snapped_content_mask(),
++            program: program.clone(),
++            uniforms: block,
++        });
++    }
++
+     /// paints what `f` paints as one image: drawn on its own, then blurred by `filter.blur` (a
+     /// gaussian's standard deviation), moved by `filter.offset` (fractions are sampled between
+     /// pixels, so the content isn't rounded to the pixel grid) and composited with
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -3,7 +3,7 @@
+ use bytemuck::{Pod, Zeroable};
+ use collections::FxHashMap;
+ use gpui::{
+-    AtlasTextureId, BackdropBlur, Background, DrawOrder, FilterGroup, Bounds, DevicePixels, GpuSpecs, Path, Point,
++    AtlasTextureId, BackdropBlur, Background, DrawOrder, FilterGroup, ShaderField, ShaderProgram, Bounds, DevicePixels, GpuSpecs, Path, Point,
+     PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+ };
+ use log::warn;
+@@ -287,6 +287,8 @@
+     filter_targets: Vec<FilterTarget>,
+     /// bound in the texture slots of the pass that empties a group's region, which reads none.
+     filter_placeholder: Option<FilterTarget>,
++    /// the app's shader programs drawn last frame, by `ShaderProgram::id`.
++    shader_fields: FxHashMap<u64, ShaderFieldPasses>,
+ }
+ 
+ struct FilterTarget {
+@@ -1658,6 +1660,7 @@
+                 backdrop_free_frames: 0,
+                 filter_targets: Vec::new(),
+                 filter_placeholder: None,
++                shader_fields: FxHashMap::default(),
+             },
+             atlas,
+             path_globals_offset,
+@@ -1791,6 +1794,7 @@
+         self.atlas.before_frame();
+         self.ensure_intermediate_textures(size);
+         self.retire_idle_backdrop_resources(scene);
++        self.retire_shader_fields(scene);
+ 
+         let gamma_params = GammaParams {
+             gamma_ratios: self.rendering_params.gamma_ratios,
+@@ -1936,6 +1940,7 @@
+         let mut effects = SceneEffects {
+             blurs: scene.backdrop_blurs.iter().peekable(),
+             groups: scene.filter_groups.iter().zip(&instances.groups).peekable(),
++            fields: scene.shader_fields.iter().peekable(),
+         };
+         for batch in scene.batches() {
+             let batch_order = scene.batch_order(&batch);
+@@ -2045,14 +2050,24 @@
+         slot: &mut usize,
+         instance_offset: &mut u64,
+     ) -> Result<()> {
+-        while let Some((next_is_blur, _)) = effects.next_due(before) {
+-            if next_is_blur {
+-                if let Some(blur) = effects.blurs.next() {
+-                    self.draw_backdrop_blur(encoder, blur, *slot, frame_texture, frame_view);
+-                    *slot += 1;
++        while let Some((kind, _)) = effects.next_due(before) {
++            match kind {
++                EffectKind::Blur => {
++                    if let Some(blur) = effects.blurs.next() {
++                        self.draw_backdrop_blur(encoder, blur, *slot, frame_texture, frame_view);
++                        *slot += 1;
++                    }
++                }
++                EffectKind::Field => {
++                    if let Some(field) = effects.fields.next() {
++                        self.draw_shader_field(encoder, field, frame_texture, frame_view);
++                    }
++                }
++                EffectKind::Group => {
++                    if let Some((group, instances)) = effects.groups.next() {
++                        self.draw_filter_group(encoder, group, instances, frame_texture, frame_view, depth, slot, instance_offset)?;
++                    }
+                 }
+-            } else if let Some((group, instances)) = effects.groups.next() {
+-                self.draw_filter_group(encoder, group, instances, frame_texture, frame_view, depth, slot, instance_offset)?;
+             }
+         }
+         Ok(())
+@@ -3660,6 +3675,14 @@
+ struct SceneEffects<'a> {
+     blurs: std::iter::Peekable<std::slice::Iter<'a, BackdropBlur>>,
+     groups: std::iter::Peekable<std::iter::Zip<std::slice::Iter<'a, FilterGroup>, std::slice::Iter<'a, SceneInstances>>>,
++    fields: std::iter::Peekable<std::slice::Iter<'a, ShaderField>>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++enum EffectKind {
++    Field,
++    Blur,
++    Group,
+ }
+ 
+ impl SceneEffects<'_> {
+@@ -3669,21 +3692,17 @@
+     }
+ 
+     /// the next effect if it is due before the primitives of `before` (or at all, for `None`):
+-    /// whether it is a blur, and its order.
+-    fn next_due(&mut self, before: Option<DrawOrder>) -> Option<(bool, DrawOrder)> {
+-        // blurs sort before the primitives of their order (rank 0), groups after them (rank 2)
+-        let blur = self.blurs.peek().map(|blur| (blur.order, 0u8));
+-        let group = self.groups.peek().map(|(group, _)| (group.order, 2u8));
+-        let next = match (blur, group) {
+-            (None, None) => return None,
+-            (Some(blur), None) => blur,
+-            (None, Some(group)) => group,
+-            (Some(blur), Some(group)) => blur.min(group),
+-        };
+-        if before.is_some_and(|order| next >= (order, 1)) {
++    /// its kind and its order.
++    fn next_due(&mut self, before: Option<DrawOrder>) -> Option<(EffectKind, DrawOrder)> {
++        // fields and blurs sort before the primitives of their order (rank 0), groups after them (rank 2)
++        let field = self.fields.peek().map(|field| (field.order, 0u8, EffectKind::Field));
++        let blur = self.blurs.peek().map(|blur| (blur.order, 0u8, EffectKind::Blur));
++        let group = self.groups.peek().map(|(group, _)| (group.order, 2u8, EffectKind::Group));
++        let next = [field, blur, group].into_iter().flatten().min()?;
++        if before.is_some_and(|order| (next.0, next.1) >= (order, 1)) {
+             return None;
+         }
+-        Some((next.1 == 0, next.0))
++        Some((next.2, next.0))
+     }
+ }
+ 
+@@ -4116,3 +4135,175 @@
+         );
+     }
+ }
++
++/// a [`ShaderProgram`]'s two compiled passes and the first pass's texture, kept while frames draw it.
++struct ShaderFieldPasses {
++    low: wgpu::RenderPipeline,
++    main: wgpu::RenderPipeline,
++    sampler: wgpu::Sampler,
++    /// the first pass's target, at the size it was made for.
++    texture: Option<(Size<u32>, wgpu::TextureView)>,
++}
++
++const SHADER_FIELD_LOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
++
++impl WgpuRendererCore {
++    fn shader_field_passes(&mut self, program: &ShaderProgram) -> &mut ShaderFieldPasses {
++        let format = self.target_format;
++        let device = self.resources.device.clone();
++        self.resources.shader_fields.entry(program.id).or_insert_with(|| {
++            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++                label: Some("shader_field"),
++                source: wgpu::ShaderSource::Wgsl(program.wgsl.clone()),
++            });
++            let pipeline = |entry: &str, format: wgpu::TextureFormat| {
++                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                    label: Some(entry),
++                    layout: None,
++                    vertex: wgpu::VertexState {
++                        module: &module,
++                        entry_point: Some("field_vertex"),
++                        buffers: &[],
++                        compilation_options: wgpu::PipelineCompilationOptions::default(),
++                    },
++                    fragment: Some(wgpu::FragmentState {
++                        module: &module,
++                        entry_point: Some(entry),
++                        targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
++                        compilation_options: wgpu::PipelineCompilationOptions::default(),
++                    }),
++                    primitive: wgpu::PrimitiveState::default(),
++                    depth_stencil: None,
++                    multisample: wgpu::MultisampleState::default(),
++                    multiview_mask: None,
++                    cache: None,
++                })
++            };
++            ShaderFieldPasses {
++                low: pipeline("field_low", SHADER_FIELD_LOW_FORMAT),
++                main: pipeline("field_main", format),
++                sampler: device.create_sampler(&wgpu::SamplerDescriptor {
++                    label: Some("shader_field_sampler"),
++                    mag_filter: wgpu::FilterMode::Linear,
++                    min_filter: wgpu::FilterMode::Linear,
++                    ..Default::default()
++                }),
++                texture: None,
++            }
++        })
++    }
++
++    /// the program's first pass into its own texture, then its second over `field.bounds` in
++    /// `frame_view`, cut to the content mask.
++    fn draw_shader_field(
++        &mut self,
++        encoder: &mut wgpu::CommandEncoder,
++        field: &ShaderField,
++        frame_texture: &wgpu::Texture,
++        frame_view: &wgpu::TextureView,
++    ) {
++        use wgpu::util::DeviceExt as _;
++        let frame_size = Size { width: frame_texture.width(), height: frame_texture.height() };
++        let (Some(whole), Some(cut)) = (
++            device_rect(field.bounds, Size { width: u32::MAX, height: u32::MAX }),
++            device_rect(field.bounds.intersect(&field.content_mask.bounds), frame_size),
++        ) else {
++            return;
++        };
++        let mut uniforms = field.uniforms;
++        uniforms[0] = field.bounds.origin.x.0;
++        uniforms[1] = field.bounds.origin.y.0;
++        uniforms[2] = field.bounds.size.width.0;
++        uniforms[3] = field.bounds.size.height.0;
++        let device = self.resources.device.clone();
++        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
++            label: Some("shader_field_uniforms"),
++            contents: bytemuck::cast_slice(&uniforms),
++            usage: wgpu::BufferUsages::UNIFORM,
++        });
++        let down = field.program.down;
++        let low_size = Size {
++            width: ((whole.size.width as f32 / down).ceil() as u32).max(1),
++            height: ((whole.size.height as f32 / down).ceil() as u32).max(1),
++        };
++        let passes = self.shader_field_passes(&field.program);
++        if passes.texture.as_ref().is_none_or(|(size, _)| *size != low_size) {
++            let texture = device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("shader_field_low"),
++                size: wgpu::Extent3d { width: low_size.width, height: low_size.height, depth_or_array_layers: 1 },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: SHADER_FIELD_LOW_FORMAT,
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
++                view_formats: &[],
++            });
++            passes.texture = Some((low_size, texture.create_view(&wgpu::TextureViewDescriptor::default())));
++        }
++        let Some((_, low_view)) = passes.texture.as_ref() else {
++            return;
++        };
++        let low_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("shader_field_low"),
++            layout: &passes.low.get_bind_group_layout(0),
++            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
++        });
++        let main_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("shader_field_main"),
++            layout: &passes.main.get_bind_group_layout(0),
++            entries: &[
++                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
++                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(low_view) },
++                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&passes.sampler) },
++            ],
++        });
++        {
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("shader_field_low"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: low_view,
++                    resolve_target: None,
++                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
++                    depth_slice: None,
++                })],
++                depth_stencil_attachment: None,
++                ..Default::default()
++            });
++            pass.set_pipeline(&passes.low);
++            pass.set_bind_group(0, &low_group, &[]);
++            pass.draw(0..3, 0..1);
++        }
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("shader_field_main"),
++            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                view: frame_view,
++                resolve_target: None,
++                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
++                depth_slice: None,
++            })],
++            depth_stencil_attachment: None,
++            ..Default::default()
++        });
++        pass.set_scissor_rect(cut.origin.x, cut.origin.y, cut.size.width, cut.size.height);
++        pass.set_pipeline(&passes.main);
++        pass.set_bind_group(0, &main_group, &[]);
++        pass.draw(0..3, 0..1);
++    }
++
++    /// lets go of the programs `scene` doesn't draw, with their textures.
++    fn retire_shader_fields(&mut self, scene: &Scene) {
++        fn mark(scene: &Scene, used: &mut Vec<u64>) {
++            used.extend(scene.shader_fields.iter().map(|field| field.program.id));
++            for group in &scene.filter_groups {
++                mark(&group.scene, used);
++            }
++        }
++        let fields = &mut self.resources.shader_fields;
++        if fields.is_empty() {
++            return;
++        }
++        let mut used = Vec::new();
++        mark(scene, &mut used);
++        fields.retain(|id, _| used.contains(id));
++    }
++}
+--- a/crates/gpui_windows/src/directx_renderer/shader_fields.rs
++++ b/crates/gpui_windows/src/directx_renderer/shader_fields.rs
+@@ -0,0 +1,240 @@
++use super::*;
++use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
++
++/// a program's uniform block, `register(b3)` in its HLSL.
++const FIELD_UNIFORMS_SLOT: u32 = 3;
++/// the first pass's texture, `register(t5)`.
++const FIELD_TEXTURE_SLOT: u32 = 5;
++/// its linear clamped sampler, `register(s2)`.
++const FIELD_SAMPLER_SLOT: u32 = 2;
++
++#[repr(C, align(16))]
++#[derive(Clone, Copy)]
++struct FieldUniforms([f32; SHADER_FIELD_FLOATS]);
++
++/// a [`ShaderProgram`]'s compiled passes and the first pass's texture, kept while frames draw it.
++struct FieldPasses {
++    vertex: ID3D11VertexShader,
++    low: ID3D11PixelShader,
++    main: ID3D11PixelShader,
++    /// the first pass's target at the size it was made for: (size, view to sample, view to draw into).
++    texture: Option<((u32, u32), ID3D11ShaderResourceView, ID3D11RenderTargetView)>,
++}
++
++/// the app's shader programs drawn last frame, by `ShaderProgram::id`, with the buffer and sampler they share.
++#[derive(Default)]
++pub(super) struct ShaderFields {
++    passes: std::collections::HashMap<u64, FieldPasses>,
++    /// programs whose HLSL didn't compile: skipped from then on, not compiled again each frame.
++    failed: std::collections::HashSet<u64>,
++    uniforms: Option<ID3D11Buffer>,
++    sampler: Option<ID3D11SamplerState>,
++}
++
++fn compile(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
++    let entry = std::ffi::CString::new(entry)?;
++    let target = std::ffi::CString::new(target)?;
++    let mut blob = None;
++    let mut errors = None;
++    let result = unsafe {
++        D3DCompile(
++            source.as_ptr() as *const std::ffi::c_void,
++            source.len(),
++            windows::core::PCSTR::from_raw(c"shader_field.hlsl".as_ptr() as *const u8),
++            None,
++            None,
++            windows::core::PCSTR::from_raw(entry.as_ptr() as *const u8),
++            windows::core::PCSTR::from_raw(target.as_ptr() as *const u8),
++            D3DCOMPILE_OPTIMIZATION_LEVEL3,
++            0,
++            &mut blob,
++            Some(&mut errors),
++        )
++    };
++    if let Err(error) = result {
++        let message = errors
++            .map(|errors| unsafe { std::ffi::CStr::from_ptr(errors.GetBufferPointer() as *const i8).to_string_lossy().into_owned() })
++            .unwrap_or_else(|| error.to_string());
++        anyhow::bail!("shader field compile error: {message}");
++    }
++    blob.context("shader field compile gave no code")
++}
++
++fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
++}
++
++impl ShaderFields {
++    /// lets go of the programs `scene` doesn't draw, with their textures.
++    pub(super) fn retire(&mut self, scene: &Scene) {
++        fn mark(scene: &Scene, used: &mut Vec<u64>) {
++            used.extend(scene.shader_fields.iter().map(|field| field.program.id));
++            for group in &scene.filter_groups {
++                mark(&group.scene, used);
++            }
++        }
++        if self.passes.is_empty() && self.uniforms.is_none() {
++            return;
++        }
++        let mut used = Vec::new();
++        mark(scene, &mut used);
++        self.passes.retain(|id, _| used.contains(id));
++        if self.passes.is_empty() {
++            self.uniforms = None;
++            self.sampler = None;
++        }
++    }
++
++    fn passes(&mut self, device: &ID3D11Device, program: &ShaderProgram) -> Result<&mut FieldPasses> {
++        if !self.passes.contains_key(&program.id) {
++            let vertex_blob = compile(&program.hlsl, "field_vertex", "vs_4_1")?;
++            let low_blob = compile(&program.hlsl, "field_low", "ps_4_1")?;
++            let main_blob = compile(&program.hlsl, "field_main", "ps_4_1")?;
++            let (mut vertex, mut low, mut main) = (None, None, None);
++            unsafe {
++                device.CreateVertexShader(blob_bytes(&vertex_blob), None, Some(&mut vertex))?;
++                device.CreatePixelShader(blob_bytes(&low_blob), None, Some(&mut low))?;
++                device.CreatePixelShader(blob_bytes(&main_blob), None, Some(&mut main))?;
++            }
++            let passes = FieldPasses {
++                vertex: vertex.context("shader field vertex")?,
++                low: low.context("shader field low pass")?,
++                main: main.context("shader field main pass")?,
++                texture: None,
++            };
++            self.passes.insert(program.id, passes);
++        }
++        if self.uniforms.is_none() {
++            self.uniforms = create_constant_buffer::<FieldUniforms>(device)?;
++        }
++        if self.sampler.is_none() {
++            let desc = D3D11_SAMPLER_DESC {
++                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
++                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
++                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
++                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
++                MipLODBias: 0.0,
++                MaxAnisotropy: 1,
++                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
++                BorderColor: [0.0; 4],
++                MinLOD: 0.0,
++                MaxLOD: D3D11_FLOAT32_MAX,
++            };
++            let mut sampler = None;
++            unsafe { device.CreateSamplerState(&desc, Some(&mut sampler))? };
++            self.sampler = sampler;
++        }
++        self.passes.get_mut(&program.id).context("shader field passes missing")
++    }
++}
++
++impl DirectXRenderer {
++    /// the program's first pass into its own texture, then its second over `field.bounds` in the
++    /// current target, cut to the content mask.
++    /// a program that fails is logged once and skipped, so the rest of the frame still draws.
++    pub(super) fn draw_shader_field(&mut self, field: &ShaderField) -> Result<()> {
++        if self.shader_fields.failed.contains(&field.program.id) {
++            return Ok(());
++        }
++        if let Err(error) = self.draw_shader_field_passes(field) {
++            log::error!("shader field {} skipped: {error:#}", field.program.id);
++            self.shader_fields.failed.insert(field.program.id);
++            self.shader_fields.passes.remove(&field.program.id);
++        }
++        Ok(())
++    }
++
++    fn draw_shader_field_passes(&mut self, field: &ShaderField) -> Result<()> {
++        let target_bounds = Bounds::new(
++            point(ScaledPixels(0.), ScaledPixels(0.)),
++            size(ScaledPixels(self.width as f32), ScaledPixels(self.height as f32)),
++        );
++        let cut = field.bounds.intersect(&field.content_mask.bounds).intersect(&target_bounds);
++        if !(cut.size.width.0 > 0. && cut.size.height.0 > 0. && field.bounds.size.width.0 > 0. && field.bounds.size.height.0 > 0.) {
++            return Ok(());
++        }
++        let down = field.program.down;
++        let low_size = (
++            ((field.bounds.size.width.0.ceil() / down).ceil() as u32).max(1),
++            ((field.bounds.size.height.0.ceil() / down).ceil() as u32).max(1),
++        );
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let target_view = self.current_target_view(resources).clone();
++        let device_context = &devices.device_context;
++        let passes = self.shader_fields.passes(&devices.device, &field.program)?;
++        if passes.texture.as_ref().is_none_or(|(size, _, _)| *size != low_size) {
++            passes.texture = None;
++            let desc = D3D11_TEXTURE2D_DESC {
++                Width: low_size.0,
++                Height: low_size.1,
++                MipLevels: 1,
++                ArraySize: 1,
++                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Usage: D3D11_USAGE_DEFAULT,
++                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
++                CPUAccessFlags: 0,
++                MiscFlags: 0,
++            };
++            let mut texture = None;
++            unsafe { devices.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
++            let texture = texture.context("creating the shader field texture")?;
++            let (mut view, mut render_view) = (None, None);
++            unsafe {
++                devices.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
++                devices.device.CreateRenderTargetView(&texture, None, Some(&mut render_view))?;
++            }
++            passes.texture = Some((low_size, view.context("shader field view")?, render_view.context("shader field target")?));
++        }
++        let (vertex, low, main) = (passes.vertex.clone(), passes.low.clone(), passes.main.clone());
++        let Some((_, low_view, low_target)) = passes.texture.clone() else {
++            return Ok(());
++        };
++        let uniforms_buffer = self.shader_fields.uniforms.clone().context("shader field uniforms missing")?;
++        let sampler = self.shader_fields.sampler.clone();
++
++        let mut uniforms = FieldUniforms(field.uniforms);
++        uniforms.0[0] = field.bounds.origin.x.0;
++        uniforms.0[1] = field.bounds.origin.y.0;
++        uniforms.0[2] = field.bounds.size.width.0;
++        uniforms.0[3] = field.bounds.size.height.0;
++        update_buffer(device_context, &uniforms_buffer, slice::from_ref(&uniforms))?;
++
++        let low_viewport = D3D11_VIEWPORT { TopLeftX: 0., TopLeftY: 0., Width: low_size.0 as f32, Height: low_size.1 as f32, MinDepth: 0., MaxDepth: 1. };
++        let left = cut.origin.x.0.floor();
++        let top = cut.origin.y.0.floor();
++        let main_viewport = D3D11_VIEWPORT {
++            TopLeftX: left,
++            TopLeftY: top,
++            Width: cut.right().0.ceil() - left,
++            Height: cut.bottom().0.ceil() - top,
++            MinDepth: 0.,
++            MaxDepth: 1.,
++        };
++        unsafe {
++            device_context.PSSetShaderResources(FIELD_TEXTURE_SLOT, Some(&[None]));
++            device_context.OMSetRenderTargets(Some(&[Some(low_target)]), None);
++            device_context.RSSetViewports(Some(slice::from_ref(&low_viewport)));
++            device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            device_context.IASetInputLayout(None);
++            device_context.OMSetBlendState(None, None, 0xFFFFFFFF);
++            device_context.VSSetShader(&vertex, None);
++            device_context.PSSetShader(&low, None);
++            device_context.PSSetConstantBuffers(FIELD_UNIFORMS_SLOT, Some(slice::from_ref(&Some(uniforms_buffer.clone()))));
++            device_context.Draw(3, 0);
++
++            device_context.OMSetRenderTargets(Some(slice::from_ref(&target_view)), None);
++            device_context.RSSetViewports(Some(slice::from_ref(&main_viewport)));
++            device_context.PSSetShader(&main, None);
++            device_context.PSSetShaderResources(FIELD_TEXTURE_SLOT, Some(&[Some(low_view)]));
++            device_context.PSSetSamplers(FIELD_SAMPLER_SLOT, Some(slice::from_ref(&sampler)));
++            device_context.Draw(3, 0);
++
++            // the batches that follow draw into the whole target again, and the texture is free for the next field.
++            device_context.PSSetShaderResources(FIELD_TEXTURE_SLOT, Some(&[None]));
++            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
++        }
++        Ok(())
++    }
++}
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -23,10 +23,12 @@
+ use crate::*;
+ use backdrop_blur::BackdropBlurs;
+ use filter_groups::{FilterGroups, SceneBases};
++use shader_fields::ShaderFields;
+ use gpui::*;
+ 
+ mod backdrop_blur;
+ mod filter_groups;
++mod shader_fields;
+ 
+ pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+ const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+@@ -66,6 +68,8 @@
+     filter_groups: FilterGroups,
+     /// the target batches draw into while a filter group's scene is drawn; the frame's otherwise.
+     target_override: Option<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
++    /// the app's shader programs and what they draw with.
++    shader_fields: ShaderFields,
+ }
+ 
+ /// Direct3D objects
+@@ -249,6 +253,7 @@
+             backdrop_blurs,
+             filter_groups,
+             target_override: None,
++            shader_fields: ShaderFields::default(),
+         })
+     }
+ 
+@@ -379,6 +384,7 @@
+         self.pipelines = pipelines;
+         self.backdrop_blurs = BackdropBlurs::new(&self.devices.as_ref().context("devices missing")?.device);
+         self.filter_groups = FilterGroups::new(&self.devices.as_ref().context("devices missing")?.device);
++        self.shader_fields = ShaderFields::default();
+         self.direct_composition = direct_composition;
+         self.skip_draws = true;
+         Ok(())
+@@ -398,6 +404,7 @@
+         let has_effects = !scene.backdrop_blurs.is_empty() || !scene.filter_groups.is_empty();
+         self.backdrop_blurs.note_frame(has_effects);
+         self.filter_groups.note_frame(!scene.filter_groups.is_empty());
++        self.shader_fields.retire(scene);
+         self.present()
+     }
+ 
+@@ -439,32 +446,42 @@
+             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+         let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
+         let mut pending_groups = scene.filter_groups.iter().zip(&bases.groups).peekable();
++        let mut pending_fields = scene.shader_fields.iter().peekable();
+         for batch in scene.batches() {
+             let batch_order = scene.batch_order(&batch);
+             loop {
+-                let blur = pending_blurs.peek().map(|blur| (blur.order, 0u8));
+-                let group = pending_groups.peek().map(|(group, _)| (group.order, 2u8));
+-                let next = match (blur, group) {
+-                    (None, None) => break,
+-                    (Some(blur), None) => blur,
+-                    (None, Some(group)) => group,
+-                    (Some(blur), Some(group)) => blur.min(group),
++                // fields and blurs run before the primitives of their order (rank 0), groups after them (rank 2)
++                let field = pending_fields.peek().map(|field| (field.order, 0u8, 0u8));
++                let blur = pending_blurs.peek().map(|blur| (blur.order, 0u8, 1u8));
++                let group = pending_groups.peek().map(|(group, _)| (group.order, 2u8, 2u8));
++                let Some(next) = [field, blur, group].into_iter().flatten().min() else {
++                    break;
+                 };
+-                if next >= (batch_order, 1) {
++                if (next.0, next.1) >= (batch_order, 1) {
+                     break;
+                 }
+-                if next.1 == 0 {
+-                    if let Some(blur) = pending_blurs.next() {
+-                        let _annotation = annotation
+-                            .as_ref()
+-                            .map(|annotation| Annotation::new(annotation, HSTRING::from("backdrop blur")));
+-                        self.draw_backdrop_blur(blur).context("drawing a backdrop blur")?;
++                match next.2 {
++                    0 => {
++                        if let Some(field) = pending_fields.next() {
++                            self.draw_shader_field(field).context("drawing a shader field")?;
++                        }
++                    }
++                    1 => {
++                        if let Some(blur) = pending_blurs.next() {
++                            let _annotation = annotation
++                                .as_ref()
++                                .map(|annotation| Annotation::new(annotation, HSTRING::from("backdrop blur")));
++                            self.draw_backdrop_blur(blur).context("drawing a backdrop blur")?;
++                        }
++                    }
++                    _ => {
++                        if let Some((group, group_bases)) = pending_groups.next() {
++                            let _annotation = annotation
++                                .as_ref()
++                                .map(|annotation| Annotation::new(annotation, HSTRING::from("filter group")));
++                            self.draw_filter_group(group, group_bases, depth).context("drawing a filter group")?;
++                        }
+                     }
+-                } else if let Some((group, group_bases)) = pending_groups.next() {
+-                    let _annotation = annotation
+-                        .as_ref()
+-                        .map(|annotation| Annotation::new(annotation, HSTRING::from("filter group")));
+-                    self.draw_filter_group(group, group_bases, depth).context("drawing a filter group")?;
+                 }
+             }
+             let _annotation = annotation
+@@ -504,6 +521,9 @@
+                 )
+             })?;
+         }
++        for field in pending_fields {
++            self.draw_shader_field(field).context("drawing a shader field")?;
++        }
+         // a blur above everything else still frosts what is beneath it
+         for blur in pending_blurs {
+             let _annotation = annotation

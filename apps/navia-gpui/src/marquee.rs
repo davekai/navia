@@ -89,8 +89,22 @@ pub struct MarqueeView {
     offset: Pixels,
     hovered: Option<std::ops::Range<usize>>,
     pressed: bool,
-    /// how visible the line is: the bar fades it while its times show.
     opacity: f32,
+    blur: Pixels,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look {
+    pub opacity: f32,
+    pub blur: Pixels,
+    pub dim: f32,
+    pub links: bool,
+}
+
+impl From<f32> for Look {
+    fn from(opacity: f32) -> Self {
+        Look { opacity, blur: px(0.0), dim: 1.0, links: true }
+    }
 }
 
 impl Render for MarqueeView {
@@ -101,7 +115,9 @@ impl Render for MarqueeView {
 
 impl Shell {
     /// the placeholder to put where the line goes (as wide as the text, shrinking with the room); the line is its own view over it.
-    pub fn marquee(&mut self, key: &'static str, host: Host, spec: Spec, opacity: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn marquee(&mut self, key: &'static str, host: Host, spec: Spec, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let Look { opacity, blur, dim, .. } = look;
+        let opacity = opacity * dim;
         use crate::ui::FullTextTip;
         let (full, size, weight) = (spec.text(), spec.size, spec.weight);
         // whole pixels up, so layout rounding never leaves the placeholder a hair short of the shaped line
@@ -110,7 +126,7 @@ impl Shell {
         let shell = cx.entity().downgrade();
         let line = self.marquees.lines.entry(key).or_insert_with(|| {
             let anchor: Rc<Cell<Option<Bounds<Pixels>>>> = Default::default();
-            let view = cx.new(|_| MarqueeView { shell, spec: spec.clone(), shaped: None, anchor: anchor.clone(), wake: None, offset: px(0.0), hovered: None, pressed: false, opacity });
+            let view = cx.new(|_| MarqueeView { shell, spec: spec.clone(), shaped: None, anchor: anchor.clone(), wake: None, offset: px(0.0), hovered: None, pressed: false, opacity, blur });
             Line { view, anchor, host, seen: false }
         });
         line.seen = true;
@@ -122,8 +138,9 @@ impl Shell {
                 v.hovered = None;
                 cx.notify();
             }
-            if v.opacity != opacity {
+            if v.opacity != opacity || v.blur != blur {
                 v.opacity = opacity;
+                v.blur = blur;
                 cx.notify();
             }
         });
@@ -279,18 +296,18 @@ impl Element for MarqueeElement {
                 let elapsed = now.duration_since(epoch).as_secs_f32();
                 let start = epoch + Duration::from_secs_f32((elapsed / cycle).floor() * cycle);
                 let phase = elapsed % cycle;
-                let travelled = (phase - motion::MARQUEE_PAUSE) * speed;
-                if travelled <= 0.0 {
+                let traveled = (phase - motion::MARQUEE_PAUSE) * speed;
+                if traveled <= 0.0 {
                     rest_until = Some(start + Duration::from_secs_f32(motion::MARQUEE_PAUSE));
-                } else if travelled >= distance {
+                } else if traveled >= distance {
                     // done before the longest line: its second copy holds the first one's place until the pass ends.
                     rest_until = Some(start + Duration::from_secs_f32(cycle));
                 } else {
                     // on whole device pixels, and the next frame only when the text has moved one more.
                     let scale = window.scale_factor();
-                    let pixels = (travelled * scale).floor();
+                    let pixels = (traveled * scale).floor();
                     offset = -px(pixels / scale);
-                    let next = (pixels + 1.0) / scale - travelled;
+                    let next = (pixels + 1.0) / scale - traveled;
                     rest_until = Some(now + Duration::from_secs_f32(next / speed));
                 }
             }
@@ -306,7 +323,8 @@ impl Element for MarqueeElement {
         let baseline = (spec.line_height - shaped.ascent - shaped.descent) / 2.0 + shaped.ascent;
         let overflows = shaped.width > b.size.width + px(0.5);
         let hovered = self.view.read(cx).hovered.clone();
-        window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
+        let blur = self.view.read(cx).blur;
+        let paint = |window: &mut Window| window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
             let fade_start = offset < px(0.0);
             let fade_end = overflows;
             let copies: &[Pixels] = if running { &[offset, offset + shaped.width + gap] } else { &[px(0.0)] };
@@ -361,6 +379,11 @@ impl Element for MarqueeElement {
                 }
             }
         });
+        if blur > px(0.0) {
+            window.paint_filter_group(b, gpui::ElementFilter { blur, ..Default::default() }, paint);
+        } else {
+            paint(window);
+        }
 
         // hover, the pointing hand over a link, and clicks that follow it.
         if hovered.is_some() {

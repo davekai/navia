@@ -10,6 +10,8 @@ use gpui::{Animation, AnimationExt, AnyElement, Context, Pixels, RenderImage, Sh
 
 use crate::art::{BakeKind, Job};
 use crate::color::{Srgb, tint_vivid};
+use crate::page_tone::PageTone;
+use crate::theme::size::{PAGE_TINT_H, PAGE_TINT_MID, PAGE_TINT_MID_AT, PAGE_TINT_TOP, PAGE_TONE_FADE, PAGE_TONE_FADE_OPACITY, PAGE_TONE_REACH, PAGE_TONE_REACH_WINDOW, PAGE_TONE_SOLID};
 use crate::theme::motion;
 use crate::model::{Artist, Library};
 use crate::pages::{AlbumScope, DiscoverTab, Route};
@@ -47,6 +49,8 @@ impl Shell {
         self.genres_view.page = library.genre_page();
         self.artist_index = self.artists.iter().enumerate().map(|(i, a)| (a.name.clone(), i as u32)).collect();
         self.album_stars = self.albums.iter().filter(|a| a.starred).map(|a| a.id.clone()).collect();
+        self.album_filters.renew();
+        self.artist_filters.renew();
         self.artist_stars = self.artists.iter().filter(|a| a.starred).map(|a| a.id.clone()).collect();
         self.smart_library_changed();
         self.invalidate_page();
@@ -115,9 +119,9 @@ impl Shell {
         top.first().and_then(|ix| self.song_peek(*ix)).map(|s| s.genre.clone()).unwrap_or_default()
     }
 
-    pub fn play_artist_top(&mut self, artist_id: &SharedString, cx: &mut Context<Self>) {
-        let songs = self.artist_playable(artist_id);
-        self.play_songs(songs, 0, false, cx);
+    pub fn play_essentials(&mut self, artist_id: &SharedString, cx: &mut Context<Self>) {
+        let Some(library) = self.library.clone() else { return };
+        self.play_songs(library.essential_songs(artist_id), 0, false, cx);
     }
 
     pub fn start_artist_radio(&mut self, artist_id: &SharedString, cx: &mut Context<Self>) {
@@ -133,9 +137,7 @@ impl Shell {
     /// the server has nothing.
     pub fn start_song_radio(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         if self.core.is_some() {
-            if let Some(song) = self.song_peek(song_ix) {
-                self.core_start_radio(crate::core_player::RadioSeed::Song { id: song.id.to_string(), rowid: song_ix }, cx);
-            }
+            self.play_as_radio(song_ix, true, cx);
             return;
         }
         let artist = self.song_peek(song_ix).and_then(|s| self.artist_named(&s.artist).map(|a| a.id.clone()));
@@ -150,9 +152,7 @@ impl Shell {
         }
     }
 
-    /// Plays a song from Search at once, and fills Up Next with its radio when the server answers.
-    /// The radio has its own order, so shuffle turns off.
-    pub fn play_as_radio(&mut self, song_ix: u32, cx: &mut Context<Self>) {
+    pub fn play_as_radio(&mut self, song_ix: u32, announce: bool, cx: &mut Context<Self>) {
         if self.player.shuffle {
             self.toggle_shuffle(cx);
         }
@@ -171,7 +171,7 @@ impl Shell {
             return;
         }
         self.radio_pending = Some(self.plays);
-        self.core_start_radio(crate::core_player::RadioSeed::After { id: song.id.to_string(), rowid: song_ix, play: self.plays }, cx);
+        self.core_start_radio(crate::core_player::RadioSeed::Song { id: song.id.to_string(), play: self.plays, announce }, cx);
     }
 
     pub fn open_genre(&mut self, genre: SharedString, cx: &mut Context<Self>) {
@@ -242,57 +242,118 @@ impl Shell {
         }
     }
 
-    /// The tint behind the top of a page, and any glow behind the sidebar.
+    pub fn advance_page_tone(&mut self) {
+        let source = match self.route.clone() {
+            Route::Album(id) => {
+                let _ = self.album_tint(&id);
+                let state = match self.tints.get(&id) {
+                    Some(_) if self.artless.contains(&id) => CoverTint::Ready(None),
+                    Some(tint) => CoverTint::Ready(Some(*tint)),
+                    None => CoverTint::Loading,
+                };
+                Some((id, state))
+            }
+            Route::Playlist(id) => self.playlists_full.iter().any(|p| p.id == id).then(|| {
+                let key = self.playlist_art_key(&id);
+                (id, self.playlist_cover_tint(&key))
+            }),
+            Route::Mix(id) => self.for_you.mixes.iter().find(|m| m.id == id).map(|m| crate::art::grid_tint_key(&m.covers)).map(|key| (id, self.playlist_cover_tint(&key))),
+            Route::SpotifyPlaylist(id) => {
+                let picture = self.core.as_ref().and_then(|c| c.lib.spotify_playlist_seen(&id).or_else(|| c.lib.spotify_playlist_opened(&id).and_then(|o| o.ok()).map(|o| o.playlist))).and_then(|p| p.picture);
+                picture.map(|url| (id, self.playlist_cover_tint(&crate::view_spotify_public::spotify_picture_key(&url))))
+            }
+            Route::Liked => Some((crate::art::LIKED_COVER.into(), self.playlist_cover_tint(&crate::art::LIKED_COVER.into()))),
+            Route::Artist(id) => {
+                let photo = self.artists.iter().find(|a| a.id == id).and_then(|a| a.image.clone());
+                let state = match photo {
+                    Some(photo) => self.playlist_cover_tint(&crate::art::photo_tint_key(&photo)),
+                    None => CoverTint::Ready(None),
+                };
+                Some((id, state))
+            }
+            _ => None,
+        };
+        let fade = &mut self.playlist_tints.fade;
+        match source {
+            Some((id, state)) => fade.advance(&id, state),
+            None => fade.owner = None,
+        }
+        let toned = fade.owner.is_some() && !matches!(self.route, Route::Mix(_));
+        self.page_tone = fade.shown.filter(|_| toned).map(PageTone::of);
+    }
+
+    pub fn with_page_ink<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let kept = std::mem::replace(&mut self.theme.ink, self.page_tone.map(|tone| tone.ink));
+        let out = f(self);
+        self.theme.ink = kept;
+        out
+    }
+
     pub fn render_page_backdrop(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let scroll = if self.page_uses_list() && self.page.route.is_some() { self.page_scroll_y() } else { px(0.0) };
         let width = layout.viewport.width;
-        let tint = match self.route.clone() {
-            Route::Album(id) => Some(self.album_tint(&id)),
-            Route::Upcoming(_) => self.upcoming_cover.clone().map(|cover| self.album_tint(&cover)),
-            _ => None,
+        let reach = t.s(PAGE_TONE_REACH).max(layout.viewport.height * PAGE_TONE_REACH_WINDOW);
+        let room = layout.sidebar_room;
+        let mut layer = div().absolute().top(px(0.0)).bottom(px(0.0)).left(px(0.0)).w(width);
+        if let Route::Upcoming(_) = self.route
+            && let Some(cover) = self.upcoming_cover.clone()
+        {
+            let tint = self.album_tint(&cover);
+            layer = layer.child(page_tint_gradient(tint_vivid(tint).mix(tint, 0.5), t.s(PAGE_TINT_H), width, scroll));
+        }
+        let header = matches!(self.route, Route::Album(_) | Route::Playlist(_) | Route::Liked);
+        if let Route::Album(id) = &self.route
+            && self.artless.contains(id)
+        {
+            let tint = Srgb::hex(crate::theme::TINT_FALLBACK);
+            layer = layer.child(page_tint_gradient(tint_vivid(tint).mix(tint, 0.5), t.s(PAGE_TINT_H), width, scroll));
+        }
+        let mix = matches!(self.route, Route::Mix(_));
+        let paint = |tint: Srgb| {
+            if mix {
+                return page_tint_gradient(tint_vivid(tint).mix(tint, 0.5), t.s(PAGE_TINT_H), width, scroll);
+            }
+            let tone = PageTone::of(tint);
+            let fill = page_tone_fill(&tone, reach, width, scroll);
+            if header { fill.child(page_tint_gradient(tone.header, t.s(PAGE_TINT_H), width, px(0.0))) } else { fill }
         };
-        let mut layer = div().absolute().inset_0().overflow_hidden();
-        if let Route::Artist(id) | Route::ArtistTop(id) = &self.route {
-            if let Some(image) = self.artists.iter().find(|a| &a.id == id).and_then(|a| a.image.clone()) {
+        let fade = &self.playlist_tints.fade;
+        if fade.owner.is_some() {
+            if fade.animating {
+                let animation = || Animation::new(motion::duration(motion::TINT_FADE)).with_easing(gpui::ease_in_out);
+                if let Some(old) = fade.previous {
+                    layer = layer.child(paint(old).with_animation(("page-tint-out", fade.generation), animation(), |el, delta| el.opacity(1.0 - delta)));
+                }
+                if let Some(new) = fade.shown {
+                    layer = layer.child(paint(new).with_animation(("page-tint-in", fade.generation), animation(), |el, delta| el.opacity(delta)));
+                }
+            } else if let Some(new) = fade.shown {
+                layer = layer.child(paint(new));
+            }
+        }
+        if let Route::Artist(id) | Route::ArtistTop(id) = self.route.clone() {
+            if let Some(image) = self.artists.iter().find(|a| a.id == id).and_then(|a| a.image.clone()) {
                 let (w, h) = ((f32::from(width) * layout.scale) as u32, (f32::from(layout.viewport.height) * 0.82 * layout.scale) as u32);
-                // The glow scrolls with the page.
-                if let Some(glow) = self.bake_for(BakeKind::PageGlow, &image, w, h, cx) {
+                let kind = if matches!(self.route, Route::ArtistTop(_)) { BakeKind::PageGlowNeutral } else { BakeKind::PageGlow };
+                if let Some(glow) = self.bake_for(kind, &image, w, h, cx) {
                     layer = layer.child(crate::ui::image(glow).absolute().left(px(0.0)).top(scroll).w(width).h(layout.viewport.height * 0.82));
                 }
             }
         }
-        let grad = |tint: Srgb| page_tint_gradient(tint, t.s(460.0), width, scroll);
-        if let Some(tint) = tint {
-            layer = layer.child(grad(tint));
-        }
-        // A playlist page takes its cover's tint, a mix its album grid's.
-        let playlist = match &self.route {
-            Route::Playlist(id) => self.playlists_full.iter().find(|p| &p.id == id).map(|_| (id.clone(), self.playlist_art_key(id))),
-            Route::Mix(id) => self.for_you.mixes.iter().find(|m| &m.id == id).map(|m| (id.clone(), crate::art::genre_tint_key(&m.covers))),
-            Route::Liked => Some((crate::art::LIKED_COVER.into(), crate::art::LIKED_COVER.into())),
-            _ => None,
-        };
-        match playlist {
-            Some((id, key)) => {
-                let state = self.playlist_cover_tint(&key);
-                self.playlist_tints.fade.advance(&id, state);
-                let fade = &self.playlist_tints.fade;
-                if fade.animating {
-                    let animation = || Animation::new(motion::duration(motion::TINT_FADE)).with_easing(gpui::ease_in_out);
-                    if let Some(old) = fade.previous {
-                        layer = layer.child(grad(old).with_animation(("playlist-tint-out", fade.generation), animation(), |el, delta| el.opacity(1.0 - delta)));
-                    }
-                    if let Some(new) = fade.shown {
-                        layer = layer.child(grad(new).with_animation(("playlist-tint-in", fade.generation), animation(), |el, delta| el.opacity(delta)));
-                    }
-                } else if let Some(new) = fade.shown {
-                    layer = layer.child(grad(new));
-                }
-            }
-            None => self.playlist_tints.fade.owner = None,
-        }
-        layer.into_any_element()
+        let window = self.edge.corners;
+        let backdrop = div().absolute().inset_0().overflow_hidden();
+        let backdrop = backdrop.when(t.translucent, |d| {
+            let inner = room > px(0.0);
+            let corners = gpui::Corners { top_left: if inner { px(0.0) } else { window.top_left }, bottom_left: if inner { px(0.0) } else { window.bottom_left }, ..window };
+            d.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).bottom(px(0.0)).right(px(0.0)).left(room), corners).bg(t.bg()))
+        });
+        let docked = !layout.sidebar_overlay && room > px(0.0);
+        let corners = gpui::Corners { top_left: window.top_left, bottom_left: window.bottom_left, top_right: px(0.0), bottom_right: px(0.0) };
+        backdrop
+            .when(docked, |d| d.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).bottom(px(0.0)).left(px(0.0)).w(room), corners).bg(t.sidebar_underlay())))
+            .child(layer)
+            .into_any_element()
     }
 
     /// The state of a playlist cover's tint. Failures and placeholders are retried with backoff,
@@ -385,11 +446,11 @@ impl Shell {
     /// Resets filters and searches, which belong to one page visit.
     pub fn reset_page_state(&mut self) {
         self.albums_view.query.clear();
-        self.albums_view.genre = None;
         self.albums_view.pane.selected = None;
         self.artists_view.pane.selected = None;
         // A link can ask for a sort, like Home's Recently Added opening Albums by date added.
         self.albums_view.sort = self.albums_sort_on_open.take().unwrap_or(crate::view_albums::AlbumSort::MostPlayed);
+        self.albums_view.descending = self.albums_view.sort.starts_descending();
         self.album_detail = Default::default();
         self.artist_detail = Default::default();
         self.playlist_detail = Default::default();
@@ -397,8 +458,11 @@ impl Shell {
         self.playlists_view.query.clear();
         self.settings_query.clear();
         self.artists_view = Default::default();
+        self.album_filters.forget_visit();
+        self.artist_filters.forget_visit();
         self.playlists_view.kind = crate::view_playlists::PlaylistKind::All;
         self.playlists_view.scope = crate::view_playlists::PlaylistScope::All;
+        self.top_range = None;
         self.selection.clear();
         self.clear_control_bounds();
         self.reset_smart_editor();
@@ -484,6 +548,7 @@ impl Shell {
             "focus" => self.search_active = true,
             // Dialogs for screenshots, an empty New Playlist and a confirmation.
             "new-playlist" => self.open_new_playlist(cx),
+            op if op.starts_with("import") || op.starts_with("two-way") || op.starts_with("sync-menu") || op.starts_with("open-playlist") || op == "update-source" || op == "liked-menu" => self.import_script(op, cx),
             "confirm" => self.confirm = Some(crate::view_connect::Confirm::ClearCache),
             // The output device menu, as the player's output button opens it.
             "output-menu" => self.open_output_menu(point(px(600.0), px(300.0)), cx),
@@ -493,7 +558,7 @@ impl Shell {
             "menu-quick-open" => self.menu_activate(cx),
             // sample receivers, for previews.
             op if op.starts_with("airplay-") => self.airplay_preview(&op["airplay-".len()..], cx),
-            // The page's filter row.
+            op if op.starts_with("spotify-") => self.spotify_search_script(&op["spotify-".len()..], cx),
             op if op.starts_with("filter-") => self.filter_script(&op["filter-".len()..], viewport, cx),
             // The open artist's About sheet.
             "about" => {
@@ -640,7 +705,6 @@ impl Shell {
             "Home" => Route::Home,
             "New" => Route::Discover(DiscoverTab::New),
             "ForYou" => Route::Discover(DiscoverTab::ForYou),
-            "Charts" => Route::Discover(DiscoverTab::Charts),
             "Radio" => Route::Discover(DiscoverTab::Radio),
             "Albums" => Route::Albums(AlbumScope::All),
             "Album" => Route::Album(first_album),
@@ -673,11 +737,8 @@ fn retry_backoff(failures: u32) -> Duration {
     Duration::from_secs((2u64 << failures.min(5)).min(60))
 }
 
-/// One flat tint with fading alpha over the page, so translucent windows stay translucent. It's
-/// `total` tall, scrolls with the page, goes from 56% to 34% over 62% of it, then fades out.
-fn page_tint_gradient(tint: Srgb, total: Pixels, width: Pixels, scroll: Pixels) -> gpui::Div {
-    let vivid = tint_vivid(tint).mix(tint, 0.5);
-    let color = |a: f32| vivid.hsla(a);
+fn page_tint_gradient(color: Srgb, total: Pixels, width: Pixels, scroll: Pixels) -> gpui::Div {
+    let top = total * PAGE_TINT_MID_AT;
     div()
         .absolute()
         .left(px(0.0))
@@ -686,11 +747,26 @@ fn page_tint_gradient(tint: Srgb, total: Pixels, width: Pixels, scroll: Pixels) 
         .h(total)
         .flex()
         .flex_col()
-        .child(div().w_full().h(total * 0.62).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(color(0.56), 0.0), gpui::linear_color_stop(color(0.34), 1.0))))
-        .child(div().w_full().h(total * 0.38).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(color(0.34), 0.0), gpui::linear_color_stop(color(0.0), 1.0))))
+        .child(div().w_full().h(top).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(color.hsla(PAGE_TINT_TOP), 0.0), gpui::linear_color_stop(color.hsla(PAGE_TINT_MID), 1.0))))
+        .child(div().w_full().h(total - top).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(color.hsla(PAGE_TINT_MID), 0.0), gpui::linear_color_stop(color.hsla(0.0), 1.0))))
 }
 
-/// Tints read from playlist covers, and the fade on the open playlist's page.
+fn page_tone_fill(tone: &PageTone, reach: Pixels, width: Pixels, scroll: Pixels) -> gpui::Div {
+    let band = |from: gpui::Hsla, to: gpui::Hsla, h: f32| div().w_full().h(reach * h).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0)));
+    let page = |a: f32| tone.page.hsla(a);
+    div()
+        .absolute()
+        .left(px(0.0))
+        .w(width)
+        .top(scroll)
+        .h(reach)
+        .flex()
+        .flex_col()
+        .child(band(tone.lift.hsla(1.0), page(1.0), PAGE_TONE_SOLID))
+        .child(band(page(1.0), page(PAGE_TONE_FADE_OPACITY), PAGE_TONE_FADE - PAGE_TONE_SOLID))
+        .child(band(page(PAGE_TONE_FADE_OPACITY), page(0.0), 1.0 - PAGE_TONE_FADE))
+}
+
 #[derive(Default)]
 pub struct PlaylistTints {
     entries: HashMap<SharedString, PlaylistTintEntry>,

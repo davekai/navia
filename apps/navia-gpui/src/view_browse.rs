@@ -10,13 +10,10 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
 
-use crate::art::{genre_fan_key, genre_tint_key};
-use crate::color::tint_fg_dim;
 use crate::focus::FocusStop;
 use crate::model::GenrePage;
 use crate::pages::{Block, CardItem, GenreTiles, PageMetrics, grid_fit};
 use crate::shell::{Layout, Shell};
-use crate::shell_data::CoverTint;
 use crate::theme::size::*;
 use crate::view_cards::ArtShape;
 
@@ -31,11 +28,12 @@ impl Shell {
     pub fn build_browse(&mut self, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
         let page = self.genres_view.page.clone();
+        let mut sections = self.search_history_sections();
         if page.all.is_empty() {
-            return vec![Self::no_genres()];
+            sections.push(vec![Self::no_genres()]);
+            return Shell::sections(m.section_gap, sections);
         }
         let tiles = |list: GenreTiles, n: usize| (0..n as u32).map(|i| CardItem::GenreFan(list, i)).collect::<Vec<_>>();
-        let mut sections = Vec::new();
         if !page.top.is_empty() {
             sections.push(self.shelf_block(tr("Your Genres"), None, tiles(GenreTiles::Top, page.top.len()), true, 0));
         }
@@ -81,7 +79,7 @@ impl Shell {
     }
 
     fn no_genres() -> Block {
-        Shell::plain_block(|this, _, _, _| this.library_empty_state("guitar-regular", tr("No genres yet"), tr("Genres from the server's tags show up here."), false).into_any_element())
+        Shell::plain_block(|this, _, _, _| this.library_empty_state("guitar-regular", tr("No genres"), "", false).into_any_element())
     }
 
     fn clear_genre_filter_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -115,27 +113,13 @@ impl Shell {
         let Some(genre) = tiles.get(index as usize).cloned() else { return div().into_any_element() };
         let ids = self.genre_cover_ids(&genre.covers);
         let height = width / GENRE_TILE_RATIO;
-        let device_w = (f32::from(t.s(width)) * layout.scale).round() as u32;
-        let px_per_token = f32::from(t.s(1.0)) * layout.scale;
-        let (tint, fans) = if ids.is_empty() {
-            (None, [None, None])
-        } else {
-            let tint = match self.playlist_cover_tint(&genre_tint_key(&ids)) {
-                CoverTint::Ready(tint) => tint,
-                CoverTint::Loading => None,
-            };
-            (tint, [false, true].map(|hover| self.thumb_faded(&genre_fan_key(hover, px_per_token, &ids), device_w)))
-        };
-        let fill = crate::ui::tile_fill_bg(&t, tint);
-        let count_color: gpui::Hsla = tint.map_or(t.t2().into(), |c| tint_fg_dim(c).hsla(1.0));
-        let [rest, spread] = fans;
+        let bottom = ids.first().and_then(|id| match self.playlist_cover_tint(&crate::art::vivid_key(id)) {
+            crate::shell_data::CoverTint::Ready(color) => color,
+            crate::shell_data::CoverTint::Loading => None,
+        });
+        let count_color: gpui::Hsla = bottom.map_or(t.t2().into(), |c| crate::color::tile_ink(c).hsla(1.0));
         let (hover, ticker) = crate::ui::card_hover(&group, crate::theme::motion::MED);
-        // the spread fan fades in over the resting one while the pointer is on the tile.
-        let fan = |image: Option<(Arc<gpui::RenderImage>, f32)>, shown: f32| {
-            image.map(|(image, fade)| div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(shown).child(crate::ui::image(image).size_full().opacity(fade)))
-        };
-        let rest_el = fan(rest, 1.0 - hover);
-        let hover_el = fan(spread, hover);
+        let (rest_el, hover_el) = self.cover_fan(false, &ids, hover, width, layout);
         let name = genre.name.clone();
         let text = div()
             .absolute()
@@ -154,7 +138,7 @@ impl Shell {
             .size_full()
             .rounded(t.s(R_MD))
             .overflow_hidden()
-            .bg(fill)
+            .bg(crate::ui::vivid_bg(&t, bottom))
             .child(ticker)
             .children(rest_el)
             .children(hover_el)
@@ -168,6 +152,7 @@ impl Shell {
             .child(crate::ui::card_track(&group))
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| this.open_genre(name.clone(), cx)))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(Shell::genre_rows(genre.name.clone()), event.position, false, cx)))
             .into_any_element()
     }
 
@@ -177,14 +162,14 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let (_, cell) = grid_fit(self.grid_width(layout), m.genre_chip_w, m.tile_gap);
         let mut line = div().flex().flex_row().gap(t.s(m.tile_gap)).px(t.s(m.gutter));
+        let last = start + columns >= shown.len();
         for pos in start..(start + columns).min(shown.len()) {
-            line = line.child(self.render_genre_row(shown[pos], cell, layout, cx));
+            line = line.child(self.render_genre_row(shown[pos], cell, last, layout, cx));
         }
         line.into_any_element()
     }
 
-    /// A compact genre row: one cover, the name on up to two lines, and the album count.
-    fn render_genre_row(&mut self, index: u32, width: f32, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_genre_row(&mut self, index: u32, width: f32, last: bool, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(genre) = self.genres_view.page.all.get(index as usize).cloned() else { return div().into_any_element() };
         let cover = self.genre_cover_ids(&genre.covers).into_iter().next();
@@ -212,9 +197,10 @@ impl Shell {
                     .child(div().font_weight(FontWeight::MEDIUM).line_clamp(2).text_ellipsis().id("name").child(genre.name.clone()).full_text_tip(&t, genre.name.clone()))
                     .child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(trn("{count} Album", "{count} Albums", genre.albums as usize))),
             )
-            .child(div().absolute().left(t.s(pad + THUMB + gap)).right(t.s(pad)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
+            .when(!last, |d| d.child(div().absolute().left(t.s(pad + THUMB + gap)).right(t.s(pad)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| this.open_genre(name.clone(), cx)))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(Shell::genre_rows(genre.name.clone()), event.position, false, cx)))
             .into_any_element()
     }
 }

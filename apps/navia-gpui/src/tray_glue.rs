@@ -35,11 +35,15 @@ pub fn start_app_menu(cx: &mut Context<Shell>) -> Option<crate::app_menu::AppMen
     let menu = crate::app_menu::AppMenu::start(tx)?;
     cx.spawn(async move |this, cx| {
         while let Some(id) = rx.next().await {
-            let target = this.update(cx, |shell, _| shell.app_menu.as_ref().and_then(|m| m.action(id)).zip(shell.main_window));
+            let target = this.update(cx, |shell, _| {
+                shell.app_menu_click = true;
+                shell.app_menu.as_ref().and_then(|m| m.action(id)).zip(shell.main_window).map(|t| (t, shell.focus.clone()))
+            });
             let Ok(target) = target else { return };
-            if let Some((action, window)) = target {
-                window.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
+            if let Some(((action, window), focus)) = target {
+                window.update(cx, |_, window, cx| focus.dispatch_action(action.as_ref(), window, cx)).ok();
             }
+            this.update(cx, |shell, _| shell.app_menu_click = false).ok();
         }
     })
     .detach();
@@ -82,6 +86,7 @@ impl Shell {
             cx.quit();
             return true;
         }
+        self.close_roundup(cx);
         self.closed_size = Some(window.bounds().size);
         self.main_window = None;
         self.set_window_shown(false, cx);

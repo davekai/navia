@@ -130,7 +130,7 @@ impl Shell {
         let collections = self.synced.rows.len();
         if rows.is_empty() && collections == 0 {
             return vec![Shell::plain_block(|this, layout, _, _| {
-                let empty = this.empty_state("arrow-down-regular", tr("No downloads yet"), tr("Songs, albums and playlists you download are saved on this device and play without the server."), false);
+                let empty = this.empty_state("arrow-down-regular", tr("No downloads yet"), tr("Choose Download in the menu of a song, album or playlist to play it offline."), false);
                 this.list_page(layout, empty.into_any_element())
             })];
         }

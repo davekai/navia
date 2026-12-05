@@ -72,7 +72,8 @@ impl Shell {
         let state = self.autoplay_state();
         let finding = if auto_heading && state == navia_core::autoplay::AutoplayState::Finding { QUEUE_FINDING_ROWS } else { 0 };
         let follows = auto_heading && state != navia_core::autoplay::AutoplayState::Repeat;
-        let mut i = if current { 2 } else { 0 };
+        let station = self.player.station.is_some().then_some(0);
+        let mut i = if current { 2 } else { usize::from(station.is_some()) };
         // in a listening session Next in Queue is the session's, shown even while empty
         let queued_heading = (run > 0 || self.session_on()).then_some(i);
         if queued_heading.is_some() {
@@ -83,7 +84,7 @@ impl Shell {
         if rest > 0 {
             i += 1 + rest;
         }
-        let empty = (up_next == 0 && !follows).then_some(i);
+        let empty = (up_next == 0 && !follows && station.is_none()).then_some(i);
         if empty.is_some() {
             i += 1;
         }
@@ -91,7 +92,7 @@ impl Shell {
         if auto_heading {
             i += 1;
         }
-        QueueSections { current, run, rest, auto_rows, finding, queued_heading, from_heading, empty, auto_heading: auto_heading_ix, auto_first: i, count: i + auto_rows + finding + 1 }
+        QueueSections { current, station, run, rest, auto_rows, finding, queued_heading, from_heading, empty, auto_heading: auto_heading_ix, auto_first: i, count: i + auto_rows + finding + 1 }
     }
 
     /// The list item a row of [`Shell::queue_view_list`] is drawn as.
@@ -121,6 +122,7 @@ impl Shell {
             Route::ArtistTop(id) => self.artists.iter().find(|a| &a.id == id).and_then(|a| named(trf("{artist} Top Songs", &[("artist", &a.name)]).into(), SourceLink::ArtistTop(id.to_string()))),
             Route::Mix(id) => self.for_you.mixes.iter().find(|m| &m.id == id).and_then(|m| named(crate::view_for_you::mix_title(m), SourceLink::Mix(id.to_string()))),
             Route::Liked => named(tr("Liked Songs").into(), SourceLink::Liked),
+            Route::SpotifyPlaylist(id) => self.core.as_ref().and_then(|c| c.lib.spotify_playlist_seen(id).or_else(|| c.lib.spotify_playlist_opened(id).and_then(|o| o.ok()).map(|o| o.playlist))).and_then(|p| named(p.name.into(), SourceLink::PublicPlaylist(id.to_string()))),
             Route::Songs => match self.song_filters.only_genre() {
                 Some(genre) => named(genre.clone().into(), SourceLink::Genre(genre)),
                 None => named(tr("Songs").into(), SourceLink::Songs),
@@ -140,7 +142,7 @@ impl Shell {
         let sections = self.queue_sections();
         self.queue_rows_first = sections.item(0).min(sections.empty.unwrap_or(usize::MAX)).min(sections.auto_heading.unwrap_or(usize::MAX));
         let session_rows = if sections.queued_heading.is_some() && sections.run == 0 { 1 + self.session_theirs().len() } else { 0 };
-        let key = (sections.run, sections.rest, (sections.auto_rows * (QUEUE_FINDING_ROWS + 1) + sections.finding) * 2 + usize::from(sections.auto_heading.is_some()), sections.current, self.autoplay_asks_deezer(), session_rows);
+        let key = (sections.run, sections.rest, (sections.auto_rows * (QUEUE_FINDING_ROWS + 1) + sections.finding) * 2 + usize::from(sections.auto_heading.is_some()), sections.count, self.autoplay_asks_deezer(), session_rows);
         if self.queue_key != key {
             self.queue_key = key;
             self.queue_list.reset(sections.count);
@@ -209,7 +211,7 @@ impl Shell {
             return div().truncate().child(title).into_any_element();
         }
         let Some(source) = self.player.source.clone() else { return div().truncate().child(tr("Up Next")).into_any_element() };
-        let name: SharedString = if source.radio { trf("{name} Radio", &[("name", &source.name)]).into() } else { source.name.clone().into() };
+        let name: SharedString = source_title(&source).into();
         let link = self.link(("queue-source", 0), name, source.link.as_ref().map(LinkTarget::from), t.t_on_art().into(), cx);
         div().flex().flex_row().items_center().min_w(px(0.0)).gap(t.s(5.0)).child(div().flex_none().child(tr("Next from:"))).child(link).into_any_element()
     }
@@ -231,9 +233,9 @@ impl Shell {
         if s.queued_heading == Some(ix) {
             let buttons = self.queue_head_buttons(ModeButton::ClearQueue, ModeButton::ShuffleQueue, cx);
             if !self.session_on() {
-                return self.queue_heading(div().truncate().child(tr("Next in Queue")).into_any_element(), s.current, Some(buttons));
+                return self.queue_heading(div().truncate().child(tr("Next in Queue")).into_any_element(), s.current || s.station.is_some(), Some(buttons));
             }
-            let heading = self.queue_heading(div().truncate().child(tr("Session Queue")).into_any_element(), s.current, Some(buttons));
+            let heading = self.queue_heading(div().truncate().child(tr("Session Queue")).into_any_element(), s.current || s.station.is_some(), Some(buttons));
             // the other side's songs can't be listed here, only that they have some
             let mut notes: Vec<SharedString> = self.session_theirs().iter().map(|user| trf("{user} has songs queued", &[("user", user)]).into()).collect();
             if s.run == 0 && notes.is_empty() {
@@ -251,7 +253,7 @@ impl Shell {
             let shift = self.row_drag_split_shift(DragList::Queue);
             let title = self.next_from_title(cx);
             let buttons = (!station).then(|| self.queue_head_buttons(ModeButton::ClearList, ModeButton::Shuffle, cx));
-            let heading = self.queue_heading(title, s.current || s.queued_heading.is_some(), buttons);
+            let heading = self.queue_heading(title, s.current || s.station.is_some() || s.queued_heading.is_some(), buttons);
             return div().child(div().relative().top(shift).child(heading)).into_any_element();
         }
         if ix == s.count - 1 {
@@ -260,7 +262,7 @@ impl Shell {
         if s.auto_heading == Some(ix) {
             let shift = self.row_drag_follow_shift(DragList::Queue);
             let card = self.autoplay_deezer_card(cx);
-            return div().child(div().relative().top(shift).child(self.autoplay_heading()).children(card)).into_any_element();
+            return div().child(div().relative().top(shift).child(self.autoplay_heading(cx)).children(card)).into_any_element();
         }
         if ix >= s.auto_first + s.auto_rows {
             return self.queue_placeholder_row();
@@ -269,25 +271,16 @@ impl Shell {
             let pos = upcoming + (ix - s.auto_first);
             return self.queue_row(Some(pos), list[pos], window, cx);
         }
+        if s.station == Some(ix)
+            && let Some(name) = self.player.station.as_ref().map(|r| r.name.clone())
+        {
+            return self.queue_note("broadcast-regular", trf("Playing {name}", &[("name", &name)]), tr("A station has no next song. Your queue carries on when you play something from it."), None);
+        }
         if s.empty == Some(ix) {
             let off = !self.prefs.autoplay && !station;
             let shift = self.row_drag_follow_shift(DragList::Queue);
-            return div()
-                .relative()
-                .top(shift)
-                .px(t.s(SIDE_PAD + 8.0))
-                .py(t.s(24.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(t.s(8.0))
-                .text_center()
-                .text_color(t.t2())
-                .child(icon(&t, "queue-regular", 26.0, t.t3()))
-                .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(tr("Nothing queued")))
-                .child(tr("Add songs from any menu, or start an album or playlist."))
-                .when(off, |d| d.child(div().text_size(t.text(TEXT_SM)).text_color(t.t3()).child(tr("Autoplay is off."))))
-                .into_any_element();
+            let note = self.queue_note("queue-regular", tr("Nothing queued"), tr("Add songs from any menu, or start an album or playlist."), off.then(|| tr("Autoplay is off.")));
+            return div().relative().top(shift).child(note).into_any_element();
         }
         let pos = match s.queued_heading {
             Some(h) if ix <= h + s.run => ix - h - 1,
@@ -296,8 +289,25 @@ impl Shell {
         self.queue_row(Some(pos), list[pos], window, cx)
     }
 
-    /// Autoplay's heading: what its songs are based on, that they're being found, or the note while Repeat is on.
-    fn autoplay_heading(&mut self) -> AnyElement {
+    fn queue_note(&self, glyph: &'static str, title: impl Into<SharedString>, hint: impl Into<SharedString>, footnote: Option<&'static str>) -> AnyElement {
+        let t = self.theme;
+        div()
+            .px(t.s(SIDE_PAD + 8.0))
+            .py(t.s(24.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(t.s(8.0))
+            .text_center()
+            .text_color(t.t2())
+            .child(icon(&t, glyph, 26.0, t.t3()))
+            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(title.into()))
+            .child(hint.into())
+            .children(footnote.map(|f| div().text_size(t.text(TEXT_SM)).text_color(t.t3()).child(f)))
+            .into_any_element()
+    }
+
+    fn autoplay_heading(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use navia_core::autoplay::AutoplayState;
         let t = self.theme;
         let state = self.autoplay_state();
@@ -307,14 +317,26 @@ impl Shell {
             AutoplayState::Finding => Some(tr("Finding similar songs").into()),
             _ => self.autoplay_based_on().map(|name| trf("Based on {name}", &[("name", &name)]).into()),
         };
+        let refresh = matches!(state, AutoplayState::On | AutoplayState::Finding)
+            .then(|| self.render_mode_button(ModeButton::RefreshAutoplay, "queue-refresh-autoplay", QUEUE_HEAD_ICON, t.t_on_art(), crate::ui::Feel::PLAYER, cx));
+        let text = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).when(repeat, |d| d.opacity(0.6)).child(tr("Autoplay")))
+            .when_some(note, |d, note| d.child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).opacity(0.6).truncate().child(note)));
         div()
             .w_full()
             .pt(t.s(18.0))
             .pb(t.s(10.0))
-            .px(t.s(SIDE_PAD + 8.0))
+            .pl(t.s(SIDE_PAD + 8.0))
+            .pr(t.s(SIDE_PAD + if refresh.is_some() { 6.0 } else { 8.0 }))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.s(QUEUE_HEAD_GAP))
             .text_color(t.t_on_art())
-            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).when(repeat, |d| d.opacity(0.6)).child(tr("Autoplay")))
-            .when_some(note, |d, note| d.child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).opacity(0.6).truncate().child(note)))
+            .child(text)
+            .when_some(refresh, |d, r| d.child(div().flex_none().child(r)))
             .into_any_element()
     }
 
@@ -334,7 +356,7 @@ impl Shell {
         let turn_on = small_action(&t, primary_action(&t, "queue-deezer-turn-on", true)).flex_1().child(tr("Turn On")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.set_deezer_choice(true, cx)));
         let card = crate::ui::prompt_card(
             &t,
-            tr("Better Autoplay with Deezer?").into(),
+            tr("Better Autoplay with Deezer and ListenBrainz?").into(),
             "paper-plane-tilt-regular",
             tr("Sends artist and song names to Deezer and ListenBrainz from this computer.").into(),
             vec![not_now.into_any_element(), turn_on.into_any_element()],
@@ -345,29 +367,10 @@ impl Shell {
     /// A placeholder row while Autoplay finds songs, at a song row's size so nothing jumps.
     fn queue_placeholder_row(&self) -> AnyElement {
         let t = self.theme;
-        let block = t.on_art_placeholder();
         div()
             .h(t.s(ROW_HEIGHT))
             .px(t.s(SIDE_PAD))
-            .child(
-                div()
-                    .h_full()
-                    .px(t.s(8.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(t.s(11.0))
-                    .child(div().flex_none().size(t.s(42.0)).rounded(t.s(R_XS)).bg(block))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(t.s(ROW_PLACEHOLDER_GAP))
-                            .child(div().h(t.s(ROW_PLACEHOLDER_LINE)).w(relative(ROW_PLACEHOLDER_TITLE_W)).rounded(t.s(R_XS)).bg(block))
-                            .child(div().h(t.s(ROW_PLACEHOLDER_LINE)).w(relative(ROW_PLACEHOLDER_ARTIST_W)).rounded(t.s(R_XS)).bg(block)),
-                    ),
-            )
+            .child(div().h_full().px(t.s(8.0)).flex().flex_row().items_center().gap(t.s(11.0)).child(crate::ui::placeholder_art(&t)).child(div().flex_1().child(crate::ui::placeholder_lines(&t))))
             .into_any_element()
     }
 
@@ -397,13 +400,13 @@ impl Shell {
                         .h(t.s(ROW_HEIGHT))
                         .px(t.s(8.0))
                         .child(div().size(t.s(42.0)).flex_none().child(thumb_el))
-                        .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::MEDIUM).text_color(t.t_on_art()).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)).child(div().text_size(t.text(TEXT_SM)).child(self.artist_links(("queue-now-artist", 0), &song, gpui::Hsla::from(t.t_on_art()).alpha(0.7), cx))))
-                        .child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t_on_art()).opacity(0.65).child(clock(song.duration_s))),
+                        .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::MEDIUM).text_color(t.t_on_art()).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)).child(self.queue_second_line(None, ("queue-now-artist", 0), &song, cx)))
+                        .child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t_on_art()).opacity(QUEUE_TIME_INK).child(clock(song.duration_s))),
                 )
                 .into_any_element();
         };
         let selected = self.selection.contains(song_ix) && self.selection_list == crate::shell::ListId::Queue;
-        let artist_line = self.artist_links(("queue-artist", pos), &song, gpui::Hsla::from(t.t_on_art()).alpha(0.7), cx);
+        let artist_line = self.queue_second_line(Some(pos), ("queue-artist", pos), &song, cx);
         let is_now = self.player.song_ix == Some(song_ix as usize);
         let (lifted, carried) = self.row_drag_marks(DragList::Queue, pos);
         let dragging = self.row_dragging();
@@ -417,10 +420,9 @@ impl Shell {
         let title_color: Hsla = if is_now { t.accent_soft_hsla() } else { t.t_on_art() };
         let group = "queue-row";
         // Autoplay's rows are dimmed until hovered or selected.
-        let dim = |d: gpui::Div| if auto && !selected && !lifted { d.opacity(0.6).group_hover(group, |s| s.opacity(1.0)) } else { d };
+        let dim = |d: gpui::Div| if auto && !selected && !lifted { d.opacity(QUEUE_AUTO_DIM).group_hover(group, |s| s.opacity(1.0)) } else { d };
         let removable = self.player.station.is_none() && !dragging;
-        // A grip replaces the time on hover where rows can be moved.
-        let time = div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t_on_art()).opacity(0.65).child(clock(song.duration_s));
+        let time = div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t_on_art()).opacity(QUEUE_TIME_INK).child(clock(song.duration_s));
         let grip = div().absolute().right(px(0.0)).top(px(0.0)).bottom(px(0.0)).flex().items_center().opacity(0.0).child(icon(&t, "dots-six-vertical-bold", 18.0, gpui::Hsla::from(t.t_on_art()).alpha(0.6)));
         let end = div()
             .relative()
@@ -439,7 +441,7 @@ impl Shell {
                 .opacity(0.0)
                 .group_hover(group, |s| s.opacity(1.0))
                 .child(
-                    crate::ui::ink_button(&t, ("queue-remove", pos), if auto { tr("Remove from Autoplay") } else { tr("Remove from Queue") }, "x-bold", 14.0, t.t_on_art(), t.t_on_art())
+                    crate::ui::ink_button(&t, ("queue-remove", pos), if auto { tr("Remove from Autoplay") } else { tr("Remove from Queue") }, "x-bold", QUEUE_ROW_GLYPH, t.t_on_art(), t.t_on_art())
                         .w(t.s(QUEUE_REMOVE_W))
                         .h(t.s(QUEUE_REMOVE_W))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -450,7 +452,18 @@ impl Shell {
                 )
         });
         let end = end.when_some(remove, |d, r| d.child(r));
-        // While rows are lifted, the others slide apart to open a gap.
+        let index = self.player.queue_pos + 1 + pos;
+        let keep = (!auto && !dragging && self.player.recommended.get(index).copied().unwrap_or(false)).then(|| self.recommendation_home()).flatten().map(|(_, home)| {
+            crate::ui::ink_button(&t, ("queue-keep", pos), trf("Add to {name}", &[("name", &home)]), "plus-bold", QUEUE_ROW_GLYPH, t.t_on_art(), t.t_on_art())
+                .flex_none()
+                .w(t.s(QUEUE_REMOVE_W))
+                .h(t.s(QUEUE_REMOVE_W))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.keep_recommended(index, cx);
+                }))
+        });
         let shift = self.row_drag_shift(DragList::Queue, pos);
         div().child(div()
             .relative()
@@ -527,10 +540,32 @@ impl Shell {
                             .min_w(px(0.0))
                             .line_height(relative(1.3)))
                             .child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::MEDIUM).text_color(title_color).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD))
-                            .child(div().text_size(t.text(TEXT_SM)).child(artist_line)),
+                            .child(artist_line),
                     )
+                    .children(keep)
                     .child(dim(end)),
             ))
+            .into_any_element()
+    }
+
+    fn queue_second_line(&mut self, pos: Option<usize>, key: (&'static str, usize), song: &crate::model::Song, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let ink = gpui::Hsla::from(t.t_on_art()).alpha(QUEUE_LINE_INK);
+        let index = pos.map_or(self.player.queue_pos, |p| self.player.queue_pos + 1 + p);
+        let recommended = !self.player.queue.is_empty() && self.player.recommended.get(index).copied().unwrap_or(false);
+        let artists = self.artist_links(key, song, ink, cx);
+        if !recommended {
+            return div().text_size(t.text(TEXT_SM)).child(artists).into_any_element();
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .min_w(px(0.0))
+            .text_size(t.text(TEXT_SM))
+            .text_color(ink)
+            .child(crate::ui::recommended_mark(&t))
+            .child(div().min_w(px(0.0)).child(artists))
             .into_any_element()
     }
 
@@ -599,7 +634,7 @@ impl Shell {
 #[derive(Clone, Copy, Debug)]
 pub struct QueueSections {
     pub current: bool,
-    /// Songs in Next in Queue and Next from.
+    pub station: Option<usize>,
     pub run: usize,
     pub rest: usize,
     pub auto_rows: usize,
@@ -624,4 +659,8 @@ impl QueueSections {
         }
         self.auto_first + pos - self.run - self.rest
     }
+}
+
+pub fn source_title(source: &navia_core::queue_order::QueueSource) -> String {
+    if source.radio { trf("{name} Radio", &[("name", &source.name)]) } else { source.name.clone() }
 }

@@ -68,12 +68,16 @@ pub fn release_line(album: &Upcoming, left: &TimeLeft, short: bool) -> String {
 
 impl Shell {
     /// an album past `OUT_NOW_DAYS` since the answer leaves at once.
-    fn upcoming_cards(&self, list: Vec<Upcoming>, tag: bool) -> Vec<CardItem> {
+    fn upcoming_shown(&self, list: Vec<Upcoming>) -> Vec<Upcoming> {
         if self.deezer.choice != Some(true) {
             return Vec::new();
         }
         let today = local_day(now_unix());
-        list.into_iter().filter(|u| navia_core::upcoming::in_window(&u.release_date, today)).map(|album| CardItem::Upcoming { album: Rc::new(album), tag }).collect()
+        list.into_iter().filter(|u| navia_core::upcoming::in_window(&u.release_date, today)).collect()
+    }
+
+    fn upcoming_cards(&self, list: Vec<Upcoming>, tag: bool) -> Vec<CardItem> {
+        self.upcoming_shown(list).into_iter().map(|album| CardItem::Upcoming { album: Rc::new(album), tag }).collect()
     }
 
     pub fn upcoming_artist_cards(&self, artist_id: &str) -> Vec<CardItem> {
@@ -84,12 +88,16 @@ impl Shell {
         self.upcoming_cards(list, false)
     }
 
-    pub fn upcoming_home_cards(&self) -> Vec<CardItem> {
+    pub fn upcoming_home_list(&self) -> Vec<Upcoming> {
         if self.deezer.choice != Some(true) {
             return Vec::new();
         }
         let list = self.library.as_ref().map(|l| l.upcoming_home()).unwrap_or_default();
-        self.upcoming_cards(list, false)
+        self.upcoming_shown(list)
+    }
+
+    pub fn upcoming_home_cards(&self) -> Vec<CardItem> {
+        self.upcoming_home_list().into_iter().map(|album| CardItem::Upcoming { album: Rc::new(album), tag: false }).collect()
     }
 
     pub fn upcoming_search_cards(&self, query: &str) -> Vec<CardItem> {
@@ -103,12 +111,12 @@ impl Shell {
     pub fn build_upcoming(&mut self, id: u64, layout: &Layout) -> Vec<Block> {
         self.upcoming_cover = None;
         if self.deezer.choice != Some(true) {
-            return vec![Self::not_found(tr("This album isn't here"))];
+            return vec![Self::not_found(tr("This album isn't in the library"))];
         }
         let view = self.library.as_ref().map_or(UpcomingView::Missing, |l| l.upcoming_page(id));
         let (album, tracks) = match view {
             UpcomingView::Loading => return Vec::new(),
-            UpcomingView::Missing => return vec![Self::not_found(tr("This album isn't here"))],
+            UpcomingView::Missing => return vec![Self::not_found(tr("This album isn't in the library"))],
             // the album page takes this one's place in the history.
             UpcomingView::OnServer(album_id) if self.albums.iter().any(|a| a.id == album_id) => {
                 self.route = Route::Album(album_id.clone());
@@ -151,7 +159,7 @@ impl Shell {
             }
             let row = unavailable_row(track, i, last_owned, last);
             last_owned = false;
-            blocks.push(Shell::plain_block(move |this, layout, _, _| this.render_unavailable_row(row.clone(), layout)));
+            blocks.push(Shell::plain_block(move |this, layout, _, _| this.render_unavailable_row(row.clone(), None, layout)));
         }
         blocks
     }
@@ -173,7 +181,7 @@ impl Shell {
 }
 
 fn unavailable_row(track: &UpcomingTrack, index: usize, rule_above: bool, last: bool) -> UnavailableRow {
-    UnavailableRow { number: index as u32 + 1, title: track.title.clone(), artist: track.artist.clone(), explicit: track.explicit, duration_s: track.duration_s, rule_above, last }
+    UnavailableRow { number: index as u32 + 1, title: track.title.clone(), artist: track.artist.clone(), explicit: track.explicit, duration_s: track.duration_s, rule_above, last, full: None }
 }
 
 fn countdown(t: &crate::theme::Theme, left: &TimeLeft, label_color: gpui::Hsla) -> AnyElement {

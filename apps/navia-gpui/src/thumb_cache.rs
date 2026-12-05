@@ -25,12 +25,23 @@ pub struct ThumbEntry {
     pub attempts: u32,
     /// for the server's no-cover placeholder: when to ask again, since a cover may have been added.
     pub expires_at: Option<Instant>,
+    pub stood_in: bool,
 }
 
 #[derive(Default)]
 pub struct ThumbCache {
     map: HashMap<ThumbKey, ThumbEntry>,
+    sizes: HashMap<SharedString, Vec<u32>>,
     bytes: usize,
+    retired: Vec<Arc<RenderImage>>,
+}
+
+pub fn size_bucket(px: u32) -> u32 {
+    if px <= 16 {
+        return px.max(1);
+    }
+    let step = (1u32 << (31 - px.leading_zeros())) / 8;
+    px.div_ceil(step) * step
 }
 
 impl ThumbCache {
@@ -51,22 +62,53 @@ impl ThumbCache {
     }
 
     pub fn insert_loading(&mut self, key: ThumbKey, frame: u64) {
-        self.map.insert(key, ThumbEntry { image: None, loading: true, last_used: frame, bytes: 0, arrived: None, retry_at: None, attempts: 0, expires_at: None });
+        let sizes = self.sizes.entry(key.0.clone()).or_default();
+        if !sizes.contains(&key.1) {
+            sizes.push(key.1);
+        }
+        self.map.insert(key, ThumbEntry { image: None, loading: true, last_used: frame, bytes: 0, arrived: None, retry_at: None, attempts: 0, expires_at: None, stood_in: false });
     }
 
-    pub fn remove(&mut self, key: &ThumbKey) {
-        if let Some(entry) = self.map.remove(key) {
-            self.bytes -= entry.bytes;
+    pub fn remove(&mut self, key: &ThumbKey) -> Option<ThumbEntry> {
+        let entry = self.map.remove(key)?;
+        self.bytes -= entry.bytes;
+        if let Some(sizes) = self.sizes.get_mut(&key.0) {
+            sizes.retain(|s| *s != key.1);
+            if sizes.is_empty() {
+                self.sizes.remove(&key.0);
+            }
+        }
+        Some(entry)
+    }
+
+    pub fn stand_in(&mut self, id: &SharedString, size: u32, frame: u64) -> Option<ThumbKey> {
+        let sizes = self.sizes.get(id)?;
+        let loaded = |s: &&u32| **s != size && self.map.get(&(id.clone(), **s)).is_some_and(|e| e.image.is_some());
+        let larger = sizes.iter().filter(loaded).filter(|s| **s > size).min();
+        let best = *larger.or_else(|| sizes.iter().filter(loaded).max())?;
+        let key = (id.clone(), best);
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.last_used = frame;
+        }
+        Some(key)
+    }
+
+    pub fn retire_other_sizes(&mut self, id: &SharedString, size: u32, frame: u64) {
+        let Some(sizes) = self.sizes.get(id).filter(|s| s.len() > 1) else { return };
+        let near = |s: u32| s.max(size) < s.min(size) * 2;
+        let stale: Vec<u32> = sizes.iter().copied().filter(|s| *s != size && near(*s)).filter(|s| self.map.get(&(id.clone(), *s)).is_some_and(|e| !e.loading && e.last_used + 2 < frame)).collect();
+        for s in stale {
+            if let Some(entry) = self.remove(&(id.clone(), s)) {
+                self.retired.extend(entry.image);
+            }
         }
     }
 
-    /// Drops every decoded thumbnail while the window is hidden. Loads in flight stay wanted.
     pub fn release_images(&mut self) -> Vec<Arc<RenderImage>> {
         let decoded: Vec<ThumbKey> = self.map.iter().filter(|(_, e)| !e.loading).map(|(k, _)| k.clone()).collect();
-        let mut images = Vec::new();
+        let mut images = std::mem::take(&mut self.retired);
         for key in decoded {
-            if let Some(entry) = self.map.remove(&key) {
-                self.bytes -= entry.bytes;
+            if let Some(entry) = self.remove(&key) {
                 images.extend(entry.image);
             }
         }
@@ -90,7 +132,7 @@ impl ThumbCache {
             entry.bytes = bytes;
             // a refreshed image that's the same placeholder again doesn't fade in a second time.
             let again = placeholder && entry.image.is_some();
-            entry.arrived = (image.is_some() && !again).then(Instant::now);
+            entry.arrived = (image.is_some() && !again && !entry.stood_in).then(Instant::now);
             entry.expires_at = (placeholder && image.is_some()).then(|| Instant::now() + navia_core::artwork::NO_STORE_TTL);
             if image.is_some() {
                 entry.retry_at = None;
@@ -109,6 +151,9 @@ impl ThumbCache {
     pub fn evict(&mut self, frame: u64, window: &mut Window) {
         // Failed lookups cost an entry but no bytes, so bound those too.
         const MAX_ENTRIES: usize = 20_000;
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
         if self.bytes <= THUMB_CACHE_BYTES && self.map.len() <= MAX_ENTRIES {
             return;
         }
@@ -119,8 +164,7 @@ impl ThumbCache {
             if self.bytes <= target_bytes && self.map.len() <= MAX_ENTRIES * 3 / 4 {
                 break;
             }
-            if let Some(entry) = self.map.remove(&key) {
-                self.bytes -= entry.bytes;
+            if let Some(entry) = self.remove(&key) {
                 if let Some(image) = entry.image {
                     let _ = window.drop_image(image);
                 }

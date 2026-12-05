@@ -1,7 +1,6 @@
-//! Discover: For You, New, Charts and Radio, as the tabs in the top pill.
 
 use crate::ui::FullTextTip;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
@@ -17,29 +16,52 @@ impl Shell {
         match tab {
             DiscoverTab::ForYou => self.build_for_you(m, layout),
             DiscoverTab::New => self.build_new(m, layout),
-            DiscoverTab::Charts => self.build_charts(m, layout),
             DiscoverTab::Radio => self.build_radio(m, layout),
         }
     }
 
     fn build_new(&mut self, m: PageMetrics, layout: &Layout) -> Vec<Block> {
+        use navia_core::library::new_releases::{Facts, pick};
+        use navia_core::library::taste::{local_day, now_unix};
         let albums = self.albums.clone();
+        let today = local_day(now_unix());
+        let releases = pick(0..albums.len() as u32, |i| {
+            let a = &albums[*i as usize];
+            Facts { release_day: a.release_day, year: (a.year > 0).then_some(a.year as i32), added: a.added }
+        }, today);
+        let upcoming = self.upcoming_home_list();
         let mut recent: Vec<u32> = (0..albums.len() as u32).collect();
         recent.sort_by_key(|i| std::cmp::Reverse(albums[*i as usize].added));
-        if recent.is_empty() {
-            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("clock-regular", tr("Nothing new yet"), tr("Albums added to the server show up here."), false).into_any_element())];
+        recent.truncate(RECENT_ALBUMS);
+        let features = NewFeature::pick(&albums, &releases.albums, releases.year, &upcoming, &recent);
+        if features.is_empty() {
+            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("music-notes-regular", tr("Nothing here yet"), "", false).into_any_element())];
         }
-        let features: Vec<u32> = recent.iter().take(3).copied().collect();
+        let featured_albums: Vec<u32> = features.iter().filter_map(|f| match f.kind { NewFeatureKind::Album(ix) => Some(ix), _ => None }).collect();
+        let featured_upcoming: Vec<u64> = features.iter().filter_map(|f| match &f.kind { NewFeatureKind::Upcoming(u) => Some(u.id), _ => None }).collect();
+        let features = std::rc::Rc::new(features);
         let mut sections: Vec<Vec<Block>> = vec![vec![Shell::plain_block(move |this, layout, _, cx| this.render_features(&features, layout, cx))]];
+        let released = releases.year.is_none();
+        let shelf: Vec<CardItem> = releases.albums.iter().filter(|ix| !featured_albums.contains(ix)).map(|index| CardItem::Album { index: *index, by_artist: false, released }).collect();
+        let mut new_releases = self.shelf_block(tr("New Releases"), None, shelf, false, 2);
+        if let Some(year) = releases.year
+            && let Some(Block::Shelf(shelf)) = new_releases.first_mut()
+            && let Some(shelf) = std::rc::Rc::get_mut(shelf)
+        {
+            shelf.note = Some(trf("Released in {year}", &[("year", &year.to_string())]).into());
+        }
+        sections.push(new_releases);
+        let upcoming: Vec<CardItem> = upcoming.into_iter().filter(|u| !featured_upcoming.contains(&u.id)).map(|album| CardItem::Upcoming { album: std::rc::Rc::new(album), tag: false }).collect();
+        sections.push(self.shelf_block(tr("Upcoming"), None, upcoming, false, 1));
         let latest: Vec<u32> = recent.iter().take(40).filter_map(|i| self.album_tracks_cached(&albums[*i as usize].id).first().copied()).take(8).collect();
         if !latest.is_empty() {
             self.page_mini_artist = true;
-            let mut block = vec![Self::section_heading(tr("Latest Songs").into())];
-            block.extend(self.mini_blocks(latest, layout, false, Some(tr("Latest Songs"))));
+            let mut block = vec![Self::section_heading(tr("Recently Added Songs").into())];
+            block.extend(self.mini_blocks(latest, layout, false, Some(tr("Recently Added Songs"))));
             sections.push(block);
         }
-        let rest: Vec<CardItem> = recent.iter().skip(3).take(19).map(|index| CardItem::Album { index: *index, by_artist: false }).collect();
-        sections.push(self.shelf_block(tr("Latest Albums"), None, rest, false, 2));
+        let rest: Vec<CardItem> = recent.iter().filter(|ix| !featured_albums.contains(ix)).map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect();
+        sections.push(self.shelf_block(tr("Recently Added Albums"), None, rest, false, 2));
         Shell::sections(m.section_gap, sections)
     }
 
@@ -61,21 +83,25 @@ impl Shell {
         })
     }
 
-    fn render_features(&mut self, features: &[u32], layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_features(&mut self, features: &[NewFeature], layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
         let main = f32::from(layout.main_width) / t.token_scale();
         let single = main <= 760.0;
         let mut row = div().flex().w_full().px(t.s(m.gutter)).gap(t.s(13.0));
         row = if single { row.flex_col() } else { row.flex_row() };
-        for (slot, ix) in features.iter().enumerate() {
-            let Some(album) = self.albums.get(*ix as usize).cloned() else { continue };
-            let tint = self.album_tint(&album.id);
+        for (slot, feature) in features.iter().enumerate() {
+            let (key, title, artist, route, menu, tint) = match &feature.kind {
+                NewFeatureKind::Album(ix) => {
+                    let Some(album) = self.albums.get(*ix as usize).cloned() else { continue };
+                    let tint = self.album_tint(&album.id);
+                    (album.id.clone(), album.name.clone(), album.artist.clone(), Route::Album(album.id.clone()), FeatureMenu::Album(album.id.clone()), tint)
+                }
+                NewFeatureKind::Upcoming(album) => (album.cover.clone(), album.title.clone(), album.artist.clone(), Route::Upcoming(album.id), FeatureMenu::Upcoming(album.clone()), crate::color::Srgb::hex(crate::theme::TINT_FALLBACK)),
+            };
             let cover_px = (f32::from(t.s(240.0)) * layout.scale).round() as u32;
-            let cover = self.thumb_faded(&album.id, cover_px);
-            // A tiny stretched thumbnail stands in for a blurred wash.
-            let wash = self.thumb_faded(&album.id, 24);
-            let route = Route::Album(album.id.clone());
+            let cover = self.thumb_faded(&key, cover_px);
+            let wash = self.thumb_faded(&key, 24);
             let group = format!("feature-{slot}");
             row = row.child(
                 crate::ui::press_dim(div().id(("feature", slot)))
@@ -86,9 +112,13 @@ impl Shell {
                     .min_w(px(0.0))
                     .line_height(relative(1.3))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
-                    .child(div().text_size(t.text(TEXT_SM)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).child(tr("NEW ALBUM")))
-                    .child(div().mt(t.s(4.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::MEDIUM).truncate().id("name").child(album.name.clone()).full_text_tip(&t, album.name.clone()))
-                    .child(div().mb(t.s(14.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).truncate().id("artist").child(album.artist.clone()).full_text_tip(&t, album.artist.clone()))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| match &menu {
+                        FeatureMenu::Album(id) => this.open_album_menu(id.clone(), event.position, cx),
+                        FeatureMenu::Upcoming(album) => this.open_menu_rows(this.upcoming_rows(album), event.position, cx),
+                    }))
+                    .child(div().text_size(t.text(TEXT_SM)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).child(feature.label.to_uppercase()))
+                    .child(div().mt(t.s(4.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::MEDIUM).truncate().id("name").child(title.clone()).full_text_tip(&t, title))
+                    .child(div().mb(t.s(14.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).truncate().id("artist").child(artist.clone()).full_text_tip(&t, artist))
                     .child(
                         div()
                             .relative()
@@ -110,27 +140,6 @@ impl Shell {
         row.into_any_element()
     }
 
-    fn build_charts(&mut self, m: PageMetrics, layout: &Layout) -> Vec<Block> {
-        let songs = self.top_rows(16);
-        let mut sections: Vec<Vec<Block>> = Vec::new();
-        if !songs.is_empty() {
-            self.page_mini_artist = false;
-            let mut block = vec![Self::section_heading_with_note(tr("Your Top Songs").into(), tr("Last 6 months").into())];
-            block.extend(self.mini_blocks(songs, layout, false, Some(tr("Your Top Songs"))));
-            sections.push(block);
-        }
-        let taste = self.library.as_ref().map(|l| l.home_taste()).unwrap_or_default();
-        let albums = taste.albums.iter().take(16).map(|index| CardItem::Album { index: *index, by_artist: false }).collect();
-        sections.push(self.shelf_block(tr("Your Top Albums"), None, albums, false, 2));
-        let artists = taste.artists.iter().take(32).map(|index| CardItem::Artist(*index)).collect();
-        sections.push(self.shelf_block(tr("Your Top Artists"), None, artists, false, 0));
-        let page = Shell::sections(m.section_gap, sections);
-        if page.is_empty() {
-            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("clock-regular", tr("No play history yet"), tr("Once you've played some music, your most played shows up here."), false).into_any_element())];
-        }
-        page
-    }
-
     fn build_radio(&mut self, m: PageMetrics, _layout: &Layout) -> Vec<Block> {
         let stations = self.library.as_ref().map(|l| l.radio_stations()).unwrap_or_default();
         let mut sections: Vec<Vec<Block>> = Vec::new();
@@ -139,27 +148,9 @@ impl Shell {
             block.push(Shell::plain_block(move |this, layout, _, cx| this.render_stations(&stations, layout, cx)));
             sections.push(block);
         }
-        let artists = self.artists.clone();
-        let mut radio = Vec::new();
-        // Artists played lately first, then everyone else in the library's order.
-        let taste = self.library.as_ref().map(|l| l.home_taste()).unwrap_or_default();
-        let first: std::collections::HashSet<u32> = taste.artists.iter().copied().collect();
-        let order = taste.artists.iter().copied().chain((0..artists.len() as u32).filter(|i| !first.contains(i)));
-        for i in order.take(120) {
-            let Some(a) = artists.get(i as usize) else { continue };
-            // Shown until the server says it has nothing. It's only asked when a tile is played.
-            let known_empty = self.library.as_ref().and_then(|l| l.similar_known(&a.id)).is_some_and(|s| s.is_empty());
-            if !known_empty {
-                radio.push(CardItem::SongRadio(i));
-                if radio.len() == 14 {
-                    break;
-                }
-            }
-        }
-        sections.push(self.shelf_block(tr("Song Radio"), None, radio, false, 1));
         let page = Shell::sections(m.section_gap, sections);
         if page.is_empty() {
-            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("broadcast-regular", tr("No radio yet"), tr("Internet stations on the server show up here. Song radio needs similar-artist data from the server."), false).into_any_element())];
+            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("broadcast-regular", tr("No radio stations"), "", false).into_any_element())];
         }
         page
     }
@@ -169,7 +160,7 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let mut wrap = div().flex().flex_wrap().gap(t.s(m.card_gap)).px(t.s(m.gutter));
         for (i, station) in stations.iter().enumerate() {
-            let selected = station.clone();
+            let (selected, menu) = (station.clone(), station.clone());
             let label: SharedString = match self.player.station.as_ref().filter(|s| s.id == station.id) {
                 Some(_) if self.player.playing => tr("Playing now").into(),
                 Some(_) => tr("Paused").into(),
@@ -189,6 +180,7 @@ impl Shell {
                     .rounded(t.s(R_MD))
                     .bg(gpui::linear_gradient(135.0, gpui::linear_color_stop(t.accent.hsla(1.0), 0.0), gpui::linear_color_stop(t.accent.mix(crate::color::Srgb::hex(0), 0.4).hsla(1.0), 1.0)))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.core_play_or_toggle_station(selected.clone(), cx)))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(this.station_rows(menu.clone()), event.position, false, cx)))
                     .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).truncate().id("name").child(station.name.clone()).full_text_tip(&t, station.name.clone()))
                     .child(div().text_color(t.t2()).child(label))
                     .child(
@@ -210,5 +202,56 @@ impl Shell {
             );
         }
         wrap.into_any_element()
+    }
+}
+
+const RECENT_ALBUMS: usize = 22;
+
+enum FeatureMenu {
+    Album(SharedString),
+    Upcoming(std::rc::Rc<crate::model::Upcoming>),
+}
+
+pub struct NewFeature {
+    kind: NewFeatureKind,
+    label: String,
+}
+
+enum NewFeatureKind {
+    Album(u32),
+    Upcoming(std::rc::Rc<crate::model::Upcoming>),
+}
+
+impl NewFeature {
+    const COUNT: usize = 3;
+
+    fn pick(albums: &[crate::model::Album], releases: &[u32], year: Option<i32>, upcoming: &[crate::model::Upcoming], recent: &[u32]) -> Vec<NewFeature> {
+        let day = crate::i18n::fmt_day_month;
+        let mut out: Vec<NewFeature> = releases
+            .iter()
+            .take(Self::COUNT)
+            .map(|ix| {
+                let when = albums[*ix as usize].release_day.map(day).or_else(|| year.map(|y| y.to_string())).unwrap_or_default();
+                NewFeature { kind: NewFeatureKind::Album(*ix), label: trf("New Release • {date}", &[("date", &when)]) }
+            })
+            .collect();
+        let room = Self::COUNT - out.len();
+        out.extend(upcoming.iter().take(room).map(|album| {
+            let when = navia_core::smart_editor::preview::days_from_iso(&album.release_date).map(day).unwrap_or_default();
+            let vars = [("date", when.as_str())];
+            let label = if crate::view_upcoming::TimeLeft::of(album).out { trf("Out Now • {date}", &vars) } else { trf("Coming • {date}", &vars) };
+            NewFeature { kind: NewFeatureKind::Upcoming(std::rc::Rc::new(album.clone())), label }
+        }));
+        if !out.is_empty() {
+            return out;
+        }
+        recent
+            .iter()
+            .take(Self::COUNT)
+            .map(|ix| {
+                let when = day(navia_core::library::taste::local_day(albums[*ix as usize].added));
+                NewFeature { kind: NewFeatureKind::Album(*ix), label: trf("Recently Added • {date}", &[("date", &when)]) }
+            })
+            .collect()
     }
 }

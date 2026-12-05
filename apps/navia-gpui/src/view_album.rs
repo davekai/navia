@@ -30,7 +30,7 @@ pub struct AlbumDetail {
 
 impl Shell {
     pub fn build_album(&mut self, id: &SharedString, layout: &Layout) -> Vec<Block> {
-        let Some(album) = self.albums.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This album isn't here"))] };
+        let Some(album) = self.albums.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This album isn't in the library"))] };
         let m = PageMetrics::of(layout);
         let tracks = self.library.as_ref().map(|l| l.album_tracks(id)).unwrap_or_default();
         let all: Vec<u32> = tracks.iter().map(|t| t.song).collect();
@@ -94,7 +94,7 @@ impl Shell {
         if let Some(more) = self.library.as_ref().and_then(|l| l.more_by(id))
             && let Some(artist) = self.artists.get(more.artist as usize).cloned()
         {
-            let cards: Vec<CardItem> = more.albums.iter().map(|index| CardItem::Album { index: *index, by_artist: true }).collect();
+            let cards: Vec<CardItem> = more.albums.iter().map(|index| CardItem::Album { index: *index, by_artist: true, released: false }).collect();
             let link = Route::Albums(AlbumScope::Artist(artist.id.clone(), more.section));
             let shelf = self.shelf_block_more(trf("More by {name}", &[("name", &artist.name)]), tr("See Discography"), link, Some(crate::view_albums::AlbumSort::Year), cards, 2);
             if !shelf.is_empty() {
@@ -129,7 +129,7 @@ impl Shell {
     }
 
     pub fn not_found(what: &'static str) -> Block {
-        Shell::plain_block(move |this, _, _, _| this.empty_state("magnifying-glass-regular", what, tr("It may have been removed from the server."), false).into_any_element())
+        Shell::plain_block(move |this, _, _, _| this.empty_state("magnifying-glass-regular", what, "", false).into_any_element())
     }
 
     fn clear_album_filter_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -308,10 +308,10 @@ impl Shell {
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap(t.s(8.0))
+            .gap(t.s(ACTION_ROW_GAP))
             .px(t.s(m.gutter))
             .w(layout.main_width)
-            .child(self.render_play_actions(list, has_songs, cx))
+            .child(self.render_play_actions(list, has_songs, None, cx))
             .child(pill_group(&t, actions))
             .child(div().flex_1())
             .child(glass_pill(&t).child(icon_button(&t, "album-columns", tr("Columns"), "columns-regular", false).stop(&t).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
@@ -341,17 +341,35 @@ impl Shell {
             .collect()
     }
 
-    pub fn render_play_actions(&mut self, list: usize, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_play_actions(&mut self, list: usize, enabled: bool, smart_page: Option<navia_core::queue_order::SourceLink>, cx: &mut Context<Self>) -> AnyElement {
+        use crate::queue_bridge::ShuffleMode;
         let t = self.theme;
         let opacity = if enabled { 1.0 } else { 0.4 };
         let play = text_button(&t, ("page-play", list), "play-fill", tr("Play"), enabled)
             .when(enabled, |d| d.stop(&t).on_click(cx.listener(move |this, _, _, cx| this.play_page_list(list, 0, false, cx))));
-        let shuffle = crate::ui::ink_button(&t, ("page-shuffle", list), tr("Shuffle"), "shuffle-regular", 20.0, t.t1().into(), t.hover_ink())
+        let playing = smart_page.is_some() && self.player.source.as_ref().and_then(|s| s.link.as_ref()) == smart_page.as_ref();
+        let mode = if playing {
+            self.shuffle_mode()
+        } else if smart_page.is_some() && self.prefs.smart_shuffle {
+            ShuffleMode::Smart
+        } else {
+            ShuffleMode::Shuffle
+        };
+        let lit = playing && mode != ShuffleMode::Off;
+        let rest: gpui::Hsla = if lit { t.accent_soft_hsla() } else { t.t1().into() };
+        let hover = if lit { t.accent_soft_hsla() } else { t.hover_ink() };
+        let shuffle = crate::ui::ink_button_with(&t, ("page-shuffle", list), mode.label(), rest, hover, |ink| crate::ui::shuffle_glyph(&t, "shuffle-regular", 20.0, ink, mode == ShuffleMode::Smart))
             .when(!enabled, |d| d.opacity(opacity))
-            .when(enabled, |d| d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                let len = this.page.lists.get(list).map_or(0, |l| l.len());
-                this.play_page_list(list, this.frame as usize % len.max(1), true, cx);
-            })));
+            .when(enabled, |d| {
+                d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                    if playing {
+                        this.cycle_shuffle(cx);
+                        return;
+                    }
+                    let len = this.page.lists.get(list).map_or(0, |l| l.len());
+                    this.play_page_list(list, this.frame as usize % len.max(1), true, cx);
+                }))
+            });
         glass_pill(&t).child(play).child(divider(&t)).child(shuffle).into_any_element()
     }
 
@@ -368,23 +386,30 @@ pub fn text_button(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, icon
 
 /// [`text_button`] in another ink, with or without an icon.
 pub fn text_button_on(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, icon_name: Option<&'static str>, label: &'static str, enabled: bool, ink: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
-    let button = div()
+    text_button_with(t, id, icon_name.map(|name| icon(t, name, 18.0, ink).into_any_element()), label, enabled, ink)
+}
+
+pub fn text_button_with(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, glyph: Option<AnyElement>, label: &'static str, enabled: bool, ink: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
+    text_button_body(t, id.into(), div().flex().flex_row().items_center().h(t.s(34.0)).rounded_full(), 0.0, glyph, label, enabled, false, ink)
+}
+
+pub fn glass_text_button(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, glyph: Option<AnyElement>, label: &'static str, enabled: bool, held: bool, ink: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
+    text_button_body(t, id.into(), glass_pill(t), crate::theme::size::GLASS_PILL_PAD, glyph, label, enabled, held, ink)
+}
+
+fn text_button_body(t: &crate::theme::Theme, id: gpui::ElementId, button: gpui::Div, pad: f32, glyph: Option<AnyElement>, label: &'static str, enabled: bool, held: bool, ink: gpui::Hsla) -> gpui::Stateful<gpui::Div> {
+    let button = button
         .id(id.clone())
-        .flex()
-        .flex_row()
-        .items_center()
         .gap(t.s(9.0))
-        .h(t.s(34.0))
-        .pl(t.s(13.0))
-        .pr(t.s(12.0))
-        .rounded_full()
+        .pl(t.s(pad + 13.0))
+        .pr(t.s(pad + 12.0))
         .font_weight(FontWeight::MEDIUM)
         .opacity(if enabled { 1.0 } else { 0.4 })
         .text_size(t.text(crate::theme::size::TEXT_MD))
         .text_color(ink)
+        .when(held, |d| d.child(div().absolute().inset_0().rounded_full().bg(t.press())))
         .when(enabled, |d| d.child(crate::ui::hover_pill(t)))
-        .when_some(icon_name, |d, name| d.child(icon(t, name, 18.0, ink)))
+        .children(glyph)
         .child(label);
     if enabled { crate::ui::pressable(button, id) } else { button }
 }
@@ -449,9 +474,9 @@ pub fn album_info(t: &crate::theme::Theme) -> gpui::Div {
     div().flex().flex_col().flex_1().min_w(px(0.0)).pt(t.s(ALBUM_INFO_PAD_TOP))
 }
 
-pub fn album_title(t: &crate::theme::Theme, m: &PageMetrics, name: SharedString, explicit: bool) -> gpui::Div {
-    let title = div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("album-title").child(name.clone()).full_text_tip(t, name);
-    div().flex().flex_row().items_center().child(title.min_w(px(0.0))).when(explicit, |d| d.child(crate::ui::explicit_mark(t, (m.title * 0.4).max(13.0) / 0.68)))
+pub fn album_title(t: &crate::theme::Theme, m: &PageMetrics, name: SharedString, explicit: bool) -> gpui::Stateful<gpui::Div> {
+    let title = crate::ui::wrapped_titled(t, name.clone(), explicit, m.title);
+    div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("album-title").child(title).full_text_tip(t, name)
 }
 
 pub fn album_meta_line(t: &crate::theme::Theme, tint_dim: gpui::Hsla) -> gpui::Div {

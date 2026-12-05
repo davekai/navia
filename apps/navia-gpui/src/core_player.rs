@@ -59,8 +59,7 @@ pub enum CoreEvent {
     Order { generation: u64, order: Vec<u32>, total: Option<usize> },
     /// What the Songs filters know about every song, reread after the library changes.
     FilterIndex(Arc<navia_core::song_filters::FilterIndex>),
-    /// The Artists page's matches for its search and filters, with `None` meaning every artist, and
-    /// the artists' filter data.
+    AlbumFilterIndex(Arc<navia_core::album_filters::AlbumFilterIndex>),
     ArtistMatches { generation: u64, matches: Option<std::collections::HashSet<gpui::SharedString>>, index: Option<Arc<navia_core::artist_filters::ArtistFilterIndex>> },
     Starred(Vec<u32>),
     Restore { queue: Box<PlayQueue<u32>>, position_ms: u64, repeat: Repeat, source: Option<QueueSource> },
@@ -99,8 +98,7 @@ pub enum CoreEvent {
     /// songs were added or removed, or weren't and why; the stored copy is current either way. `toast` replaces the success message.
     PlaylistSongsChanged { id: String, name: String, added: bool, toast: Option<String>, result: Result<(), navia_core::library::sync::PlaylistEditError> },
     TrackExtras(TrackExtras),
-    /// What Autoplay offers now, or with `fetched`, that new answers arrived.
-    Autoplay { generation: u64, rows: Vec<u32>, ready: bool, fetched: bool, wants_fetch: bool },
+    Autoplay { generation: u64, rows: Vec<u32>, ready: bool, fetched: bool, wants_fetch: bool, stale: bool, refreshed_from: Option<u32> },
     /// The server holds a newer queue from another client or device.
     QueueOffer(QueueOffer),
 }
@@ -109,10 +107,7 @@ pub enum CoreEvent {
 #[derive(Clone, Debug)]
 pub enum RadioSeed {
     Artist(String),
-    Song { id: String, rowid: u32 },
-    /// A song played from Search. It's already playing, and the radio fills Up Next after it if
-    /// nothing else was played since. `play` is `Shell::plays` when it started.
-    After { id: String, rowid: u32, play: u64 },
+    Song { id: String, play: u64, announce: bool },
 }
 
 struct RowEntry {
@@ -204,7 +199,7 @@ pub struct Integrations {
     pub(crate) target: Arc<Mutex<Option<UnboundedSender<CoreEvent>>>>,
     media: Option<Runner>,
     media_started: bool,
-    /// The main window's HWND on Windows, which media controls need. Set when the window attaches.
+    pub(crate) media_keys_handled: bool,
     pub hwnd: Option<usize>,
     /// The Discord runner, while the setting allows it, with the art source and library address it
     /// was started with.
@@ -388,8 +383,23 @@ fn quiet_run() -> bool {
 }
 
 impl Shell {
-    /// Whether plays should go to the server now. Needs the user's setting or a test override, and
-    /// neither Private mode nor a read-only run.
+    pub fn make_quiet_player(&self) -> Option<Arc<CorePlayer>> {
+        let lib = self.core.as_ref()?.lib.clone();
+        let _guard = lib.enter_runtime();
+        let resolver = Arc::new(ServerResolver::new(lib.client.clone()).ok()?.with_downloads(lib.downloads.clone()));
+        let config = PlayerConfig { policy: OutputPolicy::FollowTrack, ..Default::default() };
+        let player = CorePlayer::with_backend(resolver, real_or_capture_backend(), config).ok()?;
+        // the app's own output, but never an AirPlay receiver: this player has no AirPlay backend, so it plays on the
+        // system's default there.
+        let device = self.prefs.output_device.clone().filter(|d| !d.starts_with(navia_core::audio::airplay::ID_PREFIX));
+        player.set_output_device(device);
+        Some(Arc::new(player))
+    }
+
+    pub fn quiet_level(&self) -> f32 {
+        if self.prefs.muted { 0.0 } else { volume_gain(self.prefs.volume) }
+    }
+
     pub fn reporting_wanted(&self) -> bool {
         !crate::core_library::read_only_run() && env_flag("NAVIA_REPORT_PLAYS").unwrap_or(self.scrobble_setting())
     }
@@ -508,12 +518,18 @@ impl Shell {
         }
         self.integrations.media_started = true;
         let hwnd = self.integrations.hwnd.map(|h| h as *mut std::ffi::c_void);
+        let mut integrations: Vec<Box<dyn Integration + Send>> = Vec::new();
         match MediaControls::new(MediaControlsConfig { display_name: navia_core::client::APP_DISPLAY_NAME.to_string(), dbus_name: "navia".to_string(), desktop_entry: navia_core::client::APP_ID.to_string(), hwnd }, Arc::new(Controller(self.integrations.target.clone()))) {
             Ok(controls) => {
-                let integrations: Vec<Box<dyn Integration + Send>> = vec![Box::new(controls)];
-                self.integrations.media = Some(spawn_runner(self.integrations.bridge.clone(), integrations, Duration::from_secs(1)));
+                integrations.push(Box::new(controls));
+                self.integrations.media_keys_handled = true;
             }
             Err(e) => eprintln!("navia: media controls unavailable: {e}"),
+        }
+        #[cfg(target_os = "linux")]
+        integrations.push(Box::new(navia_integrations::keep_awake::KeepAwake::new(navia_core::client::APP_ID)));
+        if !integrations.is_empty() {
+            self.integrations.media = Some(spawn_runner(self.integrations.bridge.clone(), integrations, Duration::from_secs(1)));
         }
     }
 
@@ -627,10 +643,10 @@ impl Shell {
         }
 
         self.ensure_media_controls(tx.clone());
+        crate::global_shortcuts::start(self.integrations.media_keys_handled, cx);
         let player_for_edits = player.clone();
         self.core = Some(Core { lib: lib.clone(), player, airplay, events: tx.clone(), rows: RowCache::default(), row_tx, order_generation: 0, pq: PlayQueue::new(), edits: crate::queue_bridge::spawn_edit_worker(lib.clone(), player_for_edits), saved_queue: None, saver: spawn_saver(), seek_guard: None, last_saved: Instant::now(), extras: None, sync_notified: None, connected: None, maintenance_ticks: 0, eq_plan: None, queue_offer: None });
-        // Once per run, so on quit the queue is saved and the server's now-playing entry is ended for
-        // whichever account is signed in then.
+        self.load_not_recommended();
         static QUIT_HOOK: std::sync::Once = std::sync::Once::new();
         QUIT_HOOK.call_once(|| {
             cx.on_app_quit(|this: &mut Self, _| {
@@ -644,6 +660,7 @@ impl Shell {
                         let _ = wait.recv_timeout(Duration::from_secs(3));
                     }
                     core.lib.sync_before_quit();
+                    core.lib.stop_spotify_live();
                 }
                 async {}
             })
@@ -652,6 +669,7 @@ impl Shell {
         self.rebuild_order();
         self.core_refresh_starred(cx);
         self.core_refresh_downloaded(cx);
+        self.start_imports();
         self.private_mode = self.prefs.private_mode;
         self.apply_reporting();
         // before the background starts, so a launch with the switch on never tries the server
@@ -677,6 +695,7 @@ impl Shell {
     /// Stops everything belonging to the signed-in account and clears its data from memory, so
     /// another account can start clean. Its queue, library and downloads stay on disk.
     pub fn detach_core(&mut self, cx: &mut Context<Self>) {
+        self.cancel_roundup(cx);
         self.core_save_session();
         if let Some(core) = self.core.as_ref() {
             core.lib.sync_before_quit();
@@ -714,10 +733,8 @@ impl Shell {
         // lists durations longest first.
         let reverse = match sort {
             crate::shell::SortKey::Length => !self.sort_desc,
-            crate::shell::SortKey::Title | crate::shell::SortKey::Artist | crate::shell::SortKey::Album | crate::shell::SortKey::MostPlayed => self.sort_desc,
-            // Date Added ascending is oldest first, while the list's own order is newest first.
+            crate::shell::SortKey::Title | crate::shell::SortKey::Artist | crate::shell::SortKey::Album | crate::shell::SortKey::MostPlayed | crate::shell::SortKey::Year => self.sort_desc,
             crate::shell::SortKey::Added => self.songs_added_head && !self.sort_desc,
-            _ => false,
         };
         std::thread::spawn(move || {
             let mut order = lib.order(sort, &query, &filters);
@@ -790,13 +807,13 @@ impl Shell {
         }
         // Read around the visible rows, so a slow scroll almost never sees a placeholder.
         let (start, end) = (order_ix.saturating_sub(16), (order_ix + 48).min(self.order.len()));
-        let neighbours: Vec<u32> = self.order[start..end].to_vec();
+        let neighbors: Vec<u32> = self.order[start..end].to_vec();
         let core = self.core.as_mut().unwrap();
         core.rows.frame = self.frame;
         if let Some(song) = core.rows.get(rowid) {
             return song.clone();
         }
-        for id in neighbours {
+        for id in neighbors {
             core.rows.want(id);
         }
         Song::default()
@@ -824,14 +841,6 @@ impl Shell {
         }
     }
 
-    /// The most-played songs of the library, for charts.
-    pub fn top_rows(&self, limit: usize) -> Vec<u32> {
-        if let Some(core) = self.core.as_ref() {
-            core.lib.top_recent_rows(limit)
-        } else { (0..self.songs.len().min(limit) as u32).collect() }
-    }
-
-    /// Toggles a song's star locally and tells the server when writes are allowed.
     pub fn toggle_song_star(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         if self.is_offline() {
             self.show_toast(tr(STARS_NEED_SERVER), cx);
@@ -999,6 +1008,7 @@ impl Shell {
                 cx.notify();
             }
             CoreEvent::FilterIndex(index) => self.set_filter_index(crate::view_filters::FilterPage::Songs, index, cx),
+            CoreEvent::AlbumFilterIndex(index) => self.on_album_filter_index(index, cx),
             CoreEvent::ArtistMatches { generation, matches, index } => self.on_artist_matches(generation, matches, index, cx),
             CoreEvent::Order { generation, order, total } => {
                 let Some(core) = self.core.as_ref() else { return };
@@ -1073,33 +1083,31 @@ impl Shell {
                 self.refresh_synced(cx);
                 self.refresh_downloads(cx);
             }
-            CoreEvent::RadioReady { seed: RadioSeed::After { id, rowid, play }, rows } => self.core_radio_after(id, rowid, play, rows, cx),
-            CoreEvent::RadioReady { seed, rows } => {
+            CoreEvent::RadioReady { seed: RadioSeed::Song { id, play, announce }, rows } => self.core_radio_after(id, play, announce, rows, cx),
+            CoreEvent::RadioReady { seed: RadioSeed::Artist(id), rows } => {
                 self.clear_toast();
                 if rows.is_empty() {
                     self.show_toast(tr("The server has no similar songs for that one"), cx);
-                    if let RadioSeed::Song { id, .. } = seed {
-                        self.no_song_radio.insert(id.into());
-                    }
                     self.similar_cache.clear();
                     self.invalidate_page();
                     cx.notify();
                     return;
                 }
-                let name = match &seed {
-                    RadioSeed::Song { rowid, .. } | RadioSeed::After { rowid, .. } => self.song_peek(*rowid).map(|s| s.title.to_string()),
-                    RadioSeed::Artist(id) => self.artists.iter().find(|a| a.id.as_ref() == id).map(|a| a.name.to_string()),
-                };
+                let name = self.artists.iter().find(|a| a.id.as_ref() == id).map(|a| a.name.to_string());
                 self.play_source = name.map(|name| QueueSource { name, radio: true, link: None });
-                let queue = match seed {
-                    RadioSeed::Song { rowid, .. } | RadioSeed::After { rowid, .. } => std::iter::once(rowid).chain(rows).collect(),
-                    RadioSeed::Artist(_) => rows,
-                };
-                self.core_play_rows(queue, cx);
+                self.core_play_rows(rows, cx);
             }
-            CoreEvent::PlaylistCreated { id, name, with_songs } => self.on_playlist_created(id, name, with_songs, cx),
+            CoreEvent::PlaylistCreated { id, name, with_songs } => {
+                if !self.import_created(&id, cx) {
+                    self.on_playlist_created(id, name, with_songs, cx);
+                }
+            }
             CoreEvent::PlaylistSongsChanged { id, name, added, toast, result } => self.on_playlist_songs_changed(id, name, added, toast, result, cx),
-            CoreEvent::PlaylistCreateFailed { message } => self.on_playlist_create_failed(message, cx),
+            CoreEvent::PlaylistCreateFailed { message } => {
+                if !self.import_create_failed(&message, cx) {
+                    self.on_playlist_create_failed(message, cx);
+                }
+            }
             CoreEvent::Shares(result) => self.on_shares(result, cx),
             CoreEvent::ShareCreated(result) => self.on_share_created(result, cx),
             CoreEvent::ShareSaved(result) => self.on_share_saved(result, cx),
@@ -1121,6 +1129,8 @@ impl Shell {
                 if let Some(library) = self.library.clone() {
                     self.playlists_full = library.playlist_details();
                 }
+                self.import_results(cx);
+                self.spotify_save_results(cx);
                 self.invalidate_page();
                 cx.notify();
             }
@@ -1130,7 +1140,7 @@ impl Shell {
                     self.publish_integrations(true);
                 }
             }
-            CoreEvent::Autoplay { generation, rows, ready, fetched, wants_fetch } => self.on_autoplay(generation, rows, ready, fetched, wants_fetch, cx),
+            CoreEvent::Autoplay { generation, rows, ready, fetched, wants_fetch, stale, refreshed_from } => self.on_autoplay(generation, rows, ready, fetched, wants_fetch, (stale, refreshed_from), cx),
         }
     }
 
@@ -1321,6 +1331,7 @@ impl Shell {
                     }
                 }
                 let heard = self.player.queue.get(self.player.queue_pos).copied();
+                self.queue_smart(cx);
                 self.session_track_changed();
                 self.autoplay_update(heard, cx);
                 self.request_tint(cx);
@@ -1354,6 +1365,7 @@ impl Shell {
                     return;
                 }
                 self.player.position = ms as f32 / 1000.0;
+                self.player.reported = Some((self.player.position, Instant::now()));
                 self.publish_integrations(false);
                 self.core_tick_save();
                 self.notify_position(cx);
@@ -1401,7 +1413,15 @@ impl Shell {
                     }
                 }
             }
-            PlayerEvent::QueueChanged | PlayerEvent::Heard { .. } | PlayerEvent::PlayEnded { .. } => {}
+            PlayerEvent::QueueChanged => self.queue_smart(cx),
+            PlayerEvent::SleepTimer(timer) => {
+                self.player.sleep = timer;
+                if timer.is_some() {
+                    self.tick_sleep_badge(cx);
+                }
+                cx.notify();
+            }
+            PlayerEvent::Heard { .. } | PlayerEvent::PlayEnded { .. } => {}
             PlayerEvent::QueueEnded => {
                 self.player.playing = false;
                 self.player.status = PlayerStatus::Stopped;
@@ -1422,6 +1442,9 @@ impl Shell {
         // The desktop's MPRIS Raise shows the window, which may be closed to the tray.
         if command == PlayerCommand::Raise {
             self.show_main_window(cx);
+            return;
+        }
+        if self.roundup_takeover(&command, cx) {
             return;
         }
         if self.core.is_none() {
@@ -1623,9 +1646,12 @@ impl Shell {
         self.plays += 1;
         core.player.set_source(source.clone());
         self.player.source = source;
-        // Songs waiting in Next in Queue stay next and only the list is replaced. When shuffled, the
-        // chosen song plays at once and the mix follows.
-        let edits = core.pq.start(list.to_vec(), order_ix, shuffled);
+        let mut edits = core.pq.start(list.to_vec(), order_ix, shuffled);
+        if self.prefs.smart_shuffle && self.smart_shuffle_fits() {
+            let core = self.core.as_mut().expect("core");
+            edits.extend(core.pq.set_smart(true));
+        }
+        let core = self.core.as_mut().expect("core");
         self.player.current = core.rows.get(rowid).cloned();
         self.queue_edits(edits);
         self.queue_mix(cx);
@@ -1643,31 +1669,33 @@ impl Shell {
     pub fn core_start_radio(&mut self, seed: RadioSeed, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let (lib, tx) = (core.lib.clone(), core.events.clone());
-        // A song from Search is already playing, and the radio fills in quietly behind it.
-        if !matches!(seed, RadioSeed::After { .. }) {
+        if !matches!(seed, RadioSeed::Song { announce: false, .. }) {
             self.show_toast_for(tr("Finding similar songs"), Duration::from_secs(20), cx);
         }
         cx.background_executor()
             .spawn(async move {
                 let rows = match &seed {
                     RadioSeed::Artist(id) => lib.artist_similar_rowids(id),
-                    RadioSeed::Song { id, .. } | RadioSeed::After { id, .. } => lib.radio_rowids(id),
+                    RadioSeed::Song { id, .. } => lib.radio_rowids(id),
                 };
                 let _ = tx.unbounded_send(CoreEvent::RadioReady { seed, rows });
             })
             .detach();
     }
 
-    /// Handles the radio for a song played from Search. It becomes the rest of the list, after any
-    /// songs queued meanwhile and before anything Autoplay handed over. A later play or an empty
-    /// answer leaves the queue alone.
-    fn core_radio_after(&mut self, id: String, _rowid: u32, play: u64, rows: Vec<u32>, cx: &mut Context<Self>) {
+    fn core_radio_after(&mut self, id: String, play: u64, announce: bool, rows: Vec<u32>, cx: &mut Context<Self>) {
         let live = self.radio_pending == Some(play) && self.plays == play;
         if self.radio_pending == Some(play) {
             self.radio_pending = None;
         }
+        if announce {
+            self.dismiss_toast(tr("Finding similar songs"));
+        }
         if live && rows.is_empty() {
             self.no_song_radio.insert(id.into());
+            if announce {
+                self.show_toast(tr("The server has no similar songs for that one"), cx);
+            }
         }
         let ended = self.player.status == PlayerStatus::Stopped && self.player.queue_pos + 1 == self.player.queue.len();
         let Some(core) = self.core.as_mut().filter(|_| live && !rows.is_empty() && self.player.station.is_none()) else {
@@ -1778,7 +1806,7 @@ impl Shell {
         let Some(core) = self.core.as_mut() else { return };
         let Some((edits, undo)) = core.pq.clear_list() else { return };
         self.queue_edits(edits);
-        let label = self.player.source.as_ref().map(|s| if s.radio { trf("{name} Radio", &[("name", &s.name)]) } else { s.name.clone() });
+        let label = self.player.source.as_ref().map(crate::view_queue::source_title);
         let text = match &label {
             Some(name) => trf("Cleared {name}", &[("name", name)]),
             None => tr("Up Next cleared").to_string(),
@@ -2163,7 +2191,16 @@ impl Shell {
             }
             "song_radio_id" => {
                 if let Some(rowid) = self.core.as_ref().and_then(|c| c.lib.rowid_for_song(value)) {
-                    self.core_start_radio(RadioSeed::Song { id: value.to_string(), rowid }, cx);
+                    self.song_by_rowid(rowid);
+                    self.core_flush_requests();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            eprintln!("navia: song radio started t={:.0}", crate::testing::since_start_ms());
+                            this.start_song_radio(rowid, cx);
+                        });
+                    })
+                    .detach();
                 }
             }
             // `core=station` plays the first internet radio station and `core=station_stop` stops it.
@@ -2312,6 +2349,62 @@ impl Shell {
                     self.player.queue.len()
                 );
             }
+            "seekend" => {
+                let before = value.parse::<f64>().unwrap_or(10.0);
+                if let Some(song) = self.current_song() {
+                    let at = (f64::from(song.duration_s) - before).max(0.0);
+                    self.core_seek_ms((at * 1000.0) as u64, cx);
+                }
+            }
+            "playpage" => self.play_page_list(0, value.parse().unwrap_or(0), true, cx),
+            "sleep" => {
+                use navia_core::audio::sleep::SleepTimer;
+                let timer = match value {
+                    "song" => Some(SleepTimer::EndOfSong),
+                    "album" => Some(SleepTimer::EndOfAlbum),
+                    "off" => None,
+                    secs => secs.parse::<u64>().ok().map(|s| SleepTimer::After { ms: s * 1000 }),
+                };
+                self.set_sleep_timer(timer, cx);
+            }
+            "sleepreport" => {
+                let snap = self.core.as_ref().map(|c| (c.player.sleep_timer(), c.player.snapshot()));
+                if let Some((sleep, snap)) = snap {
+                    eprintln!("navia: sleep {:?} shown={:?} status={:?} index={:?} volume={:.2}", sleep, self.player.sleep, snap.status, snap.index, snap.volume);
+                }
+            }
+            "sleepmenu" => {
+                let rows = self.sleep_menu_rows();
+                self.open_menu(rows, gpui::point(gpui::px(900.0), gpui::px(700.0)), false, cx);
+            }
+            "playermenu" => self.open_player_menu(gpui::point(gpui::px(900.0), gpui::px(500.0)), false, cx),
+            "smart" => self.set_smart_shuffle(value == "on", cx),
+            "shufflecycle" => {
+                self.cycle_shuffle(cx);
+                eprintln!("navia: shuffle mode {:?}", self.shuffle_mode());
+            }
+            // writes to the playing playlist on the server: test accounts only.
+            "keeprec" => {
+                let Some(core) = self.core.as_ref() else { return };
+                let pos = core.pq.pos();
+                if let Some(i) = core.pq.entries().iter().enumerate().skip(pos + 1).find(|(_, e)| e.kind == navia_core::play_queue::Kind::Recommended).map(|(i, _)| i) {
+                    self.keep_recommended(i, cx);
+                }
+            }
+            "smartreport" => {
+                let Some(core) = self.core.as_ref() else { return };
+                let pos = core.pq.pos();
+                let entries = core.pq.entries();
+                let upcoming = entries.get(pos + 1..).unwrap_or_default();
+                let up: Vec<(usize, u32)> = upcoming.iter().enumerate().filter(|(_, e)| e.kind == navia_core::play_queue::Kind::Recommended).map(|(i, e)| (i, e.song)).collect();
+                let rows: Vec<u32> = up.iter().map(|(_, r)| *r).collect();
+                let names: Vec<String> = core.lib.rows(&rows).into_iter().map(|(_, s)| format!("{} — {}", s.title, s.artist)).collect();
+                let list = core.pq.list_songs();
+                let list_names: Vec<String> = core.lib.rows(&list).into_iter().map(|(_, s)| s.artist.to_string()).collect();
+                eprintln!("navia: smart pref={} on={} shuffle={} list={} upcoming={} recommended at {:?}", self.prefs.smart_shuffle, core.pq.smart(), core.pq.shuffle(), list.len(), upcoming.len(), up.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+                eprintln!("navia: smart picks {names:?}");
+                eprintln!("navia: smart list artists {list_names:?}");
+            }
             "clear_queued" => self.clear_queued(cx),
             "shuffle_queued" => self.shuffle_queued(cx),
             "clear_list" => self.clear_list(cx),
@@ -2385,7 +2478,12 @@ impl Shell {
                         .collect()
                 });
                 eprintln!(
-                    "navia: queue at={} len={} run={} source={:?} engine_at={:?} engine_len={} mine={:?} engine={:?}",
+                    "navia: queue t={:.0} status={:?} position_ms={} volume={:?} toast={:?} at={} len={} run={} source={:?} engine_at={:?} engine_len={} mine={:?} engine={:?}",
+                    crate::testing::since_start_ms(),
+                    snap.as_ref().map(|s| s.status),
+                    snap.as_ref().map_or(0, |s| s.position_ms),
+                    snap.as_ref().map(|s| s.volume),
+                    self.toast.as_ref().map(|t| t.text.clone()),
                     pos,
                     self.player.queue.len(),
                     self.player.queued_run,

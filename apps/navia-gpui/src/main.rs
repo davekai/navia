@@ -8,6 +8,12 @@ mod account;
 mod airplay;
 mod view_airplay;
 mod art;
+mod roundup_export;
+mod roundup_face;
+mod roundup_field;
+mod roundup_slides;
+mod roundup_sound;
+mod view_roundup;
 mod anim_art;
 mod animation;
 mod autoplay;
@@ -17,12 +23,15 @@ mod catalog;
 mod chrome;
 mod assets;
 mod color;
+mod page_tone;
+mod bar_glow;
 mod system_accent;
 mod core_library;
 mod core_player;
 mod deezer_choice;
 mod queue_bridge;
 mod lyrics;
+mod low_power;
 mod mini_player;
 mod view_mini;
 mod model;
@@ -32,11 +41,15 @@ mod sample;
 mod selection;
 mod shell;
 mod shell_data;
+mod sleep_timer;
 mod testing;
 mod theme;
 mod text_field;
 mod thumb_cache;
 mod view_new_playlist;
+mod view_playlist_import;
+mod view_spotify_account;
+mod view_spotify_public;
 mod view_edit_playlist;
 mod quality_badge;
 mod view_playlist_image;
@@ -45,12 +58,15 @@ mod ui;
 mod ui_scroll;
 mod view_bar;
 mod view_search;
+mod view_search_history;
 mod view_rows;
 mod view_playlists;
 mod view_playlist;
 mod view_recommended;
+mod not_recommended;
 mod view_menu;
 mod view_home;
+mod view_artist_pick;
 mod view_liked;
 mod view_discover;
 mod view_for_you;
@@ -71,6 +87,7 @@ mod view_album;
 mod pages;
 mod view_dock;
 mod view_expanded;
+mod view_duet;
 mod view_lyrics;
 mod view_queue;
 mod view_info;
@@ -98,14 +115,18 @@ mod view_songs;
 mod view_topbar;
 mod view_window_buttons;
 mod view_account;
+mod view_update;
 mod autostart;
 mod updates;
 mod memory;
 mod tray;
 mod tray_glue;
 mod app_menu;
+mod desktop;
+mod single_instance;
+mod global_shortcuts;
 
-use gpui::{App, AppContext, Bounds, Entity, Pixels, QuitMode, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, point, px, size};
+use gpui::{App, AppContext, Bounds, Entity, Pixels, QuitMode, Size, TitlebarOptions, WindowAppearance, WindowBounds, WindowDecorations, WindowOptions, point, px, size};
 
 fn window_size() -> (f32, f32) {
     std::env::var("NAVIA_WINDOW")
@@ -118,8 +139,6 @@ fn window_size() -> (f32, f32) {
 }
 
 fn main() {
-    // The installer and uninstaller run Navia with their own arguments. This handles them and exits.
-    #[cfg(target_os = "windows")]
     updates::run_installer_hooks();
     // Answered before touching a display, so packaging can check the binary headless.
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -130,6 +149,8 @@ fn main() {
     navia_core::client::set_app_version(env!("CARGO_PKG_VERSION"));
     i18n::apply(persist::Prefs::load().language.as_deref());
     chrome::require_wayland_session();
+    let Some(instance) = single_instance::claim() else { return };
+    desktop::start_session();
     testing::mark_process_start();
     testing::start_frame_log();
     core_player::limit_allocator_arenas();
@@ -138,10 +159,12 @@ fn main() {
     gpui_platform::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         assets::register_fonts(cx);
         shell::bind_keys(cx);
+        // navia is dark only, so the system frame and backdrop stay dark whatever the system theme.
+        cx.set_window_appearance(Some(WindowAppearance::Dark));
         // closing the window may leave Navia playing in the tray.
         cx.set_quit_mode(QuitMode::Explicit);
         let mut prefs = persist::Prefs::load();
-        if prefs.migrate_to_system_accent() {
+        if prefs.migrate_lyric_sweep() | prefs.migrate_zoom() {
             prefs.save();
         }
         let support = chrome::support();
@@ -149,12 +172,28 @@ fn main() {
         chrome::watch_reduce_motion(cx);
         let shell = shell::Shell::new(prefs, support, cx);
         cx.set_global(KeepShell(shell.clone()));
+        low_power::watch(shell.downgrade(), cx);
+        listen_for_activations(shell.clone(), instance, cx);
         if autostart::started_hidden() {
             show_unless_tray(shell, cx);
         } else {
             open_main_window(shell, None, cx);
         }
     });
+}
+
+fn listen_for_activations(shell: Entity<shell::Shell>, instance: single_instance::Instance, cx: &mut App) {
+    use futures::StreamExt as _;
+    let mut activations = instance.activations;
+    let guard = instance.guard;
+    cx.spawn(async move |cx| {
+        let _guard = guard;
+        while let Some(activation) = activations.next().await {
+            desktop::take_over_activation(activation.token);
+            cx.update(|cx| shell.update(cx, |shell, cx| shell.show_main_window(cx)));
+        }
+    })
+    .detach();
 }
 
 /// while its window is closed to the tray.
@@ -200,11 +239,17 @@ pub fn open_main_window(shell: Entity<shell::Shell>, size_was: Option<Size<Pixel
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(navia_core::client::APP_DISPLAY_NAME.into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
         window_decorations: Some(decorations),
+        // the visible window: Wayland measures it without Navia's shadow margin, Windows without its frame.
+        window_min_size: Some(size(px(theme::size::WINDOW_MIN_W), px(theme::size::WINDOW_MIN_H))),
         app_id: Some(navia_core::client::APP_ID.to_string()),
+        icon: desktop::window_icon(),
+        session_name: Some(desktop::MAIN_WINDOW.to_string()),
         window_background: chrome::window_background(prefs.translucent_on(support.blur)),
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
+        #[cfg(target_os = "windows")]
+        chrome::request_round_corners(window);
         shell.update(cx, |shell, cx| shell.attach_window(window, cx));
         shell
     });
@@ -214,4 +259,5 @@ pub fn open_main_window(shell: Entity<shell::Shell>, size_was: Option<Size<Pixel
         return;
     }
     cx.activate(true);
+    desktop::keep_session(cx);
 }

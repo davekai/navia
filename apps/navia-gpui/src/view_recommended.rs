@@ -51,8 +51,8 @@ impl Shell {
         rec.name = name.clone();
         rec.rows.retain(|r| !held.contains(r));
         let rows: Vec<u32> = rec.rows.iter().copied().filter(|r| !rec.adding.contains(r)).collect();
-        if rows.is_empty() {
-            // First visit, or every suggestion added. Fetch the next batch once the place is near view.
+        let asking = matches!(rec.phase, RecPhase::Asking | RecPhase::Refreshing);
+        if rows.is_empty() && !asking {
             if rec.phase == RecPhase::Shown {
                 rec.phase = RecPhase::Waiting;
             }
@@ -66,19 +66,23 @@ impl Shell {
                 div().into_any_element()
             })];
         }
-        let source = trf("Recommended for {name}", &[("name", name)]);
         let m = PageMetrics::of(layout);
+        let mut blocks = vec![Block::Spacer(m.section_gap), Shell::plain_block(|this, layout, _, cx| this.render_recommended_head(layout, cx))];
+        if asking {
+            blocks.extend((0..navia_core::recommend::SHOWN).map(|_| Shell::plain_block(|this, layout, _, _| this.render_placeholder_table_row(layout))));
+            return blocks;
+        }
+        let source = trf("Recommended for {name}", &[("name", name)]);
         let list = self.add_list(rows.clone());
         self.page.list_sources[list] = Some(navia_core::queue_order::QueueSource { name: source, radio: false, link: Some(navia_core::queue_order::SourceLink::Playlist(id.to_string())) });
         self.recommended_list = Some(list);
-        let mut blocks = vec![Block::Spacer(m.section_gap), Shell::plain_block(|this, layout, _, cx| this.render_recommended_head(layout, cx))];
         blocks.extend((0..rows.len()).map(|pos| Block::Table { list, pos, variant: RowVariant::Full }));
         blocks
     }
 
     /// Fetches the next batch off the UI thread.
     pub fn recommended_fetch(&mut self, cx: &mut Context<Self>) {
-        let Some(core) = self.core.as_ref() else { return };
+        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
         let Some(rec) = self.recommended.as_mut() else { return };
         if matches!(rec.phase, RecPhase::Asking | RecPhase::Refreshing) {
             return;
@@ -86,7 +90,9 @@ impl Shell {
         let refreshing = !rec.rows.is_empty();
         rec.phase = if refreshing { RecPhase::Refreshing } else { RecPhase::Asking };
         rec.generation += 1;
-        let (generation, id, state, lib) = (rec.generation, rec.playlist.to_string(), rec.state.clone(), core.lib.clone());
+        self.invalidate_page();
+        let Some(rec) = self.recommended.as_ref() else { return };
+        let (generation, id, state) = (rec.generation, rec.playlist.to_string(), rec.state.clone());
         let task = cx.background_executor().spawn(async move { lib.recommended_batch(&id, &state) });
         cx.spawn(async move |this, cx| {
             let rows = task.await;
@@ -113,12 +119,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the rows are waiting for Refresh's answer, so they dim.
-    pub fn recommended_refreshing(&self, list: usize) -> bool {
-        self.recommended_list == Some(list) && self.recommended.as_ref().is_some_and(|r| r.phase == RecPhase::Refreshing)
-    }
-
-    /// Adds the song to the end of the playlist, with the usual toast, and removes it from the suggestions.
     pub fn recommended_add(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         let Some(rec) = self.recommended.as_mut() else { return };
         rec.adding.push(song_ix);
@@ -144,10 +144,11 @@ impl Shell {
     fn render_recommended_head(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
-        let busy = self.recommended.as_ref().is_some_and(|r| r.phase == RecPhase::Refreshing);
+        let phase = self.recommended.as_ref().map(|r| r.phase);
+        let busy = matches!(phase, Some(RecPhase::Asking | RecPhase::Refreshing));
         let title = self.section_title(tr("Recommended").into(), None, cx);
         let refresh = small_glass_action(&t, "recommended-refresh")
-            .child(if busy { tr("Refreshing…") } else { tr("Refresh") })
+            .child(if phase == Some(RecPhase::Refreshing) { tr("Refreshing…") } else { tr("Refresh") })
             .when(busy, |d| d.opacity(DISABLED_OPACITY))
             .when(!busy, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.recommended_fetch(cx))));
         div()

@@ -8,6 +8,7 @@ use crate::focus::FocusStop;
 use std::rc::Rc;
 
 use crate::i18n::{tr, trf, trn};
+use crate::model::Artist;
 use crate::pages::{Block, CardItem, PageMetrics, grid_fit};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::{CHIP_GAP, CHIP_H, CONTENT_TOP, FILTER_ROW_GAP, SPLIT_ART, TOPBAR_H};
@@ -78,10 +79,12 @@ impl Shell {
     }
 
     fn count_shown_artists(&mut self) {
-        self.artists_view.shown = match &self.artists_view.matches {
-            Some(ids) => self.artists.iter().filter(|a| ids.contains(&a.id)).count(),
-            None => self.artists.len(),
-        };
+        self.artists_view.shown = self.listed_artists().count();
+    }
+
+    fn listed_artists(&self) -> impl Iterator<Item = (usize, &Artist)> {
+        let matches = self.artists_view.matches.as_ref();
+        self.artists.iter().enumerate().filter(move |(_, a)| a.performer && matches.is_none_or(|ids| ids.contains(&a.id)))
     }
 
     /// The match count after the title while the list is narrowed.
@@ -92,8 +95,8 @@ impl Shell {
 
     pub fn build_artists(&mut self, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
-        if self.artists.is_empty() {
-            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("microphone-stage-regular", tr("No artists yet"), tr("Artists on the server show up here."), false).into_any_element())];
+        if !self.artists.iter().any(|a| a.performer) {
+            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("microphone-stage-regular", tr("No artists"), "", false).into_any_element())];
         }
         // The filter facts are read once the page is first shown.
         if self.artist_filters.wants_index() && self.core.is_some() {
@@ -105,10 +108,7 @@ impl Shell {
             blocks.push(Shell::plain_block(|this, layout, window, cx| this.render_filter_row(FilterPage::Artists, layout, window, cx).map_or_else(|| gpui::div().into_any_element(), |row| row.into_any_element())));
             blocks.push(Block::Spacer(FILTER_ROW_GAP));
         }
-        let shown: Vec<u32> = match &self.artists_view.matches {
-            Some(ids) => self.artists.iter().enumerate().filter(|(_, a)| ids.contains(&a.id)).map(|(i, _)| i as u32).collect(),
-            None => (0..self.artists.len() as u32).collect(),
-        };
+        let shown: Vec<u32> = self.listed_artists().map(|(i, _)| i as u32).collect();
         if shown.is_empty() {
             if self.artist_filters.is_filtering() {
                 blocks.push(Shell::plain_block(|this, _, _, cx| this.render_filters_empty(FilterPage::Artists, cx).into_any_element()));
@@ -159,7 +159,9 @@ impl Shell {
         let art = self.artwork(artist.image.as_ref(), "user-fill", SPLIT_ART, ArtShape::Circle, layout);
         let sub = self.artists_view.counts.as_ref().and_then(|c| c.counts(&artist.id)).map(|c| format!("{} • {}", trn("{count} Album", "{count} Albums", c.albums as usize), song_count(c.songs))).unwrap_or_default();
         let on = self.artists_view.pane.shown() == Some(&artist.id);
-        let id = artist.id.clone();
-        self.split_row("artist-split", ix, on, art, artist.name.clone(), sub.into(), cx, move |this, cx| this.split_select(SplitPage::Artists, id.clone(), cx))
+        let (id, menu_id) = (artist.id.clone(), artist.id.clone());
+        self.split_row("artist-split", ix, on, ix + 1 == shown.len(), art, artist.name.clone(), sub.into(), cx, move |this, cx| this.split_select(SplitPage::Artists, id.clone(), cx))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_artist_menu(menu_id.clone(), event.position, cx)))
+            .into_any_element()
     }
 }

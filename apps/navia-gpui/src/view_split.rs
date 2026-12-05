@@ -145,7 +145,7 @@ impl Shell {
 
     /// One row of the split list: a picture, a title and a quiet line. `on` while its page is shown.
     #[allow(clippy::too_many_arguments)]
-    pub fn split_row(&mut self, id: &'static str, ix: usize, on: bool, art: AnyElement, title: SharedString, sub: SharedString, cx: &mut Context<Self>, action: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> AnyElement {
+    pub fn split_row(&mut self, id: &'static str, ix: usize, on: bool, last: bool, art: AnyElement, title: SharedString, sub: SharedString, cx: &mut Context<Self>, action: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> gpui::Stateful<gpui::Div> {
         let t = self.theme;
         div()
             .id((id, ix))
@@ -161,8 +161,7 @@ impl Shell {
             .child(div().absolute().left(px(0.0)).right(px(0.0)).top(t.s(SPLIT_ROW_INSET)).bottom(t.s(SPLIT_ROW_INSET)).rounded(t.s(R_MD)).when(on, |d| d.bg(t.hover())))
             .child(div().relative().flex_none().child(art))
             .child(div().relative().min_w(px(0.0)).line_height(relative(1.32)).child(div().id("name").truncate().font_weight(FontWeight::MEDIUM).child(title.clone()).full_text_tip(&t, title)).child(div().id("sub").truncate().text_color(t.t2()).child(sub.clone()).full_text_tip(&t, sub)))
-            .child(div().absolute().left(t.s(SPLIT_LINE_FROM)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
-            .into_any_element()
+            .when(!last, |d| d.child(div().absolute().left(t.s(SPLIT_LINE_FROM)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))
     }
 
     /// Shows a row's item beside the list.

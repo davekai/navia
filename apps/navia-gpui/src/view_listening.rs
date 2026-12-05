@@ -115,11 +115,10 @@ impl Shell {
         let label = if f.song.is_some() {
             trf("{user} on Spotify: {song} by {artist}", &[("user", &name), ("song", &track.song), ("artist", &artist)])
         } else {
-            trf("{user} on Spotify: {song} by {artist}. Not in your library.", &[("user", &name), ("song", &track.song), ("artist", &artist)])
+            trf("{user} on Spotify: {song} by {artist}. Not in the library.", &[("user", &name), ("song", &track.song), ("artist", &artist)])
         };
         let in_library = f.song.is_some();
-        // Put "Not in your library" before the song so it shows even when the line truncates.
-        let sub_line = if in_library { song_line } else { format!("{} · {song_line}", tr("Not in your library")) };
+        let sub_line = if in_library { song_line } else { format!("{} · {song_line}", tr("Not in the library")) };
         let group_name = SharedString::from(format!("friend-{k}"));
         let row = div()
             .id(("friend-row", k))
@@ -201,9 +200,9 @@ impl Shell {
         let artist = track.artist_line();
         let vars = [("user", name.as_str()), ("song", track.song.as_str()), ("artist", artist.as_str())];
         let what = if friend.song.is_some() {
-            trf("{user} is playing “{song}” by {artist} on Spotify. You’ll hear it from your library, from the same moment, and follow along as they change songs.", &vars)
+            trf("{user} is playing “{song}” by {artist} on Spotify. You’ll hear it from the library, from the same moment, and follow along as they change songs.", &vars)
         } else {
-            trf("{user} is playing “{song}” by {artist} on Spotify, which isn’t in your library. You’ll hear their next song that is, from the same moment.", &vars)
+            trf("{user} is playing “{song}” by {artist} on Spotify, which isn’t in the library. You’ll hear their next song that is, from the same moment.", &vars)
         };
         let own = if self.listen.following.is_some() || self.player.station.is_some() { None } else { self.player.current.as_ref().map(|s| s.title.clone()) };
         let waits = match own {
@@ -228,7 +227,7 @@ impl Shell {
                         .child(crate::ui::dialog_title(&t, trf("Listen along with {user}?", &[("user", &name)])))
                         .child(crate::ui::dialog_text(&t, what))
                         .child(crate::ui::dialog_text(&t, format!("{waits} {}", tr("Playing, pausing or skipping yourself stops listening along."))))
-                        .child(crate::ui::dialog_note(&t, tr("Songs that aren’t in your library are skipped. Navia reads only what your friend shares through Lanyard, and nothing you play is shared with them.")))
+                        .child(crate::ui::dialog_note(&t, tr("Songs that aren’t in the library are skipped. Navia reads only what your friend shares through Lanyard, and nothing you play is shared with them.")))
                         .child(crate::ui::dialog_actions(&t).child(cancel).child(go)),
                 )
                 .into_any_element(),

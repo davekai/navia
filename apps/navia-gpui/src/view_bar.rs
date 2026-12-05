@@ -52,8 +52,11 @@ pub fn bar_fit(width: f32, can_dock: bool) -> BarFit {
     }
 }
 
+pub fn bar_width_tokens(t: &crate::theme::Theme, area: gpui::Pixels) -> f32 {
+    (f32::from(area - t.panel_gap() * 2.0) / t.token_scale()).clamp(240.0, BAR_W)
+}
+
 impl Shell {
-    /// the bar and the side player, each while it's in or sliding. the bar keeps the centre and width it has without
     /// the dock's room, so it only moves down.
     pub fn render_player_forms(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -61,14 +64,14 @@ impl Shell {
         let mut forms = div().relative().size_full();
         if layout.bar_shown > 0.0 {
             let bar_layout = Layout { main_width: area, ..layout.clone() };
-            forms = forms.child(self.render_bar_glow(&bar_layout)).child(self.render_bar(&bar_layout, cx));
+            forms = forms.child(self.render_bar_under_blur(&bar_layout)).child(self.render_bar_glow(&bar_layout, cx)).child(self.render_bar(&bar_layout, cx));
         }
         if layout.dock_shown > 0.0 {
             crate::focus::set_section(crate::focus::SECTION_DOCK);
             let dock = self.render_dock(layout, cx);
-            let (left, rest) = (area - layout.dock_room, area - layout.dock_width - t.s(WINDOW_INSET));
+            let (left, rest) = (area - layout.dock_room, area - layout.dock_width - t.panel_gap());
             let slot = crate::animation::at_left(div().absolute().top_0().bottom_0(), left, rest, layout.scale);
-            forms = forms.child(slot.w(layout.dock_width + t.s(WINDOW_INSET)).flex().flex_row().child(dock));
+            forms = forms.child(slot.w(layout.dock_width + t.panel_gap()).flex().flex_row().child(dock));
         }
         forms.into_any_element()
     }
@@ -76,19 +79,11 @@ impl Shell {
     pub fn render_bar(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(song) = self.current_song().cloned() else { return div().into_any_element() };
-        let width_tokens = (f32::from(layout.main_width) / t.token_scale() - 28.0).clamp(240.0, BAR_W);
+        let width_tokens = bar_width_tokens(&t, layout.main_width);
         let width = t.s(width_tokens);
         // Narrowing drops extras in order. The expanded player keeps all of them.
         let can_dock = self.can_dock(layout);
         let fit = bar_fit(width_tokens, can_dock);
-        // `NAVIA_BAR_LOG=1` logs the play controls' center against the bar's.
-        let measure = std::env::var_os("NAVIA_BAR_LOG").is_some().then(|| (self.bounds_store("bar-measure"), self.bounds_store("bar-measure-transport")));
-        if let Some((bar, transport)) = &measure {
-            let (bar, transport) = (*bar.borrow(), *transport.borrow());
-            if bar.size.width > px(0.0) {
-                eprintln!("navia: bar {:.1} wide, transport centre {:+.2} from the bar's, {fit:?}", f32::from(bar.size.width), f32::from(transport.center().x - bar.center().x));
-            }
-        }
         let (show_extras, show_optional, show_modes, show_side) = (fit.extras, fit.optional, fit.modes, fit.side);
         let art_px = (f32::from(t.s(BAR_ART)) * layout.scale).round() as u32;
         let (song_swap, song_ticker) = self.song_swap("bar-song", &song);
@@ -164,11 +159,13 @@ impl Shell {
         // while the pointer is over the block.
         let (shown, raise_ticker) = crate::ui::ease_to("bar-raise", self.bar_raise.raised || matches!(self.dragging, Some(crate::shell::Drag::Seek)), motion::HOVER_IN, motion::HOVER_EASE);
         self.bar_raise.shown = shown;
-        let (title, bar_artists) = self.player_names(&song, ("bar-title", "bar-artist"), crate::marquee::Host::Player, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), (1.0 - shown) * song_swap.shown, cx);
-        let leaving_names = song_swap.leaving.as_ref().map(|old| self.leaving_names(&old.0, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), (1.0 - shown) * (1.0 - song_swap.shown)));
+        let rows_dim = 1.0 - (1.0 - BAR_ROWS_DIM) * shown;
+        let (title, bar_artists) = self.player_names(&song, ("bar-title", "bar-artist"), crate::marquee::Host::Player, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), crate::marquee::Look { opacity: song_swap.shown, blur: t.s(BAR_ROWS_BLUR) * shown, dim: rows_dim, links: shown == 0.0 }, cx);
+        let leaving_names = song_swap.leaving.as_ref().map(|old| self.leaving_names(&old.0, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), 1.0 - song_swap.shown));
         let bar_title = crate::ui::titled(&t, div().font_weight(FontWeight::MEDIUM).flex().min_w(px(0.0)).overflow_hidden().text_color(title_color).child(title), song.explicit && !station, TEXT_MD).flex_shrink(1.0).into_any_element();
         let badge_narrow = width_tokens < OUTPUT_BADGE_NARROW;
         let badge = self.quality_badge(true, width_tokens < QUALITY_BADGE_NARROW, dim, cx);
+        let sleep_badge = self.sleep_badge("sleep-badge-bar", dim, cx);
         let title_row = div()
             .flex()
             .flex_row()
@@ -178,7 +175,7 @@ impl Shell {
             .min_w(px(0.0))
             .text_color(dim)
             .child(div().flex().flex_1().min_w(px(0.0)).child(bar_title))
-            .when(shown < 1.0, |d| d.children(badge))
+            .when(shown < 1.0, |d| d.children(sleep_badge).children(badge))
             .when_some(self.private_badge(), |d, badge| d.child(badge))
             .when_some(self.output_badge(true, badge_narrow, dim), |d, badge| d.child(badge));
         let rows = div()
@@ -195,8 +192,10 @@ impl Shell {
             .relative()
             .child(song_ticker)
             .children(leaving_names)
-            .child(title_row.opacity((1.0 - shown) * song_swap.shown))
-            .when(!song.artist.is_empty() || station, |d| d.child(div().flex().min_w(px(0.0)).text_size(t.text(TEXT_SM)).text_color(dim).child(bar_artists)));
+            .child(title_row.opacity(song_swap.shown))
+            .when(!song.artist.is_empty() || station, |d| d.child(div().flex().min_w(px(0.0)).text_size(t.text(TEXT_SM)).text_color(dim).child(bar_artists)))
+            .opacity(rows_dim)
+            .when(shown > 0.0, |d| d.blur(t.s(BAR_ROWS_BLUR) * shown));
         // under the pointer it grows and shows the shared art overlay with the expand glyph.
         let art_hover = crate::ui::ink("bar-art").amount;
         let art_button = div()
@@ -208,7 +207,8 @@ impl Shell {
             .child(art_el)
             .children(crate::ui::art_overlay(&t, "bar-art", t.s(R_SM), "nv-expand", BAR_ART_EXPAND))
             .paint_scale(1.0 + (BAR_ART_GROW - 1.0) * art_hover)
-            .opacity(1.0 - (1.0 - BAR_ROWS_DIM) * shown)
+            .opacity(rows_dim)
+            .when(shown > 0.0, |d| d.blur(t.s(BAR_ROWS_BLUR) * shown))
             .tooltip(crate::ui::tip(&t, tr("Expand player")))
             .stop(&t)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -243,7 +243,7 @@ impl Shell {
             .id("player-bar")
             .absolute()
             .left(px((f32::from(layout.main_width) - f32::from(width)) / 2.0))
-            .map(|bar| crate::animation::at_bottom(bar, t.s(WINDOW_INSET) - t.s(BAR_H + WINDOW_INSET) * (1.0 - layout.bar_shown), t.s(WINDOW_INSET), layout.scale))
+            .map(|bar| crate::animation::at_bottom(bar, t.panel_gap() - (t.s(BAR_H) + t.panel_gap()) * (1.0 - layout.bar_shown), t.panel_gap(), layout.scale))
             .w(width)
             .h(t.s(BAR_H))
             .flex()
@@ -253,7 +253,6 @@ impl Shell {
             .map(|d| crate::ui::glass_layers(d, &t, t.s(R_LG), BAR_BLUR, BAR_SATURATION, t.bar_glass(), t.bar_fill(), crate::ui::edge_and(crate::ui::shadow_float(&t))))
             .occlude()
             .children(self.drop_mark("bar", crate::song_drop::SongTarget::Surface, R_LG, 0.0))
-            .when_some(measure.as_ref().map(|m| m.0.clone()), |d, store| d.child(crate::ui_controls::track_bounds(store)))
             .child(half().h_full().child(block))
             .child(
                 div()
@@ -266,8 +265,6 @@ impl Shell {
                     .relative()
                     .h_full()
                     .when_some(self.render_player_chip(true, dim, fg, cx), |d, chip| d.child(chip))
-                    .when_some(measure.as_ref().map(|m| m.1.clone()), |d, store| d.child(crate::ui_controls::track_bounds(store)))
-                    // Exactly centered, since the halves are equal.
                     .mx(t.s(GAP))
                     .when_some(shuffle, |d, b| d.child(b))
                     .child(transport_button("bar-prev", "Previous", "rewind-fill", SKIP, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.previous(cx)))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)))))

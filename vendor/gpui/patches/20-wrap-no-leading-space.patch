@@ -1,0 +1,313 @@
+--- a/crates/gpui/src/text_system/line_layout.rs
++++ b/crates/gpui/src/text_system/line_layout.rs
+@@ -244,6 +244,13 @@
+                 continue;
+             }
+ 
++            // whitespace after the first text hangs past the edge rather than starting a row
++            let hangs = current_segment.is_some()
++                && text[index..]
++                    .chars()
++                    .next()
++                    .is_some_and(super::line_wrapper::hangs_at_wrap);
++
+             if byte != b' '
+                 && current_segment
+                     .as_ref()
+@@ -269,7 +276,7 @@
+             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
+             let width = next_x - last_boundary_x;
+ 
+-            if width > wrap_width && boundary > last_boundary {
++            if width > wrap_width && boundary > last_boundary && !hangs {
+                 // When used line_clamp, we should limit the number of lines.
+                 if let Some(max_lines) = max_lines
+                     && boundaries.len() >= max_lines.saturating_sub(1)
+@@ -972,6 +979,84 @@
+         );
+     }
+ 
++    fn monospace_layout(text: &str) -> LineLayout {
++        let mut layout = make_layout(
++            (0..text.len())
++                .map(|index| glyph_at(index as f32 * 10., index))
++                .collect(),
++        );
++        layout.width = px(text.len() as f32 * 10.);
++        layout.len = text.len();
++        layout
++    }
++
++    #[test]
++    fn test_wrap_hangs_overflowing_spaces() {
++        // "Fleetwood" fills the row: the spaces after it hang and "Mac" starts the next row
++        for (text, wrap_width, expected) in [
++            ("Fleetwood Mac", 90., 10),
++            ("Fleetwood   Mac", 90., 12),
++            ("Fleetwood   Mac", 100., 12),
++            ("a Fleetwood Mac", 110., 12),
++        ] {
++            let layout = monospace_layout(text);
++            assert_eq!(
++                layout
++                    .compute_wrap_boundaries(text, px(wrap_width), None, &mut WrapScratch::default())
++                    .as_slice(),
++                &[WrapBoundary {
++                    run_ix: 0,
++                    glyph_ix: expected
++                }],
++                "{text:?} at {wrap_width}",
++            );
++        }
++
++        // leading spaces before any text still wrap as before
++        let text = "    ab";
++        assert_eq!(
++            monospace_layout(text)
++                .compute_wrap_boundaries(text, px(20.), None, &mut WrapScratch::default())
++                .as_slice(),
++            &[
++                WrapBoundary { run_ix: 0, glyph_ix: 2 },
++                WrapBoundary { run_ix: 0, glyph_ix: 4 },
++            ],
++        );
++    }
++
++    #[test]
++    fn test_hanging_space_keeps_hit_testing_and_positions() {
++        let text = "Fleetwood   Mac";
++        let layout = monospace_layout(text);
++        let wrap_boundaries =
++            layout.compute_wrap_boundaries(text, px(90.), None, &mut WrapScratch::default());
++        let wrapped = WrappedLineLayout {
++            unwrapped_layout: Arc::new(layout),
++            wrap_boundaries,
++            wrap_width: Some(px(90.)),
++        };
++        let line_height = px(20.);
++        // the second row starts at "M", byte 12
++        assert_eq!(
++            wrapped.closest_index_for_position(point(px(0.), px(25.)), line_height),
++            Ok(12)
++        );
++        assert_eq!(
++            wrapped.position_for_index(13, line_height),
++            Some(point(px(10.), px(20.)))
++        );
++        // the hanging spaces stay on the first row, past its text
++        assert_eq!(
++            wrapped.position_for_index(10, line_height),
++            Some(point(px(100.), px(0.)))
++        );
++        assert_eq!(
++            wrapped.index_for_position(point(px(95.), px(5.)), line_height),
++            Ok(9)
++        );
++    }
++
+     #[test]
+     fn test_force_width_latin_unchanged() {
+         let cell_width = px(8.);
+--- a/crates/gpui/src/text_system/line_wrapper.rs
++++ b/crates/gpui/src/text_system/line_wrapper.rs
+@@ -140,6 +140,10 @@
+                     last_candidate_ix = ix;
+                     last_candidate_width = width;
+                 }
++                // whitespace after the line's first text hangs past the edge, so a wrapped row
++                // never starts with the space that overflowed
++                let hangs = first_non_whitespace_ix.is_some()
++                    && matches!(candidate, WrapBoundaryCandidate::Char { character } if hangs_at_wrap(character));
+                 let item_width = match candidate {
+                     WrapBoundaryCandidate::Char { character: c } => {
+                         if c == '\n' {
+@@ -165,7 +169,7 @@
+                 };
+ 
+                 width += item_width;
+-                if width > wrap_width && grapheme_index > last_wrap_ix {
++                if width > wrap_width && grapheme_index > last_wrap_ix && !hangs {
+                     let wrap_at_candidate = last_candidate_ix > last_wrap_ix
+                         && width - last_candidate_width <= wrap_width;
+ 
+@@ -484,6 +488,9 @@
+                 last_candidate_width = width;
+             }
+ 
++            // as in `wrap_line`: trailing whitespace hangs instead of wrapping or truncating
++            let hangs = hangs_at_wrap(c) && first_non_whitespace_ix.is_some();
++
+             if c != ' ' && first_non_whitespace_ix.is_none() {
+                 first_non_whitespace_ix = Some(ix);
+             }
+@@ -492,7 +499,7 @@
+ 
+             if line < max_lines - 1 {
+                 // Before the last line: replicate wrap_line's boundary logic.
+-                if width > wrap_width && ix > last_wrap_ix {
++                if width > wrap_width && ix > last_wrap_ix && !hangs {
+                     if let (None, Some(first_nw)) = (indent, first_non_whitespace_ix) {
+                         indent = Some(Self::MAX_INDENT.min((first_nw - last_wrap_ix) as u32));
+                     }
+@@ -520,7 +527,7 @@
+                     truncate_ix = ix + c.len_utf8();
+                 }
+ 
+-                if width > wrap_width {
++                if width > wrap_width && !hangs {
+                     let truncated = text[..truncate_ix]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+                     let result = SharedString::from(format!("{truncated}{truncation_affix}"));
+@@ -559,6 +566,12 @@
+     }
+ }
+ 
++/// whitespace that stays at the end of a row when it overflows, instead of starting the next
++/// row. leading whitespace before a paragraph's first text keeps wrapping as before.
++pub(crate) fn hangs_at_wrap(character: char) -> bool {
++    character != '\n' && character.is_whitespace()
++}
++
+ #[inline(always)]
+ fn width_for_char(
+     char_widths: &mut CharWidthCache,
+@@ -939,6 +952,71 @@
+     }
+ 
+     #[test]
++    fn test_wrap_line_hangs_overflowing_spaces() {
++        let mut wrapper = build_wrapper();
++        wrapper.char_widths.ascii.fill(Some(px(1.)));
++
++        // "Fleetwood" fills the row: the spaces after it hang and "Mac" starts the next row
++        for (text, width, expected) in [
++            ("Fleetwood Mac", 9., vec![10]),
++            ("Fleetwood   Mac", 9., vec![12]),
++            ("Fleetwood   Mac", 10., vec![12]),
++            ("a Fleetwood Mac", 11., vec![12]),
++            ("Fleetwood Mac Bandwagon", 9., vec![10, 14]),
++        ] {
++            let fragments = [LineFragment::text(text)];
++            let boundaries: Vec<_> = wrapper
++                .wrap_line(&fragments, px(width), IndentAdjustment::NoIndent)
++                .map(|boundary| boundary.ix)
++                .collect();
++            assert_eq!(boundaries, expected, "{text:?} at {width}");
++            for ix in boundaries {
++                assert!(!text[ix..].starts_with(' '), "{text:?} row starts with a space");
++            }
++        }
++
++        // leading spaces before any text still wrap as before
++        assert_eq!(
++            wrapper
++                .wrap_line(
++                    &[LineFragment::text("    ab")],
++                    px(2.),
++                    IndentAdjustment::NoIndent
++                )
++                .map(|boundary| boundary.ix)
++                .collect::<Vec<_>>(),
++            vec![2, 4]
++        );
++    }
++
++    #[test]
++    fn test_truncate_wrapped_line_hangs_overflowing_spaces() {
++        let mut wrapper = build_wrapper();
++        wrapper.char_widths.ascii.fill(Some(px(1.)));
++        wrapper.char_widths.other.insert('…', px(1.));
++
++        // "Mac Bands" fills the second row once the space stays on the first
++        let text = SharedString::from("Fleetwood Mac Bands");
++        let runs = [TextRun {
++            len: text.len(),
++            ..Default::default()
++        }];
++        let (result, _) =
++            wrapper.truncate_wrapped_line(text.clone(), px(9.), 2, "…", &runs, TruncateFrom::End);
++        assert_eq!(result, text);
++
++        // a space overflowing the last row doesn't truncate on its own
++        let text = SharedString::from("Fleetwood Mac Bands ");
++        let runs = [TextRun {
++            len: text.len(),
++            ..Default::default()
++        }];
++        let (result, _) =
++            wrapper.truncate_wrapped_line(text.clone(), px(9.), 2, "…", &runs, TruncateFrom::End);
++        assert_eq!(result, text);
++    }
++
++    #[test]
+     fn test_wrap_line() {
+         let mut wrapper = build_wrapper();
+ 
+@@ -1048,11 +1126,8 @@
+                     IndentAdjustment::default()
+                 )
+                 .collect::<Vec<_>>(),
+-            &[
+-                Boundary::new(5, 0),
+-                Boundary::new(9, 0),
+-                Boundary::new(11, 0)
+-            ],
++            // the space after the second element hangs, so the element stays on its row
++            &[Boundary::new(5, 0), Boundary::new(11, 0)],
+         );
+ 
+         // Test with element at the beginning and text afterward
+@@ -1088,10 +1163,11 @@
+                     IndentAdjustment::default()
+                 )
+                 .collect::<Vec<_>>(),
++            // the space after the element hangs on its row instead of starting the next
+             &[
+                 Boundary::new(6, 0),
+                 Boundary::new(11, 0),
+-                Boundary::new(12, 0),
++                Boundary::new(13, 0),
+                 Boundary::new(18, 0)
+             ],
+         );
+@@ -1105,7 +1181,8 @@
+                     IndentAdjustment::default()
+                 )
+                 .collect::<Vec<_>>(),
+-            &[Boundary::new(12, 0),], // special chars above take up 3, 2 and 3 bytes, so boundary ends up at 12
++            // special chars above take up 3, 2 and 3 bytes; the space at 12 hangs, so "e" starts the row
++            &[Boundary::new(13, 0),],
+         );
+     }
+ 
+@@ -1837,16 +1914,13 @@
+ 
+         // When base_indent + extra fits within wrap width (6 + 2 + 2 <= 10),
+         // the extra indent is applied and not clamped.
+-        // Spaces count toward the width, so the separators occupy their own rows
+-        // rather than overflowing the preceding row or splitting the following word.
++        // a separator that overflows hangs at the end of its row, so no row starts with it.
+         //
+         // Expected wrapped lines (10 columns):
+         //   |      ab  |  (row 0: 6 spaces + "ab ", len 9)
+-        //   |        cd|  (row 1: 8 spaces + "cd", len 10)
+-        //   |          |  (row 2: 8 spaces + " ", len 9)
+-        //   |        ef|  (row 3: 8 spaces + "ef", len 10)
+-        //   |          |  (row 4: 8 spaces + " ", len 9)
+-        //   |        gh|  (row 5: 8 spaces + "gh", len 10)
++        //   |        cd| (row 1: 8 spaces + "cd ", the space hanging)
++        //   |        ef| (row 2: 8 spaces + "ef ", the space hanging)
++        //   |        gh|  (row 3: 8 spaces + "gh", len 10)
+         assert_eq!(
+             wrapper
+                 .wrap_line(
+@@ -1857,9 +1931,7 @@
+                 .collect::<Vec<_>>(),
+             &[
+                 Boundary::new(9, 8),
+-                Boundary::new(11, 8),
+                 Boundary::new(12, 8),
+-                Boundary::new(14, 8),
+                 Boundary::new(15, 8),
+             ]
+         );

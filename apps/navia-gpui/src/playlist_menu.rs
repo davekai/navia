@@ -1,52 +1,49 @@
-//! a playlist's right-click menu, and Delete Playlist with its dialog.
+
+use std::rc::Rc;
 
 use gpui::{Context, Pixels, Point, SharedString};
 use navia_core::library::collections::CollectionKind;
+use navia_core::queue_order::{QueueSource, SourceLink};
 
 use crate::i18n::{tr, trf};
 use crate::pages::Route;
 use crate::shell::Shell;
 use crate::view_connect::Confirm;
-use crate::view_menu::MenuRow;
+use crate::view_menu::{MenuIcon, MenuRow, PickedSongs, SongList, Submenu};
 
 impl Shell {
-    /// editing and deleting only where the user can edit (admins count).
     pub fn playlist_menu_rows(&self, id: &SharedString) -> Vec<MenuRow> {
         let Some(p) = self.playlists_full.iter().find(|p| &p.id == id).cloned() else { return Vec::new() };
         let has_songs = p.song_count > 0;
-        let play = |label: &'static str, icon: &'static str, shuffle: bool| {
-            if !has_songs {
-                return MenuRow::disabled(label, icon, tr("No songs to play"));
-            }
-            let id = p.id.clone();
-            MenuRow::item(label, icon, move |this, cx| this.play_playlist(id.clone(), shuffle, cx))
-        };
-        let download = if !has_songs {
-            MenuRow::disabled(tr("Download"), "arrow-down-regular", tr("No songs to download"))
-        } else {
-            let (id, name) = (p.id.clone(), p.name.clone());
-            let on = self.collection_status(CollectionKind::Playlist, &p.id).is_some();
-            let (label, icon) = if on { (tr("Remove Download"), "x-regular") } else { (tr("Download"), "arrow-down-regular") };
-            MenuRow::item(label, icon, move |this, cx| this.toggle_collection_download(CollectionKind::Playlist, id.clone(), name.clone(), cx))
-        };
-        // stored songs only: a right-click never asks the server for a playlist.
-        let songs = self.library.as_ref().map(|l| l.stored_playlist_songs(id)).unwrap_or_default();
-        let mut rows = vec![
-            play(tr("Play"), "play-regular", false),
-            play(tr("Shuffle"), "shuffle-regular", true),
-            MenuRow::Divider,
-            download,
-            self.share_row(navia_core::shares::ShareKind::Playlist, p.id.clone()),
-            self.add_to_playlist_row(tr("Add to Playlist"), songs, p.name.clone()),
-            self.info_row(crate::view_info::InfoTarget::Playlist(p.id.clone())),
-        ];
-        rows.extend(self.pin_row(&p.id));
+        let play_id = p.id.clone();
+        let fetch_id = p.id.clone();
+        let mut tail: Vec<MenuRow> = self.pin_row(&p.id).into_iter().collect();
         if p.owned {
-            rows.push(MenuRow::Divider);
-            rows.push(self.edit_details_row(&p.id));
-            rows.push(self.delete_playlist_row(&p.id));
+            tail.push(MenuRow::Divider);
+            tail.push(self.edit_details_row(&p.id));
+            tail.push(self.delete_playlist_row(&p.id));
         }
-        rows
+        let fetch: PickedSongs = Rc::new(move |this, act, cx| {
+            let read = Box::new(move |this: &mut Shell, songs: Vec<u32>, cx: &mut Context<Shell>| {
+                if !songs.is_empty() {
+                    act(this, songs, cx)
+                }
+            });
+            this.with_playlist_songs(fetch_id.clone(), read, cx)
+        });
+        self.list_rows(
+            &[],
+            SongList {
+                download: Some(self.collection_download_row(CollectionKind::Playlist, &p.id, &p.name, has_songs)),
+                fetch: Some(fetch),
+                play: Some(Rc::new(move |this, shuffle, cx| this.play_playlist(play_id.clone(), shuffle, cx))),
+                playable: Some(has_songs),
+                share: Some(self.share_row(navia_core::shares::ShareKind::Playlist, p.id.clone())),
+                info: Some(self.info_row(crate::view_info::InfoTarget::Playlist(p.id.clone()))),
+                tail,
+                ..SongList::new(QueueSource { name: p.name.to_string(), radio: false, link: Some(SourceLink::Playlist(p.id.to_string())) })
+            },
+        )
     }
 
     pub fn open_playlist_menu(&mut self, id: SharedString, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -55,35 +52,119 @@ impl Shell {
             return;
         }
         self.open_menu(rows, position, false, cx);
-        if let Some(menu) = self.menu.as_mut() {
-            menu.playlist = Some(id.clone());
+    }
+
+    pub fn album_menu_rows(&mut self, id: &SharedString) -> Vec<MenuRow> {
+        let Some(album) = self.albums.iter().find(|a| &a.id == id).cloned() else { return Vec::new() };
+        let songs = self.album_tracks_cached(&album.id);
+        let starred = self.album_starred(&album.id);
+        let star = album.id.clone();
+        self.list_rows(
+            &songs,
+            SongList {
+                favorite: Some(SongList::heart(starred, move |this, cx| this.toggle_album_star(&star, cx))),
+                download: Some(self.collection_download_row(CollectionKind::Album, &album.id, &album.name, !songs.is_empty())),
+                artist: Some(self.album_artist_row(&album)),
+                share: Some(self.share_row(navia_core::shares::ShareKind::Album, album.id.clone())),
+                info: Some(self.info_row(crate::view_info::InfoTarget::Album(album.id.clone()))),
+                ..SongList::new(QueueSource { name: album.name.to_string(), radio: false, link: Some(SourceLink::Album(album.id.to_string())) })
+            },
+        )
+    }
+
+    pub fn open_album_menu(&mut self, id: SharedString, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let rows = self.album_menu_rows(&id);
+        if !rows.is_empty() {
+            self.open_menu(rows, position, false, cx);
         }
-        // fetched as its page would be so Add to Playlist fills in; not in test and read-only runs, since fetching
-        // a smart playlist changes it on the server.
-        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
-        if crate::core_library::read_only_run() {
+    }
+
+    pub fn artist_menu_rows(&self, id: &SharedString) -> Vec<MenuRow> {
+        let Some(artist) = self.artists.iter().find(|a| &a.id == id).cloned() else { return Vec::new() };
+        let starred = self.artist_starred(&artist.id);
+        let (star, radio, songs) = (artist.id.clone(), artist.id.clone(), artist.id.clone());
+        let fetch: PickedSongs = Rc::new(move |this, act, cx| {
+            let found = this.artist_playable(&songs);
+            if !found.is_empty() {
+                act(this, found, cx)
+            }
+        });
+        let mut radios = vec![MenuRow::item(tr("Artist Radio"), "radio-regular", move |this, cx| this.start_artist_radio(&radio, cx))];
+        radios.extend(self.not_recommended_artist_row(artist.id.clone(), artist.name.clone()));
+        self.list_rows(
+            &[],
+            SongList {
+                favorite: Some(SongList::heart(starred, move |this, cx| this.toggle_artist_star(&star, cx))),
+                downloads: false,
+                fetch: Some(fetch),
+                playable: Some(true),
+                radio: radios,
+                share: Some(self.share_row(navia_core::shares::ShareKind::Artist, artist.id.clone())),
+                info: Some(self.info_row(crate::view_info::InfoTarget::Artist(artist.id.clone()))),
+                ..SongList::new(QueueSource { name: artist.name.to_string(), radio: false, link: Some(SourceLink::Artist(artist.id.to_string())) })
+            },
+        )
+    }
+
+    pub fn open_artist_menu(&mut self, id: SharedString, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let rows = self.artist_menu_rows(&id);
+        if !rows.is_empty() {
+            self.open_menu(rows, position, false, cx);
+        }
+    }
+
+    fn album_artist_row(&self, album: &crate::model::Album) -> MenuRow {
+        let mut credited: Vec<(SharedString, SharedString)> = match self.artist_named(&album.artist) {
+            Some(a) => vec![(a.name.clone(), a.id.clone())],
+            None => crate::song_links::split_credit(&album.artist)
+                .into_iter()
+                .filter(|(_, is_name)| *is_name)
+                .filter_map(|(piece, _)| self.artist_named(&SharedString::from(piece)).map(|a| (a.name.clone(), a.id.clone())))
+                .collect(),
+        };
+        credited.dedup_by(|a, b| a.1 == b.1);
+        if credited.len() > 1 {
+            let items = credited.into_iter().map(|(name, id)| MenuRow::plain(name, move |this, cx| this.navigate(Route::Artist(id.clone()), cx))).collect();
+            return MenuRow::submenu(tr("Go to Artist"), "microphone-stage-regular", Submenu { lead: Vec::new(), items, find: None, empty: None });
+        }
+        match credited.into_iter().next().map(|(_, id)| id).or_else(|| album.artist_id.clone()) {
+            Some(id) => MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx)),
+            None => MenuRow::plain_off(tr("Go to Artist")).with_icon("microphone-stage-regular"),
+        }
+    }
+
+    fn collection_download_row(&self, kind: CollectionKind, id: &SharedString, name: &SharedString, has_songs: bool) -> MenuRow {
+        if !has_songs {
+            return MenuRow::disabled(tr("Download"), "arrow-down-regular", tr("No songs to download")).quick(MenuIcon::Named("arrow-down-regular"));
+        }
+        let (id, name) = (id.clone(), name.clone());
+        let on = self.collection_status(kind, &id).is_some();
+        let row = MenuRow::item(if on { tr("Remove Download") } else { tr("Download") }, if on { "x-regular" } else { "arrow-down-regular" }, move |this, cx| {
+            this.toggle_collection_download(kind, id.clone(), name.clone(), cx)
+        });
+        row.quick(if on { MenuIcon::Downloaded } else { MenuIcon::Named("arrow-down-regular") })
+    }
+
+    pub fn with_playlist_songs(&mut self, id: SharedString, act: Box<dyn FnOnce(&mut Shell, Vec<u32>, &mut Context<Shell>)>, cx: &mut Context<Self>) {
+        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else {
+            let songs = self.library.as_ref().map(|l| l.stored_playlist_songs(&id)).unwrap_or_default();
+            act(self, songs, cx);
             return;
-        }
+        };
         let key = id.to_string();
+        let fetch = !crate::core_library::read_only_run();
         cx.spawn(async move |this, cx| {
-            let fetched = cx
-                .background_executor()
+            cx.background_executor()
                 .spawn(async move {
-                    let needed = lib.db.collection_needs_fetch(CollectionKind::Playlist, &key).unwrap_or(false);
-                    if needed {
+                    if fetch && lib.db.collection_needs_fetch(CollectionKind::Playlist, &key).unwrap_or(false) {
                         lib.fetch_playlist_songs(&key);
                     }
-                    needed
                 })
                 .await;
-            if fetched {
-                let _ = this.update(cx, |this, cx| {
-                    if this.menu.as_ref().and_then(|m| m.playlist.as_ref()) == Some(&id) {
-                        let rows = this.playlist_menu_rows(&id);
-                        this.replace_menu_rows(rows, cx);
-                    }
-                });
-            }
+            let _ = this.update(cx, |this, cx| {
+                let songs = this.library.as_ref().map(|l| l.stored_playlist_songs(&id)).unwrap_or_default();
+                act(this, songs, cx);
+            });
         })
         .detach();
     }
@@ -100,27 +181,16 @@ impl Shell {
 
     /// fetches its songs first when this device has none yet.
     pub fn play_playlist(&mut self, id: SharedString, shuffle: bool, cx: &mut Context<Self>) {
-        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
-        let key = id.to_string();
-        let fetch = !crate::core_library::read_only_run();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async move {
-                if fetch && lib.db.collection_needs_fetch(CollectionKind::Playlist, &key).unwrap_or(false) {
-                    lib.fetch_playlist_songs(&key);
-                }
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(name) = this.playlists_full.iter().find(|p| p.id == id).map(|p| p.name.to_string()) else { return };
-                let songs = this.library.as_ref().map(|l| l.stored_playlist_songs(&id)).unwrap_or_default();
-                if songs.is_empty() {
-                    return;
-                }
-                this.play_source = Some(navia_core::queue_order::QueueSource { name, radio: false, link: Some(navia_core::queue_order::SourceLink::Playlist(id.to_string())) });
+        let key = id.clone();
+        self.with_playlist_songs(
+            id,
+            Box::new(move |this, songs, cx| {
+                let Some(name) = this.playlists_full.iter().find(|p| p.id == key).map(|p| p.name.to_string()).filter(|_| !songs.is_empty()) else { return };
+                this.play_source = Some(QueueSource { name, radio: false, link: Some(SourceLink::Playlist(key.to_string())) });
                 this.play_songs(songs, 0, shuffle, cx);
-            });
-        })
-        .detach();
+            }),
+            cx,
+        );
     }
 
     fn ask_delete_playlist(&mut self, id: SharedString, cx: &mut Context<Self>) {

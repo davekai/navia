@@ -12,14 +12,15 @@ use rusqlite::{Connection, OpenFlags};
 use crate::catalog::{self, Catalog, RawAlbum, RawArtist, TrackFacts};
 use crate::model::{Album, AlbumTrack, Artist, ArtistInfo, Genre, Library, LyricLine, PlaylistDetails, PlaylistSummary, RadioStation, Song};
 
-/// A library with nothing in it, for when no server is configured.
+#[cfg(test)]
 pub fn empty() -> Arc<dyn Library> {
     Arc::new(EmptyLibrary)
 }
 
-/// The library with no server. It invents nothing, so it has no songs, playlists or stations.
+#[cfg(test)]
 struct EmptyLibrary;
 
+#[cfg(test)]
 impl Library for EmptyLibrary {
     fn songs(&self) -> Arc<Vec<Song>> {
         Arc::default()
@@ -300,7 +301,7 @@ impl SqliteLibrary {
                 .and_then(|v| v.as_array().map(|list| list.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(|s| SharedString::from(s.to_string()))).collect()))
                 .unwrap_or_default();
             let starred = artist_starred.contains(&id);
-            raw_artists.push(RawArtist { artist: Artist { id: id.into(), name: name.into(), image, plays: 0, starred }, biography: strip_html(&biography).into(), similar });
+            raw_artists.push(RawArtist { artist: Artist { id: id.into(), name: name.into(), image, plays: 0, starred, performer: true }, biography: strip_html(&biography).into(), similar });
         }
         let catalog = Catalog::build(&songs, &facts, raw_albums, raw_artists);
         let photo_of = |name: &SharedString| catalog.artist_by_name.get(name).and_then(|i| catalog.artists[*i as usize].image.clone()).unwrap_or_default();
@@ -494,7 +495,7 @@ fn read_lyrics(song_id: &str) -> Option<Vec<LyricLine>> {
     let lists: Vec<navia_core::client::StructuredLyrics> = serde_json::from_str(&text).ok()?;
     let found = navia_core::lyrics::from_structured(lists)?;
     let synced = found.synced;
-    Some(found.lines.into_iter().map(|l| LyricLine { start_ms: l.start_ms.unwrap_or(0), text: SharedString::from(l.text.trim().to_string()), synced, timed: None, backing: None, backing_first: false }).collect())
+    Some(found.lines.into_iter().map(|l| LyricLine { start_ms: l.start_ms.unwrap_or(0), text: SharedString::from(l.text.trim().to_string()), end_ms: l.end_ms, synced, timed: None, backing: None, backing_timed: None, voice: 0, backing_first: false, rtl: false, layers: Default::default(), seconds: Vec::new() }).collect())
 }
 
 /// Deterministic generated library, for machines without a Navidrome database.

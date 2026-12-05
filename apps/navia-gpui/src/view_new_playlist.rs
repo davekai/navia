@@ -15,7 +15,7 @@ use crate::shell::Shell;
 use crate::theme::motion;
 use crate::theme::size::*;
 use crate::ui::icon;
-use crate::ui_controls::{DialogButton, TextTarget, dialog_button, round_button, switch};
+use crate::ui_controls::{DialogButton, TextTarget, dialog_button, switch};
 use crate::view_cards::ArtShape;
 use crate::view_menu::MenuRow;
 
@@ -113,6 +113,8 @@ impl Shell {
         vec![
             MenuRow::item(tr("New Playlist"), "playlist-regular", |this, cx| this.open_new_playlist(cx)),
             MenuRow::item(tr("New Smart Playlist"), "lightning-fill", |this, cx| this.navigate(Route::SmartEditor(None), cx)),
+            MenuRow::Divider,
+            self.import_playlists_row(),
         ]
     }
 
@@ -437,18 +439,18 @@ impl Shell {
         let (start, end) = (left(from), left(slot));
         let covers = covers.with_animation(("cover-row", moves), Animation::new(motion::duration(motion::TOGGLE_FADE)).with_easing(gpui::ease_in_out), move |el, delta| el.left(start + (end - start) * delta));
         let stage_h = side + ring * 2.0;
-        let arrow = |name: &'static str, id: &'static str, label: &'static str, to: usize, cx: &mut Context<Self>| {
-            round_button(&t, id, tr(label), name).absolute().top((stage_h - t.s(CONTROL_H)) / 2.0).opacity(0.0).group_hover("cover-stage", |s| s.opacity(1.0)).on_click(cx.listener(move |this, _, _, cx| {
+        let arrow = |dir: f32, id: &'static str, label: &'static str, to: usize, cx: &mut Context<Self>| {
+            crate::ui_controls::scroll_arrow(&t, id, tr(label), dir).absolute().top((stage_h - t.s(SCROLL_ARROW_H)) / 2.0).opacity(0.0).group_hover("cover-stage", |s| s.opacity(1.0)).on_click(cx.listener(move |this, _, _, cx| {
                 this.controls.text = None;
                 this.set_cover_slot(to, cx);
             }))
         };
         let mut stage = div().group("cover-stage").relative().h(stage_h).mx(-t.s(DIALOG_PAD)).overflow_hidden().child(covers);
         if slot > 0 {
-            stage = stage.child(arrow("caret-left-bold", "cover-prev", "Previous cover", slot - 1, cx).left(t.s(COVER_PICK_ARROW_INSET)));
+            stage = stage.child(arrow(-1.0, "cover-prev", "Previous cover", slot - 1, cx).left(t.s(COVER_PICK_ARROW_INSET)));
         }
         if slot < slots - 1 {
-            stage = stage.child(arrow("caret-right-bold", "cover-next", "Next cover", slot + 1, cx).right(t.s(COVER_PICK_ARROW_INSET)));
+            stage = stage.child(arrow(1.0, "cover-next", "Next cover", slot + 1, cx).right(t.s(COVER_PICK_ARROW_INSET)));
         }
         let mut pager = div().flex().flex_row().items_center().justify_center().gap(t.s(COVER_PICK_DOT_GAP));
         for i in 0..slots {

@@ -140,7 +140,7 @@ pub fn derive_raw(songs: &[Song]) -> (Vec<RawAlbum>, Vec<RawArtist>) {
         album.song_count += 1;
         album.duration_s += song.duration_s;
         for name in &song.artists {
-            artists.entry(name.clone()).or_insert_with(|| Artist { id: name.clone(), name: name.clone(), image: None, plays: 0, starred: false });
+            artists.entry(name.clone()).or_insert_with(|| Artist { id: name.clone(), name: name.clone(), image: None, plays: 0, starred: false, performer: true });
         }
     }
     let raw_albums = albums.into_values().map(|album| RawAlbum { album, description: SharedString::default() }).collect();

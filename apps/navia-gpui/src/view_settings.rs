@@ -18,7 +18,7 @@ pub const LICENSE_URL: &str = "https://github.com/davekai/navia/blob/main/LICENS
 
 /// refreshed when devices change.
 pub const EQ_OUTPUT_SELECT: &str = "eq-output";
-use crate::persist::{BetweenSongs, DiscordArt, PlayerMode};
+use crate::persist::{BetweenSongs, DiscordArt, LyricSweep, MiniLine, PlayerMode};
 use crate::shell::{Layout, Route, Shell};
 use crate::theme::Theme;
 use crate::theme::size::*;
@@ -54,6 +54,11 @@ fn row_shell(t: &Theme, pos: RowPos) -> gpui::Div {
 }
 
 fn row_text(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString>, dim: bool) -> gpui::Div {
+    row_text_as(t, label, hint, dim, false)
+}
+
+fn row_text_as(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString>, dim: bool, problem: bool) -> gpui::Div {
+    let hint_ink: Hsla = if problem { crate::theme::danger_ink() } else { t.t2().into() };
     div()
         .flex()
         .flex_col()
@@ -63,7 +68,7 @@ fn row_text(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString
         .min_w(px(0.0))
         .line_height(relative(1.35))
         .child(div().font_weight(FontWeight::MEDIUM).when(dim, |d| d.text_color(t.t2())).child(label.into()))
-        .when_some(hint, |d, hint| d.child(div().mt(t.s(1.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(hint)))
+        .when_some(hint, |d, hint| d.child(div().mt(t.s(1.0)).text_size(t.text(TEXT_SM)).text_color(hint_ink).child(hint)))
 }
 
 /// A Settings row's text button, dimmed when it can't act.
@@ -115,6 +120,19 @@ impl SettingRow {
         SettingRow { label, hint, terms: Vec::new(), draw }
     }
 
+    pub fn led(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString>, problem: bool, lead: Vec<AnyElement>, controls: Vec<AnyElement>) -> Self {
+        let (t, label) = (*t, label.into());
+        let (text_label, text_hint) = (label.clone(), hint.clone());
+        let draw = Box::new(move |pos, _| {
+            let text = row_text_as(&t, text_label, text_hint, false, problem);
+            let lead = (!lead.is_empty()).then(|| div().flex().flex_row().flex_none().items_center().gap(t.s(IMPORT_STATUS_GAP)).children(lead));
+            let start = div().flex().flex_row().items_center().gap(t.s(IMPORT_ROW_GAP)).flex_grow(1.0).flex_shrink(1.0).flex_basis(t.s(SETTINGS_TEXT_MIN)).min_w(px(0.0)).children(lead).child(text);
+            let end = (!controls.is_empty()).then(|| div().flex().flex_row().flex_none().items_center().gap(t.s(4.0)).children(controls));
+            row_shell(&t, pos).child(start).children(end).into_any_element()
+        });
+        SettingRow { label, hint, terms: Vec::new(), draw }
+    }
+
     /// opens a sub-page; without `open` it can't yet.
     pub fn link(t: &Theme, id: &'static str, label: impl Into<SharedString>, summary: SharedString, value: Option<AnyElement>, open: Option<ClickHandler>) -> Self {
         let (t, label) = (*t, label.into());
@@ -129,10 +147,26 @@ impl SettingRow {
         SettingRow { label, hint: Some(summary), terms: Vec::new(), draw }
     }
 
+    pub fn gated(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString>, blocked: Option<&'static str>, control: impl FnOnce(bool) -> AnyElement) -> Self {
+        let (hint, dim) = gated_hint(hint, blocked);
+        Self::new(t, label, hint, dim, Some(control(!dim)))
+    }
+
     pub fn terms(mut self, terms: &[&'static str]) -> Self {
         self.terms = terms.iter().map(|t| SharedString::from(tr(t))).collect();
         self
     }
+}
+
+fn gated_hint(hint: Option<SharedString>, blocked: Option<&'static str>) -> (Option<SharedString>, bool) {
+    match blocked {
+        Some(reason) => (Some(reason.into()), true),
+        None => (hint, false),
+    }
+}
+
+pub(crate) fn needs(parent_on: bool, reason: &'static str) -> Option<&'static str> {
+    (!parent_on).then_some(reason)
 }
 
 /// the section's title over the rows the search kept, or nothing when it kept none.
@@ -169,12 +203,14 @@ const EQUALIZER_TERMS: &[&str] = &[n_("Equalizer mode"), n_("Graphic"), n_("Para
 
 type SettingsSection = fn(&mut Shell, f32, &mut Window, &mut Context<Shell>) -> Option<gpui::Div>;
 
-const SETTINGS_SECTIONS: [SettingsSection; 9] = [
+const SETTINGS_SECTIONS: [SettingsSection; 11] = [
     Shell::render_settings_playback,
     Shell::render_settings_appearance,
     Shell::render_settings_player,
     Shell::render_settings_startup,
     Shell::render_settings_library,
+    Shell::render_settings_spotify_account,
+    Shell::render_settings_imported,
     Shell::render_settings_storage,
     Shell::render_settings_connections,
     Shell::render_settings_friends,
@@ -188,7 +224,7 @@ impl Shell {
         let on = self.deezer.choice == Some(true);
         let control = switch(&t, "deezer", on, true, cx, move |this, cx| this.set_deezer_choice(!on, cx)).into_any_element();
         let hint = tr("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.");
-        SettingRow::new(&t, tr("Use Deezer for recommendations"), Some(hint.into()), false, Some(control))
+        SettingRow::new(&t, tr("Use Deezer and ListenBrainz for recommendations"), Some(hint.into()), false, Some(control))
     }
 
     pub fn settings_words(&self) -> Vec<String> {
@@ -204,8 +240,7 @@ fn disabled_pill(t: &Theme, value: impl Into<SharedString>) -> AnyElement {
 const STREAM_QUALITY_HINT: &str = n_("Original plays the files as they are, bit for bit. Other formats make the server convert each song, using its CPU, and aren't bit-exact. MP3 and AAC can leave up to about 25 ms between gapless tracks; Opus doesn't. If a format isn't available, Navia plays the original.");
 const DOWNLOAD_QUALITY_HINT: &str = n_("Original keeps the files as they are. Other formats make the server convert each song once, using its CPU. Songs you've already downloaded stay as they are.");
 const LEVELING_HINT: &str = n_("Uses ReplayGain from the files, limited by their peak so it can't clip. Off plays every file unchanged. On a transcoded stream the peak is the original's, so levels can overshoot slightly.");
-/// The hint under Settings > Spotify Friends.
-const FRIENDS_HINT: &str = n_("Follow friends who listen on Spotify and hear the same songs from your library. For their Spotify activity to be readable, they need to join Lanyard’s Discord server.");
+const FRIENDS_HINT: &str = n_("Follow friends who listen on Spotify and hear the same songs from the library. For their Spotify activity to be readable, they need to join Lanyard’s Discord server.");
 const FRIEND_ID_HINT: &str = n_("Their Discord user ID. In Discord, turn on Developer Mode, then right-click them and choose Copy User ID.");
 /// The hint under Settings > Let listeners control playback.
 const CONTROL_HINT: &str = n_("People listening along with you can pause, skip, seek and change the song.");
@@ -213,6 +248,8 @@ const CONTROL_HINT: &str = n_("People listening along with you can pause, skip, 
 const SHARE_HINT: &str = n_("Others using Navia on this server can see what you play and listen along, and you can see who else shares.");
 const AUTOPLAY_NAVIA_HINT: &str = n_("Picks from the server's suggestions, your plays and favorites, and Deezer and ListenBrainz when they're on.");
 const AUTOPLAY_SERVER_HINT: &str = n_("The server's similar songs, as they come.");
+const LYRIC_SWEEP_HINT: &str = n_("Fills each word as it's sung. On lyrics timed per line, the sweep is estimated.");
+const NEEDS_LYRIC_EFFECTS: &str = n_("Needs Lyric effects on.");
 const NO_FORMAT: &str = n_("The server can't make this format.");
 
 /// Which saved quality a row edits.
@@ -475,7 +512,7 @@ impl Shell {
         let t = self.theme;
         self.ensure_outputs(cx);
         let style = self.prefs.between_songs;
-        let segmented = segmented_settings(&t, "between-songs", style, &[(BetweenSongs::Gapless, tr("Gapless"), None), (BetweenSongs::Crossfade, tr("Crossfade"), None), (BetweenSongs::Smart, tr("Smart"), None), (BetweenSongs::Mix, tr("Mix"), None)], cx, |this, value, cx| this.set_between_songs(value, cx)).into_any_element();
+        let segmented = segmented_settings(&t, "between-songs", style, &[(BetweenSongs::Gapless, tr("Gapless"), None), (BetweenSongs::Crossfade, tr("Crossfade"), None), (BetweenSongs::Smart, tr("Smart"), None), (BetweenSongs::Mix, tr("Mix"), None)], true, cx, |this, value, cx| this.set_between_songs(value, cx)).into_any_element();
         let hint: SharedString = tr("Gapless keeps albums seamless. Smart crossfades between unrelated songs, and stays gapless within an album. Mix shapes each transition to the music.").into();
         let mut rows = vec![SettingRow::new(&t, tr("Between songs"), Some(hint), false, Some(segmented))];
         // Mix chooses each transition's length itself.
@@ -492,7 +529,7 @@ impl Shell {
         }
         use navia_core::queue_order::ShuffleStyle;
         let shuffle_style = self.prefs.shuffle_style;
-        let shuffle = segmented_settings(&t, "shuffle-style", shuffle_style, &[(ShuffleStyle::FewerRepeats, tr("Fewer Repeats"), None), (ShuffleStyle::Standard, tr("Standard"), None)], cx, |this, value, cx| {
+        let shuffle = segmented_settings(&t, "shuffle-style", shuffle_style, &[(ShuffleStyle::FewerRepeats, tr("Fewer Repeats"), None), (ShuffleStyle::Standard, tr("Standard"), None)], true, cx, |this, value, cx| {
             this.prefs.shuffle_style = value;
             this.prefs.save();
             cx.notify();
@@ -511,11 +548,16 @@ impl Shell {
         if self.prefs.autoplay {
             use navia_core::engine::AutoplayMode;
             let mode = self.autoplay_mode;
-            let picker = segmented_settings(&t, "autoplay-mode", mode, &[(AutoplayMode::Navia, tr("Navia"), None), (AutoplayMode::Server, tr("Server"), None)], cx, |this, value, cx| this.set_autoplay_mode(value, cx)).into_any_element();
-            let hint = if mode == AutoplayMode::Navia { tr(AUTOPLAY_NAVIA_HINT) } else { tr(AUTOPLAY_SERVER_HINT) };
+            let picker = segmented_settings(&t, "autoplay-mode", mode, &[(AutoplayMode::Navia, tr("Navia"), None), (AutoplayMode::Server, tr("Server"), None)], true, cx, |this, value, cx| this.set_autoplay_mode(value, cx)).into_any_element();
+            let hint = match mode {
+                AutoplayMode::Navia if self.recommends_with_spotify() => tr(crate::view_spotify_account::AUTOPLAY_NAVIA_SPOTIFY_HINT),
+                AutoplayMode::Navia => tr(AUTOPLAY_NAVIA_HINT),
+                _ => tr(AUTOPLAY_SERVER_HINT),
+            };
             rows.push(SettingRow::new(&t, tr("Autoplay mode"), Some(hint.into()), false, Some(picker)));
         }
         rows.push(self.deezer_row(cx));
+        rows.extend(self.not_recommended_setting(cx));
         rows.push(self.leveling_row(cx));
         rows.push(self.quality_row(tr("Streaming quality"), tr(STREAM_QUALITY_HINT).into(), QualitySlot::Streaming, cx));
         let metered_hint = self.metered_hint();
@@ -525,13 +567,12 @@ impl Shell {
         settings_card(&t, &self.settings_words(), tr("Playback"), rows)
     }
 
-    /// The "Public server address" field, as wide as the settings selects.
-    fn render_discord_address(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        self.settings_field(TextTarget::DiscordAddress, "discord-address", "https://music.example.org", 240.0, cx)
+    fn render_discord_address(&mut self, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        self.settings_field(TextTarget::DiscordAddress, "discord-address", "https://music.example.org", 240.0, enabled, cx)
     }
 
     /// while empty and not being typed in: a status line and a text button that opens the field. hidden for External sources.
-    fn discord_address_row(&mut self, cx: &mut Context<Self>) -> Option<SettingRow> {
+    fn discord_address_row(&mut self, blocked: Option<&'static str>, cx: &mut Context<Self>) -> Option<SettingRow> {
         use navia_integrations::art::{CoverSource, PublicAddressError, parse_public_address};
         let t = self.theme;
         let source = self.prefs.discord_covers_from;
@@ -545,8 +586,7 @@ impl Shell {
                 Err(_) => tr("Enter the address as https://music.example.org.").into(),
                 Ok(_) => tr("If your server is reachable from the internet, Discord can show its own covers.").into(),
             };
-            let field = self.render_discord_address(cx);
-            return Some(SettingRow::new(&t, tr("Public server address"), Some(hint), false, Some(field)));
+            return Some(SettingRow::gated(&t, tr("Public server address"), Some(hint), blocked, |enabled| self.render_discord_address(enabled, cx)));
         }
         let using: SharedString = tr("Using your server's address for covers.").into();
         let status: Option<SharedString> = match source {
@@ -556,10 +596,11 @@ impl Shell {
             }
             _ => self.server_address_public(cx).map(|public| if public { using } else { tr("Your server's address isn't public, so covers come from external sources.").into() }),
         };
-        let button = crate::view_album::text_button_on(&t, "discord-address-open", None, tr("Use a different address"), true, t.t1().into())
-            .on_click(cx.listener(|this, _, _, cx| this.focus_field(TextTarget::DiscordAddress, cx)))
-            .into_any_element();
-        Some(SettingRow::new(&t, tr("Public server address"), status, false, Some(button)))
+        Some(SettingRow::gated(&t, tr("Public server address"), status, blocked, |enabled| {
+            crate::view_album::text_button_on(&t, "discord-address-open", None, tr("Use a different address"), enabled, t.t1().into())
+                .when(enabled, |d| d.on_click(cx.listener(|this, _, _, cx| this.focus_field(TextTarget::DiscordAddress, cx))))
+                .into_any_element()
+        }))
     }
 
 
@@ -665,16 +706,24 @@ impl Shell {
             self.prefs.save();
         } else if let Some(b) = op.strip_prefix("lyric-effects:") {
             self.prefs.lyric_effects = b == "1";
-            self.prefs.save();
+            self.prepare_lyrics_again();
         } else if let Some(b) = op.strip_prefix("lyric-sweep:") {
-            self.prefs.lyric_sweep = b == "1";
-            self.prefs.save();
+            self.prefs.lyric_sweep = match b {
+                "off" | "0" => LyricSweep::Off,
+                "words" => LyricSweep::Words,
+                _ => LyricSweep::All,
+            };
+            self.prepare_lyrics_again();
         } else if let Some(b) = op.strip_prefix("backing-vocals-line:") {
             self.set_backing_vocals_line(b == "1");
         } else if op == "crossfade" {
             self.set_between_songs(BetweenSongs::Crossfade, cx);
         } else if let Some(choice) = op.strip_prefix("login:") {
             self.set_open_at_login(crate::autostart::OpenAtLogin::from_id(choice), cx);
+        } else if op == "global-shortcuts" {
+            crate::global_shortcuts::configure();
+        } else if let Some(choice) = op.strip_prefix("topnav:") {
+            self.set_top_nav(crate::persist::TopNav::from_id(choice), cx);
         } else if let Some(choice) = op.strip_prefix("close:") {
             self.set_close_to_tray(choice == "tray", cx);
         } else {
@@ -682,6 +731,12 @@ impl Shell {
         }
         cx.notify();
         true
+    }
+
+    fn set_top_nav(&mut self, value: crate::persist::TopNav, cx: &mut Context<Self>) {
+        self.prefs.top_nav = value;
+        self.prefs.save();
+        cx.notify();
     }
 
     pub fn set_accent(&mut self, accent: u32) {
@@ -744,7 +799,13 @@ impl Shell {
             SettingRow::new(&t, tr("Use the desktop's title bar"), Some(hint), !available, Some(switch))
         });
         let accent_hint: Option<SharedString> = (self.prefs.accent_system && self.system_accent.is_some()).then(|| if cfg!(target_os = "macos") { tr("Matches your Mac's accent color.") } else { tr("Matches your computer's accent color.") }.into());
-        let mut rows = vec![SettingRow::new(&t, tr("Accent color"), accent_hint, false, Some(accent)), SettingRow::new(&t, tr("Window translucency"), Some(hint), false, Some(translucency))];
+        use crate::persist::TopNav;
+        let top_nav = segmented_settings(&t, "top-nav", self.prefs.top_nav, &[(TopNav::Always, tr("Always"), None), (TopNav::Auto, tr("Auto"), None), (TopNav::Off, tr("Off"), None)], true, cx, |this, value, cx| this.set_top_nav(value, cx)).into_any_element();
+        let mut rows = vec![
+            SettingRow::new(&t, tr("Accent color"), accent_hint, false, Some(accent)),
+            SettingRow::new(&t, tr("Window translucency"), Some(hint), false, Some(translucency)),
+            SettingRow::new(&t, tr("Top navigation"), Some(tr("The page buttons in the top bar. Auto shows them only while the sidebar is hidden.").into()), false, Some(top_nav)),
+        ];
         rows.extend(frame_row);
         rows.push(SettingRow::new(&t, tr("Language"), Some(tr("Follows your system's language unless you pick one.").into()), false, Some(language)));
         settings_card(&t, &self.settings_words(), tr("Appearance"), rows)
@@ -758,15 +819,19 @@ impl Shell {
     fn prepare_lyrics_again(&mut self) {
         self.prefs.save();
         if !self.lyrics.is_empty() {
-            self.lyrics = crate::lyrics::prepare(self.lyrics_written.clone(), self.prefs.backing_vocals_line);
+            let lines = crate::lyrics::prepare(self.lyrics_written.clone(), self.prefs.backing_vocals_line, self.prefs.sweeps_untimed());
+            if lines.len() != self.lyrics.len() {
+                self.lyrics_revision = self.lyrics_revision.wrapping_add(1);
+            }
+            self.lyrics = lines;
         }
     }
 
     fn render_settings_player(&mut self, _main_tokens: f32, _window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let t = self.theme;
         let zoom = self.prefs.zoom as f32;
-        let size = self.render_slider(SliderSpec::new("interface-size", zoom, ZOOM_MIN, ZOOM_MAX, |this, v, cx| this.set_zoom(v.round() as u32, cx)).step(ZOOM_STEP).look(SliderLook::Plain), cx);
-        let position = segmented_settings(&t, "position", self.prefs.mode, &[(PlayerMode::Dock, tr("Right Dock"), None), (PlayerMode::Bar, tr("Bottom Bar"), None)], cx, |this, value, cx| this.set_mode(value, cx)).into_any_element();
+        let size = self.render_slider(SliderSpec::new("interface-size", zoom, ZOOM_MIN, ZOOM_MAX, |this, v, cx| this.set_zoom(v.round() as u32, cx)).step(ZOOM_STEP).look(SliderLook::Plain).on_release(), cx);
+        let position = segmented_settings(&t, "position", self.prefs.mode, &[(PlayerMode::Dock, tr("Right Dock"), None), (PlayerMode::Bar, tr("Bottom Bar"), None)], true, cx, |this, value, cx| this.set_mode(value, cx)).into_any_element();
         let blur = switch(&t, "lyric-blur", self.prefs.lyric_blur, true, cx, |this, cx| {
             this.prefs.lyric_blur = !this.prefs.lyric_blur;
             this.prefs.save();
@@ -774,24 +839,29 @@ impl Shell {
         }).into_any_element();
         let effects = switch(&t, "lyric-effects", self.prefs.lyric_effects, true, cx, |this, cx| {
             this.prefs.lyric_effects = !this.prefs.lyric_effects;
-            this.prefs.save();
+            this.prepare_lyrics_again();
             cx.notify();
         }).into_any_element();
-        let sweep = switch(&t, "lyric-sweep", self.prefs.lyric_sweep, true, cx, |this, cx| {
-            this.prefs.lyric_sweep = !this.prefs.lyric_sweep;
-            this.prefs.save();
-            cx.notify();
-        }).into_any_element();
+        let sweep_mode = self.prefs.lyric_sweep;
+        let sweep = SettingRow::gated(&t, tr("Lyric sweep"), Some(tr(LYRIC_SWEEP_HINT).into()), needs(self.prefs.lyric_effects, tr(NEEDS_LYRIC_EFFECTS)), |enabled| {
+            let options = [(LyricSweep::Off, tr("Off"), None), (LyricSweep::Words, tr("Word-timed"), None), (LyricSweep::All, tr("All||lyric sweep"), None)];
+            segmented_settings(&t, "lyric-sweep", sweep_mode, &options, enabled, cx, |this, value, cx| {
+                this.prefs.lyric_sweep = value;
+                this.prepare_lyrics_again();
+                cx.notify();
+            })
+            .into_any_element()
+        });
         let backing = switch(&t, "backing-vocals-line", self.prefs.backing_vocals_line, true, cx, |this, cx| {
             this.set_backing_vocals_line(!this.prefs.backing_vocals_line);
             cx.notify();
         }).into_any_element();
         let rows = vec![
-            SettingRow::new(&t, tr("Interface size"), Some(trf("{zoom}%. Ctrl and plus or minus also changes it, and Ctrl+0 resets it.", &[("zoom", &self.prefs.zoom.to_string())]).into()), false, Some(size)),
+            SettingRow::new(&t, tr("Interface size"), Some(trf("{zoom}%. Ctrl and plus or minus also changes it, and Ctrl+0 resets it.", &[("zoom", &self.held_slider("interface-size").map_or(self.prefs.zoom, |z| z.round() as u32).to_string())]).into()), false, Some(size)),
             SettingRow::new(&t, tr("Position"), Some(tr("On narrow windows the dock becomes the bottom bar until there's room.").into()), false, Some(position)),
             SettingRow::new(&t, tr("Blur lyrics by distance"), None, false, Some(blur)),
             SettingRow::new(&t, tr("Lyric effects"), Some(tr("Glow, rising words and animated gaps. Off shows plain synced lyrics.").into()), false, Some(effects)),
-            SettingRow::new(&t, tr("Lyric sweep"), Some(tr("Lights up the lyrics as they're sung. Off highlights the whole line.").into()), false, Some(sweep)),
+            sweep,
             SettingRow::new(&t, tr("Backing vocals on their own line"), Some(tr("Moves words in parentheses to a smaller line under the lyric.").into()), false, Some(backing)),
         ];
         settings_card(&t, &self.settings_words(), tr("Player"), rows)
@@ -814,12 +884,22 @@ impl Shell {
             this.prefs.save();
             cx.notify();
         }).into_any_element();
+        let mini_line = segmented_settings(&t, "mini-line", self.prefs.mini_line, &[(MiniLine::Lyrics, tr("Lyrics"), None), (MiniLine::Album, tr("Album"), None)], true, cx, |this, value, cx| {
+            this.prefs.mini_line = value;
+            this.prefs.save();
+            cx.notify();
+        }).into_any_element();
         let login = self.select_pill("open-at-login", self.open_at_login.id(), login_options, tr("Choose"), Some(240.0), |this, value, cx| this.set_open_at_login(OpenAtLogin::from_id(value.as_ref()), cx), cx);
-        let rows = vec![
+        let mut rows = vec![
             SettingRow::new(&t, tr("When I close the window"), close_hint, false, Some(close)),
             SettingRow::new(&t, tr("Show the mini player when Navia is minimized"), None, false, Some(mini)),
+            SettingRow::new(&t, tr("Mini player shows"), Some(tr("Songs without lyrics show the album.").into()), false, Some(mini_line)),
             SettingRow::new(&t, tr("Open at login"), None, false, Some(login)),
         ];
+        if crate::global_shortcuts::can_configure() {
+            let choose = settings_button(&t, "global-shortcuts", tr("Choose Keys…"), true).stop(&t).on_click(|_, _, _| crate::global_shortcuts::configure()).into_any_element();
+            rows.push(SettingRow::new(&t, tr("Shortcuts in other apps"), Some(tr("Favorite the current song, show the mini player or change the volume while another app is in front.").into()), false, Some(choose)));
+        }
         settings_card(&t, &self.settings_words(), tr("Startup and window"), rows)
     }
 
@@ -832,7 +912,7 @@ impl Shell {
         let status = self.update_status.clone();
         let label = match &status {
             UpdateStatus::Checking => tr("Checking…"),
-            UpdateStatus::Ready => tr("Restart to update"),
+            UpdateStatus::Ready { .. } => tr("Restart to update"),
             UpdateStatus::Available { .. } => tr("Download"),
             _ => tr("Check for Updates"),
         };
@@ -913,8 +993,7 @@ impl Shell {
             }
             cx.notify();
         }).into_any_element();
-        let sync_hint: Option<SharedString> = (!self.prefs.library_sync).then(|| tr("Your library still updates when Navia starts.").into());
-        // Synced downloads wait on a metered connection unless this is on.
+        let sync_hint: Option<SharedString> = (!self.prefs.library_sync).then(|| tr("The library still updates when Navia starts.").into());
         let metered_on = self.core.as_ref().is_some_and(|c| c.lib.downloads.download_on_metered());
         let metered = switch(&t, "download-metered", metered_on, self.core.is_some(), cx, move |this, cx| {
             if let Some(core) = this.core.as_ref() {
@@ -939,15 +1018,15 @@ impl Shell {
             let on = !this.private_mode;
             this.set_private_mode(on, cx);
         }).into_any_element();
-        // Share what I'm playing, opt-in and dimmed in Private mode.
-        let share = switch(&t, "share-listening", self.prefs.share_listening, !self.private_mode, cx, |this, cx| {
-            this.prefs.share_listening = !this.prefs.share_listening;
-            this.prefs.save();
-            this.apply_sharing(cx);
-        })
-        .into_any_element();
-        let share_hint = if self.private_mode { tr("Paused while Private mode is on.") } else { tr(SHARE_HINT) };
-        let share_row = SettingRow::new(&t, tr("Share what I'm playing"), Some(share_hint.into()), self.private_mode, Some(share));
+        let sharing = self.prefs.share_listening;
+        let share_row = SettingRow::gated(&t, tr("Share what I'm playing"), Some(tr(SHARE_HINT).into()), needs(!self.private_mode, tr("Paused while Private mode is on.")), |enabled| {
+            switch(&t, "share-listening", sharing, enabled, cx, |this, cx| {
+                this.prefs.share_listening = !this.prefs.share_listening;
+                this.prefs.save();
+                this.apply_sharing(cx);
+            })
+            .into_any_element()
+        });
         // only while sharing and not private.
         let control_row = (self.prefs.share_listening && !self.private_mode).then(|| {
             let control = switch(&t, "listeners-control", self.prefs.listeners_control, true, cx, |this, cx| {
@@ -978,13 +1057,23 @@ impl Shell {
             SelectOption::new("public", tr("Match public covers")),
             SelectOption::new("default", tr("Default image")),
         ]);
-        let discord_art = self.select_pill("discord-art", art_value, art_options, tr("Choose"), Some(240.0), |this, value, cx| {
-            this.prefs.discord_art = if value == "default" { DiscordArt::Default } else { DiscordArt::MatchPublic };
-            this.prefs.save();
-            this.apply_reporting();
-            this.publish_integrations(true);
-            cx.notify();
-        }, cx);
+        let discord_reason: Option<&'static str> = if self.private_mode {
+            Some(tr("Paused while Private mode is on."))
+        } else {
+            needs(discord_on, tr("Used while Discord status is on."))
+        };
+        let discord_art = SettingRow::gated(&t, tr("Discord album art"), None, discord_reason, |enabled| {
+            if !enabled {
+                return disabled_pill(&t, art_options.iter().find(|o| o.value.as_ref() == art_value).map_or(SharedString::default(), |o| o.label.clone()));
+            }
+            self.select_pill("discord-art", art_value, art_options.clone(), tr("Choose"), Some(240.0), |this, value, cx| {
+                this.prefs.discord_art = if value == "default" { DiscordArt::Default } else { DiscordArt::MatchPublic };
+                this.prefs.save();
+                this.apply_reporting();
+                this.publish_integrations(true);
+                cx.notify();
+            }, cx)
+        });
         use navia_integrations::art::CoverSource;
         let covers_value = match self.prefs.discord_covers_from {
             CoverSource::Automatic => "auto",
@@ -996,17 +1085,22 @@ impl Shell {
             SelectOption::new("server", tr("My server")),
             SelectOption::new("search", tr("External sources")),
         ]);
-        let covers_from = self.select_pill("discord-covers", covers_value, covers_options, tr("Choose"), Some(240.0), |this, value, cx| {
-            this.prefs.discord_covers_from = match value.as_ref() {
-                "server" => CoverSource::Server,
-                "search" => CoverSource::Search,
-                _ => CoverSource::Automatic,
-            };
-            this.prefs.save();
-            this.publish_integrations(true);
-            cx.notify();
-        }, cx);
-        let address_row = self.discord_address_row(cx);
+        let covers_from = SettingRow::gated(&t, tr("Covers from"), Some(tr("If covers show up blank in Discord, choose External sources.").into()), discord_reason, |enabled| {
+            if !enabled {
+                return disabled_pill(&t, covers_options.iter().find(|o| o.value.as_ref() == covers_value).map_or(SharedString::default(), |o| o.label.clone()));
+            }
+            self.select_pill("discord-covers", covers_value, covers_options.clone(), tr("Choose"), Some(240.0), |this, value, cx| {
+                this.prefs.discord_covers_from = match value.as_ref() {
+                    "server" => CoverSource::Server,
+                    "search" => CoverSource::Search,
+                    _ => CoverSource::Automatic,
+                };
+                this.prefs.save();
+                this.publish_integrations(true);
+                cx.notify();
+            }, cx)
+        });
+        let address_row = self.discord_address_row(discord_reason, cx);
         let scrobble_forced = crate::core_player::scrobble_override();
         let report_on = scrobble_forced.map_or(self.scrobble_setting(), |_| self.reporting_wanted());
         let scrobble = switch(&t, "scrobble", report_on, scrobble_forced.is_none(), cx, |this, cx| {
@@ -1022,8 +1116,8 @@ impl Shell {
         let mut rows = vec![SettingRow::new(&t, tr("Private Mode"), Some(tr("Plays aren't counted or sent to scrobbling, others on the server can't see what you're playing, and Discord status is hidden.").into()), false, Some(private)), share_row];
         rows.extend(control_row);
         rows.push(SettingRow::new(&t, tr("Discord status"), Some(discord_hint), false, Some(discord)));
-        rows.push(SettingRow::new(&t, tr("Discord album art"), None, false, Some(discord_art)));
-        rows.push(SettingRow::new(&t, tr("Covers from"), Some(tr("If covers show up blank in Discord, choose External sources.").into()), false, Some(covers_from)));
+        rows.push(discord_art);
+        rows.push(covers_from);
         rows.extend(address_row);
         rows.push(SettingRow::new(&t, tr("Scrobble plays"), Some(scrobble_hint), false, Some(scrobble)));
         rows.push(count_row);
@@ -1043,28 +1137,25 @@ impl Shell {
         };
         let current = threshold.unwrap_or_default();
         let percent_label = |p: u8| trf("{percent}%", &[("percent", &p.to_string())]);
-        let count_control = match reason {
-            Some(_) => disabled_pill(&t, percent_label(current.percent)),
-            None => {
-                let options = Rc::new(PlayThreshold::PERCENT_CHOICES.iter().map(|&p| SelectOption::new(p.to_string(), percent_label(p))).collect::<Vec<_>>());
-                self.select_pill("play-threshold", current.percent.to_string(), options, tr("Choose"), Some(240.0), |this, value, cx| {
-                    let Ok(percent) = value.parse::<u8>() else { return };
-                    this.set_play_threshold(|t| t.percent = percent);
-                    cx.notify();
-                }, cx)
+        let count_row = SettingRow::gated(&t, tr("Count a play after"), Some(tr("Only the time you actually hear counts, and songs under 30 seconds never count.").into()), reason, |enabled| {
+            if !enabled {
+                return disabled_pill(&t, percent_label(current.percent));
             }
-        };
-        let cap = switch(&t, "play-threshold-cap", current.cap_at_four_minutes, reason.is_none(), cx, |this, cx| {
-            this.set_play_threshold(|t| t.cap_at_four_minutes = !t.cap_at_four_minutes);
-            cx.notify();
-        }).into_any_element();
-        let dim = reason.is_some();
-        let count_hint = reason.unwrap_or(tr("Only the time you actually hear counts, and songs under 30 seconds never count."));
-        let cap_hint = reason.unwrap_or(tr("Long songs also count once you've heard 4 minutes of them."));
-        (
-            SettingRow::new(&t, tr("Count a play after"), Some(count_hint.into()), dim, Some(count_control)),
-            SettingRow::new(&t, tr("Or after 4 minutes"), Some(cap_hint.into()), dim, Some(cap)),
-        )
+            let options = Rc::new(PlayThreshold::PERCENT_CHOICES.iter().map(|&p| SelectOption::new(p.to_string(), percent_label(p))).collect::<Vec<_>>());
+            self.select_pill("play-threshold", current.percent.to_string(), options, tr("Choose"), Some(240.0), |this, value, cx| {
+                let Ok(percent) = value.parse::<u8>() else { return };
+                this.set_play_threshold(|t| t.percent = percent);
+                cx.notify();
+            }, cx)
+        });
+        let cap_row = SettingRow::gated(&t, tr("Or after 4 minutes"), Some(tr("Long songs also count once you've heard 4 minutes of them.").into()), reason, |enabled| {
+            switch(&t, "play-threshold-cap", current.cap_at_four_minutes, enabled, cx, |this, cx| {
+                this.set_play_threshold(|t| t.cap_at_four_minutes = !t.cap_at_four_minutes);
+                cx.notify();
+            })
+            .into_any_element()
+        });
+        (count_row, cap_row)
     }
 
     fn set_play_threshold(&mut self, change: impl FnOnce(&mut PlayThreshold)) {
@@ -1099,7 +1190,7 @@ impl Shell {
                     (Reach::Unreachable, _) => tr("Can’t reach Lanyard right now.").to_string(),
                     (Reach::Readable, None) => tr("Not listening on Spotify right now.").to_string(),
                     (Reach::Readable, Some(track)) if f.song.is_some() => trf("Listening to “{song}” by {artist}.", &[("song", &track.song), ("artist", &track.artist_line())]),
-                    (Reach::Readable, Some(track)) => trf("Listening to “{song}” by {artist}. Not in your library.", &[("song", &track.song), ("artist", &track.artist_line())]),
+                    (Reach::Readable, Some(track)) => trf("Listening to “{song}” by {artist}. Not in the library.", &[("song", &track.song), ("artist", &track.artist_line())]),
                 },
             };
             let id = friend.id.clone();
@@ -1120,8 +1211,8 @@ impl Shell {
         } else {
             tr(FRIEND_ID_HINT).into()
         };
-        let id_field = self.settings_field(TextTarget::FriendId, "friend-id", tr("Discord user ID"), 200.0, cx);
-        let name_field = self.settings_field(TextTarget::FriendName, "friend-name", tr("Name (optional)"), 180.0, cx);
+        let id_field = self.settings_field(TextTarget::FriendId, "friend-id", tr("Discord user ID"), 200.0, true, cx);
+        let name_field = self.settings_field(TextTarget::FriendName, "friend-name", tr("Name (optional)"), 180.0, true, cx);
         let can_add = parsed.is_some() && !taken;
         let add = crate::view_album::text_button_on(&t, "friend-add", Some("plus-regular"), tr("Add"), can_add, t.t1().into())
             .stop(&t)
@@ -1133,21 +1224,48 @@ impl Shell {
         rows.push(SettingRow::new(&t, tr("Add a friend"), Some(add_hint), false, Some(controls)));
         let address_ok = ly::parse_address(&self.prefs.lanyard_address).is_some();
         let address_hint: SharedString = if address_ok { tr("Lanyard’s public service, or the address of your own.").into() } else { tr("Enter the address as https://lanyard.example.org.").into() };
-        let address = self.settings_field(TextTarget::LanyardAddress, "lanyard-address", ly::PUBLIC_ADDRESS, 240.0, cx);
+        let address = self.settings_field(TextTarget::LanyardAddress, "lanyard-address", ly::PUBLIC_ADDRESS, 240.0, true, cx);
         rows.push(SettingRow::new(&t, tr("Lanyard address"), Some(address_hint), false, Some(address)));
         settings_card(&t, &self.settings_words(), tr("Spotify Friends"), rows)
     }
 
-    /// A text field in a settings row, `width` tokens wide.
-    fn settings_field(&mut self, target: TextTarget, key: &'static str, placeholder: &'static str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_field(&mut self, target: TextTarget, key: &'static str, placeholder: &'static str, width: f32, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let value = self.text_value(&target);
         let line = self.field_line(&target, &value, placeholder, &format!("{key}-text"), t.text(TEXT_MD));
-        let focused = self.focused_target() == Some(target.clone());
+        let focused = enabled && self.focused_target() == Some(target.clone());
         crate::ui::dialog_field(&t, key, focused, None, line)
             .flex_none()
             .w(t.s(width))
-            .on_click(cx.listener(move |this, _, _, cx| this.focus_field(target.clone(), cx)))
+            .when(!enabled, |d| d.opacity(crate::theme::size::DISABLED_OPACITY))
+            .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.focus_field(target.clone(), cx))))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sweep_follows_lyric_effects() {
+        let mut prefs = crate::persist::Prefs::default();
+        assert!(prefs.lyric_effects && prefs.lyric_sweep == LyricSweep::All && prefs.sweeps_timed() && prefs.sweeps_untimed());
+        assert_eq!(needs(prefs.lyric_effects, NEEDS_LYRIC_EFFECTS), None);
+        prefs.lyric_effects = false;
+        assert!(prefs.lyric_sweep == LyricSweep::All && !prefs.sweeps_timed() && !prefs.sweeps_untimed());
+        assert_eq!(needs(prefs.lyric_effects, NEEDS_LYRIC_EFFECTS), Some(NEEDS_LYRIC_EFFECTS));
+        prefs.lyric_effects = true;
+        prefs.lyric_sweep = LyricSweep::Words;
+        assert!(prefs.sweeps_timed() && !prefs.sweeps_untimed());
+        prefs.lyric_sweep = LyricSweep::Off;
+        assert!(!prefs.sweeps_timed() && !prefs.sweeps_untimed());
+    }
+
+    #[test]
+    fn a_gated_row_dims_and_says_why() {
+        assert_eq!(gated_hint(Some("hint".into()), None), (Some("hint".into()), false));
+        assert_eq!(gated_hint(Some("hint".into()), Some(NEEDS_LYRIC_EFFECTS)), (Some(NEEDS_LYRIC_EFFECTS.into()), true));
+        assert_eq!(gated_hint(None, Some(NEEDS_LYRIC_EFFECTS)), (Some(NEEDS_LYRIC_EFFECTS.into()), true));
     }
 }

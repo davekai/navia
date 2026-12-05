@@ -69,9 +69,11 @@ impl Shell {
     /// the listener started, else the song the context is anchored on.
     pub fn autoplay_based_on(&mut self) -> Option<String> {
         use navia_core::queue_order::SourceLink;
+        if let Some(row) = self.autoplay_refreshed_from {
+            return Some(self.song_by_rowid(row).title.to_string()).filter(|t| !t.is_empty());
+        }
         match self.player.source.clone().filter(|s| !matches!(s.link, Some(SourceLink::Songs) | None) || s.radio) {
-            Some(source) if source.radio => Some(crate::i18n::trf("{name} Radio", &[("name", &source.name)])),
-            Some(source) => Some(source.name),
+            Some(source) => Some(crate::view_queue::source_title(&source)),
             None => {
                 let row = self.pq().and_then(|q| q.anchor_tail(1).pop())?;
                 Some(self.song_by_rowid(row).title.to_string()).filter(|t| !t.is_empty())
@@ -125,7 +127,7 @@ impl Shell {
                 }
                 let found = lib.autoplay_taken(&chosen);
                 let ids: Vec<&str> = chosen.iter().filter_map(|r| found.iter().find(|(f, _)| f == r).map(|(_, t)| t.id.as_str())).collect();
-                let (fetch, wants, mode) = {
+                let (fetch, wants, mode, wait) = {
                     let mut s = state.lock().unwrap();
                     // the Navia mode's setting, play log and song details.
                     s.attach(lib.db.clone());
@@ -134,28 +136,28 @@ impl Shell {
                     if let Some(seeds) = wanted.as_ref().filter(|_| may_fetch) {
                         s.begin_fetch(seeds);
                     }
-                    (wanted.clone().filter(|_| may_fetch), wanted.is_some() && !may_fetch, s.mode())
+                    (wanted.clone().filter(|_| may_fetch), wanted.is_some() && !may_fetch, s.mode(), s.fetch_wait())
                 };
                 if let Some(seeds) = fetch {
-                    let answers = lib.autoplay_answers(&seeds, mode);
+                    let answers = lib.autoplay_answers(&seeds, mode, wait);
                     state.lock().unwrap().finish_answers(seeds, answers);
-                    let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows: Vec::new(), ready: false, fetched: true, wants_fetch: false });
+                    let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows: Vec::new(), ready: false, fetched: true, wants_fetch: false, stale: false, refreshed_from: None });
                     return;
                 }
                 let taken: Vec<_> = lib.autoplay_taken(&queue).into_iter().map(|(_, t)| t).collect();
-                let (songs, ready) = {
+                let (songs, ready, stale, from) = {
                     let mut s = state.lock().unwrap();
-                    (s.songs(&taken, autoplay::SHOWN), s.ready())
+                    (s.songs(&taken, autoplay::SHOWN), s.ready(), s.stale(), s.refreshed_from().map(str::to_string))
                 };
                 let ids: Vec<String> = songs.into_iter().map(|s| s.id).collect();
                 let rows = lib.rowids_in_order(&ids);
-                let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows, ready, fetched: false, wants_fetch: wants });
+                let refreshed_from = from.and_then(|id| lib.rowids_in_order(&[id]).first().copied());
+                let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows, ready, fetched: false, wants_fetch: wants, stale, refreshed_from });
             })
             .detach();
     }
 
-    /// An answer from [`Shell::autoplay_update`].
-    pub fn on_autoplay(&mut self, generation: u64, rows: Vec<u32>, ready: bool, fetched: bool, wants_fetch: bool, cx: &mut Context<Self>) {
+    pub fn on_autoplay(&mut self, generation: u64, rows: Vec<u32>, ready: bool, fetched: bool, wants_fetch: bool, based: (bool, Option<u32>), cx: &mut Context<Self>) {
         if fetched {
             // New server answers, so recompute the offer.
             self.autoplay_update(None, cx);
@@ -167,7 +169,35 @@ impl Shell {
         self.autoplay_wants_fetch = wants_fetch;
         self.autoplay_rows = rows;
         self.autoplay_ready = ready;
+        (self.autoplay_stale, self.autoplay_refreshed_from) = based;
         self.autoplay_maybe_start(cx);
+        cx.notify();
+    }
+
+    pub fn autoplay_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.core.as_mut() else { return };
+        if !self.prefs.autoplay || self.player.station.is_some() {
+            return;
+        }
+        if self.player.auto_tail > 0 {
+            let edits = core.pq.drop_other_tail();
+            self.queue_edits(edits);
+        }
+        let Some(core) = self.core.as_ref() else { return };
+        self.autoplay_generation += 1;
+        let generation = self.autoplay_generation;
+        self.autoplay_rows.clear();
+        self.autoplay_ready = false;
+        self.autoplay_stale = false;
+        let playing = self.player.queue.get(self.player.queue_pos).copied();
+        let (lib, tx, state) = (core.lib.clone(), core.events.clone(), self.autoplay.clone());
+        cx.background_executor()
+            .spawn(async move {
+                let id = playing.and_then(|r| lib.autoplay_taken(&[r]).into_iter().next()).map(|(_, t)| t.id);
+                state.lock().unwrap().refresh(id.as_deref());
+                let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows: Vec::new(), ready: false, fetched: true, wants_fetch: false, stale: false, refreshed_from: None });
+            })
+            .detach();
         cx.notify();
     }
 

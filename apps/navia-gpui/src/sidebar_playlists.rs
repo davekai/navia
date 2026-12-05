@@ -309,7 +309,7 @@ impl Shell {
 
     /// One group's playlist rows, building only those near the visible part.
     pub fn render_sidebar_playlists(&mut self, group: SidebarGroup, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
+        let t = self.chrome_theme();
         let row_h = t.s(ROW_H);
         let row_px = f32::from(row_h);
         let count = self.group_order(group).len();
@@ -334,6 +334,7 @@ impl Shell {
             let (stable, playlist_id, name, public) = summary;
             // Your own public playlists get a quiet mark, since others on the server can see them.
             let mark = (group == SidebarGroup::Mine && public).then(|| crate::ui::icon(&t, "users-regular", 14.0, t.t3()));
+            let synced = self.import_mode(&playlist_id).and_then(|mode| crate::view_playlist_import::sidebar_sync_mark(&t, mode));
             let download = self.download_mark(navia_core::library::collections::CollectionKind::Playlist, &playlist_id);
             let lifted = dragged.as_ref().is_some_and(|(id, _)| *id == playlist_id);
             let cover_id = self.playlist_art_key(&playlist_id);
@@ -357,7 +358,7 @@ impl Shell {
                     .px(t.s(SIDEBAR_ITEM_PAD_X))
                     .rounded(t.s(R_MD))
                     .when(lifted, |d| d.opacity(0.35))
-                    .when(on, |d| d.bg(t.hover()))
+                    .when(on, |d| d.bg(t.chrome_selected()))
                     .when(!on, |d| d.hover(|s| s.bg(t.row())))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, _| {
                         let store = this.bounds_store(group.rows_key());
@@ -376,8 +377,8 @@ impl Shell {
                     }))
                     .children(drop)
                     .child(cover)
-                    .child(div().id("name").flex_1().min_w(px(0.0)).truncate().text_color(if on { t.t_em() } else { t.t_nav() }).when(on, |d| d.font_weight(SIDEBAR_ACTIVE_WEIGHT)).child(name.clone()).full_text_tip(&t, name))
-                    .child(div().flex_none().flex().flex_row().items_center().gap(t.s(8.0)).children(download).children(mark)),
+                    .child(div().id("name").flex_1().min_w(px(0.0)).truncate().text_color(t.chrome_ink(if on { t.t_em() } else { t.t_nav() })).when(on, |d| d.font_weight(SIDEBAR_ACTIVE_WEIGHT)).child(name.clone()).full_text_tip(&t, name))
+                    .child(div().flex_none().flex().flex_row().items_center().gap(t.s(8.0)).children(download).children(synced).children(mark)),
             );
         }
         if let Some(gap) = line {
@@ -402,8 +403,8 @@ impl Shell {
         Some(
             div()
                 .absolute()
-                .left(t.s(12.0))
-                .right(t.s(12.0))
+                .left(t.s(SIDEBAR_ROW_INSET))
+                .right(t.s(SIDEBAR_ROW_INSET))
                 .top(px(top))
                 .h(t.s(ROW_H))
                 .flex()

@@ -703,7 +703,7 @@ impl Shell {
         }
         if self.listen.skipped.as_deref() != Some(key.as_str()) {
             self.listen.skipped = Some(key);
-            self.show_toast(trf("“{song}” by {artist} isn’t in your library, so it was skipped.", &[("song", song), ("artist", artist)]), cx);
+            self.show_toast(trf("“{song}” by {artist} isn’t in the library, so it was skipped.", &[("song", song), ("artist", artist)]), cx);
         }
         cx.notify();
     }

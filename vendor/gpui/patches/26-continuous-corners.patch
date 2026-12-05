@@ -1,0 +1,502 @@
+--- a/crates/gpui/src/geometry.rs
++++ b/crates/gpui/src/geometry.rs
+@@ -2534,6 +2534,74 @@
+     }
+ }
+ 
++/// How far a continuous corner reaches along a side, in radii from the corner. Rounded corners
++/// are continuous, the shape of the system's continuous rounded rectangles, drawn by the
++/// renderers' `corner_sdf`; this is the same curve for hit tests and clip bookkeeping.
++pub const CONTINUOUS_CORNER_REACH: f32 = 1.528_664_8;
++
++// control points in radii from the corner along the side, as in the shaders
++const CONTINUOUS_MIDDLE: [f32; 4] = [0.631_494, 0.372_824, 0.169_060, 0.074_911_4];
++const CONTINUOUS_DIAGONAL: f32 = 0.291_507_2;
++
++/// Whether a corner draws as a circle's quarter: a square whose radius reaches half its side.
++pub fn corner_is_circle(radius: f32, half_size: (f32, f32), slack: f32) -> bool {
++    (half_size.0 - half_size.1).abs() <= slack && radius + slack >= half_size.0.min(half_size.1)
++}
++
++fn cubic(t: f32, c: [f32; 4]) -> f32 {
++    let m = 1.0 - t;
++    m * m * m * c[0] + 3.0 * m * t * (m * c[1] + t * c[2]) + t * t * t * c[3]
++}
++
++fn cubic_slope(t: f32, c: [f32; 4]) -> f32 {
++    let m = 1.0 - t;
++    3.0 * (m * m * (c[1] - c[0]) + 2.0 * m * t * (c[2] - c[1]) + t * t * (c[3] - c[2]))
++}
++
++fn cubic_side_sdf(x: f32, y: f32, xs: [f32; 4], ys: [f32; 4], t_end: f32) -> f32 {
++    let mut t = (t_end * (xs[0] - x) / (xs[0] - cubic(t_end, xs))).clamp(0.0, t_end);
++    for _ in 0..2 {
++        t = (t - (cubic(t, xs) - x) / cubic_slope(t, xs)).clamp(0.0, t_end);
++    }
++    let (dx, dy) = (cubic_slope(t, xs), cubic_slope(t, ys));
++    (cubic(t, ys) - y) * dx.abs() / dx.hypot(dy)
++}
++
++/// Signed distance (positive outside) of a point from a rounded corner's edge. `inward` is the
++/// point's distance from the corner along each side, positive inside; `half_size` is half the
++/// rectangle. Only a square at full radius (within `slack`) is a circle; a capsule is continuous.
++pub fn corner_sdf(inward: (f32, f32), radius: f32, half_size: (f32, f32), slack: f32) -> f32 {
++    let (ix, iy) = inward;
++    if radius <= 0.0 {
++        return -ix.min(iy);
++    }
++    if corner_is_circle(radius, half_size, slack) {
++        let (cx, cy) = (radius - ix, radius - iy);
++        return cx.max(0.0).hypot(cy.max(0.0)) + cx.max(cy).min(0.0) - radius;
++    }
++    let radius = radius.min(half_size.0.min(half_size.1));
++    let reach = |half: f32| half.clamp(radius, radius * CONTINUOUS_CORNER_REACH);
++    if ix > reach(half_size.0) || iy > reach(half_size.1) {
++        return -ix.min(iy);
++    }
++    let mirrored = iy > ix;
++    let (x, y, side_half) = if mirrored { (iy, ix, half_size.1) } else { (ix, iy, half_size.0) };
++    let (x, y, side_half) = (x / radius, y / radius, side_half / radius);
++    let s = ((side_half - 1.0) / (CONTINUOUS_CORNER_REACH - 1.0)).clamp(0.0, 1.0);
++    let side = [1.0 + (CONTINUOUS_CORNER_REACH - 1.0) * s, 0.96 + 0.128_490 * s, 0.82 + 0.048_407 * s, CONTINUOUS_MIDDLE[0]];
++    let middle_y = [CONTINUOUS_MIDDLE[3], CONTINUOUS_MIDDLE[2], CONTINUOUS_MIDDLE[1], CONTINUOUS_MIDDLE[0]];
++    let d = if x >= side[0] {
++        -y
++    } else if x >= side[3] {
++        cubic_side_sdf(x, y, side, [0.0, 0.0, 0.0, CONTINUOUS_MIDDLE[3]], 1.0)
++    } else if x >= CONTINUOUS_DIAGONAL {
++        cubic_side_sdf(x, y, CONTINUOUS_MIDDLE, middle_y, 0.5)
++    } else {
++        (x - CONTINUOUS_DIAGONAL).hypot(y - CONTINUOUS_DIAGONAL)
++    };
++    d * radius
++}
++
+ impl<T: Clone + Debug + Default + PartialEq> Corners<T> {
+     /// Applies a function to each field of the `Corners`, producing a new `Corners<U>`.
+     ///
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -351,7 +351,7 @@
+         let mut index = clip;
+         while index != 0 {
+             let node = &self.rounded_clips[index as usize - 1];
+-            let (b, r) = (node.bounds, node.corner_radii);
++            let (b, r) = (node.bounds, node.corner_radii.map(|r| *r * crate::CONTINUOUS_CORNER_REACH));
+             let corner = |x: ScaledPixels, y: ScaledPixels, w: ScaledPixels, h: ScaledPixels| {
+                 w.0 > 0. && !Bounds { origin: point(x, y), size: Size { width: w, height: h } }.intersect(&bounds).is_empty()
+             };
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1052,9 +1052,8 @@
+         } else {
+             (self.corners.bottom_right, width - offset.x, height - offset.y)
+         };
+-        let inside = horizontal >= radius
+-            || vertical >= radius
+-            || f32::from(horizontal - radius).powi(2) + f32::from(vertical - radius).powi(2) <= f32::from(radius).powi(2);
++        let half = (f32::from(width) / 2.0, f32::from(height) / 2.0);
++        let inside = crate::corner_sdf((f32::from(horizontal), f32::from(vertical)), f32::from(radius), half, 0.5) <= 0.0;
+         inside && self.parent.as_ref().is_none_or(|parent| parent.contains(position))
+     }
+ }
+@@ -5101,11 +5100,12 @@
+     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
+         let radii = &quad.corner_radii;
+         let widths = &quad.border_widths;
++        let reach = |a: ScaledPixels, b: ScaledPixels| a.max(b) * crate::CONTINUOUS_CORNER_REACH;
+         let edge_radii = Edges {
+-            top: radii.top_left.max(radii.top_right),
+-            right: radii.top_right.max(radii.bottom_right),
+-            bottom: radii.bottom_left.max(radii.bottom_right),
+-            left: radii.top_left.max(radii.bottom_left),
++            top: reach(radii.top_left, radii.top_right),
++            right: reach(radii.top_right, radii.bottom_right),
++            bottom: reach(radii.bottom_left, radii.bottom_right),
++            left: reach(radii.top_left, radii.bottom_left),
+         };
+ 
+         let antialias_inset = point(ScaledPixels(1.0), ScaledPixels(1.0));
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -2424,20 +2424,34 @@
+     let bottom_left = clamp_radius(radii.bottom_left);
+     let bottom_right = clamp_radius(radii.bottom_right);
+ 
++    let half = (area.size.width as f32 / 2.0, area.size.height as f32 / 2.0);
++    // rows the corner's curve spans: a continuous corner reaches past its radius
++    let corner_rows = |radius: i32| {
++        let radius = radius as f32;
++        if radius <= 0.0 || gpui::corner_is_circle(radius, half, 0.5) {
++            return radius as i32;
++        }
++        (radius.min(half.0.min(half.1)) * gpui::CONTINUOUS_CORNER_REACH).min(half.1).ceil() as i32
++    };
+     let corner_inset = |radius: i32, row: i32| {
+-        if row >= radius {
++        let (radius, y) = (radius as f32, row as f32 + 0.5);
++        let outside = |x: f32| gpui::corner_sdf((x, y), radius, half, 0.5) > 0.0;
++        if radius <= 0.0 || !outside(0.0) {
+             return 0;
+         }
+-        let y = f64::from(radius) - (f64::from(row) + 0.5);
+-        let x = (f64::from(radius).powi(2) - y * y).sqrt();
+-        (f64::from(radius) - x - 0.5).ceil() as i32
++        let (mut inside, mut out) = (half.0, 0.0);
++        for _ in 0..24 {
++            let mid = (inside + out) / 2.0;
++            if outside(mid) { out = mid } else { inside = mid }
++        }
++        (inside - 0.5).ceil().max(0.0) as i32
+     };
+ 
+     for (left_radius, right_radius, bottom) in [
+         (top_left, top_right, false),
+         (bottom_left, bottom_right, true),
+     ] {
+-        for row in 0..left_radius.max(right_radius) {
++        for row in 0..corner_rows(left_radius).max(corner_rows(right_radius)) {
+             let left_inset = corner_inset(left_radius, row);
+             let right_inset = corner_inset(right_radius, row);
+             let width = area.size.width - left_inset - right_inset;
+@@ -2453,8 +2467,8 @@
+         }
+     }
+ 
+-    let top_height = top_left.max(top_right);
+-    let bottom_height = bottom_left.max(bottom_right);
++    let top_height = corner_rows(top_left).max(corner_rows(top_right));
++    let bottom_height = corner_rows(bottom_left).max(corner_rows(bottom_right));
+     let height = area.size.height - top_height - bottom_height;
+     if height > 0 {
+         add_rectangle(
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -356,17 +356,96 @@
+ 
+ // Signed distance of the point to the quad's border - positive outside the
+ // border, and negative inside.
+-//
+-// See comments on similar code using `quad_sdf_impl` in `fs_quad` for
+-// explanation.
+ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
+     let half_size = bounds.size / 2.0;
+     let center = bounds.origin + half_size;
+     let center_to_point = point - center;
+     let corner_radius = pick_corner_radius(center_to_point, corner_radii);
+     let corner_to_point = abs(center_to_point) - half_size;
+-    let corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    return corner_sdf(corner_to_point, corner_radius, half_size);
++}
++
++// Continuous corners, the shape of the system's continuous rounded rectangles: a corner
++// leaves each side up to CONTINUOUS_REACH radii from the corner, on a cubic that eases
++// into a near-circular middle cubic. Control points are in radii from the corner, along
++// the side; the side cubic's first three points pull in while that side is shorter than
++// two reaches, down to a continuous capsule. Only a square at full radius is a circle.
++const CONTINUOUS_REACH: f32 = 1.52866483;
++const CONTINUOUS_MIDDLE_X: vec4<f32> = vec4<f32>(0.63149399, 0.37282401, 0.16906001, 0.07491140);
++const CONTINUOUS_MIDDLE_Y: vec4<f32> = vec4<f32>(0.07491140, 0.16906001, 0.37282401, 0.63149399);
++// where the middle cubic crosses the diagonal (t = 0.5)
++const CONTINUOUS_DIAGONAL: f32 = 0.29150718;
++
++fn corner_is_continuous(corner_radius: f32, half_size: vec2<f32>) -> bool {
++    // half a device pixel of slack: snapped bounds can be a little off twice the radius
++    let circle = abs(half_size.x - half_size.y) <= 0.5 && corner_radius + 0.5 >= min(half_size.x, half_size.y);
++    return corner_radius > 0.0 && !circle;
++}
++
++// How far the corner reaches along each side, in pixels from the corner.
++fn corner_reach(corner_radius: f32, half_size: vec2<f32>) -> vec2<f32> {
++    if (corner_is_continuous(corner_radius, half_size)) {
++        let r = min(corner_radius, min(half_size.x, half_size.y));
++        return clamp(half_size, vec2<f32>(r), vec2<f32>(r * CONTINUOUS_REACH));
++    }
++    return vec2<f32>(corner_radius);
++}
++
++fn cubic(t: f32, c: vec4<f32>) -> f32 {
++    let m = 1.0 - t;
++    return m * m * m * c.x + 3.0 * m * t * (m * c.y + t * c.z) + t * t * t * c.w;
++}
++
++fn cubic_slope(t: f32, c: vec4<f32>) -> f32 {
++    let m = 1.0 - t;
++    return 3.0 * (m * m * (c.y - c.x) + 2.0 * m * t * (c.z - c.y) + t * t * (c.w - c.z));
++}
++
++// Distance below the cubic (x(t), y(t)), t in [0, t_end], with x falling along t: `point`
++// is in radii from the corner, positive y going into the shape.
++fn cubic_side_sdf(point: vec2<f32>, xs: vec4<f32>, ys: vec4<f32>, t_end: f32) -> f32 {
++    var t = clamp(t_end * (xs.x - point.x) / (xs.x - cubic(t_end, xs)), 0.0, t_end);
++    for (var i = 0; i < 2; i++) {
++        t = clamp(t - (cubic(t, xs) - point.x) / cubic_slope(t, xs), 0.0, t_end);
++    }
++    let dx = cubic_slope(t, xs);
++    let dy = cubic_slope(t, ys);
++    return (cubic(t, ys) - point.y) * abs(dx) / length(vec2<f32>(dx, dy));
++}
++
++// `inward`: the point's distance from the corner along each side, both positive inside.
++fn continuous_corner_sdf(inward: vec2<f32>, corner_radius: f32, half_size: vec2<f32>) -> f32 {
++    // mirrored so the nearest side runs along x
++    let mirrored = inward.y > inward.x;
++    let p = select(inward, inward.yx, mirrored) / corner_radius;
++    let side_half = select(half_size.x, half_size.y, mirrored) / corner_radius;
++    let s = saturate((side_half - 1.0) / (CONTINUOUS_REACH - 1.0));
++    let side_x = vec4<f32>(1.0 + (CONTINUOUS_REACH - 1.0) * s, 0.96 + 0.12849001 * s,
++                           0.82 + 0.04840701 * s, CONTINUOUS_MIDDLE_X.x);
++    var d: f32;
++    if (p.x >= side_x.x) {
++        d = -p.y;
++    } else if (p.x >= side_x.w) {
++        d = cubic_side_sdf(p, side_x, vec4<f32>(0.0, 0.0, 0.0, CONTINUOUS_MIDDLE_Y.x), 1.0);
++    } else if (p.x >= CONTINUOUS_DIAGONAL) {
++        d = cubic_side_sdf(p, CONTINUOUS_MIDDLE_X, CONTINUOUS_MIDDLE_Y, 0.5);
++    } else {
++        d = length(p - vec2<f32>(CONTINUOUS_DIAGONAL));
++    }
++    return d * corner_radius;
++}
++
++// Signed distance from a corner's edge; `corner_to_point` is the point mirrored into the
++// bottom right quadrant, measured from the corner (both components <= 0 inside).
++fn corner_sdf(corner_to_point: vec2<f32>, corner_radius: f32, half_size: vec2<f32>) -> f32 {
++    if (corner_is_continuous(corner_radius, half_size)) {
++        let reach = corner_reach(corner_radius, half_size);
++        if (corner_to_point.x < -reach.x || corner_to_point.y < -reach.y) {
++            return max(corner_to_point.x, corner_to_point.y);
++        }
++        return continuous_corner_sdf(-corner_to_point, min(corner_radius, min(half_size.x, half_size.y)), half_size);
++    }
++    return quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
+ }
+ 
+ fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
+@@ -635,11 +714,17 @@
+     // mirrored into bottom right quadrant.
+     let corner_center_to_point = corner_to_point + corner_radius;
+ 
+-    // Whether the nearest point on the border is rounded
++    // Whether the nearest point on the border is rounded, for the dash layout
+     let is_near_rounded_corner =
+             corner_center_to_point.x >= 0 &&
+             corner_center_to_point.y >= 0;
+ 
++    // Whether the point is within the corner's curve along both sides
++    let reach = corner_reach(corner_radius, half_size);
++    let in_corner = corner_radius > 0.0 &&
++            corner_to_point.x >= -reach.x &&
++            corner_to_point.y >= -reach.y;
++
+     // Vector from straight border inner corner to point.
+     let straight_border_inner_corner_to_point = corner_to_point + reduced_border;
+ 
+@@ -655,18 +740,13 @@
+         straight_border_inner_corner_to_point.y < -antialias_threshold;
+ 
+     // Fast path for points that must be part of the background.
+-    //
+-    // This could be optimized further for large rounded corners by including
+-    // points in an inscribed rectangle, or some other quick linear check.
+-    // However, that might negatively impact performance in the case of
+-    // reasonable sizes for rounded corners.
+-    if (is_within_inner_straight_border && !is_near_rounded_corner) {
++    if (is_within_inner_straight_border && !in_corner) {
+         return blend_color(background_color, 1.0);
+     }
+ 
+     // Signed distance of the point to the outside edge of the quad's border. It
+     // is positive outside this edge, and negative inside.
+-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++    let outer_sdf = corner_sdf(corner_to_point, corner_radius, half_size);
+ 
+     // Approximate signed distance of the point to the inside edge of the quad's
+     // border. It is negative outside this edge (within the border), and
+@@ -674,10 +754,11 @@
+     //
+     // This is not always an accurate signed distance:
+     // * The rounded portions with varying border width use an approximation of
+-    //   nearest-point-on-ellipse.
++    //   nearest-point-on-ellipse, or for continuous corners a width blended
++    //   between the two sides.
+     // * When it is quickly known to be outside the edge, -1.0 is used.
+     var inner_sdf = 0.0;
+-    if (corner_center_to_point.x <= 0 || corner_center_to_point.y <= 0) {
++    if (!in_corner) {
+         // Fast paths for straight borders.
+         inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                          straight_border_inner_corner_to_point.y);
+@@ -685,8 +766,12 @@
+         // Fast path for points that must be outside the inner edge.
+         inner_sdf = -1.0;
+     } else if (reduced_border.x == reduced_border.y) {
+-        // Fast path for circular inner edge.
++        // Fast path for an inner edge parallel to the outer one.
+         inner_sdf = -(outer_sdf + reduced_border.x);
++    } else if (corner_is_continuous(corner_radius, half_size)) {
++        let inward = max(-corner_to_point, vec2<f32>(0.0));
++        let toward_top = inward.x / max(inward.x + inward.y, 1e-4);
++        inner_sdf = -(outer_sdf + mix(reduced_border.x, reduced_border.y, toward_top));
+     } else {
+         let ellipse_radii = max(vec2<f32>(0.0), corner_radius - reduced_border);
+         inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -304,14 +304,97 @@
+     }
+ }
+ 
++// Continuous corners, the shape of the system's continuous rounded rectangles: a corner
++// leaves each side up to CONTINUOUS_REACH radii from the corner, on a cubic that eases
++// into a near-circular middle cubic. Control points are in radii from the corner, along
++// the side; the side cubic's first three points pull in while that side is shorter than
++// two reaches, down to a continuous capsule. Only a square at full radius is a circle.
++static const float CONTINUOUS_REACH = 1.52866483;
++static const float4 CONTINUOUS_MIDDLE_X = float4(0.63149399, 0.37282401, 0.16906001, 0.07491140);
++static const float4 CONTINUOUS_MIDDLE_Y = float4(0.07491140, 0.16906001, 0.37282401, 0.63149399);
++// where the middle cubic crosses the diagonal (t = 0.5)
++static const float CONTINUOUS_DIAGONAL = 0.29150718;
++
++bool corner_is_continuous(float corner_radius, float2 half_size) {
++    // half a device pixel of slack: snapped bounds can be a little off twice the radius
++    bool circle = abs(half_size.x - half_size.y) <= 0.5 && corner_radius + 0.5 >= min(half_size.x, half_size.y);
++    return corner_radius > 0.0 && !circle;
++}
++
++// How far the corner reaches along each side, in pixels from the corner.
++float2 corner_reach(float corner_radius, float2 half_size) {
++    if (corner_is_continuous(corner_radius, half_size)) {
++        float r = min(corner_radius, min(half_size.x, half_size.y));
++        return clamp(half_size, r, r * CONTINUOUS_REACH);
++    }
++    return float2(corner_radius, corner_radius);
++}
++
++float cubic(float t, float4 c) {
++    float m = 1.0 - t;
++    return m * m * m * c.x + 3.0 * m * t * (m * c.y + t * c.z) + t * t * t * c.w;
++}
++
++float cubic_slope(float t, float4 c) {
++    float m = 1.0 - t;
++    return 3.0 * (m * m * (c.y - c.x) + 2.0 * m * t * (c.z - c.y) + t * t * (c.w - c.z));
++}
++
++// Distance below the cubic (x(t), y(t)), t in [0, t_end], with x falling along t: `pt`
++// is in radii from the corner, positive y going into the shape.
++float cubic_side_sdf(float2 pt, float4 xs, float4 ys, float t_end) {
++    float t = clamp(t_end * (xs.x - pt.x) / (xs.x - cubic(t_end, xs)), 0.0, t_end);
++    [unroll]
++    for (int i = 0; i < 2; i++) {
++        t = clamp(t - (cubic(t, xs) - pt.x) / cubic_slope(t, xs), 0.0, t_end);
++    }
++    float dx = cubic_slope(t, xs);
++    float dy = cubic_slope(t, ys);
++    return (cubic(t, ys) - pt.y) * abs(dx) / length(float2(dx, dy));
++}
++
++// `inward`: the point's distance from the corner along each side, both positive inside.
++float continuous_corner_sdf(float2 inward, float corner_radius, float2 half_size) {
++    // mirrored so the nearest side runs along x
++    bool mirrored = inward.y > inward.x;
++    float2 p = (mirrored ? inward.yx : inward) / corner_radius;
++    float side_half = (mirrored ? half_size.y : half_size.x) / corner_radius;
++    float s = saturate((side_half - 1.0) / (CONTINUOUS_REACH - 1.0));
++    float4 side_x = float4(1.0 + (CONTINUOUS_REACH - 1.0) * s, 0.96 + 0.12849001 * s,
++                           0.82 + 0.04840701 * s, CONTINUOUS_MIDDLE_X.x);
++    float d;
++    if (p.x >= side_x.x) {
++        d = -p.y;
++    } else if (p.x >= side_x.w) {
++        d = cubic_side_sdf(p, side_x, float4(0.0, 0.0, 0.0, CONTINUOUS_MIDDLE_Y.x), 1.0);
++    } else if (p.x >= CONTINUOUS_DIAGONAL) {
++        d = cubic_side_sdf(p, CONTINUOUS_MIDDLE_X, CONTINUOUS_MIDDLE_Y, 0.5);
++    } else {
++        d = length(p - CONTINUOUS_DIAGONAL);
++    }
++    return d * corner_radius;
++}
++
++// Signed distance from a corner's edge; `corner_to_point` is the point mirrored into the
++// bottom right quadrant, measured from the corner (both components <= 0 inside).
++float corner_sdf(float2 corner_to_point, float corner_radius, float2 half_size) {
++    if (corner_is_continuous(corner_radius, half_size)) {
++        float2 reach = corner_reach(corner_radius, half_size);
++        if (corner_to_point.x < -reach.x || corner_to_point.y < -reach.y) {
++            return max(corner_to_point.x, corner_to_point.y);
++        }
++        return continuous_corner_sdf(-corner_to_point, min(corner_radius, min(half_size.x, half_size.y)), half_size);
++    }
++    return quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
++}
++
+ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
+     float2 half_size = bounds.size / 2.;
+     float2 center = bounds.origin + half_size;
+     float2 center_to_point = pt - center;
+     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
+     float2 corner_to_point = abs(center_to_point) - half_size;
+-    float2 corner_center_to_point = corner_to_point + corner_radius;
+-    return quad_sdf_impl(corner_center_to_point, corner_radius);
++    return corner_sdf(corner_to_point, corner_radius, half_size);
+ }
+ 
+ // Rounded clips (gpui Scene::rounded_clips): a primitive's `rounded_clip` is a one-based index
+@@ -659,6 +742,12 @@
+         corner_center_to_point.x >= 0.0 &&
+         corner_center_to_point.y >= 0.0;
+ 
++    // Whether the point is within the corner's curve along both sides
++    float2 reach = corner_reach(corner_radius, half_size);
++    bool in_corner = corner_radius > 0.0 &&
++        corner_to_point.x >= -reach.x &&
++        corner_to_point.y >= -reach.y;
++
+     // Vector from straight border inner corner to point.
+     //
+     // 0-width borders are turned into width -1 so that inner_sdf is > 1.0 near
+@@ -677,12 +766,12 @@
+         straight_border_inner_corner_to_point.y < -antialias_threshold;
+ 
+     // Fast path for points that must be part of the background
+-    if (is_within_inner_straight_border && !is_near_rounded_corner) {
++    if (is_within_inner_straight_border && !in_corner) {
+         return background_color;
+     }
+ 
+     // Signed distance of the point to the outside edge of the quad's border
+-    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++    float outer_sdf = corner_sdf(corner_to_point, corner_radius, half_size);
+ 
+     // Approximate signed distance of the point to the inside edge of the quad's
+     // border. It is negative outside this edge (within the border), and
+@@ -690,10 +779,11 @@
+     //
+     // This is not always an accurate signed distance:
+     // * The rounded portions with varying border width use an approximation of
+-    //   nearest-point-on-ellipse.
++    //   nearest-point-on-ellipse, or for continuous corners a width blended
++    //   between the two sides.
+     // * When it is quickly known to be outside the edge, -1.0 is used.
+     float inner_sdf = 0.0;
+-    if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
++    if (!in_corner) {
+         // Fast paths for straight borders
+         inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                         straight_border_inner_corner_to_point.y);
+@@ -701,8 +791,12 @@
+         // Fast path for points that must be outside the inner edge
+         inner_sdf = -1.0;
+     } else if (reduced_border.x == reduced_border.y) {
+-        // Fast path for circular inner edge.
++        // Fast path for an inner edge parallel to the outer one.
+         inner_sdf = -(outer_sdf + reduced_border.x);
++    } else if (corner_is_continuous(corner_radius, half_size)) {
++        float2 inward = max(-corner_to_point, float2(0.0, 0.0));
++        float toward_top = inward.x / max(inward.x + inward.y, 1e-4);
++        inner_sdf = -(outer_sdf + lerp(reduced_border.x, reduced_border.y, toward_top));
+     } else {
+         float2 ellipse_radii = max(float2(0.0, 0.0), float2(corner_radius, corner_radius) - reduced_border);
+         inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);

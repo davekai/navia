@@ -7,14 +7,21 @@ use gpui::prelude::*;
 use crate::focus::FocusStop;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
 
-use crate::model::MixInfo;
-use crate::pages::{Block, CardItem, PageMetrics, RowVariant, Route};
+use crate::model::{MixInfo, TopRange, TopRows};
+use crate::pages::{Block, CardItem, PageMetrics, RowVariant};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
-use crate::ui::glass_pill;
+use crate::ui_controls::segmented_glass;
 use crate::view_cards::{ArtShape, songs_and_length};
 
-/// "<Artist> Mix", "Jazz Mix".
+fn top_range_label(range: TopRange) -> &'static str {
+    match range {
+        TopRange::Month => tr("This Month"),
+        TopRange::Year => tr("This Year"),
+        TopRange::AllTime => tr("All Time"),
+    }
+}
+
 pub fn mix_title(mix: &MixInfo) -> SharedString {
     trf("{name} Mix", &[("name", &mix.name)]).into()
 }
@@ -34,9 +41,16 @@ impl Shell {
     pub fn build_for_you(&mut self, m: PageMetrics, layout: &Layout) -> Vec<Block> {
         let page = self.library.as_ref().map(|l| l.for_you()).unwrap_or_default();
         self.for_you = page.clone();
-        let albums = |list: &[u32]| list.iter().map(|index| CardItem::Album { index: *index, by_artist: false }).collect::<Vec<_>>();
+        let albums = |list: &[u32]| list.iter().map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect::<Vec<_>>();
+        let season = self.roundup_page().is_some_and(|r| r.banner);
+        let mixes = self.shelf_block(tr("Your Mixes"), None, (0..page.mixes.len() as u32).map(CardItem::Mix).collect(), false, 2);
+        let top = self.your_top_blocks(&page.top, layout);
+        let years = self.roundup_years_blocks();
+        let (first, second) = if season { (years, top) } else { (top, years) };
         let mut sections = vec![
-            self.shelf_block(tr("Your Mixes"), None, (0..page.mixes.len() as u32).map(CardItem::Mix).collect(), false, 2),
+            mixes,
+            first,
+            second,
             self.shelf_block(tr("New to You"), None, albums(&page.new_to_you), false, 2),
             self.shelf_block(tr("Unplayed from Your Top Artists"), None, albums(&page.unplayed), false, 2),
         ];
@@ -57,12 +71,62 @@ impl Shell {
         let loading = self.for_you.loading;
         let page = Shell::sections(m.section_gap, sections);
         if page.is_empty() && !loading {
-            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("clock-regular", tr("Nothing here yet"), tr("These rows fill in once you've built up some play history."), false).into_any_element())];
+            return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("clock-regular", tr("Nothing here yet"), tr("Play some music and these rows fill in."), false).into_any_element())];
         }
         page
     }
 
-    /// The day changed while running, so rows that follow the local day are rebuilt.
+    fn your_top_blocks(&mut self, lists: &[TopRows], layout: &Layout) -> Vec<Block> {
+        if lists.is_empty() {
+            return Vec::new();
+        }
+        let list = lists.iter().find(|l| Some(l.range) == self.top_range).or(lists.first()).cloned();
+        let mut blocks = vec![Shell::plain_block(|this, layout, _, cx| {
+            let t = this.theme;
+            let m = PageMetrics::of(layout);
+            let title = this.section_title(tr("Your Top").into(), None, cx);
+            div().flex().flex_row().items_center().gap(t.s(SHELF_HEAD_GAP)).px(t.s(m.gutter)).child(div().min_w(px(0.0)).child(title)).into_any_element()
+        })];
+        let Some(list) = list else { return blocks };
+        if lists.len() > 1 {
+            let (ranges, current): (Vec<TopRange>, TopRange) = (lists.iter().map(|l| l.range).collect(), list.range);
+            blocks.push(Block::Spacer(TOP_ROW_GAP));
+            blocks.push(Shell::plain_block(move |this, layout, _, cx| {
+                let t = this.theme;
+                let m = PageMetrics::of(layout);
+                let options: Vec<(TopRange, &'static str)> = ranges.iter().map(|r| (*r, top_range_label(*r))).collect();
+                div()
+                    .flex()
+                    .px(t.s(m.gutter))
+                    .child(segmented_glass(&t, "top-range", current, &options, cx, |this, next, cx| {
+                        this.top_range = Some(next);
+                        this.invalidate_page();
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+        }
+        if !list.songs.is_empty() {
+            self.page_mini_artist = false;
+            blocks.push(Block::Spacer(TOP_ROW_GAP));
+            blocks.extend(self.mini_blocks(list.songs.clone(), layout, false, Some(tr("Your Top"))));
+        }
+        let albums = list.albums.iter().map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect();
+        let artists = list.artists.iter().map(|index| CardItem::Artist(*index)).collect();
+        for mut row in [self.shelf_block(tr("Your Top"), None, albums, false, 2), self.shelf_block(tr("Your Top"), None, artists, false, 0)] {
+            if let Some(Block::Shelf(shelf)) = row.first_mut()
+                && let Some(shelf) = std::rc::Rc::get_mut(shelf)
+            {
+                shelf.head = false;
+            }
+            if !row.is_empty() {
+                blocks.push(Block::Spacer(TOP_ROW_GAP));
+                blocks.append(&mut row);
+            }
+        }
+        blocks
+    }
+
     pub fn new_local_day(&mut self, cx: &mut Context<Self>) {
         self.invalidate_page();
         cx.notify();
@@ -75,29 +139,6 @@ impl Shell {
         self.for_you.mixes.iter().find(|m| m.id.as_ref() == id).cloned()
     }
 
-    /// A mix's tile, like a playlist card with a "Mix" chip on the cover. No hover play.
-    pub fn render_mix_card(&mut self, index: u32, width: f32, group: SharedString, ix: usize, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let Some(mix) = self.for_you.mixes.get(index as usize).cloned() else { return div().into_any_element() };
-        let art = self.mix_cover(&mix, width, layout);
-        let route = Route::Mix(mix.id.clone());
-        crate::ui::press_dim(div().id(("card", ix)))
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(t.s(width))
-            .line_height(relative(1.3))
-            .child(art)
-            .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(FontWeight::MEDIUM).child(mix_title(&mix)).full_text_tip(&t, mix_title(&mix)))
-            .child(div().id("sub").text_color(t.t2()).line_clamp(2).text_ellipsis().child(mix_artists_line(&mix)).full_text_tip(&t, mix_artists_line(&mix)))
-            .child(crate::ui::card_track(&group))
-            .stop(&t)
-            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
-            .into_any_element()
-    }
-
-    /// A mix's cover, a grid of its albums, with the "Mix" chip.
     fn mix_cover(&mut self, mix: &MixInfo, size: f32, layout: &Layout) -> AnyElement {
         let key = mix_art_key(mix);
         let art = self.artwork(Some(&key), "playlist-regular", size, ArtShape::Rounded(R_MD), layout);
@@ -124,7 +165,7 @@ impl Shell {
             this.invalidate_page();
             cx.notify();
         });
-        let mut blocks = vec![head, Block::Spacer(28.0), actions, Block::Spacer(32.0)];
+        let mut blocks = vec![head, Block::Spacer(HEAD_ACTIONS_GAP), actions, Block::Spacer(ACTIONS_LIST_GAP)];
         blocks.push(Shell::plain_block(move |this, layout, _, cx| this.render_table_header(layout, sort, Some(on_sort.clone()), cx)));
         blocks.extend((0..shown.len()).map(|pos| Block::Table { list: table, pos, variant: RowVariant::Full }));
         blocks
@@ -141,7 +182,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.0))
             .child(div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("mix-title").child(mix_title(mix)).full_text_tip(&t, mix_title(mix)))
-            .child(div().mt(t.s(14.0)).child(meta))
+            .child(div().mt(t.s(HEAD_META_GAP)).child(meta))
             .child(self.header_more_text("mix-artists", crate::view_about::AboutText { title: mix_title(mix), subtitle: Some(tr("Mix").into()), art: Some(mix_art_key(mix)), text: mix_artists_line(mix) }, cx));
         let main = f32::from(layout.main_width) / t.token_scale();
         let mut head = div().flex().gap(t.s(25.0)).px(t.s(m.gutter)).w(layout.main_width).items_center();
@@ -153,7 +194,7 @@ impl Shell {
         let t = self.theme;
         let m = PageMetrics::of(layout);
         let (name, songs) = (mix_title(mix).to_string(), mix.songs.clone());
-        let save = crate::view_album::text_button(&t, "mix-save", "plus-fill", tr("Save as Playlist"), !self.saving_mix)
+        let save = crate::view_album::glass_text_button(&t, "mix-save", Some(crate::ui::icon(&t, "plus-fill", 18.0, t.t1()).into_any_element()), tr("Save as Playlist"), !self.saving_mix, false, t.t1().into())
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| this.save_mix(name.clone(), songs.clone(), cx)));
         div()
@@ -161,16 +202,15 @@ impl Shell {
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap(t.s(8.0))
+            .gap(t.s(ACTION_ROW_GAP))
             .px(t.s(m.gutter))
             .w(layout.main_width)
-            .child(self.render_play_actions(list, !mix.songs.is_empty(), cx))
-            .child(glass_pill(&t).child(save))
+            .child(self.render_play_actions(list, !mix.songs.is_empty(), None, cx))
+            .child(save)
             .into_any_element()
     }
 
-    /// Saves today's songs as a regular playlist through the core's write gate. A read-only run is refused and says so.
-    fn save_mix(&mut self, name: String, songs: Vec<u32>, cx: &mut Context<Self>) {
+    pub fn save_mix(&mut self, name: String, songs: Vec<u32>, cx: &mut Context<Self>) {
         if self.saving_mix {
             return;
         }

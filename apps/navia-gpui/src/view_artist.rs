@@ -23,7 +23,7 @@ pub struct ArtistDetail {
 
 impl Shell {
     pub fn build_artist(&mut self, id: &SharedString, layout: &Layout) -> Vec<Block> {
-        let Some(artist) = self.artists.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This artist isn't here"))] };
+        let Some(artist) = self.artists.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This artist isn't in the library"))] };
         let m = PageMetrics::of(layout);
         let needle = self.artist_detail.query.trim().to_lowercase();
         // None while the server's list is loading, so no albums and no empty state yet.
@@ -78,7 +78,7 @@ impl Shell {
         }
         // One row per release type, in page order, each with "See all".
         for (section, list) in &shown_sections {
-            let cards: Vec<CardItem> = list.iter().map(|index| CardItem::Album { index: *index, by_artist: false }).collect();
+            let cards: Vec<CardItem> = list.iter().map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect();
             let link = needle.is_empty().then(|| Route::Albums(crate::pages::AlbumScope::Artist(id.clone(), *section)));
             sections.push(self.shelf_block_sorted(section_title(*section), link, Some(crate::view_albums::AlbumSort::Year), cards, false, 2));
         }
@@ -98,7 +98,7 @@ impl Shell {
                 if empty_search {
                     this.empty_state("magnifying-glass-regular", tr("No matches"), trf("Nothing by {name} matches your search.", &[("name", &name)]), true).into_any_element()
                 } else {
-                    this.empty_state("microphone-stage-regular", tr("Nothing here yet"), tr("The server has no songs or albums for this artist."), true).into_any_element()
+                    this.empty_state("microphone-stage-regular", tr("No songs or albums"), "", true).into_any_element()
                 }
             }));
         }
@@ -115,6 +115,7 @@ impl Shell {
         let has_songs = !songs.is_empty();
         let radio_id = artist.id.clone();
         let info_id = artist.id.clone();
+        let artist_name = artist.name.clone();
         let mut actions = vec![
             icon_button(&t, "artist-star", tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, starred)
                 .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
@@ -137,6 +138,7 @@ impl Shell {
                     if has_radio {
                         rows.push(MenuRow::item(tr("Artist Radio"), "radio-regular", move |this, cx| this.start_artist_radio(&radio_id, cx)));
                     }
+                    rows.extend(this.not_recommended_artist_row(info_id.clone(), artist_name.clone()));
                     rows.push(this.share_row(navia_core::shares::ShareKind::Artist, info_id.clone()));
                     rows.push(this.info_row(crate::view_info::InfoTarget::Artist(info_id.clone())));
                     this.open_toolbar_menu(rows, event, cx);
@@ -151,7 +153,7 @@ impl Shell {
             .items_center()
             .when(main_tokens <= 900.0, |d| d.flex_wrap())
             .gap(t.s(10.0))
-            .child(self.render_play_actions(list, has_songs, cx))
+            .child(self.render_play_actions(list, has_songs, None, cx))
             .child(pill_group(&t, actions))
             .when(main_tokens > 900.0, |d| d.child(div().flex_1()))
             .child(self.search_pill(tr("Search Artist"), self.artist_detail.query.clone(), cx));
@@ -196,6 +198,7 @@ impl Shell {
         let latest_view = latest.and_then(|ix| self.albums.get(ix as usize).cloned()).map(|album| {
             let art = self.artwork(Some(&album.id), "music-notes-fill", 200.0, ArtShape::Rounded(R_MD), layout);
             let route = Route::Album(album.id.clone());
+            let menu_id = album.id.clone();
             let title = self.section_title(tr("Latest Release").into(), None, cx);
             div()
                 .flex()
@@ -209,6 +212,7 @@ impl Shell {
                         .gap(t.s(25.0))
                         .mt(t.s(14.0))
                         .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_album_menu(menu_id.clone(), event.position, cx)))
                         .child(art)
                         .child(
                             div()
@@ -246,7 +250,7 @@ pub fn section_title(section: ReleaseSection) -> &'static str {
 impl Shell {
     /// the server's top songs in its own order, so the table doesn't sort.
     pub fn build_artist_top(&mut self, id: &SharedString, _layout: &Layout) -> Vec<Block> {
-        let Some(artist) = self.artists.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This artist isn't here"))] };
+        let Some(artist) = self.artists.iter().find(|a| &a.id == id).cloned() else { return vec![Self::not_found(tr("This artist isn't in the library"))] };
         let top = self.top_songs(id);
         self.core_preload_rows(&top);
         let count = top.len();
@@ -255,11 +259,11 @@ impl Shell {
         let actions = Shell::plain_block(move |this, layout, _, cx| {
             let t = this.theme;
             let m = PageMetrics::of(layout);
-            div().flex().flex_row().items_center().px(t.s(m.gutter)).w(layout.main_width).child(this.render_play_actions(list, count > 0, cx)).into_any_element()
+            div().flex().flex_row().items_center().px(t.s(m.gutter)).w(layout.main_width).child(this.render_play_actions(list, count > 0, None, cx)).into_any_element()
         });
-        let mut blocks = vec![head, Block::Spacer(28.0), actions];
+        let mut blocks = vec![head, Block::Spacer(HEAD_ACTIONS_GAP), actions];
         if count > 0 {
-            blocks.push(Block::Spacer(32.0));
+            blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
             blocks.push(Shell::plain_block(|this, layout, _, cx| this.render_table_header(layout, None, None, cx)));
             blocks.extend((0..count).map(|pos| Block::Table { list, pos, variant: RowVariant::Full }));
         }
@@ -276,7 +280,7 @@ impl Shell {
             None => song_count(songs.len() as u32).to_string(),
         };
         let name = self.link(("artist-top-name", 0), artist.name.clone(), Some(LinkTarget::Artist(artist.id.clone())), t.t1().into(), cx);
-        let meta = div().mt(t.s(14.0)).flex().flex_row().items_center().min_w(px(0.0)).child(name).child(format!(" • {summary}")).into_any_element();
+        let meta = div().mt(t.s(HEAD_META_GAP)).flex().flex_row().items_center().min_w(px(0.0)).child(name).child(format!(" • {summary}")).into_any_element();
         let art = self.artwork(artist.image.as_ref(), "user-fill", m.hero_art, ArtShape::Rounded(R_MD), layout);
         self.collection_head(art, tr("Top Songs").into(), meta, layout)
     }

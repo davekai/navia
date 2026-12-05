@@ -28,6 +28,7 @@ const EDGE: f32 = 10.0;
 pub enum FilterPage {
     Songs,
     Artists,
+    Albums,
 }
 
 /// One page's filters and what they show.
@@ -40,6 +41,7 @@ pub struct LibraryFilters {
     index: Option<Arc<dyn FilterSource>>,
     /// The Artists index was requested and is loading.
     pub requested: bool,
+    stale: bool,
     /// The filters this library has data for, in chip order.
     available: Vec<FilterId>,
     /// A list filter's choices with song counts, read once per index.
@@ -53,6 +55,8 @@ pub struct LibraryFilters {
     end_in_more: bool,
 }
 
+pub type ChoicePick = Rc<dyn Fn(&mut Shell, usize, &mut Context<Shell>)>;
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -63,6 +67,7 @@ fn main_on(page: FilterPage, id: FilterId) -> bool {
     let catalog: &[navia_core::song_filters::FilterSpec] = match page {
         FilterPage::Songs => &navia_core::song_filters::FILTERS,
         FilterPage::Artists => &navia_core::artist_filters::ARTIST_FILTERS,
+        FilterPage::Albums => &navia_core::album_filters::ALBUM_FILTERS,
     };
     catalog.iter().any(|f| f.id == id && f.main)
 }
@@ -100,14 +105,35 @@ impl LibraryFilters {
         !self.state.is_empty()
     }
 
-    /// Whether the page draws a filter row, meaning the library has data for at least one filter.
+    pub fn visit(&self) -> (FilterState, Vec<FilterId>) {
+        (self.state.clone(), self.added.clone())
+    }
+
+    pub fn restore_visit(&mut self, (state, added): (FilterState, Vec<FilterId>)) {
+        self.state = state;
+        self.added = added;
+        self.open = None;
+    }
+
+    pub fn forget_visit(&mut self) {
+        self.restore_visit(Default::default());
+    }
+
     pub fn has_row(&self) -> bool {
         !self.available.is_empty()
     }
 
-    /// The index hasn't been read or asked for yet.
     pub fn wants_index(&self) -> bool {
-        self.index.is_none() && !self.requested
+        (self.index.is_none() || self.stale) && !self.requested
+    }
+
+    pub fn renew(&mut self) {
+        self.stale = true;
+    }
+
+    pub fn ask(&mut self) {
+        self.requested = true;
+        self.stale = false;
     }
 
     fn options(&self, id: FilterId) -> Rc<Vec<FilterOption>> {
@@ -149,6 +175,7 @@ impl Shell {
         match page {
             FilterPage::Songs => &self.song_filters,
             FilterPage::Artists => &self.artist_filters,
+            FilterPage::Albums => &self.album_filters,
         }
     }
 
@@ -156,6 +183,7 @@ impl Shell {
         match page {
             FilterPage::Songs => &mut self.song_filters,
             FilterPage::Artists => &mut self.artist_filters,
+            FilterPage::Albums => &mut self.album_filters,
         }
     }
 
@@ -164,6 +192,7 @@ impl Shell {
         match self.route {
             Route::Songs => Some(FilterPage::Songs),
             Route::Artists => Some(FilterPage::Artists),
+            Route::Albums(_) => Some(FilterPage::Albums),
             _ => None,
         }
     }
@@ -178,7 +207,7 @@ impl Shell {
         f.available = index.available();
         f.index = Some(index);
         f.options.borrow_mut().clear();
-        if page == FilterPage::Artists {
+        if page != FilterPage::Songs {
             self.invalidate_page();
         }
         cx.notify();
@@ -197,6 +226,7 @@ impl Shell {
                 self.list_scroll.0.borrow().base_handle.set_offset(point(px(0.0), px(0.0)));
             }
             FilterPage::Artists => self.artists_query_changed(),
+            FilterPage::Albums => self.invalidate_page(),
         }
         cx.notify();
     }
@@ -211,6 +241,7 @@ impl Shell {
         match page {
             FilterPage::Songs => self.query.clear(),
             FilterPage::Artists => self.artists_view.query.clear(),
+            FilterPage::Albums => self.albums_view.query.clear(),
         }
         self.search_active = false;
         self.clear_page_filters(page, cx);
@@ -227,7 +258,7 @@ impl Shell {
 
     /// Closes the open filter popover. Returns true if one was open.
     pub fn close_filter_pop(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = [FilterPage::Songs, FilterPage::Artists].into_iter().any(|p| self.filters_mut(p).open.take().is_some());
+        let open = [FilterPage::Songs, FilterPage::Artists, FilterPage::Albums].into_iter().any(|p| self.filters_mut(p).open.take().is_some());
         if !open {
             return false;
         }
@@ -459,12 +490,57 @@ impl Shell {
         Some(row)
     }
 
-    /// The empty state when nothing matches, with a Clear All for the search and filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_choice_row(&mut self, id: &'static str, labels: Vec<&'static str>, chosen: Option<usize>, pick: ChoicePick, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let room = layout.main_width - t.s(GUTTER) * 2.0;
+        let widths: Vec<f32> = labels.iter().map(|label| f32::from(crate::ui::filter_chip_width(&t, window, label, false))).collect();
+        let more_label = tr("More");
+        let more_w = crate::ui::filter_chip_width(&t, window, more_label, true);
+        let fold = crate::ui::fold_chips(&widths, &vec![false; labels.len()], chosen, f32::from(more_w), 0.0, f32::from(t.s(CHIP_GAP)), f32::from(room), false);
+        let mut row = div().ml(t.s(GUTTER)).w(room).h(t.s(CHIP_H)).flex().flex_row().flex_nowrap().items_center().gap(t.s(CHIP_GAP));
+        let mut folded = Vec::new();
+        for (i, (label, shown)) in labels.iter().copied().zip(fold.shown).enumerate() {
+            if !shown {
+                folded.push((i, label));
+                continue;
+            }
+            let pick = pick.clone();
+            row = row.child(filter_chip(&t, (id, i), chosen == Some(i)).block_mouse_except_scroll().stop(&t).child(label).on_click(cx.listener(move |this, _, _, cx| pick(this, i, cx))));
+        }
+        if fold.more {
+            row = row.child(
+                filter_chip(&t, (id, labels.len()), false)
+                    .block_mouse_except_scroll()
+                    .stop(&t)
+                    .child(more_label)
+                    .child(chip_glyph(&t, "caret-down-bold", false).opacity(0.7))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let rows = folded.iter().map(|&(i, label)| {
+                            let pick = pick.clone();
+                            MenuRow::plain(label, move |this, cx| pick(this, i, cx))
+                        });
+                        this.open_toolbar_menu(rows.collect(), event, cx);
+                    })),
+            );
+        }
+        row
+    }
+
     pub fn render_filters_empty(&mut self, page: FilterPage, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let (query, title, none) = match page {
             FilterPage::Songs => (self.query.clone(), tr("No songs match"), tr("No songs fit these filters.")),
             FilterPage::Artists => (self.artists_view.query.clone(), tr("No artists match"), tr("No artists fit these filters.")),
+            FilterPage::Albums => {
+                let state = &self.album_filters.state;
+                let none = match (state.is_set(FilterId::Favorite), state.is_set(FilterId::Genre)) {
+                    (true, true) => tr("No favorite albums here are in this genre."),
+                    (true, false) => tr("No favorite albums here."),
+                    _ => tr("No albums here are in this genre."),
+                };
+                (self.albums_view.query.clone(), tr("No albums match"), none)
+            }
         };
         let hint = if query.is_empty() { none.to_string() } else { trf("Nothing matches \u{201c}{query}\u{201d} with these filters.", &[("query", &query)]) };
         self.empty_state("magnifying-glass-regular", title, hint, false)
@@ -494,7 +570,7 @@ impl Shell {
         };
         let set = self.filters(page).state.is_set(id);
         let foot = set.then(|| {
-            div().flex().flex_row().justify_end().flex_none().p(t.s(CHIP_GAP)).border_t_1().border_color(t.line()).child(
+            div().flex().flex_row().justify_start().flex_none().px(t.s(DIALOG_GAP)).py(t.s(CHIP_GAP)).border_t_1().border_color(t.line()).child(
                 crate::view_album::text_button_on(&t, "filter-pop-clear", None, tr("Clear"), true, t.t1().into()).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.set_page_filter(page, id, None, cx))),
             )
         });
@@ -553,10 +629,11 @@ impl Shell {
         if shown.is_empty() {
             list = list.child(div().px(t.s(MENU_ROW_PAD_X)).py(t.s(MENU_EMPTY_PAD_Y)).text_size(t.text(MENU_TEXT)).text_color(t.t2()).child(tr("No matches")));
         }
+        let checks = !picked.is_empty();
         for (i, o) in shown.into_iter().enumerate() {
             let value = o.value.clone();
             let row = MenuRow::check(option_label(o), picked.contains(&o.value), |_, _| {}).with_count(fmt_int(o.count as i64));
-            if let Some(el) = self.menu_row(("filter-option", i), &row, false, false) {
+            if let Some(el) = self.menu_row(("filter-option", i), &row, false, false, checks) {
                 list = list.child(el.stop(&t).on_click(cx.listener(move |this, _, _, cx| this.pick_filter_choice(page, id, &value, cx))));
             }
         }

@@ -466,7 +466,7 @@ impl Shell {
         }
         if !self.sharing_on() {
             return vec![Shell::plain_block(|this, layout, _, _| {
-                let empty = this.empty_state("link-simple-regular", tr("Sharing is turned off on this server"), tr("Links can be made once the server\u{2019}s admin turns sharing on."), false);
+                let empty = this.empty_state("link-simple-regular", tr("Sharing is turned off on this server"), tr("Whoever runs the server can turn it on."), false);
                 this.list_page(layout, empty.into_any_element())
             })];
         }
@@ -479,7 +479,7 @@ impl Shell {
         }
         if links.is_empty() {
             return vec![Shell::plain_block(|this, layout, _, _| {
-                let empty = this.empty_state("link-simple-regular", tr("No share links yet"), tr("Choose Share\u{2026} in the menu of a song, album or playlist to make a link anyone can open, without an account."), false);
+                let empty = this.empty_state("link-simple-regular", tr("No share links yet"), tr("Choose Share\u{2026} in the menu of a song, album or playlist to make one."), false);
                 this.list_page(layout, empty.into_any_element())
             })];
         }

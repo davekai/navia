@@ -3,9 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, ClipboardItem, Context, FontWeight, MouseButton, ScrollHandle, SharedString, Window, div, px, relative};
-use navia_core::library::info::{AlbumInfo, ArtistInfo, Credit, PlaylistInfo, ReplayGainInfo, SongInfo};
+use navia_core::library::info::{AlbumInfo, ArtistInfo, Credit, CreditName, PlaylistInfo, ReplayGainInfo, SongInfo};
 
-use crate::ui::FullTextTip;
 use crate::focus::FocusStop;
 use crate::i18n::{fmt_dec, fmt_int, fmt_release, tr, trf};
 use crate::pages::Route;
@@ -70,11 +69,39 @@ pub(crate) fn role_rank(role: &str) -> usize {
 pub(crate) fn role_name(role: &str, n: usize) -> String {
     match ROLES.iter().find(|(r, _, _)| *r == role) {
         Some((_, one, many)) => tr(if n > 1 { many } else { one }).to_string(),
-        None => capitalised(role),
+        None => capitalized(role),
     }
 }
 
-fn capitalised(s: &str) -> String {
+pub(crate) fn credit_rows(credits: &[Credit]) -> Vec<(String, Vec<CreditName>)> {
+    let mut sorted: Vec<&Credit> = credits.iter().filter(|c| c.role != "maincredit").collect();
+    sorted.sort_by_key(|c| role_rank(&c.role));
+    let mut out = Vec::new();
+    for c in sorted {
+        if c.role != "performer" {
+            out.push((role_name(&c.role, c.names.len()), c.names.clone()));
+            continue;
+        }
+        let plain: Vec<CreditName> = c.names.iter().filter(|n| n.sub_role.as_deref().is_none_or(str::is_empty)).cloned().collect();
+        if !plain.is_empty() {
+            out.push((role_name(&c.role, plain.len()), plain));
+        }
+        let mut subs: Vec<(String, Vec<CreditName>)> = Vec::new();
+        for n in &c.names {
+            let Some(sub) = n.sub_role.as_deref().filter(|s| !s.is_empty()).map(capitalized) else { continue };
+            let bare = CreditName { sub_role: None, ..n.clone() };
+            match subs.iter_mut().find(|(s, _)| *s == sub) {
+                Some((_, names)) if !names.iter().any(|m| m.name == n.name) => names.push(bare),
+                Some(_) => {}
+                None => subs.push((sub, vec![bare])),
+            }
+        }
+        out.extend(subs);
+    }
+    out
+}
+
+fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
@@ -235,25 +262,7 @@ impl Shell {
 
     /// The sheet's head: art, kind, title on up to three lines, and credit.
     fn info_head(&self, art: AnyElement, kind: &'static str, title: String, sub: Option<AnyElement>) -> AnyElement {
-        let t = self.theme;
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.s(16.0))
-            .min_w(px(0.0))
-            .child(div().flex_none().size(t.s(INFO_ART)).child(art))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(t.s(2.0))
-                    .min_w(px(0.0))
-                    .child(div().text_size(t.text(TEXT_XS)).font_weight(FontWeight::SEMIBOLD).text_color(t.t_section()).child(kind))
-                    .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::BOLD).line_height(relative(1.2)).text_color(t.t_em()).line_clamp(3).text_ellipsis().id("info-title").child(title.clone()).full_text_tip(&t, title))
-                    .when_some(sub, |d, s| d.child(div().text_color(t.t2()).line_height(relative(1.3)).child(s))),
-            )
-            .into_any_element()
+        crate::ui::sheet_head(&self.theme, "info-title", art, INFO_ART, None, kind, title, sub).into_any_element()
     }
 
     /// Text that links to a page when there is one.
@@ -310,12 +319,10 @@ impl Shell {
             let value = self.info_link_list(vec![(artist, s.artist_id.clone().map(|i| LinkTarget::Artist(i.into())))], cx);
             song.push(Some(Field { label: tr("Artist").into(), value, copy: None }));
         }
-        let mut credits: Vec<&Credit> = s.credits.iter().filter(|c| c.role != "maincredit").collect();
-        credits.sort_by_key(|c| role_rank(&c.role));
-        for c in credits {
+        for (label, names) in credit_rows(&s.credits) {
             let t = self.theme;
             let mut row = div().flex().flex_row().flex_wrap();
-            for (i, n) in c.names.iter().enumerate() {
+            for (i, n) in names.iter().enumerate() {
                 if i > 0 {
                     row = row.child(div().mr(t.s(4.0)).child(","));
                 }
@@ -324,7 +331,7 @@ impl Shell {
                     row = row.child(div().ml(t.s(4.0)).text_color(t.t2()).child(format!("({sub})")));
                 }
             }
-            song.push(Some(Field { label: role_name(&c.role, c.names.len()).into(), value: row.into_any_element(), copy: None }));
+            song.push(Some(Field { label: label.into(), value: row.into_any_element(), copy: None }));
         }
         if let (Some(name), Some(id)) = (s.album.as_deref().map(|a| navia_core::display::song_album_name(s.album_id.as_deref(), a)), s.album_id.clone()) {
             let value = self.info_link_list(vec![(name, Some(LinkTarget::Album(id.into())))], cx);
@@ -415,7 +422,7 @@ impl Shell {
             let value = self.info_link_list(vec![(artist, a.artist_id.clone().map(|i| LinkTarget::Artist(i.into())))], cx);
             album.push(Some(Field { label: tr("Artist").into(), value, copy: None }));
         }
-        let types: Vec<String> = a.release_types.iter().map(|r| capitalised(r)).collect();
+        let types: Vec<String> = a.release_types.iter().map(|r| capitalized(r)).collect();
         album.push((!types.is_empty()).then(|| Field { label: if types.len() > 1 { tr("Release Types") } else { tr("Release Type") }.into(), value: Self::text(types.join(", ")), copy: None }));
         album.push(navia_core::display::edition(a.version.as_deref()).map(|v| Field { label: tr("Version").into(), value: Self::text(v), copy: None }));
         album.push((!a.record_labels.is_empty()).then(|| Field { label: if a.record_labels.len() > 1 { tr("Record Labels") } else { tr("Record Label") }.into(), value: Self::text(a.record_labels.join(", ")), copy: None }));

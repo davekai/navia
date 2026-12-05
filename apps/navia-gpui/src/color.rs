@@ -137,8 +137,105 @@ pub fn tile_fill(tint: Srgb) -> (Srgb, Srgb) {
     (top, from_oklch(Oklch { l: o.l * crate::theme::size::TILE_FILL_SHADE, ..o }))
 }
 
-/// The player's brightest foreground, for the controls and the progress and volume fills.
-/// `oklch(from tint .90 min(.13, c * 1.8) h)`, so a gray cover stays gray.
+pub fn fit_oklch(l: f32, c: f32, h: f32) -> Srgb {
+    let h = h.rem_euclid(360.0);
+    let mut c = c;
+    while c > crate::theme::size::GAMUT_FIT_MIN_C && !in_srgb(Oklch { l, c, h }) {
+        c -= crate::theme::size::GAMUT_FIT_STEP;
+    }
+    from_oklch(Oklch { l, c, h })
+}
+
+pub fn duet_ink(hues: &[f32], voice: u32, singers: u32) -> Srgb {
+    use crate::theme::size::{DUET_INK_C, DUET_INK_L};
+    if hues.is_empty() {
+        return Srgb { r: 1.0, g: 1.0, b: 1.0 };
+    }
+    if voice == navia_core::lyrics::EVERY_VOICE {
+        let n = singers.max(1);
+        let sum = (0..n).map(|v| duet_ink(hues, v, n)).fold([0.0; 3], |a, c| [a[0] + c.r, a[1] + c.g, a[2] + c.b]);
+        return Srgb { r: sum[0] / n as f32, g: sum[1] / n as f32, b: sum[2] / n as f32 };
+    }
+    fit_oklch(DUET_INK_L, DUET_INK_C, hues[voice as usize % hues.len()])
+}
+
+pub fn duet_glow(hues: &[f32], voice: u32, singers: u32) -> Srgb {
+    duet_ink(hues, voice, singers).mix(Srgb { r: 1.0, g: 1.0, b: 1.0 }, crate::theme::size::DUET_GLOW_TINT)
+}
+
+pub fn duet_side(voice: u32, singers: u32) -> f32 {
+    if singers > 1 { voice as f32 / (singers - 1) as f32 } else { 0.0 }
+}
+
+pub fn warmed(h: f32) -> f32 {
+    use crate::theme::size::{FLOW_MUDDY, ROUNDUP_WARM_HUE};
+    let d = h.rem_euclid(360.0);
+    if (FLOW_MUDDY.0..=FLOW_MUDDY.1).contains(&d) { ROUNDUP_WARM_HUE } else { d }
+}
+
+pub fn oklab(c: Srgb) -> [f32; 3] {
+    let o = to_oklch(c);
+    let h = o.h.to_radians();
+    [o.l, o.c * h.cos(), o.c * h.sin()]
+}
+
+pub fn picture_clusters(px: &[[f32; 3]]) -> Vec<([f32; 3], f32)> {
+    use crate::theme::size::ROUNDUP_COLOR_K as K;
+    if px.len() < K {
+        return Vec::new();
+    }
+    let mut sorted = px.to_vec();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut centers: Vec<[f32; 3]> = (0..K).map(|i| sorted[(2 * i + 1) * sorted.len() / (2 * K)]).collect();
+    let d2 = |p: &[f32; 3], c: &[f32; 3]| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
+    let mut members = vec![0usize; px.len()];
+    for _ in 0..12 {
+        for (i, p) in px.iter().enumerate() {
+            members[i] = (0..K).min_by(|&a, &b| d2(p, &centers[a]).total_cmp(&d2(p, &centers[b]))).unwrap_or(0);
+        }
+        let mut sums = vec![[0f32; 3]; K];
+        let mut counts = vec![0usize; K];
+        for (i, &m) in members.iter().enumerate() {
+            for k in 0..3 {
+                sums[m][k] += px[i][k];
+            }
+            counts[m] += 1;
+        }
+        for c in 0..K {
+            if counts[c] > 0 {
+                centers[c] = sums[c].map(|v| v / counts[c] as f32);
+            }
+        }
+    }
+    let mut counts = vec![0usize; K];
+    for &m in &members {
+        counts[m] += 1;
+    }
+    let mut out: Vec<([f32; 3], f32)> = (0..K).map(|c| (centers[c], counts[c] as f32 / px.len() as f32)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+pub fn vivid(px: &[[f32; 3]]) -> Option<Srgb> {
+    use crate::theme::size::{VIVID_BOOST, VIVID_BOTTOM_L, VIVID_CHROMA};
+    let score = |(p, share): &([f32; 3], f32)| p[1].hypot(p[2]) * share.sqrt();
+    let (p, _) = picture_clusters(px).into_iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
+    let (c, h) = (p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0));
+    Some(fit_oklch(p[0].clamp(VIVID_BOTTOM_L.0, VIVID_BOTTOM_L.1), (c * VIVID_BOOST).clamp(VIVID_CHROMA.0, VIVID_CHROMA.1), h))
+}
+
+pub fn vivid_top(bottom: Srgb) -> Srgb {
+    use crate::theme::size::{VIVID_TOP_C, VIVID_TOP_L};
+    let o = to_oklch(bottom);
+    from_oklch(Oklch { l: o.l * VIVID_TOP_L, c: o.c * VIVID_TOP_C, h: o.h })
+}
+
+pub fn tile_ink(color: Srgb) -> Srgb {
+    use crate::theme::size::{TILE_INK_BOOST, TILE_INK_CHROMA, TILE_INK_L};
+    let o = to_oklch(color);
+    from_oklch(Oklch { l: TILE_INK_L, c: (o.c * TILE_INK_BOOST).min(TILE_INK_CHROMA), h: o.h })
+}
+
 pub fn player_fg(tint: Srgb) -> Srgb {
     let o = to_oklch(tint);
     from_oklch(Oklch { l: 0.90, c: (o.c * 1.8).min(0.13), h: o.h })
@@ -151,8 +248,6 @@ pub fn player_fg_dim(tint: Srgb) -> Srgb {
     from_oklch(Oklch { l: 0.85, c: (o.c * 1.6).min(0.11), h: o.h })
 }
 
-/// for tests.
-#[cfg(test)]
 pub fn to_hex(c: Srgb) -> u32 {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     (b(c.r) << 16) | (b(c.g) << 8) | b(c.b)
@@ -176,8 +271,18 @@ pub fn glow_scrim_alpha(peak: f32, tint: Srgb) -> f32 {
     (((1.0 - (target / peak).powf(1.0 / 2.2)) * 100.0).ceil() / 100.0).min(crate::theme::size::GLOW_SCRIM_MAX)
 }
 
-/// The bar glow's color, at a fixed lightness so dark covers still glow.
-/// `oklch(from tint .62 clamp(.05, c * 1.7, .15) h)`.
+const HEAD_SHADE_CONTRAST: f32 = 3.1;
+
+pub fn head_shade_alpha(peak: f32, ink: Hsla, under: f32) -> f32 {
+    let ink = ink.to_rgb();
+    let target = (Srgb { r: ink.r, g: ink.g, b: ink.b }.luminance() + 0.05) / HEAD_SHADE_CONTRAST - 0.05;
+    if peak * (1.0 - under).powf(2.2) <= target {
+        return 0.0;
+    }
+    let needed = 1.0 - (target / peak).powf(1.0 / 2.2);
+    (((1.0 - (1.0 - needed) / (1.0 - under)) * 100.0).ceil() / 100.0).min(crate::theme::size::HEAD_SHADE_MAX)
+}
+
 pub fn tint_bar_glow(tint: Srgb) -> Srgb {
     let o = to_oklch(tint);
     from_oklch(Oklch { l: 0.62, c: (o.c * 1.7).clamp(0.05, 0.15), h: o.h })
@@ -205,7 +310,6 @@ pub fn parse_hex(v: &str) -> Option<u32> {
 
 pub const DEFAULT_ACCENT: u32 = 0x5a93f5;
 pub const ACCENT_PRESETS: [u32; 7] = [DEFAULT_ACCENT, 0x50ffff, 0x8b7cf6, 0xe879a6, 0xf2685c, 0xf5a33d, 0x4cc38a];
-/// below this HSL saturation the system accent has no real hue (graphite, grey).
 pub const SYSTEM_ACCENT_MIN_S: f32 = 0.1;
 
 /// the system's accent with its hue and chroma kept and its lightness held to the presets' range, so it reads on
@@ -236,8 +340,7 @@ pub fn system_accent(system: Option<u32>) -> u32 {
     (byte(out.r) << 16) | (byte(out.g) << 8) | byte(out.b)
 }
 
-/// whether the colour is inside sRGB before any clipping.
-fn in_srgb(c: Oklch) -> bool {
+pub fn in_srgb(c: Oklch) -> bool {
     let (a, b) = (c.c * c.h.to_radians().cos(), c.c * c.h.to_radians().sin());
     let (l_, m_, s_) = (c.l + 0.3963377774 * a + 0.2158037573 * b, c.l - 0.1055613458 * a - 0.0638541728 * b, c.l - 0.0894841775 * a - 1.2914855480 * b);
     let (l, m, s) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
@@ -293,9 +396,7 @@ mod player_tint_tests {
             let out = system_accent(Some(system));
             assert!(near(hue(out), hue(system)), "{system:06x} -> {out:06x}");
         }
-        // inside the presets' lightness it's the colour itself
         assert_eq!(system_accent(Some(0x8b7cf6)), 0x8b7cf6);
-        // grey or none gives the default
         assert_eq!(system_accent(Some(0x8c8c8c)), DEFAULT_ACCENT);
         assert_eq!(system_accent(None), DEFAULT_ACCENT);
     }
@@ -326,7 +427,7 @@ mod player_tint_tests {
     }
 
     #[test]
-    fn grey_stays_grey() {
+    fn gray_stays_gray() {
         let c = player_fg(Srgb::hex(0x9e9e9e));
         assert!((c.r - c.g).abs() < 0.004 && (c.g - c.b).abs() < 0.004);
     }
@@ -341,6 +442,18 @@ mod player_tint_tests {
             assert!(ratio(player_fg(t).luminance(), player_vivid(t).luminance()) >= 4.5, "{tint:06x}");
             assert!(ratio(player_fg_dim(t).luminance(), player_vivid(t).luminance()) >= 4.25, "{tint:06x}");
         }
+    }
+
+    #[test]
+    fn head_shade_only_when_needed() {
+        let white = gpui::white();
+        let under = 0.17;
+        assert_eq!(head_shade_alpha(0.3, white, under), 0.0);
+        let a = head_shade_alpha(0.6, white, under);
+        assert!(a > 0.0 && a < crate::theme::size::HEAD_SHADE_MAX);
+        let lit = 0.6 * ((1.0 - under) * (1.0 - a)).powf(2.2);
+        assert!(1.05 / (lit + 0.05) >= 3.0);
+        assert!(head_shade_alpha(1.0, white, 0.0) <= crate::theme::size::HEAD_SHADE_MAX);
     }
 
     #[test]
@@ -387,5 +500,22 @@ mod accent_tests {
             assert!((back - hue as f32).abs() <= 1.5 || (back - hue as f32).abs() >= 358.5, "{hue} -> {back}");
         }
         assert_eq!(hex_to_hue(0xffffff), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod duet_tests {
+    use super::*;
+
+    #[test]
+    fn duet_singers_past_the_cover_reuse_its_colors_at_full_strength() {
+        let one = [250.0];
+        assert_eq!(duet_ink(&one, 1, 2), duet_ink(&one, 0, 2), "no paler or invented color");
+        let two = [30.0, 200.0];
+        assert_eq!(duet_ink(&two, 2, 3), duet_ink(&two, 0, 3));
+        let all = duet_ink(&two, navia_core::lyrics::EVERY_VOICE, 2);
+        let (a, b) = (duet_ink(&two, 0, 2), duet_ink(&two, 1, 2));
+        assert!((all.r - (a.r + b.r) / 2.0).abs() < 1e-6 && (all.g - (a.g + b.g) / 2.0).abs() < 1e-6, "the group is the singers' mean");
+        assert_eq!((duet_side(0, 2), duet_side(1, 2), duet_side(1, 3)), (0.0, 1.0, 0.5));
     }
 }

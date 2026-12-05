@@ -1,7 +1,7 @@
 //! The sign-in screen for first run and Change Server, including the one-time Deezer step. It replaces the whole shell.
 //! Also the confirmation dialogs shared by Settings and Downloads.
 
-use crate::i18n::{tr, trf, trn, trnf, tr_dyn};
+use crate::i18n::{n_, tr, trf, trn, trnf, tr_dyn};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -40,6 +40,12 @@ pub enum Outcome {
     Note { title: SharedString, detail: SharedString },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectStep {
+    Deezer,
+    SpotifyAccount,
+}
+
 pub struct ConnectState {
     pub address: String,
     pub user: String,
@@ -49,8 +55,8 @@ pub struct ConnectState {
     pub from_settings: bool,
     /// The saved login was refused. Cancel then reads Browse Offline.
     pub rejected: bool,
-    /// with the library already open behind it.
-    pub deezer_step: bool,
+    pub step: Option<ConnectStep>,
+    pub sign_in_shown: Option<crate::core_library::spotify_connect::SpotifySignIn>,
     /// until the address changes.
     pub server_line: Option<SharedString>,
     generation: u64,
@@ -92,6 +98,7 @@ pub enum Confirm {
     DeleteShare { id: String, title: SharedString },
     /// `removed` downloaded songs leave the device with it.
     DeletePlaylist { id: SharedString, name: SharedString, removed: usize },
+    SpotifyDisconnect { two_way: usize },
 }
 
 fn describe(result: Probe) -> Outcome {
@@ -139,7 +146,7 @@ impl Shell {
         let outcome = prompt.note.map(|(title, detail)| Outcome::Note { title: title.into(), detail: detail.into() });
         let focus = if address.is_empty() { TextTarget::ConnectAddress } else { TextTarget::ConnectPassword };
         self.library_state = crate::shell::LibraryState::NoServer;
-        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: false, rejected: false, deezer_step: false, server_line: None, generation: 0, busy: false });
+        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: false, rejected: false, step: None, sign_in_shown: None, server_line: None, generation: 0, busy: false });
         self.focus_field(focus, cx);
         cx.notify();
     }
@@ -147,7 +154,7 @@ impl Shell {
     /// Opens Change Server, from Settings or after the server refused the saved login.
     pub fn open_change_server(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
         let (address, user) = self.core.as_ref().map_or((String::new(), String::new()), |c| (c.lib.server_url().to_string(), c.lib.username().to_string()));
-        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: true, rejected: false, deezer_step: false, server_line: None, generation: 0, busy: false });
+        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: true, rejected: false, step: None, sign_in_shown: None, server_line: None, generation: 0, busy: false });
         self.clear_toast();
         self.focus_field(TextTarget::ConnectPassword, cx);
         cx.notify();
@@ -158,7 +165,7 @@ impl Shell {
         if self.connect.is_some() {
             return;
         }
-        let outcome = Outcome::Problem { field: Field::Account, title: tr("Wrong username or password").into(), detail: tr("The server rejected the saved login (error 40). Sign in again, or keep browsing what's on this device.").into() };
+        let outcome = Outcome::Problem { field: Field::Account, title: tr("Wrong username or password").into(), detail: tr("Error 40. Sign in again to reconnect. Downloaded music still plays until then.").into() };
         self.open_change_server(Some(outcome), cx);
         if let Some(c) = self.connect.as_mut() {
             c.rejected = true;
@@ -271,21 +278,28 @@ impl Shell {
                 let opened = CoreLibrary::open(Connection::saved(url, user, password));
                 // Show the Deezer step after a first sign-in if this account hasn't chosen yet.
                 let ask = first && opened.as_ref().is_ok_and(|lib| lib.deezer_recommendations().is_none());
-                (saved, opened, ask)
+                let connected = opened.as_ref().is_ok_and(|lib| lib.spotify_sign_in_state() == crate::core_library::spotify_connect::SpotifySignIn::SignedIn);
+                (saved, opened, ask, connected)
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                let (saved, opened, ask) = opened;
+                let (saved, opened, ask, connected) = opened;
                 match opened {
                     Ok(lib) => {
-                        if ask {
-                            if let Some(c) = this.connect.as_mut() {
+                        let step = if ask {
+                            Some(ConnectStep::Deezer)
+                        } else if first && this.asks_spotify_account(connected) {
+                            Some(ConnectStep::SpotifyAccount)
+                        } else {
+                            None
+                        };
+                        match (step, this.connect.as_mut()) {
+                            (Some(step), Some(c)) => {
                                 c.busy = false;
                                 c.outcome = None;
-                                c.deezer_step = true;
+                                c.step = Some(step);
                             }
-                        } else {
-                            this.connect = None;
+                            _ => this.connect = None,
                         }
                         this.controls.text = None;
                         let library: std::sync::Arc<dyn crate::model::Library> = lib.clone();
@@ -340,8 +354,7 @@ impl Shell {
         crate::ui::text_field_block(&t, label, field, message).into_any_element()
     }
 
-    /// A result or note in a box, with problems in the danger fill.
-    fn connect_status(&self, kind: StatusKind, title: SharedString, detail: Option<SharedString>) -> AnyElement {
+    pub(crate) fn connect_status(&self, kind: StatusKind, title: SharedString, detail: Option<SharedString>) -> AnyElement {
         let t = self.theme;
         let (name, color): (&str, gpui::Hsla) = match kind {
             StatusKind::Bad => ("warning-circle-fill", crate::theme::danger_ink()),
@@ -367,8 +380,7 @@ impl Shell {
         crate::ui::spinner(&self.theme, "connect-spin", size, color)
     }
 
-    /// The card's heading and lead.
-    fn connect_heading(&self, title: SharedString, lead: SharedString) -> gpui::Div {
+    pub(crate) fn connect_heading(&self, title: SharedString, lead: SharedString) -> gpui::Div {
         let t = self.theme;
         div()
             .flex()
@@ -379,45 +391,89 @@ impl Shell {
             .child(div().text_color(t.t2()).line_height(relative(1.4)).child(lead))
     }
 
-    /// Saves the Deezer step choice for this account, then opens the app.
+    pub fn script_connect_step(&mut self, which: &str, cx: &mut Context<Self>) {
+        use crate::core_library::spotify_connect::SpotifySignIn;
+        let (step, shown) = match which {
+            "deezer" => (ConnectStep::Deezer, None),
+            "waiting" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::Waiting)),
+            "failed" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::Failed(navia_core::spotify_connect::ConnectError::TimedOut))),
+            "connected" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::SignedIn)),
+            _ => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::SignedOut)),
+        };
+        if let Some(which) = which.strip_prefix("ask-") {
+            self.spotify_ask_open = true;
+            self.spotify_ask_shown = Some(match which {
+                "waiting" => SpotifySignIn::Waiting,
+                "failed" => SpotifySignIn::Failed(navia_core::spotify_connect::ConnectError::TimedOut),
+                "connected" => SpotifySignIn::SignedIn,
+                _ => SpotifySignIn::SignedOut,
+            });
+            cx.notify();
+            return;
+        }
+        if self.connect.is_none() {
+            self.show_sign_in(SignInPrompt::default(), cx);
+        }
+        if let Some(c) = self.connect.as_mut() {
+            c.step = Some(step);
+            c.sign_in_shown = shown;
+        }
+        cx.notify();
+    }
+
     fn connect_deezer_choice(&mut self, on: bool, cx: &mut Context<Self>) {
         self.set_deezer_choice(on, cx);
-        self.connect = None;
+        if self.asks_spotify_account(self.spotify_connected()) {
+            if let Some(c) = self.connect.as_mut() {
+                c.step = Some(ConnectStep::SpotifyAccount);
+            }
+        } else {
+            self.connect = None;
+        }
         self.controls.text = None;
         cx.notify();
     }
 
-    /// The one-time Deezer step.
+    pub(crate) fn connect_facts(&self, facts: &[(&str, &'static str)]) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap(t.s(STATUS_GAP))
+            .p(t.s(STATUS_PAD_X))
+            .rounded(t.s(R_MD))
+            .bg(gpui::rgba(crate::theme::STATUS_FILL))
+            .line_height(relative(1.35))
+            .children(facts.iter().map(|(glyph, text)| self.connect_fact(glyph, tr(text).into())))
+    }
+
+    pub(crate) fn connect_fact(&self, glyph: &str, text: SharedString) -> gpui::Div {
+        let t = self.theme;
+        div().flex().flex_row().gap(t.s(STATUS_GAP)).child(div().flex_none().child(icon(&t, glyph, 20.0, t.t2()))).child(div().flex_1().min_w(px(0.0)).child(text))
+    }
+
+
     fn render_deezer_step(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
-        let fact = |glyph: &str, text: &'static str| div().flex().flex_row().gap(t.s(STATUS_GAP)).child(div().flex_none().child(icon(&t, glyph, 20.0, t.t2()))).child(div().flex_1().min_w(px(0.0)).child(tr(text)));
         let not_now = glass_action(&t, "deezer-not-now").flex_1().child(tr("Not Now")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.connect_deezer_choice(false, cx)));
         let turn_on = primary_action(&t, "deezer-turn-on", true).flex_1().child(tr("Turn On")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.connect_deezer_choice(true, cx)));
         div()
             .flex()
             .flex_col()
             .gap(t.s(CONNECT_GAP))
-            .child(self.connect_heading(tr("Use Deezer for recommendations?").into(), tr("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server\u{2019}s, and a Heat column showing each album\u{2019}s most popular songs.").into()))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(t.s(STATUS_GAP))
-                    .p(t.s(STATUS_PAD_X))
-                    .rounded(t.s(R_MD))
-                    .bg(gpui::rgba(crate::theme::STATUS_FILL))
-                    .line_height(relative(1.35))
-                    .child(fact("paper-plane-tilt-regular", "Sends artist and song names to Deezer and ListenBrainz from this computer."))
-                    .child(fact("key-regular", "No Deezer account needed. Your login is never sent.")),
-            )
-            .child(div().text_size(t.text(TEXT_SM)).text_color(t.t3()).line_height(relative(1.4)).child(tr("You can change this any time in Settings > Playback.")))
+            .child(self.connect_heading(tr("Use Deezer and ListenBrainz for recommendations?").into(), tr("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server\u{2019}s, and a Heat column showing each album\u{2019}s most popular songs.").into()))
+            .child(self.connect_facts(&[
+                ("paper-plane-tilt-regular", n_("Sends artist and song names to Deezer and ListenBrainz from this computer.")),
+                ("key-regular", n_("No Deezer account needed. Your login is never sent.")),
+            ]))
+            .child(crate::ui::dialog_note(&t, tr("You can change this any time in Settings > Playback.")))
             .child(div().flex().flex_row().gap(t.s(DIALOG_ACTIONS_GAP)).mt(t.s(DIALOG_ACTIONS_TOP)).child(not_now).child(turn_on))
     }
 
-    pub fn render_connect(&mut self, _layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_connect(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(state) = self.connect.as_ref() else { return div().into_any_element() };
-        let (from_settings, rejected, checking, complete, insecure, deezer_step) = (state.from_settings, state.rejected, state.checking(), state.complete(), state.insecure(), state.deezer_step);
+        let (from_settings, rejected, checking, complete, insecure, step) = (state.from_settings, state.rejected, state.checking(), state.complete(), state.insecure(), state.step);
         let address_empty = state.address.trim().is_empty();
         let reveal_on = state.reveal;
         let outcome = state.outcome.clone();
@@ -435,8 +491,10 @@ impl Shell {
             _ => None,
         };
 
-        let card_body = if deezer_step {
+        let card_body = if step == Some(ConnectStep::Deezer) {
             self.render_deezer_step(cx)
+        } else if step == Some(ConnectStep::SpotifyAccount) {
+            self.render_spotify_step(layout, cx)
         } else {
             let test_enabled = !address_empty && !checking;
             let test = crate::ui::field_action(&t, "connect-test", test_enabled || testing)
@@ -558,6 +616,9 @@ impl Shell {
         if let Confirm::ListenAlongFriend { id } = confirm.clone() {
             return self.render_friend_confirm(id, cx);
         }
+        if let Confirm::SpotifyDisconnect { two_way } = confirm.clone() {
+            return Some(self.render_spotify_disconnect_confirm(two_way, cx));
+        }
         let (title, body, action): (SharedString, String, &'static str) = match confirm {
             Confirm::SignOut { host } => (tr("Sign out?").into(), trf("You'll need to sign in to {host} again. Your downloads stay on this device.", &[("host", host)]), tr("Sign Out")),
             Confirm::ClearDownloads { count, total, collections } => {
@@ -568,7 +629,7 @@ impl Shell {
                 }
                 (tr("Clear all downloads?").into(), body, tr("Clear All"))
             }
-            Confirm::StopDownload { .. } | Confirm::Duplicates { .. } | Confirm::ListenAlong { .. } | Confirm::ListenAlongFriend { .. } => return None,
+            Confirm::StopDownload { .. } | Confirm::Duplicates { .. } | Confirm::ListenAlong { .. } | Confirm::ListenAlongFriend { .. } | Confirm::SpotifyDisconnect { .. } => return None,
             Confirm::DeletePlaylist { name, removed, .. } => {
                 let (title, body) = Shell::delete_playlist_text(name, *removed);
                 (title.into(), body, tr("Delete"))
@@ -579,7 +640,7 @@ impl Shell {
                 trnf("{count} song and {size} will be removed from this device. Downloads stay, and the song streams from the server the next time it plays.", "{count} songs and {size} will be removed from this device. Downloads stay, and the songs stream from the server the next time they play.", *count, &[("size", &format_size(*total))]),
                 tr("Clear Cache"),
             ),
-            Confirm::ClearCache => (tr("Clear the cache?").into(), tr("Cached songs, artwork and lyrics are removed from this device. Downloads and your library stay, and anything removed comes from the server again when it's needed.").to_string(), tr("Clear Cache")),
+            Confirm::ClearCache => (tr("Clear the cache?").into(), tr("Cached songs, artwork and lyrics are removed from this device. Downloads and the library stay, and anything removed comes from the server again when it's needed.").to_string(), tr("Clear Cache")),
         };
         let clear_cache = matches!(confirm, Confirm::ClearCache);
         let clear_songs = matches!(confirm, Confirm::ClearSongCache { .. });
@@ -666,7 +727,7 @@ impl Shell {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusKind {
+pub(crate) enum StatusKind {
     Bad,
     Warn,
     Note,

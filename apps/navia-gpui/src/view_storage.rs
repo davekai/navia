@@ -190,7 +190,7 @@ impl Shell {
             SettingRow::new(&t, tr("Artwork"), None, false, Some(size_of(|i| i.artwork))),
             SettingRow::new(&t, tr("Lyrics"), None, false, Some(size_of(|i| i.lyrics))),
             downloads,
-            SettingRow::new(&t, tr("Clear cache"), Some(tr("Removes cached songs, artwork and lyrics. Downloads and your library stay.").into()), false, Some(clear)),
+            SettingRow::new(&t, tr("Clear cache"), Some(tr("Removes cached songs, artwork and lyrics. Downloads and the library stay.").into()), false, Some(clear)),
         ];
         settings_card(&t, &self.settings_words(), tr("Storage"), rows)
     }

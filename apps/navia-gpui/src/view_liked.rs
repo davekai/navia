@@ -10,7 +10,9 @@ use gpui::{AnyElement, Context, div};
 
 use crate::pages::{Block, PageMetrics, RowVariant};
 use crate::shell::{Layout, Route, Shell};
+use crate::theme::size::{ACTION_ROW_GAP, ACTIONS_LIST_GAP, HEAD_ACTIONS_GAP, HEAD_META_GAP};
 use crate::ui::{glass_pill, icon_button};
+use crate::view_album::pill_group;
 use crate::view_cards::{songs_and_length, song_count};
 use crate::view_menu::MenuRow;
 use crate::view_rows::{ColumnSort, SortColumn};
@@ -76,23 +78,23 @@ impl Shell {
         let head = Shell::plain_block(|this, layout, _, cx| {
             let t = this.theme;
             let about = crate::view_about::AboutText { title: tr("Liked Songs").into(), subtitle: None, art: Some(crate::art::LIKED_COVER.into()), text: tr("Every song you've liked, newest first.").into() };
-            let below = div().child(div().mt(t.s(14.0)).child(this.liked_summary())).child(this.header_more_text("liked-desc", about, cx)).into_any_element();
+            let below = div().child(div().mt(t.s(HEAD_META_GAP)).child(this.liked_summary())).child(this.header_more_text("liked-desc", about, cx)).into_any_element();
             this.render_collection_head(&crate::art::LIKED_COVER.into(), tr("Liked Songs").into(), below, layout, cx)
         });
-        let mut blocks = vec![head, Block::Spacer(28.0), actions];
+        let mut blocks = vec![head, Block::Spacer(HEAD_ACTIONS_GAP), actions];
         if shown.is_empty() {
             if has_songs {
-                blocks.push(Block::Spacer(32.0));
+                blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
                 blocks.push(Shell::plain_block(|this, _, _, cx| {
                     let q = this.liked_view.query.clone();
                     this.empty_state("magnifying-glass-regular", tr("No songs match"), trf("Nothing in Liked Songs matches \u{201c}{q}\u{201d}.", &[("q", &q)]), true).child(this.clear_liked_search_button(cx)).into_any_element()
                 }));
             } else {
-                blocks.push(Block::Spacer(32.0));
-                blocks.push(Shell::plain_block(|this, _, _, _| this.library_empty_state("heart-regular", tr("No liked songs yet"), tr("Songs you favorite with the heart show up here, newest first."), false).into_any_element()));
+                blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
+                blocks.push(Shell::plain_block(|this, _, _, _| this.library_empty_state("heart-regular", tr("No liked songs yet"), tr("Click the heart on a song to like it."), false).into_any_element()));
             }
         } else {
-            blocks.push(Block::Spacer(32.0));
+            blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
             let sorted = self.liked_view.sort;
             let on_sort: crate::view_rows::OnSort = std::rc::Rc::new(|this: &mut Shell, column, cx: &mut Context<Shell>| {
                 this.liked_view.sort = ColumnSort::after_click(this.liked_view.sort, column);
@@ -121,27 +123,42 @@ impl Shell {
     fn render_liked_actions(&mut self, list: usize, has_songs: bool, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
-        let sort = self.liked_view.sort.map(|s| s.column);
+        let sorted = self.liked_view.sort;
+        let sort = sorted.map(|s| s.column);
         div()
             .flex()
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap(t.s(8.0))
+            .gap(t.s(ACTION_ROW_GAP))
             .px(t.s(m.gutter))
             .w(layout.main_width)
-            .child(self.render_play_actions(list, has_songs, cx))
+            .child(self.render_play_actions(list, has_songs, Some(navia_core::queue_order::SourceLink::Liked), cx))
+            .child(pill_group(&t, vec![icon_button(&t, "liked-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                let mut rows = this.liked_source_rows();
+                rows.push(this.add_to_playlist_row(tr("Add to Playlist"), this.liked_rows(), tr("Liked Songs").into()));
+                this.open_toolbar_menu(rows, event, cx);
+            })).into_any_element()]))
             .child(div().flex_1())
             .child(glass_pill(&t).child(icon_button(&t, "liked-sort", tr("Sort"), "arrows-down-up-regular", sort.is_some()).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 // The list's own order first, then the column sorts (ascending).
-                let rows = [(None, tr("Recently Liked")), (Some(SortColumn::Title), tr("Title")), (Some(SortColumn::Artist), tr("Artist")), (Some(SortColumn::Album), tr("Album")), (Some(SortColumn::Time), tr("Length"))]
+                let mut rows: Vec<MenuRow> = [(None, tr("Recently Liked")), (Some(SortColumn::Title), tr("Title")), (Some(SortColumn::Artist), tr("Artist")), (Some(SortColumn::Album), tr("Album")), (Some(SortColumn::Time), tr("Length"))]
                     .into_iter()
                     .map(|(o, label)| MenuRow::check(label, sort == o, move |this, cx| {
-                        this.liked_view.sort = o.and_then(ColumnSort::asc);
+                        if this.liked_view.sort.map(|s| s.column) != o {
+                            this.liked_view.sort = o.and_then(ColumnSort::asc);
+                        }
                         this.invalidate_page();
                         cx.notify();
                     }))
                     .collect();
+                if let Some(current) = sorted {
+                    rows.extend(MenuRow::directions(!current.ascending, move |this, descending, cx| {
+                        this.liked_view.sort = Some(ColumnSort { column: current.column, ascending: !descending });
+                        this.invalidate_page();
+                        cx.notify();
+                    }));
+                }
                 this.open_toolbar_menu(rows, event, cx);
             }))))
             .child(self.search_pill(tr("Search Songs"), self.liked_view.query.clone(), cx))

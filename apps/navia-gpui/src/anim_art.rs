@@ -23,6 +23,12 @@ pub struct AnimCache {
     map: HashMap<AnimKey, AnimEntry>,
 }
 
+impl AnimCache {
+    pub fn moving(&self) -> usize {
+        self.map.values().filter(|entry| matches!(entry, AnimEntry::Moving { .. })).count()
+    }
+}
+
 pub struct AnimCover {
     frames: Vec<Arc<RenderImage>>,
     delays: Vec<Duration>,
@@ -68,7 +74,7 @@ impl Render for AnimCover {
 impl Shell {
     /// the moving cover at `px` device pixels, if it moves; until it arrives the caller shows the still image.
     pub fn moving_cover(&mut self, key: &SharedString, px: u32, site: &'static str, radius: Option<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if key.is_empty() {
+        if key.is_empty() || crate::low_power::on() {
             return None;
         }
         let frame = self.frame;

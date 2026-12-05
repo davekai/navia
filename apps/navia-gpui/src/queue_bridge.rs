@@ -6,13 +6,31 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use gpui::Context;
+use gpui::{Context, SharedString};
 use navia_core::audio::player::{Player as CorePlayer, QueueItem};
-use navia_core::play_queue::{Edit, PlayQueue};
-use navia_core::queue_order::{self, ShuffleStyle};
+use navia_core::play_queue::{Edit, Kind, PlayQueue};
+use navia_core::queue_order::{self, ShuffleStyle, SourceLink};
 
 use crate::core_library::CoreLibrary;
+use crate::i18n::{tr, trf};
 use crate::shell::Shell;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShuffleMode {
+    Off,
+    Shuffle,
+    Smart,
+}
+
+impl ShuffleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShuffleMode::Off => tr("Shuffle Off"),
+            ShuffleMode::Shuffle => tr("Shuffle"),
+            ShuffleMode::Smart => tr("Smart Shuffle"),
+        }
+    }
+}
 
 /// in the order it was made.
 pub(crate) enum EditJob {
@@ -96,6 +114,9 @@ impl Shell {
     pub(crate) fn mirror_queue(&mut self) {
         let Some(pq) = self.pq() else { return };
         let (queue, pos, run, current_queued, tail, shuffle) = (pq.songs(), pq.pos(), pq.queued_run(), pq.current_queued(), pq.other_tail(), pq.shuffle());
+        let recommended: Vec<bool> = pq.entries().iter().map(|e| e.kind == Kind::Recommended).collect();
+        self.player.smart = pq.smart();
+        self.player.recommended = if recommended.contains(&true) { recommended } else { Vec::new() };
         self.player.queue = queue;
         self.player.queue_pos = pos;
         self.player.queued_run = run;
@@ -104,8 +125,139 @@ impl Shell {
         self.player.shuffle = shuffle;
     }
 
-    /// Computes the pending shuffle off the UI thread, since reading recency is slow on big
-    /// queues, then applies it. Retries if the queue changed meanwhile.
+    pub(crate) fn queue_smart(&mut self, cx: &mut Context<Self>) {
+        if self.player.station.is_some() || self.listen.following.is_some() {
+            return;
+        }
+        let Some(core) = self.core.as_mut() else { return };
+        let Some(request) = core.pq.smart_request() else { return };
+        let lib = core.lib.clone();
+        cx.spawn(async move |this, cx| {
+            let (request, rows) = cx
+                .background_executor()
+                .spawn(async move {
+                    let rows = lib.smart_shuffle_rowids(&request.list, &request.exclude, request.want);
+                    (request, rows)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(core) = this.core.as_mut() else { return };
+                let edits = core.pq.apply_smart(&request, rows);
+                this.queue_edits(edits);
+                this.core_save_session();
+                cx.notify();
+                this.queue_smart(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_smart_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.smart_shuffle = on;
+        self.prefs.save();
+        let wanted = on && self.smart_shuffle_fits();
+        if let Some(core) = self.core.as_mut() {
+            let edits = core.pq.set_smart(wanted);
+            self.queue_edits(edits);
+            self.core_save_session();
+        }
+        self.queue_smart(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn smart_shuffle_fits(&self) -> bool {
+        match self.player.source.as_ref().and_then(|s| s.link.as_ref()) {
+            Some(SourceLink::Playlist(id)) => self.playlists_full.iter().any(|p| p.id.as_ref() == id && p.mine && !p.smart),
+            Some(SourceLink::Liked) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn shuffle_mode(&self) -> ShuffleMode {
+        match (self.player.shuffle, self.prefs.smart_shuffle && self.smart_shuffle_fits()) {
+            (false, _) => ShuffleMode::Off,
+            (true, false) => ShuffleMode::Shuffle,
+            (true, true) => ShuffleMode::Smart,
+        }
+    }
+
+    pub(crate) fn cycle_shuffle(&mut self, cx: &mut Context<Self>) {
+        if !self.smart_shuffle_fits() {
+            self.toggle_shuffle(cx);
+            return;
+        }
+        match self.shuffle_mode() {
+            ShuffleMode::Off => {
+                self.set_smart_shuffle(false, cx);
+                self.toggle_shuffle(cx);
+            }
+            ShuffleMode::Shuffle => self.set_smart_shuffle(true, cx),
+            ShuffleMode::Smart => self.toggle_shuffle(cx),
+        }
+    }
+
+    pub(crate) fn recommendation_home(&self) -> Option<(Option<SharedString>, SharedString)> {
+        match self.player.source.as_ref().and_then(|s| s.link.as_ref())? {
+            SourceLink::Playlist(id) => {
+                let targets = match self.core.as_ref() {
+                    Some(core) => core.lib.playlist_targets(),
+                    None => Vec::new(),
+                };
+                targets.into_iter().find(|(t, _)| t.as_ref() == id).map(|(id, name)| (Some(id), name))
+            }
+            SourceLink::Liked => Some((None, tr("Liked Songs").into())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn recommended_at(&self, index: usize) -> Option<(u64, u32)> {
+        let core = self.core.as_ref()?;
+        core.pq.entries().get(index).filter(|e| e.kind == Kind::Recommended).map(|e| (e.id, e.song))
+    }
+
+    pub(crate) fn keep_recommended(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((entry, song)) = self.recommended_at(index) else { return };
+        let Some((target, name)) = self.recommendation_home() else { return };
+        match target {
+            Some(id) => {
+                self.keeping.push((id.to_string(), entry));
+                if let Some(core) = self.core.as_ref() {
+                    core.lib.add_to_playlist(id.to_string(), name.to_string(), vec![song], None);
+                }
+                self.flash_rows(&[song]);
+                cx.notify();
+            }
+            None => {
+                if !self.starred.contains(&song) {
+                    self.toggle_song_star(song, cx);
+                }
+                self.kept_recommended(&[entry], cx);
+                self.flash_rows(&[song]);
+                self.show_toast(trf("Added to {name}", &[("name", &name)]), cx);
+            }
+        }
+    }
+
+    pub(crate) fn keep_answered(&mut self, id: &str, saved: bool, cx: &mut Context<Self>) {
+        let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.keeping).into_iter().partition(|(p, _)| p == id);
+        self.keeping = rest;
+        if saved {
+            let entries: Vec<u64> = done.into_iter().map(|(_, e)| e).collect();
+            self.kept_recommended(&entries, cx);
+        }
+    }
+
+    fn kept_recommended(&mut self, entries: &[u64], cx: &mut Context<Self>) {
+        let Some(core) = self.core.as_mut() else { return };
+        let kept = entries.iter().fold(false, |any, e| core.pq.keep_recommended(*e) || any);
+        if kept {
+            self.mirror_queue();
+            self.core_save_session();
+            self.queue_smart(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn queue_mix(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let Some(request) = core.pq.mix_request() else { return };

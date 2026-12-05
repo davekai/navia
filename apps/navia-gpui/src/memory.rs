@@ -19,11 +19,44 @@ pub fn return_free_memory(trim_working_set: bool) {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod imp {
-    pub fn trim(_working_set: bool) {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    const MADV_PAGEOUT: i32 = 21;
+
+    pub fn trim(working_set: bool) {
         unsafe { malloc_trim(0) };
+        if working_set {
+            let paged = page_out();
+            if std::env::var_os("NAVIA_MEMORY_LOG").is_some() {
+                eprintln!("navia: hidden, asked to page out {} MB", paged / (1024 * 1024));
+            }
+        }
+    }
+
+    fn page_out() -> usize {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return 0 };
+        maps.lines().filter_map(private_anonymous).map(|(start, end)| {
+            let len = end - start;
+            if unsafe { madvise(start as *mut std::ffi::c_void, len, MADV_PAGEOUT) } == 0 { len } else { 0 }
+        }).sum()
+    }
+
+    pub(super) fn private_anonymous(line: &str) -> Option<(usize, usize)> {
+        let mut fields = line.split_whitespace();
+        let (range, perms) = (fields.next()?, fields.next()?);
+        let inode = fields.nth(2)?;
+        let path = fields.next().unwrap_or("");
+        let perms = perms.as_bytes();
+        let private = perms.get(3) == Some(&b'p');
+        let used = perms.first() == Some(&b'r') || perms.get(1) == Some(&b'w');
+        let anonymous = inode == "0" && (path.is_empty() || path == "[heap]" || path.starts_with("[anon:"));
+        if !(private && used && anonymous) {
+            return None;
+        }
+        let (start, end) = range.split_once('-')?;
+        Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?))
     }
 }
 
@@ -65,11 +98,10 @@ impl Shell {
             images.push(image);
         }
         self.expanded_requested = None;
-        if let Some((_, _, _, image)) = self.bar_glow.take() {
-            images.push(image);
+        images.extend(self.release_lyrics());
+        if let Some(glow) = self.bar_glow.clone() {
+            images.extend(glow.update(cx, |glow, _| glow.release()));
         }
-        self.bar_glow_requested = None;
-        images.extend(self.lyrics_view.release());
         let bytes: usize = images.iter().map(|image| image_bytes(image)).sum();
         if let Some(window) = window {
             for image in images {
@@ -86,7 +118,24 @@ impl Shell {
     }
 }
 
-/// The decoded bytes an image holds, BGRA across every frame.
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::imp::private_anonymous;
+
+    #[test]
+    fn only_private_anonymous_memory_is_paged_out() {
+        assert_eq!(private_anonymous("55d0c0000000-55d0c0021000 rw-p 00000000 00:00 0                          [heap]"), Some((0x55d0c0000000, 0x55d0c0021000)));
+        assert_eq!(private_anonymous("7f0000000000-7f0000100000 rw-p 00000000 00:00 0 "), Some((0x7f0000000000, 0x7f0000100000)));
+        assert_eq!(private_anonymous("7ffc0000-7ffd0000 rw-p 00000000 00:00 0                          [stack]"), None);
+        assert_eq!(private_anonymous("7ffd1000-7ffd3000 r--p 00000000 00:00 0                          [vvar]"), None);
+        assert_eq!(private_anonymous("7f1000000000-7f1000200000 rw-s 00000000 00:05 1234                /dev/nvidia0"), None);
+        assert_eq!(private_anonymous("7f2000000000-7f2000200000 rw-p 00000000 00:05 1234                /dev/dri/renderD128"), None);
+        assert_eq!(private_anonymous("7f3000000000-7f3000200000 rw-s 00000000 00:01 77                  /memfd:wayland-shm (deleted)"), None);
+        assert_eq!(private_anonymous("7f4000000000-7f4000200000 r-xp 00000000 103:02 999               /usr/lib/libc.so.6"), None);
+        assert_eq!(private_anonymous("7f5000000000-7f5000001000 ---p 00000000 00:00 0 "), None);
+    }
+}
+
 pub fn image_bytes(image: &RenderImage) -> usize {
     (0..image.frame_count()).map(|frame| {
         let size = image.size(frame);

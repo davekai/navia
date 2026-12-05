@@ -117,7 +117,7 @@ impl Shell {
                 div().relative().size_full().child(crate::testing::timed(["sidebar.layout", "sidebar.prepaint", "sidebar.paint"], element)).into_any_element()
             }
             Part::Main => {
-                let element = crate::focus::scoped(crate::focus::Scope::Main, crate::focus::SECTION_PAGE, || self.render_main_column(&layout, false, window, cx));
+                let element = crate::focus::scoped(crate::focus::Scope::Main, crate::focus::SECTION_PAGE, || self.with_page_ink(|this| this.render_main_column(&layout, false, window, cx)));
                 div().relative().size_full().child(crate::testing::timed(["main.layout", "main.prepaint", "main.paint"], element)).into_any_element()
             }
             Part::Player | Part::Expanded => {

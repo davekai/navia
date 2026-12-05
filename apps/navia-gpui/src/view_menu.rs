@@ -127,6 +127,13 @@ impl MenuRow {
         self
     }
 
+    pub fn with_icon(mut self, name: &'static str) -> Self {
+        if let MenuRow::Item { icon, .. } = &mut self {
+            *icon = Some(MenuIcon::Named(name));
+        }
+        self
+    }
+
     pub fn with_shortcut(mut self, keys: impl Into<SharedString>) -> Self {
         if let MenuRow::Item { shortcut, .. } = &mut self {
             *shortcut = Some(keys.into());
@@ -149,9 +156,51 @@ impl MenuRow {
         MenuRow::Item { label: label.into(), icon: None, checked: Some(checked), reason: detail, busy, action, toggle: false, shortcut: None, count: None, submenu: None, quick: false }
     }
 
+    pub fn directions(descending: bool, set: impl Fn(&mut Shell, bool, &mut Context<Shell>) + Clone + 'static) -> Vec<Self> {
+        let down = set.clone();
+        vec![MenuRow::Divider, MenuRow::check(tr("Ascending"), !descending, move |this, cx| set(this, false, cx)), MenuRow::check(tr("Descending"), descending, move |this, cx| down(this, true, cx))]
+    }
+
     /// A radio-style row for sorts and filters.
     pub fn check(label: impl Into<SharedString>, on: bool, action: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> Self {
         Self::new_item(label.into(), None, Some(on), None, Some(Rc::new(action)), false)
+    }
+}
+
+pub type PickedSongs = Rc<dyn Fn(&mut Shell, Box<dyn FnOnce(&mut Shell, Vec<u32>, &mut Context<Shell>)>, &mut Context<Shell>)>;
+
+#[derive(Clone)]
+pub enum SongMenuFor {
+    Songs,
+    List(SongList),
+}
+
+pub type PlayList = Rc<dyn Fn(&mut Shell, bool, &mut Context<Shell>)>;
+
+#[derive(Clone)]
+pub struct SongList {
+    pub source: navia_core::queue_order::QueueSource,
+    pub favorite: Option<MenuRow>,
+    pub download: Option<MenuRow>,
+    pub downloads: bool,
+    pub fetch: Option<PickedSongs>,
+    pub play: Option<PlayList>,
+    pub playable: Option<bool>,
+    pub radio: Vec<MenuRow>,
+    pub saves: bool,
+    pub artist: Option<MenuRow>,
+    pub share: Option<MenuRow>,
+    pub info: Option<MenuRow>,
+    pub tail: Vec<MenuRow>,
+}
+
+impl SongList {
+    pub fn new(source: navia_core::queue_order::QueueSource) -> Self {
+        Self { source, favorite: None, download: None, downloads: true, fetch: None, play: None, playable: None, radio: Vec::new(), saves: false, artist: None, share: None, info: None, tail: Vec::new() }
+    }
+
+    pub fn heart(on: bool, toggle: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> MenuRow {
+        MenuRow::check(tr("Favorite"), on, toggle).quick(MenuIcon::Named(if on { "heart-fill" } else { "heart-regular" }))
     }
 }
 
@@ -169,8 +218,7 @@ pub struct MenuState {
     pub sub: Option<SubmenuState>,
     /// The output device menu. Its rows are rebuilt in place when the device list changes.
     pub outputs: bool,
-    /// refilled once the playlist's songs arrive.
-    pub playlist: Option<SharedString>,
+    pub from_heading: bool,
     /// so only the latest close timer acts.
     sub_close: u64,
     /// Where the menu and each row were last drawn, for placing submenus.
@@ -207,7 +255,7 @@ impl Shell {
     pub fn open_menu(&mut self, rows: Vec<MenuRow>, position: Point<Pixels>, align_end: bool, cx: &mut Context<Self>) {
         let focused = rows.iter().position(MenuRow::enabled);
         let row_bounds = rows.iter().map(|_| Rc::default()).collect();
-        self.menu = Some(MenuState { rows, position, align_end, focused, keyboard: false, panel: None, sub: None, outputs: false, playlist: None, sub_close: 0, bounds: Rc::default(), row_bounds });
+        self.menu = Some(MenuState { rows, position, align_end, focused, keyboard: false, panel: None, sub: None, outputs: false, from_heading: false, sub_close: 0, bounds: Rc::default(), row_bounds });
         self.leave_menu_find();
         cx.notify();
     }
@@ -446,6 +494,10 @@ impl Shell {
 
     /// on the current song `play` becomes Pause or resume; `remove` sits in Add to Playlist's group.
     pub fn song_rows(&self, songs: &[u32], play: Option<MenuRow>, remove: Option<MenuRow>) -> Vec<MenuRow> {
+        self.song_rows_with(songs, play, remove, SongMenuFor::Songs)
+    }
+
+    pub fn song_rows_with(&self, songs: &[u32], play: Option<MenuRow>, remove: Option<MenuRow>, kind: SongMenuFor) -> Vec<MenuRow> {
         let current = self.player.station.is_none() && matches!(songs, [s] if self.player.song_ix == Some(*s as usize));
         let play = if current { Some(self.play_pause_row()) } else { play };
         let lead = |mut rows: Vec<MenuRow>| {
@@ -455,9 +507,12 @@ impl Shell {
             }
             rows
         };
+        if let SongMenuFor::List(list) = kind {
+            return self.list_rows(songs, list);
+        }
         if songs.len() > 1 {
             let (a, n) = (songs.to_vec(), songs.len());
-            let mut rows = lead(self.song_quick_rows(songs, SharedString::default()));
+            let mut rows = lead(self.song_quick_rows(songs, SharedString::default(), true));
             let count = crate::i18n::fmt_int(n as i64);
             rows.push(MenuRow::item(trf("Add {n} to Queue", &[("n", &count)]), "queue-regular", move |this, cx| this.add_to_queue(&a, cx)));
             rows.push(MenuRow::Divider);
@@ -469,12 +524,13 @@ impl Shell {
         }
         let Some(&song_ix) = songs.first() else { return Vec::new() };
         let Some(song) = self.song_peek(song_ix) else { return Vec::new() };
-        let mut rows = lead(self.song_quick_rows(songs, song.title.clone()));
+        let mut rows = lead(self.song_quick_rows(songs, song.title.clone(), true));
         rows.push(MenuRow::item(tr("Add to Queue"), "queue-regular", move |this, cx| this.add_to_queue(&[song_ix], cx)));
         // hidden once the server has nothing for this song; unknown stays offered since asking is slow.
         if !self.no_song_radio.contains(&song.id) {
             rows.push(MenuRow::item(tr("Song Radio"), "radio-regular", move |this, cx| this.start_song_radio(song_ix, cx)));
         }
+        rows.extend(self.not_recommended_song_row(song.id.clone(), song.title.clone()));
         rows.push(MenuRow::Divider);
         rows.push(self.add_to_playlist_row(tr("Add to Playlist"), songs.to_vec(), song.title.clone()));
         rows.extend(remove);
@@ -492,13 +548,97 @@ impl Shell {
         rows
     }
 
+    pub fn play_rows(can: bool, play: PlayList) -> Vec<MenuRow> {
+        [(tr("Play"), "play-regular", false), (tr("Shuffle"), "shuffle-regular", true)]
+            .into_iter()
+            .map(|(label, icon, shuffle)| {
+                if !can {
+                    return MenuRow::disabled(label, icon, tr("No songs to play"));
+                }
+                let play = play.clone();
+                MenuRow::item(label, icon, move |this, cx| play(this, shuffle, cx))
+            })
+            .collect()
+    }
+
+    pub fn list_rows(&self, songs: &[u32], list: SongList) -> Vec<MenuRow> {
+        let can = list.playable.unwrap_or(!songs.is_empty());
+        let name = SharedString::from(crate::view_queue::source_title(&list.source));
+        let picked: PickedSongs = list.fetch.clone().unwrap_or_else(|| {
+            let given = Rc::new(songs.to_vec());
+            Rc::new(move |this, act, cx| {
+                if !given.is_empty() {
+                    act(this, given.as_ref().clone(), cx)
+                }
+            })
+        });
+        let run = |act: fn(&mut Shell, Vec<u32>, &mut Context<Shell>)| {
+            let picked = picked.clone();
+            move |this: &mut Shell, cx: &mut Context<Shell>| picked(this, Box::new(act), cx)
+        };
+        let adding = |quick: bool| {
+            let row = if can { self.add_picked_to_playlist_row(tr("Add to Playlist"), name.clone(), picked.clone()) } else { MenuRow::disabled(tr("Add to Playlist"), "list-plus-regular", tr("No songs to add")) };
+            if quick { row.quick(MenuIcon::Named("plus-regular")) } else { row }
+        };
+        let mut rows: Vec<MenuRow> = Vec::new();
+        rows.extend(list.favorite.clone());
+        match list.download.clone() {
+            Some(own) => rows.push(own),
+            None if list.downloads && !songs.is_empty() => rows.push(self.song_download_row(songs)),
+            None => {}
+        }
+        let next = if can {
+            MenuRow::item(tr("Play Next"), "arrow-bend-up-right-regular", run(|this, found, cx| this.play_next(&found, cx)))
+        } else {
+            MenuRow::disabled(tr("Play Next"), "arrow-bend-up-right-regular", tr("No songs to play"))
+        };
+        rows.push(next.quick(MenuIcon::Named("arrow-bend-up-right-regular")));
+        rows.push(adding(true));
+        let play = list.play.clone().unwrap_or_else(|| {
+            let (picked, source) = (picked.clone(), list.source.clone());
+            Rc::new(move |this: &mut Shell, shuffle: bool, cx: &mut Context<Shell>| {
+                let source = source.clone();
+                picked(
+                    this,
+                    Box::new(move |this, found, cx| {
+                        this.play_source = Some(source);
+                        this.play_songs(found, 0, shuffle, cx)
+                    }),
+                    cx,
+                )
+            })
+        });
+        rows.extend(Self::play_rows(can, play));
+        rows.push(MenuRow::Divider);
+        rows.push(if can { MenuRow::item(tr("Add to Queue"), "queue-regular", run(|this, found, cx| this.add_to_queue(&found, cx))) } else { MenuRow::disabled(tr("Add to Queue"), "queue-regular", tr("No songs to play")) });
+        rows.extend(list.radio.clone());
+        rows.push(MenuRow::Divider);
+        rows.push(adding(false));
+        if list.saves && can {
+            let (picked, save_name) = (picked.clone(), name.to_string());
+            rows.push(MenuRow::item(tr("Save as Playlist"), "plus-regular", move |this, cx| {
+                let save_name = save_name.clone();
+                picked(this, Box::new(move |this, found, cx| this.save_mix(save_name, found, cx)), cx)
+            }));
+        }
+        rows.push(MenuRow::Divider);
+        rows.extend(list.artist.clone());
+        match list.share.clone() {
+            Some(share) => rows.push(share),
+            None if !songs.is_empty() => rows.push(self.share_songs_row(songs)),
+            None => {}
+        }
+        rows.extend(list.info.clone());
+        rows.extend(list.tail.iter().cloned());
+        rows
+    }
+
     /// for several songs each acts on all of them; `name` starts a new playlist's name.
-    fn song_quick_rows(&self, songs: &[u32], name: SharedString) -> Vec<MenuRow> {
+    fn song_quick_rows(&self, songs: &[u32], name: SharedString, with_favorite: bool) -> Vec<MenuRow> {
         let one = songs.len() == 1;
         let n = crate::i18n::fmt_int(songs.len() as i64);
         let favorite = songs.iter().all(|s| self.is_starred(*s));
-        let downloaded = songs.iter().all(|s| self.is_downloaded(*s));
-        let (fav, dl, next) = (songs.to_vec(), songs.to_vec(), songs.to_vec());
+        let (fav, next) = (songs.to_vec(), songs.to_vec());
         let favorite_row = MenuRow::check(tr("Favorite"), favorite, move |this, cx| {
             for &s in &fav {
                 if this.is_starred(s) == favorite {
@@ -507,19 +647,42 @@ impl Shell {
             }
         })
         .quick(MenuIcon::Named(if favorite { "heart-fill" } else { "heart-regular" }));
-        let download_row = if downloaded {
-            MenuRow::item(if one { tr("Remove Download") } else { tr("Remove Downloads") }, "x-regular", move |this, cx| this.set_downloaded(&dl, false, cx)).quick(MenuIcon::Downloaded)
-        } else {
-            MenuRow::item(if one { tr("Download") } else { tr("Download Selected") }, "arrow-down-regular", move |this, cx| this.set_downloaded(&dl, true, cx)).quick(MenuIcon::Named("arrow-down-regular"))
-        };
+        let download_row = self.song_download_row(songs);
         let next_label: SharedString = if one { tr("Play Next").into() } else { trf("Play {n} Next", &[("n", &n)]).into() };
         let add_label: SharedString = if one { tr("Add to Playlist").into() } else { trf("Add {n} to Playlist", &[("n", &n)]).into() };
-        vec![
-            favorite_row,
-            download_row,
-            MenuRow::item(next_label, "arrow-bend-up-right-regular", move |this, cx| this.play_next(&next, cx)).quick(MenuIcon::Named("arrow-bend-up-right-regular")),
-            self.add_to_playlist_row(add_label, songs.to_vec(), name).quick(MenuIcon::Named("plus-regular")),
-        ]
+        with_favorite
+            .then_some(favorite_row)
+            .into_iter()
+            .chain([
+                download_row,
+                MenuRow::item(next_label, "arrow-bend-up-right-regular", move |this, cx| this.play_next(&next, cx)).quick(MenuIcon::Named("arrow-bend-up-right-regular")),
+                self.add_to_playlist_row(add_label, songs.to_vec(), name).quick(MenuIcon::Named("plus-regular")),
+            ])
+            .collect()
+    }
+
+    fn song_download_row(&self, songs: &[u32]) -> MenuRow {
+        let one = songs.len() == 1;
+        let dl = songs.to_vec();
+        let downloaded = songs.iter().all(|s| self.is_downloaded(*s));
+        let fetching = |s: &u32| self.download_progress.contains_key(s);
+        let downloading = !downloaded && songs.iter().any(fetching) && songs.iter().all(|s| self.is_downloaded(*s) || fetching(s));
+        if downloaded && !self.downloads_removable(songs) {
+            MenuRow::disabled(if one { tr("Remove Download") } else { tr("Remove Downloads") }, "x-regular", tr("Kept by a downloaded playlist or album")).quick(MenuIcon::Downloaded)
+        } else if downloaded {
+            MenuRow::item(if one { tr("Remove Download") } else { tr("Remove Downloads") }, "x-regular", move |this, cx| this.set_downloaded(&dl, false, cx)).quick(MenuIcon::Downloaded)
+        } else if downloading {
+            MenuRow::item(tr("Cancel Download"), "x-regular", move |this, cx| this.set_downloaded(&dl, false, cx)).quick(MenuIcon::Named("x-regular"))
+        } else {
+            MenuRow::item(if one { tr("Download") } else { tr("Download Selected") }, "arrow-down-regular", move |this, cx| this.set_downloaded(&dl, true, cx)).quick(MenuIcon::Named("arrow-down-regular"))
+        }
+    }
+
+    fn downloads_removable(&self, songs: &[u32]) -> bool {
+        let Some(core) = self.core.as_ref().filter(|_| !self.synced.rows.is_empty()) else { return true };
+        let Ok(singles) = core.lib.downloads.single_download_ids() else { return true };
+        let singles: std::collections::HashSet<String> = singles.into_iter().collect();
+        core.lib.queue_ids(songs).into_iter().any(|(_, id, _)| singles.contains(&id))
     }
 
     /// a filter, New Playlist (named `name` to start), then the user's own regular playlists.
@@ -527,21 +690,125 @@ impl Shell {
         if songs.is_empty() {
             return MenuRow::disabled(label, "list-plus-regular", tr("No songs to add"));
         }
+        let songs = Rc::new(songs);
+        self.add_picked_to_playlist_row(label, name, Rc::new(move |this, act, cx| act(this, songs.as_ref().clone(), cx)))
+    }
+
+    pub fn add_picked_to_playlist_row(&self, label: impl Into<SharedString>, name: SharedString, songs: PickedSongs) -> MenuRow {
         let lead_songs = songs.clone();
-        let lead = vec![MenuRow::item(tr("New Playlist"), "plus-regular", move |this, cx| this.open_new_playlist_with(Some(lead_songs.clone()), name.to_string(), cx))];
+        let lead = vec![MenuRow::item(tr("New Playlist"), "plus-regular", move |this, cx| {
+            let name = name.to_string();
+            lead_songs(this, Box::new(move |this, found, cx| this.open_new_playlist_with(Some(found), name, cx)), cx)
+        })];
         let items = self
             .playlist_targets()
             .into_iter()
             .map(|(id, title)| {
                 let songs = songs.clone();
                 let target = title.clone();
-                MenuRow::plain(title, move |this, cx| this.add_songs_to_playlist(id.clone(), target.clone(), songs.clone(), cx))
+                MenuRow::plain(title, move |this, cx| {
+                    let (id, target) = (id.clone(), target.clone());
+                    songs(this, Box::new(move |this, found, cx| this.add_songs_to_playlist(id, target, found, cx)), cx)
+                })
             })
             .collect();
         MenuRow::submenu(label, "list-plus-regular", Submenu { lead, items, find: Some(tr("Find a playlist")), empty: Some(tr("No playlists match")) })
     }
 
-    /// Playlists that can take songs: the user's own regular ones, most recently changed first.
+    pub fn with_artist_radio(&mut self, id: SharedString, act: Box<dyn FnOnce(&mut Shell, Vec<u32>, &mut Context<Shell>)>, cx: &mut Context<Self>) {
+        let Some(core) = self.core.as_ref() else { return };
+        let lib = core.lib.clone();
+        self.show_toast_for(tr("Finding similar songs"), std::time::Duration::from_secs(20), cx);
+        let job = cx.background_executor().spawn(async move { lib.artist_similar_rowids(&id) });
+        cx.spawn(async move |this, cx| {
+            let rows = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_toast();
+                if rows.is_empty() {
+                    this.show_toast(tr("The server has no similar songs for that one"), cx);
+                } else {
+                    act(this, rows, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+
+    pub fn artist_radio_rows(&self, id: SharedString) -> Vec<MenuRow> {
+        let Some(artist) = self.artists.iter().find(|a| a.id == id).cloned() else { return Vec::new() };
+        let (star, radio, go) = (id.clone(), id.clone(), id.clone());
+        let fetch: PickedSongs = Rc::new(move |this, act, cx| this.with_artist_radio(radio.clone(), act, cx));
+        self.list_rows(
+            &[],
+            SongList {
+                favorite: Some(SongList::heart(self.artist_starred(&id), move |this, cx| this.toggle_artist_star(&star, cx))),
+                downloads: false,
+                fetch: Some(fetch),
+                playable: Some(true),
+                radio: self.not_recommended_artist_row(id.clone(), artist.name.clone()).into_iter().collect(),
+                saves: true,
+                artist: Some(MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(go.clone()), cx))),
+                share: Some(self.share_row(navia_core::shares::ShareKind::Artist, id.clone())),
+                info: Some(self.info_row(crate::view_info::InfoTarget::Artist(id))),
+                ..SongList::new(navia_core::queue_order::QueueSource { name: artist.name.to_string(), radio: true, link: None })
+            },
+        )
+    }
+
+    pub fn genre_rows(genre: SharedString) -> Vec<MenuRow> {
+        Self::play_rows(true, Rc::new(move |this: &mut Shell, shuffle: bool, cx: &mut Context<Shell>| this.play_genre(genre.clone(), shuffle, cx)))
+    }
+
+    pub fn play_genre(&mut self, genre: SharedString, shuffle: bool, cx: &mut Context<Self>) {
+        let source = navia_core::queue_order::QueueSource { name: genre.to_string(), radio: false, link: Some(navia_core::queue_order::SourceLink::Genre(genre.to_string())) };
+        let Some(core) = self.core.as_ref() else {
+            let songs: Vec<u32> = self.songs.iter().enumerate().filter(|(_, s)| s.genre == genre).map(|(i, _)| i as u32).collect();
+            self.play_source = Some(source);
+            self.play_songs(songs, 0, shuffle, cx);
+            return;
+        };
+        let lib = core.lib.clone();
+        let filters = crate::view_filters::LibraryFilters::for_genre(Some(&genre));
+        let job = cx.background_executor().spawn(async move { lib.order(crate::shell::SortKey::MostPlayed, "", &filters) });
+        cx.spawn(async move |this, cx| {
+            let order = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if !order.is_empty() {
+                    this.play_source = Some(source);
+                    this.play_songs(order, 0, shuffle, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn station_rows(&self, station: crate::model::RadioStation) -> Vec<MenuRow> {
+        let on = self.player.station.as_ref().is_some_and(|s| s.id == station.id);
+        let (label, glyph) = if on && self.player.playing { (tr("Pause"), "pause-lines-regular") } else { (tr("Play"), "play-regular") };
+        let mut rows = vec![MenuRow::item(label, glyph, move |this, cx| this.core_play_or_toggle_station(station.clone(), cx))];
+        if on {
+            rows.push(MenuRow::item(tr("Stop Station"), "stop-regular", |this, cx| this.core_stop_station(cx)));
+        }
+        rows
+    }
+
+    pub fn upcoming_rows(&self, album: &crate::model::Upcoming) -> Vec<MenuRow> {
+        let Some(id) = self.artist_named(&album.artist).map(|a| a.id.clone()) else { return Vec::new() };
+        vec![MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx))]
+    }
+
+    pub fn roundup_rows(year: i32) -> Vec<MenuRow> {
+        vec![MenuRow::item(tr("Play Your Story"), "play-regular", move |this, cx| this.open_roundup_year(year, cx))]
+    }
+
+    pub fn open_menu_rows(&mut self, rows: Vec<MenuRow>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !rows.is_empty() {
+            self.open_menu(rows, position, false, cx);
+        }
+    }
+
     fn playlist_targets(&self) -> Vec<(SharedString, SharedString)> {
         if let Some(core) = self.core.as_ref() {
             return core.lib.playlist_targets();
@@ -597,8 +864,16 @@ impl Shell {
         } else {
             self.song_rows(&[song_ix as u32], None, None)
         };
+        if self.player.station.is_none()
+            && self.recommended_at(self.player.queue_pos).is_some()
+            && let Some((_, home)) = self.recommendation_home()
+        {
+            let at = self.player.queue_pos;
+            rows.splice(0..0, [MenuRow::item(trf("Add to {name}", &[("name", &home)]), "plus-regular", move |this, cx| this.keep_recommended(at, cx)), MenuRow::Divider]);
+        }
         rows.push(MenuRow::Divider);
         rows.push(MenuRow::item(tr("Mini Player"), "picture-in-picture-regular", |this, cx| this.open_mini_player(cx)).with_shortcut(Shell::mini_shortcut_label()));
+        rows.push(self.sleep_menu_row());
         let on = self.private_mode;
         rows.push(MenuRow::new_item(tr("Private Mode").into(), Some("eye-slash-regular"), Some(on), None, Some(Rc::new(move |this: &mut Shell, cx: &mut Context<Shell>| this.set_private_mode(!on, cx))), false));
         self.open_menu(rows, position, align_end, cx);
@@ -728,7 +1003,12 @@ impl Shell {
         self.toast_generation += 1;
     }
 
-    /// A toast for slow work. It stays until `clear_toast` or the duration runs out.
+    pub fn dismiss_toast(&mut self, text: &str) {
+        if self.toast.as_ref().is_some_and(|t| t.text.as_ref() == text) {
+            self.clear_toast();
+        }
+    }
+
     pub fn show_toast_for(&mut self, message: impl Into<SharedString>, duration: std::time::Duration, cx: &mut Context<Self>) {
         self.toast = Some(Toast { text: message.into(), action: None, duration });
         self.hold_toast(false, cx);
@@ -886,9 +1166,42 @@ impl Shell {
         cx.notify();
     }
 
-    /// One menu or submenu row without its handlers. `lit` keeps the hover fill for the keyboard's row or a row with
-    /// its submenu open.
-    pub(crate) fn menu_row(&self, id: (&'static str, usize), row: &MenuRow, lit: bool, icon_slots: bool) -> Option<gpui::Stateful<gpui::Div>> {
+    pub(crate) fn menu_checks(rows: &[MenuRow]) -> bool {
+        rows.iter().any(|r| matches!(r, MenuRow::Item { checked: Some(true), toggle: false, quick: false, .. }))
+    }
+
+    fn menu_rows_width(t: &crate::theme::Theme, rows: &[MenuRow], cx: &gpui::App) -> Option<f32> {
+        let checks = Self::menu_checks(rows);
+        let f = |v: f32| f32::from(t.s(v));
+        let text = |s: &str, size: f32| f32::from(crate::ui::text_width_app(cx, s, t.text(size), FontWeight::NORMAL)).ceil();
+        let mut widest: f32 = 0.0;
+        for row in rows {
+            let MenuRow::Item { label, icon, reason, busy, toggle, shortcut, count, submenu, .. } = row else { continue };
+            if *toggle || reason.is_some() {
+                return None;
+            }
+            let lead = if checks { f(MENU_CHECK_PAD) + f(MENU_CHECK) + f(MENU_GAP) } else { f(MENU_ROW_PAD_X) };
+            let mut w = lead + f(MENU_ROW_PAD_X) + text(label, MENU_TEXT);
+            if icon.is_some() {
+                w += f(MENU_ICON) + f(MENU_GAP);
+            }
+            if let Some(keys) = shortcut {
+                w += f(MENU_GAP) + f(MENU_END_GAP) + text(keys, MENU_TEXT);
+            }
+            if let Some(n) = count {
+                w += f(MENU_GAP) + text(n, MENU_DETAIL_TEXT);
+            }
+            if *busy {
+                w += f(MENU_GAP) + f(MENU_END_GAP) + f(MENU_SPINNER);
+            } else if submenu.is_some() {
+                w += f(MENU_GAP) + f(MENU_END_GAP) + f(MENU_CARET);
+            }
+            widest = widest.max(w);
+        }
+        Some(widest + f(MENU_PAD) * 2.0)
+    }
+
+    pub(crate) fn menu_row(&self, id: (&'static str, usize), row: &MenuRow, lit: bool, icon_slots: bool, checks: bool) -> Option<gpui::Stateful<gpui::Div>> {
         let t = self.theme;
         let MenuRow::Item { label, icon: glyph, checked, reason, busy, action, toggle, shortcut, count, submenu, .. } = row else { return None };
         let enabled = action.is_some();
@@ -902,12 +1215,17 @@ impl Shell {
             .items_center()
             .gap(t.s(MENU_GAP))
             .min_h(t.s(MENU_ROW_H))
-            .px(t.s(MENU_ROW_PAD_X))
+            .pl(t.s(if checks { MENU_CHECK_PAD } else { MENU_ROW_PAD_X }))
+            .pr(t.s(MENU_ROW_PAD_X))
             .py(t.s(if detail.is_some() { MENU_ROW_PAD_Y } else { 0.0 }))
             .rounded(t.s(MENU_ROW_R))
             .text_size(t.text(MENU_TEXT))
             .text_color(color)
             .when(lit, |d| d.bg(t.hover()));
+        if checks {
+            let on = *checked == Some(true) && !*toggle;
+            el = el.child(div().flex_none().size(t.s(MENU_CHECK)).flex().items_center().justify_center().when(on, |d| d.child(icon(&t, "check-bold", MENU_CHECK, color))));
+        }
         if let Some(glyph) = glyph {
             el = el.child(menu_icon(&t, *glyph, MENU_ICON, color));
         } else if icon_slots {
@@ -925,7 +1243,7 @@ impl Shell {
             // a step smaller, so it sits inside the row.
             el.child(crate::ui_controls::switch_look(&t, *checked == Some(true), SWITCH_COMPACT).ml(t.s(MENU_END_GAP)))
         } else {
-            el.when(*checked == Some(true), |d| d.child(div().flex_none().size(t.s(MENU_CHECK)).rounded_full().bg(t.accent_hsla())))
+            el
         };
         if enabled {
             el = el.hover(|s| s.bg(t.hover()));
@@ -1012,10 +1330,11 @@ impl Shell {
         list = match panel {
             // The panel scrolls itself, so scrolling mustn't close the menu.
             Some(panel) => list.w(t.s(POP_W)).child(panel),
-            None => list.on_scroll_wheel(cx.listener(|this, _: &gpui::ScrollWheelEvent, _, cx| this.close_menu(cx))),
+            None => list.on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| this.close_menu(cx))),
         };
         // rows without icons keep an empty slot so every label lines up.
         let icon_slots = rows.iter().any(|r| !r.is_quick() && matches!(r, MenuRow::Item { icon: Some(_), .. }));
+        let checks = Self::menu_checks(&rows);
         let quick: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.is_quick()).map(|(i, _)| i).collect();
         // no divider under the quick row: its own rule separates them.
         let first_shown = rows.iter().position(|r| !r.is_quick() && !matches!(r, MenuRow::Divider));
@@ -1081,7 +1400,7 @@ impl Shell {
                     );
                 }
                 MenuRow::Item { action, toggle, submenu, .. } => {
-                    let Some(mut el) = self.menu_row(("menu-row", i), row, focused == Some(i) || open_sub == Some(i), icon_slots) else { continue };
+                    let Some(mut el) = self.menu_row(("menu-row", i), row, focused == Some(i) || open_sub == Some(i), icon_slots, checks) else { continue };
                     if let Some(store) = row_bounds.get(i) {
                         el = el.relative().child(track_bounds(store.clone()));
                     }
@@ -1153,8 +1472,8 @@ impl Shell {
         let viewport = window.viewport_size();
         let (top_limit, bottom_limit) = (f32::from(self.edge.top) + EDGE, f32::from(viewport.height - self.edge.bottom) - EDGE);
         let (left_limit, right_limit) = (f32::from(self.edge.left) + EDGE, f32::from(viewport.width - self.edge.right) - EDGE);
-        let width = f(SUBMENU_W);
-        let find_h = if spec.find.is_some() { f(MENU_FIND_H + MENU_FIND_GAP) } else { 0.0 };
+        let width = if spec.find.is_some() { f(SUBMENU_W) } else { Self::menu_rows_width(&t, &shown, cx).map_or(f(SUBMENU_W), |w| w.max(f(MENU_MIN_W)).min(f(MENU_MAX_W))) };
+        let find_h = if spec.find.is_some() { f(MENU_FIND_H + MENU_FIND_SPACE) } else { 0.0 };
         let fixed = f(MENU_PAD) * 2.0 + find_h + f(MENU_ROW_H) * lead as f32;
         let max_h = f(SUBMENU_MAX_H).min(bottom_limit - top_limit);
         let list_natural = f(MENU_ROW_H) * matched.max(1) as f32;
@@ -1165,8 +1484,9 @@ impl Shell {
         let y = (f32::from(row.top()) - f(MENU_PAD)).min(bottom_limit - height).max(top_limit);
         // Playlist names start at the row's edge, with no empty icon slots.
         let icon_slots = false;
+        let checks = Self::menu_checks(&shown);
         let row_el = |this: &mut Shell, k: usize, row: &MenuRow, cx: &mut Context<Shell>| {
-            this.menu_row(("submenu-row", k), row, focused == Some(k), icon_slots).map(|el| el.on_click(cx.listener(move |this, _, _, cx| this.run_sub_row(k, cx))))
+            this.menu_row(("submenu-row", k), row, focused == Some(k), icon_slots, checks).map(|el| el.on_click(cx.listener(move |this, _, _, cx| this.run_sub_row(k, cx))))
         };
         let mut panel = crate::ui::float_panel(&t)
             .id("submenu")
@@ -1230,13 +1550,13 @@ impl Shell {
     pub fn render_toast(&mut self, layout: &Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme;
         let toast = self.toast.clone()?;
-        let inset = t.s(WINDOW_INSET);
+        let inset = t.panel_gap();
         let left = layout.sidebar_room + inset;
         let right = layout.dock_room + inset;
         let barred = layout.player && layout.mode == PlayerMode::Bar;
         let bottom = if barred { t.s(BAR_H) + inset * 2.0 } else { inset };
         let pad = t.s(TOAST_PAD);
-        let mut surface = crate::ui::dialog_surface(&t, t.s(TOAST_H / 2.0))
+        let mut surface = crate::ui::toast_surface(&t, t.s(TOAST_H / 2.0))
             .id("toast")
             .h(t.s(TOAST_H))
             .min_w(px(0.0))

@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::SharedString;
 use navia_core::artwork::{ArtworkCache, ArtworkConfig};
-use navia_core::lyrics::LyricsCache;
+use navia_core::lyrics::{Lyrics, LyricsCache, LyricsKeeper};
 use navia_core::client::native::{PlaylistImageError, PlaylistImageSupport, SmartSaveError};
 use navia_core::capabilities::ServerFeatures;
 use navia_core::client::{Client, ClientConfig, Credentials, Song as CoreSong, StarTarget, WritePolicy};
 use navia_core::library::discography;
 use navia_core::library::sync::{BackgroundRefresh, SyncOptions, Syncer};
-use navia_core::library::taste::{self, Because, Taste};
+use navia_core::library::taste::{self, Because};
 use navia_core::downloads::DownloadManager;
 use navia_core::library::{AlbumSort, Library as CoreDb, LibraryConfig, SongOrder, StarTable};
 use navia_core::queue_sync::QueueSync;
@@ -29,7 +29,12 @@ use navia_core::reporting::PlayReporter;
 use tokio::runtime::Runtime;
 
 use crate::core_player::CoreEvent;
-use crate::model::{Account, Album, Upcoming, UpcomingTrack, UpcomingView, AlbumTrack, Artist, ArtistInfo, Discography, ForYouPage, ReleaseSection, Genre, GenrePage, HomeTaste, Library, MixInfo, LyricLine, MoreBy, PlaylistCover, PlaylistDetails, PlaylistSummary, RadioStation, Song};
+
+pub mod playlist_import;
+pub mod spotify_connect;
+pub mod spotify_search;
+use playlist_import::{PlaylistImport, SourceState};
+use crate::model::{Account, Album, Upcoming, UpcomingTrack, UpcomingView, AlbumTrack, Artist, ArtistInfo, Discography, ForYouPage, ReleaseSection, Genre, GenrePage, HomeTaste, Library, MixInfo, LyricLine, MoreBy, PlaylistCover, PlaylistDetails, PlaylistSummary, RadioStation, RoundupItem, RoundupPage, Song, TopRows};
 use crate::shell::SortKey;
 
 pub enum Startup {
@@ -139,6 +144,7 @@ pub struct CoreLibrary {
     pub artwork: ArtworkCache,
     /// Lyrics cached on disk, for replays and offline use.
     pub lyrics: LyricsCache,
+    lyrics_keeper: Arc<LyricsKeeper>,
     pub reporter: Arc<PlayReporter>,
     /// False for a read-only run, which sends no stars or plays whatever the settings say.
     pub writes_allowed: bool,
@@ -178,6 +184,8 @@ pub struct CoreLibrary {
     placeholder_covers: Mutex<HashSet<String>>,
     /// covers whose failure was already logged, so a broken one is reported once per run.
     failed_covers: Mutex<HashSet<String>>,
+    import: Arc<Mutex<Option<PlaylistImport>>>,
+    sources: Arc<Mutex<SourceState>>,
 }
 
 impl CoreLibrary {
@@ -200,7 +208,7 @@ impl CoreLibrary {
         let lyrics = LyricsCache::new(base.join("lyrics"), navia_core::lyrics::DEFAULT_MAX_BYTES);
         let reporter = Arc::new(PlayReporter::with_store(Arc::new(client.clone()), Arc::new(db.clone())));
         let downloads = Arc::new(DownloadManager::new(db.clone(), client.clone(), base.join("downloads"))?);
-        // Private until the shell applies the user's settings, so plays are neither queued nor sent.
+        let lyrics_keeper = LyricsKeeper::new(lyrics.clone(), client.clone(), db.clone(), &downloads, rt.handle().clone());
         rt.block_on(reporter.set_private(true));
         let queue_sync = QueueSync::new(client.clone(), db.clone(), reporter.clone(), rt.handle().clone());
         let friends = navia_core::lanyard::watch::FriendsWatch::start(rt.handle());
@@ -221,6 +229,7 @@ impl CoreLibrary {
             db,
             artwork,
             lyrics,
+            lyrics_keeper,
             reporter,
             writes_allowed,
             from_env: connection.from_env,
@@ -246,9 +255,14 @@ impl CoreLibrary {
             retry: AtomicBool::new(false),
             refreshing: AtomicBool::new(false),
             sync_watch,
+            import: Arc::default(),
+            sources: Arc::default(),
         });
         // Built here, off the UI thread, so the first frames don't wait for it.
         lib.rebuild_catalog();
+        lib.register_spotify_reader();
+        lib.refresh_linked_playlists();
+        lib.load_spotify_account();
         Ok(lib)
     }
 
@@ -286,6 +300,7 @@ impl CoreLibrary {
                 this.reporter.set_live_reports(features.playback_report);
                 this.queue_sync.set_features(features);
             }
+            this.lyrics_keeper.catch_up(this.features.get().copied(), this.downloads.downloaded_ids().unwrap_or_default());
 
             let syncer = Syncer::new(this.client.clone(), this.db.clone(), history_sync_options(&this.sync_watch));
             let started = Instant::now();
@@ -315,7 +330,7 @@ impl CoreLibrary {
             let _ = events.unbounded_send(CoreEvent::SyncDone);
             this.first_sync_done.store(true, Ordering::Relaxed);
             this.apply_background_sync();
-            this.start_daily_mixes();
+            this.start_mixes();
         });
         self.tasks.lock().unwrap().push(task.abort_handle());
     }
@@ -382,10 +397,7 @@ impl CoreLibrary {
         self.refreshing.load(Ordering::SeqCst) || sync && self.sync_watch.current().is_some()
     }
 
-    /// today's mixes, made in the background once a day after the launch sync, so For You has
-    /// them before it's opened; For You reloads as each lands. runs that mustn't reach external
-    /// lookups only read what's stored.
-    fn start_daily_mixes(self: &Arc<Self>) {
+    fn start_mixes(self: &Arc<Self>) {
         if !external_allowed() {
             return;
         }
@@ -396,7 +408,7 @@ impl CoreLibrary {
                 let _ = tx.unbounded_send(CoreEvent::RemoteReady);
             }
         });
-        let task = self.rt.spawn(navia_core::library::for_you::keep_mixes_daily(self.client.clone(), self.db.clone(), changed));
+        let task = self.rt.spawn(navia_core::library::for_you::keep_mixes_fresh(self.client.clone(), self.db.clone(), changed));
         self.tasks.lock().unwrap().push(task.abort_handle());
     }
 
@@ -468,11 +480,26 @@ impl CoreLibrary {
                 Some(order) => Syncer::new(client, db, SyncOptions::default()).save_playlist_order(&id, &expected, &order).await,
                 None => Ok(()),
             };
+            if result.is_ok() {
+                this.after_playlist_edit(id.clone());
+            }
             this.send(CoreEvent::PlaylistOrderSaved { id, result });
         });
     }
 
-    /// The user's own regular playlists that take songs, most recently changed first, as ids and names.
+    pub fn save_playlist_insert(self: &Arc<Self>, id: String, name: String, rowids: Vec<u32>, at: usize) {
+        let ids: Vec<String> = self.queue_ids(&rowids).into_iter().map(|(_, id, _)| id).collect();
+        let (this, db, client) = (self.clone(), self.db.clone(), self.playlist_client(&id));
+        self.rt.spawn(async move {
+            let expected: Vec<String> = db.playlist(&id).ok().flatten().map(|p| p.entry.into_iter().map(|s| s.id).collect()).unwrap_or_default();
+            let result = Syncer::new(client, db, SyncOptions::default()).insert_into_playlist(&id, &expected, &ids, at).await;
+            if result.is_ok() {
+                this.after_playlist_edit(id.clone());
+            }
+            this.send(CoreEvent::PlaylistSongsChanged { id, name, added: true, toast: None, result });
+        });
+    }
+
     pub fn playlist_targets(&self) -> Vec<(SharedString, SharedString)> {
         self.db.playlist_targets().unwrap_or_default().into_iter().map(|p| (p.id.into(), p.name.into())).collect()
     }
@@ -484,6 +511,9 @@ impl CoreLibrary {
         let (this, db, client, form) = (self.clone(), self.db.clone(), self.playlist_client(&id), self.form_post());
         self.rt.spawn(async move {
             let result = Syncer::new(client, db, SyncOptions::default()).add_to_playlist(&id, &ids, form).await;
+            if result.is_ok() {
+                this.after_playlist_edit(id.clone());
+            }
             this.send(CoreEvent::PlaylistSongsChanged { id, name, added: true, toast, result });
         });
     }
@@ -507,6 +537,9 @@ impl CoreLibrary {
             let present: Vec<usize> = entry.iter().enumerate().filter(|(_, s)| db.song_rowids(std::slice::from_ref(*s)).is_ok_and(|r| !r.is_empty())).map(|(i, _)| i).collect();
             let indexes: Vec<usize> = shown.iter().filter_map(|&k| present.get(k).copied()).collect();
             let result = Syncer::new(client, db, SyncOptions::default()).remove_from_playlist(&id, &entry, &indexes, form).await;
+            if result.is_ok() {
+                this.after_playlist_edit(id.clone());
+            }
             this.send(CoreEvent::PlaylistSongsChanged { id, name, added: false, toast: None, result });
         });
     }
@@ -709,6 +742,8 @@ impl CoreLibrary {
         *self.background.lock().unwrap() = None;
         *self.events.lock().unwrap() = None;
         self.downloads.cancel_all();
+        self.release_spotify();
+        spotify_search::reset();
     }
 
     pub fn server_url(&self) -> &str {
@@ -884,6 +919,14 @@ impl CoreLibrary {
         navia_core::deezer::set_setting(&self.db, on)
     }
 
+    pub fn spotify_recommendations(&self) -> bool {
+        navia_core::engine::spotify_src::enabled(&self.db)
+    }
+
+    pub fn set_spotify_recommendations(&self, on: bool) -> navia_core::Result<()> {
+        navia_core::engine::spotify_src::set_setting(&self.db, Some(on))
+    }
+
     /// an album's Deezer ranks by song row, from the library's song ids.
     fn heat_rows(db: &CoreDb, album_id: &str, ranks: &HashMap<String, u64>) -> HashMap<u32, u64> {
         db.album_rows(album_id).unwrap_or_default().into_iter().filter_map(|(rowid, s)| ranks.get(&s.id).map(|r| (rowid, *r))).collect()
@@ -906,16 +949,20 @@ impl CoreLibrary {
         self.rowids_in_order(&ids)
     }
 
-    /// Autoplay's view of queue rows, each row's song id and its other-versions key.
+    pub fn smart_shuffle_rowids(&self, list: &[u32], exclude: &[u32], want: usize) -> Vec<u32> {
+        let songs: Vec<navia_core::client::Song> = self.db.songs_by_rowid(list).unwrap_or_default().into_iter().map(|(_, s)| s).collect();
+        let exclude = self.db.song_ids_by_rowid(exclude).unwrap_or_default();
+        let picks = self.rt.block_on(navia_core::smart_shuffle::picks(&self.client, &self.db, &songs, &exclude, want));
+        let ids: Vec<String> = picks.into_iter().map(|s| s.id).collect();
+        self.rowids_in_order(&ids)
+    }
+
     pub fn autoplay_taken(&self, rowids: &[u32]) -> Vec<(u32, navia_core::autoplay::Taken)> {
         self.db.songs_by_rowid(rowids).unwrap_or_default().iter().map(|(r, s)| (*r, navia_core::autoplay::Taken::of(s))).collect()
     }
 
-    /// Fetches Autoplay's seeds as `mode` needs. The server's similar songs, which are read-only so
-    /// test runs may ask too, and Deezer's sources while the Deezer switch is on. Slow the first
-    /// time, so never call it on the UI thread.
-    pub fn autoplay_answers(&self, seeds: &[String], mode: navia_core::engine::AutoplayMode) -> navia_core::autoplay::Answers {
-        self.rt.block_on(navia_core::autoplay::fetch_answers(&self.client, &self.db, seeds, mode))
+    pub fn autoplay_answers(&self, seeds: &[String], mode: navia_core::engine::AutoplayMode, wait: std::time::Duration) -> navia_core::autoplay::Answers {
+        self.rt.block_on(navia_core::autoplay::fetch_answers_after(&self.client, &self.db, navia_core::autoplay::Externals::shared(), seeds, mode, wait))
     }
 
     /// Looks up the BPM of an Autoplay song about to be queued. Background only.
@@ -947,6 +994,9 @@ impl CoreLibrary {
 
     /// Reads every album and artist. Slow on a big library, so never call it from the UI thread.
     fn rebuild_catalog(&self) -> Arc<Catalog> {
+        if let Err(e) = self.db.home_refresh() {
+            eprintln!("navia: couldn't score recent plays: {e}");
+        }
         let built = Arc::new(self.build_catalog());
         // The seeds may have moved. Today's server answers are stored, so this is cheap.
         {
@@ -1021,21 +1071,17 @@ impl CoreLibrary {
             .into_iter()
             .map(|a| {
                 let plays = artist_plays.get(&a.id).copied().unwrap_or(0);
+                let performer = a.is_performer();
                 let image = a.cover_art.filter(|c| !c.is_empty()).or_else(|| Some(format!("ar-{}", a.id))).map(Into::into);
-                Artist { id: a.id.into(), name: a.name.into(), image, plays, starred: a.starred.is_some() }
+                Artist { id: a.id.into(), name: a.name.into(), image, plays, starred: a.starred.is_some(), performer }
             })
             .collect();
         artists.sort_by_key(|a| std::cmp::Reverse(a.plays));
         let artist_index: HashMap<String, u32> = artists.iter().enumerate().map(|(i, a)| (a.id.to_string(), i as u32)).collect();
         let album_index: HashMap<String, u32> = albums.iter().enumerate().map(|(i, a)| (a.id.to_string(), i as u32)).collect();
-        let taste = self.db.taste().map_err(|e| eprintln!("navia: couldn't score recent plays: {e}")).ok();
-        let rotation = taste
-            .as_ref()
-            .map(|t| self.db.artists_by_rowid(&t.back_in_rotation).unwrap_or_default().into_iter().filter_map(|(_, a)| artist_index.get(&a.id).copied()).collect())
-            .unwrap_or_default();
         let genre_page = self.db.genre_page().map_err(|e| eprintln!("navia: couldn't read genres: {e}")).unwrap_or_default();
         let genre_page = Arc::new(GenrePage::from_core(genre_page, |c| album_index.get(&c.id).copied()));
-        Catalog { albums: Arc::new(albums), artists: Arc::new(artists), artist_albums, taste, artist_index, album_index, rotation, genre_page }
+        Catalog { albums: Arc::new(albums), artists: Arc::new(artists), artist_albums, artist_index, album_index, genre_page }
     }
 
     /// Fetches one server answer in the background and tells the shell when it lands, so nothing
@@ -1104,6 +1150,9 @@ impl CoreLibrary {
                     if let Err(e) = db.set_starred(table, &id, on) {
                         eprintln!("navia: couldn't store a star: {e}");
                     }
+                    if table == StarTable::Song {
+                        spotify_connect::favorite_changed();
+                    }
                 }
                 Err(e) => {
                     eprintln!("navia: couldn't change a star: {e}");
@@ -1163,7 +1212,7 @@ impl CoreLibrary {
         let ask = external_allowed();
         self.fetch_remote(format!("stations:{day}:{generation}"), move || async move {
             let found = navia_core::stations::artist_stations(&client, &db, navia_core::deezer::Deezer::shared(), ask).await;
-            let found = found.into_iter().map(|s| (s.seed.1.id, s.neighbours.into_iter().map(|(_, a)| a.id).collect())).collect();
+            let found = found.into_iter().map(|s| (s.seed.1.id, s.neighbors.into_iter().map(|(_, a)| a.id).collect())).collect();
             remote.lock().unwrap().land_taste(generation, |r| r.stations = Some(TasteMemo { day, generation, found }));
         });
         shown
@@ -1191,13 +1240,6 @@ impl CoreLibrary {
         shown
     }
 
-    /// "Your Top Songs": what was played in about the last six months, most played first.
-    pub fn top_recent_rows(&self, limit: usize) -> Vec<u32> {
-        self.db.top_song_rowids(limit as u32).unwrap_or_default()
-    }
-
-    /// Fetches and stores a playlist's songs with the read-only `getPlaylist`, for enabling its
-    /// download before this device has them. Blocks, so call it off the UI thread.
     pub fn fetch_playlist_songs(&self, id: &str) {
         let syncer = Syncer::new(self.client.clone(), self.db.clone(), SyncOptions::default());
         if let Err(e) = self.rt.block_on(syncer.refresh_playlist(id)) {
@@ -1391,15 +1433,6 @@ fn for_you_page(db: &CoreDb, catalog: &Catalog, page: navia_core::library::for_y
         .into_iter()
         .map(|m| {
             let songs = db.songs_by_rowid(&m.songs).unwrap_or_default();
-            let mut covers: Vec<SharedString> = Vec::new();
-            for (_, s) in &songs {
-                if let Some(al) = &s.album_id
-                    && covers.len() < 4
-                    && !covers.iter().any(|c| c.as_ref() == al)
-                {
-                    covers.push(al.clone().into());
-                }
-            }
             MixInfo {
                 id: m.id.into(),
                 genre: m.kind == navia_core::library::for_you::MixKind::Genre,
@@ -1407,7 +1440,8 @@ fn for_you_page(db: &CoreDb, catalog: &Catalog, page: navia_core::library::for_y
                 duration_s: songs.iter().map(|(_, s)| s.duration.unwrap_or(0).max(0) as u32).sum(),
                 songs: m.songs,
                 artists: m.artists.into_iter().map(SharedString::from).collect(),
-                covers,
+                covers: m.covers.into_iter().map(SharedString::from).collect(),
+                seed: m.seed.and_then(|id| catalog.artist_index.get(&id).copied()),
             }
         })
         .collect();
@@ -1418,8 +1452,81 @@ fn for_you_page(db: &CoreDb, catalog: &Catalog, page: navia_core::library::for_y
         forgotten: page.forgotten,
         on_this_day: albums(&page.on_this_day),
         not_played_recently: albums(&page.not_played_recently),
+        top: your_top(db, catalog),
         loading: page.building || (page.needs_refresh && external_allowed()),
     }
+}
+
+fn artist_offer(db: &CoreDb, catalog: &Catalog) -> Option<Arc<Vec<u32>>> {
+    if !db.artist_picks_offered().unwrap_or(false) {
+        return None;
+    }
+    let popularity = navia_core::deezer::gate(db).is_open();
+    let rows = db.artist_offer_page(popularity, 0, crate::theme::size::PICK_OFFER_MAX).unwrap_or_default();
+    let offer: Vec<u32> = rows.into_iter().filter_map(|(_, a)| catalog.artist_index.get(&a.id).copied()).collect();
+    (!offer.is_empty()).then(|| Arc::new(offer))
+}
+
+fn your_top(db: &CoreDb, catalog: &Catalog) -> Vec<TopRows> {
+    let albums = |rows: &[u32]| -> Vec<u32> { db.albums_by_rowid(rows).unwrap_or_default().into_iter().filter_map(|(_, a)| catalog.album_index.get(&a.id).copied()).collect() };
+    let artists = |rows: &[u32]| -> Vec<u32> { db.artists_by_rowid(rows).unwrap_or_default().into_iter().filter_map(|(_, a)| catalog.artist_index.get(&a.id).copied()).collect() };
+    db.your_top()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(range, list)| TopRows { range, albums: albums(&list.albums), artists: artists(&list.artists), songs: list.songs })
+        .collect()
+}
+
+fn roundup_page(db: &CoreDb) -> Option<Arc<RoundupPage>> {
+    let offer = db.roundup_offer().ok().flatten()?;
+    roundup_page_for(db, offer.year, offer.banner)
+}
+
+fn roundup_page_for(db: &CoreDb, year: i32, banner: bool) -> Option<Arc<RoundupPage>> {
+    let r = db.roundup(year).ok().flatten()?;
+    let song = |rowid: u32, plays: u32| {
+        let (_, s) = db.songs_by_rowid(&[rowid]).ok()?.into_iter().next()?;
+        let s = to_song(s);
+        Some(RoundupItem { id: s.id, title: s.title, sub: s.artist, art: (!s.album_id.is_empty()).then_some(s.album_id), plays, minutes: 0, duration: s.duration_s })
+    };
+    let artist = |rank: &navia_core::library::roundup::Ranked| {
+        let (_, a) = db.artists_by_rowid(&[rank.rowid]).ok()?.into_iter().next()?;
+        let art = a.cover_art.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| format!("ar-{}", a.id));
+        Some(RoundupItem { id: SharedString::default(), title: a.name.into(), sub: SharedString::default(), art: Some(art.into()), plays: rank.plays, minutes: rank.minutes, duration: 0 })
+    };
+    let album = |rank: &navia_core::library::roundup::Ranked| {
+        let (_, a) = db.albums_by_rowid(&[rank.rowid]).ok()?.into_iter().next()?;
+        let name = navia_core::display::album_name(&a.name, a.version.as_deref()).into_owned();
+        Some(RoundupItem { id: SharedString::default(), title: name.into(), sub: a.display_artist.or(a.artist).unwrap_or_default().into(), art: Some(a.id.into()), plays: rank.plays, minutes: rank.minutes, duration: 0 })
+    };
+    let month_artist = |rowid: u32| artist(&navia_core::library::roundup::Ranked { rowid, plays: 0, minutes: 0 });
+    Some(Arc::new(RoundupPage {
+        year: r.year,
+        banner,
+        complete: r.complete,
+        plays: r.plays,
+        minutes: r.minutes,
+        songs: r.songs,
+        artists: r.artists,
+        cards: r.cards(),
+        top_songs: r.top_songs.iter().filter_map(|s| song(s.rowid, s.plays)).collect(),
+        top_artists: r.top_artists.iter().filter_map(artist).collect(),
+        top_albums: r.top_albums.iter().filter_map(album).collect(),
+        months: r.months.iter().filter_map(|m| Some((m.month, month_artist(m.artist)?))).collect(),
+        biggest_day: r.biggest_day.as_ref().and_then(|d| Some((d.day, d.plays, d.minutes, song(d.song, d.song_plays)?))),
+        first: song(r.first.song, 0).map(|s| (s, r.first.at)),
+        last: song(r.last.song, 0).map(|s| (s, r.last.at)),
+        genres: r.genres.iter().map(|g| (SharedString::from(g.name.clone()), g.share)).collect(),
+        new_artists: r.new_artists,
+        top_new_artists: r.top_new_artists.iter().filter_map(artist).collect(),
+        streak: (r.streak.days, r.streak.from, r.streak.to, r.streak.plays),
+        active_days: r.active_days,
+        laps: r.laps,
+        top_artist_song: r.top_artist_song.and_then(|row| song(row, 0)),
+        top_album_song: r.top_album_song.and_then(|row| song(row, 0)),
+        top_genre_song: r.top_genre_song.and_then(|row| song(row, 0)),
+        top_new_artist_song: r.top_new_artist_song.and_then(|row| song(row, 0)),
+    }))
 }
 
 /// built once per sync.
@@ -1427,12 +1534,8 @@ struct Catalog {
     albums: Arc<Vec<Album>>,
     artists: Arc<Vec<Artist>>,
     artist_albums: HashMap<String, Vec<u32>>,
-    /// Recent-taste scores as of this build, which Home follows.
-    taste: Option<Arc<Taste>>,
     artist_index: HashMap<String, u32>,
     album_index: HashMap<String, u32>,
-    /// Back in Rotation as artist indexes, since the taste holds row ids.
-    rotation: Vec<u32>,
     /// built here so it never runs on the UI thread.
     genre_page: Arc<GenrePage>,
 }
@@ -1463,6 +1566,9 @@ struct Remote {
     taste_generation: u64,
     /// For You as (local day, the catalog it was mapped with, `for_you_rev`, the page).
     for_you: Option<(i64, usize, u64, Arc<ForYouPage>)>,
+    roundup: Option<(i64, usize, Option<Arc<RoundupPage>>)>,
+    picks: Option<(i64, usize, u64, Option<Arc<Vec<u32>>>)>,
+    picks_rev: u64,
     /// moves each time something new for For You is stored (a mix landed).
     for_you_rev: u64,
     /// Today's Essentials as artist ids (`navia_core::library::essentials`).
@@ -1491,8 +1597,6 @@ enum TasteAnswer<'a, T> {
     Current(&'a T),
     /// From today but an older library. Shown while it's worked out again.
     Stale(&'a T),
-    /// From another day. Not shown.
-    Expired,
 }
 
 impl Remote {
@@ -1502,11 +1606,7 @@ impl Remote {
     }
 
     fn taste_answer<'a, T>(&self, memo: &'a TasteMemo<T>, day: i64) -> TasteAnswer<'a, T> {
-        match (memo.day == day, memo.generation == self.taste_generation) {
-            (true, true) => TasteAnswer::Current(&memo.found),
-            (true, false) => TasteAnswer::Stale(&memo.found),
-            _ => TasteAnswer::Expired,
-        }
+        if memo.day == day && memo.generation == self.taste_generation { TasteAnswer::Current(&memo.found) } else { TasteAnswer::Stale(&memo.found) }
     }
 
     /// Stores an answer unless the library changed since it was started.
@@ -1523,12 +1623,6 @@ fn is_smart(p: &navia_core::client::Playlist, me: &str) -> bool {
     p.valid_until.is_some() || p.readonly.unwrap_or(false) && p.owner.as_deref().is_some_and(|o| crate::model::same_user(o, me))
 }
 
-/// Snaps to a few fixed sizes so Navidrome caches each once, and artists share sizes with albums.
-fn cover_size(px: u32) -> u32 {
-    [128u32, 256, 512].into_iter().find(|s| *s >= px).unwrap_or(512)
-}
-
-/// Parses `YYYY-MM-DDTHH:MM:SS...` to Unix seconds, or 0 if it doesn't parse.
 fn iso_seconds(text: &str) -> i64 {
     let number = |range: std::ops::Range<usize>| text.get(range).and_then(|t| t.parse::<i64>().ok());
     let (Some(y), Some(m), Some(d), Some(h), Some(mi), Some(s)) = (number(0..4), number(5..7), number(8..10), number(11..13), number(14..16), number(17..19)) else { return 0 };
@@ -1619,7 +1713,7 @@ impl Library for CoreLibrary {
     }
 
     fn album_thumbnail(&self, id: &str, px: u32) -> Option<Vec<u8>> {
-        self.cover_bytes(id, Some(cover_size(px)))
+        self.cover_bytes(id, Some(px))
     }
 
     fn artwork_is_placeholder(&self, id: &str) -> bool {
@@ -1633,22 +1727,25 @@ impl Library for CoreLibrary {
             None if key.contains(':') => return None,
             None => self.cover_id(key),
         };
-        self.rt.block_on(self.artwork.animated_artwork(&cover, cover_size(px))).ok().flatten()
+        self.rt.block_on(self.artwork.animated_artwork(&cover, px)).ok().flatten()
     }
 
     fn playlist_cover(&self, id: &str, px: u32) -> PlaylistCover {
         let Some(playlist) = self.db.playlist_header(id).ok().flatten() else { return PlaylistCover::Empty };
-        // Uses only the cover id from the playlist list and `getCoverArt`. Never `getPlaylist`, which
-        // would re-evaluate a smart playlist and change its `changed` stamp for every user.
-        if let Some(cover) = playlist.cover_art.as_deref().filter(|c| !c.is_empty())
-            && let Some(bytes) = self.cover_bytes(cover, Some(cover_size(px)))
+        let key = format!("pl:{id}");
+        // never `getPlaylist`, which re-evaluates a smart playlist and moves its `changed` stamp.
+        let found = playlist.cover_art.as_deref().filter(|c| !c.is_empty()).and_then(|cover| self.cover(cover, Some(px)));
+        let stand_in = found.as_ref().is_some_and(|f| f.placeholder);
+        if let Some(found) = found.filter(|f| !f.placeholder)
+            && let Ok(bytes) = std::fs::read(&found.path)
         {
+            self.placeholder_covers.lock().unwrap().remove(&key);
             return PlaylistCover::Server(bytes);
         }
-        // Songs are only stored for playlists this user can edit or has opened, so an unread playlist
-        // stays plain instead of being fetched for its art.
-        let songs = self.db.playlist(id).ok().flatten().map(|p| p.entry).unwrap_or_default();
-        let albums = crate::art::first_distinct(songs.into_iter().filter_map(|s| s.album_id).filter(|a| !a.is_empty()).map(SharedString::from));
+        if stand_in {
+            self.placeholder_covers.lock().unwrap().insert(key);
+        }
+        let albums: Vec<SharedString> = self.db.playlist_albums(id, 4).unwrap_or_default().into_iter().map(SharedString::from).collect();
         if albums.is_empty() { PlaylistCover::Empty } else { PlaylistCover::Albums(albums) }
     }
 
@@ -1730,11 +1827,36 @@ impl Library for CoreLibrary {
         self.catalog().genre_page.clone()
     }
 
+    fn set_home_on_screen(&self, on: bool) {
+        self.db.set_home_on_screen(on);
+        let (db, remote, events) = (self.db.clone(), self.remote.clone(), self.events.clone());
+        self.rt.spawn_blocking(move || {
+            if db.home_settle().unwrap_or(false) {
+                remote.lock().unwrap().forget_taste();
+                if let Some(tx) = events.lock().unwrap().as_ref() {
+                    let _ = tx.unbounded_send(CoreEvent::RemoteReady);
+                }
+            }
+        });
+    }
+
+    fn recommendations_changed(&self) {
+        {
+            let mut remote = self.remote.lock().unwrap();
+            remote.forget_taste();
+            remote.for_you_rev += 1;
+        }
+        if let Some(tx) = self.events.lock().unwrap().as_ref() {
+            let _ = tx.unbounded_send(CoreEvent::RemoteReady);
+        }
+    }
+
     fn home_taste(&self) -> HomeTaste {
         let catalog = self.catalog();
-        let Some(t) = catalog.taste.clone() else { return HomeTaste::default() };
+        let Ok(t) = self.db.home_taste() else { return HomeTaste::default() };
         let artist = |id: &str| catalog.artist_index.get(id).copied();
         let day = taste::local_day(taste::now_unix());
+        let rotation = self.db.artists_by_rowid(&t.back_in_rotation).unwrap_or_default().into_iter().filter_map(|(_, a)| artist(&a.id)).collect();
         let because = self.because(day).and_then(|(seed, ids)| {
             let list: Vec<u32> = ids.iter().filter_map(|id| artist(id)).collect();
             artist(&seed).map(|s| (s, list))
@@ -1742,9 +1864,9 @@ impl Library for CoreLibrary {
         HomeTaste {
             artists: t.artists.iter().filter_map(|a| artist(&a.id)).collect(),
             albums: t.albums.iter().filter_map(|a| catalog.album_index.get(&a.id).copied()).collect(),
-            world_of: t.world_of(self.db.home_turn(day).unwrap_or(day)).and_then(|a| artist(&a.id)),
+            world_of: t.world_of(self.db.home_turn().unwrap_or_default()).and_then(|a| artist(&a.id)),
             on_repeat: t.on_repeat.clone(),
-            back_in_rotation: catalog.rotation.clone(),
+            back_in_rotation: rotation,
             because,
             stations: self
                 .stations(day)
@@ -1752,6 +1874,7 @@ impl Library for CoreLibrary {
                 .filter_map(|(seed, list)| Some((artist(seed)?, list.iter().filter_map(|id| artist(id)).collect())))
                 .collect(),
             essentials: self.essentials(day).iter().filter_map(|id| artist(id)).collect(),
+            inspired: self.db.mixes_inspired().unwrap_or_default(),
         }
     }
 
@@ -1791,6 +1914,70 @@ impl Library for CoreLibrary {
         last.map(|(_, _, _, page)| page).unwrap_or_else(|| Arc::new(ForYouPage { loading: true, ..Default::default() }))
     }
 
+    fn roundup_years(&self) -> Vec<i32> {
+        self.db.roundup_years().unwrap_or_default()
+    }
+
+    fn roundup_year(&self, year: i32) -> Option<Arc<RoundupPage>> {
+        roundup_page_for(&self.db, year, false)
+    }
+
+    fn roundup(&self) -> Option<Arc<RoundupPage>> {
+        let catalog = self.catalog();
+        let day = taste::local_day(taste::now_unix());
+        let stamp = Arc::as_ptr(&catalog) as usize;
+        let last = self.remote.lock().unwrap().roundup.clone();
+        if let Some((d, s, page)) = &last
+            && *d == day
+            && *s == stamp
+        {
+            return page.clone();
+        }
+        let (db, remote) = (self.db.clone(), self.remote.clone());
+        self.fetch_remote(format!("roundup:{day}:{stamp}"), move || async move {
+            let page = roundup_page(&db);
+            remote.lock().unwrap().roundup = Some((day, stamp, page));
+        });
+        last.and_then(|(_, _, page)| page)
+    }
+
+    fn artist_picks(&self) -> Option<Arc<Vec<u32>>> {
+        let catalog = self.catalog();
+        let day = taste::local_day(taste::now_unix());
+        let stamp = Arc::as_ptr(&catalog) as usize;
+        let (last, rev) = {
+            let remote = self.remote.lock().unwrap();
+            (remote.picks.clone(), remote.picks_rev)
+        };
+        if let Some((d, s, r, offer)) = &last
+            && *d == day
+            && *s == stamp
+            && *r == rev
+        {
+            return offer.clone();
+        }
+        let (db, remote) = (self.db.clone(), self.remote.clone());
+        self.fetch_remote(format!("picks:{day}:{stamp}:{rev}"), move || async move {
+            let offer = artist_offer(&db, &catalog);
+            remote.lock().unwrap().picks = Some((day, stamp, rev, offer));
+        });
+        last.filter(|(_, _, r, _)| *r == rev).and_then(|(_, _, _, offer)| offer)
+    }
+
+    fn save_artist_picks(&self, ids: &[String]) {
+        if let Err(e) = self.db.save_artist_picks(ids) {
+            eprintln!("navia: artist picks: {e}");
+        }
+        self.remote.lock().unwrap().picks_rev += 1;
+    }
+
+    fn artist_picks_later(&self) {
+        if let Err(e) = self.db.artist_picks_later() {
+            eprintln!("navia: artist picks: {e}");
+        }
+        self.remote.lock().unwrap().picks_rev += 1;
+    }
+
     fn playlist_entry_count(&self, playlist_id: &str) -> usize {
         self.db.playlist(playlist_id).ok().flatten().map_or(0, |p| p.entry.len())
     }
@@ -1799,6 +1986,10 @@ impl Library for CoreLibrary {
         let Some(playlist) = self.db.playlist(playlist_id).ok().flatten() else { return Vec::new() };
         let ids: Vec<String> = playlist.entry.into_iter().map(|s| s.id).collect();
         self.db.song_rowids(&ids).unwrap_or_default()
+    }
+
+    fn playlist_loading(&self, playlist_id: &str) -> bool {
+        self.remote.lock().unwrap().pending.contains(&format!("playlist:{playlist_id}"))
     }
 
     fn playlist_songs(&self, playlist_id: &str) -> Vec<u32> {
@@ -1862,6 +2053,10 @@ impl Library for CoreLibrary {
             remote.lock().unwrap().top.insert(id, rows);
         });
         Vec::new()
+    }
+
+    fn essential_songs(&self, artist_id: &str) -> Vec<u32> {
+        self.db.essential_songs(artist_id, taste::local_day(taste::now_unix())).unwrap_or_default()
     }
 
     fn artist_discography(&self, artist_id: &str) -> Option<Discography> {
@@ -2053,12 +2248,43 @@ impl Library for CoreLibrary {
         if lyricists.is_empty() { names("composer") } else { lyricists }
     }
 
-    /// fresh cache, else the server, else whatever is cached.
     fn lyrics(&self, song_id: &str) -> Vec<LyricLine> {
         let Some(found) = self.rt.block_on(navia_core::lyrics::lyrics_for(&self.client, Some(&self.lyrics), song_id, None, self.features.get().copied())) else { return Vec::new() };
-        let synced = found.synced;
-        found.lines.into_iter().map(|l| LyricLine { start_ms: l.start_ms.unwrap_or(0), text: l.text.clone().into(), synced, timed: (!l.words.is_empty()).then(|| Arc::new(l)), backing: None, backing_first: false }).collect()
+        shown_lyrics(found)
     }
+
+    fn chorus_ms(&self, song_id: &str) -> Option<u32> {
+        let found = self.rt.block_on(navia_core::lyrics::lyrics_for(&self.client, Some(&self.lyrics), song_id, None, self.features.get().copied()))?;
+        if found.synced { navia_core::lyrics::chorus_start_ms(&found.lines) } else { None }
+    }
+
+    fn refreshed_lyrics(&self, song_id: &str) -> Option<Vec<LyricLine>> {
+        let changed = self.rt.block_on(navia_core::lyrics::refresh_lyrics(&self.client, &self.lyrics, song_id, None, self.features.get().copied()))?;
+        Some(changed.map(shown_lyrics).unwrap_or_default())
+    }
+}
+
+fn shown_lyrics(found: Lyrics) -> Vec<LyricLine> {
+    let synced = found.synced;
+    let layers: std::sync::Arc<[crate::model::LyricLayer]> = found.layers.iter().map(|l| crate::model::LyricLayer { kind: l.kind, lang: l.lang.clone().into() }).collect();
+    found
+        .lines
+        .into_iter()
+        .map(|l| LyricLine {
+            start_ms: l.start_ms.unwrap_or(0),
+            text: l.text.clone().into(),
+            end_ms: l.end_ms,
+            synced,
+            voice: l.voice,
+            layers: layers.clone(),
+            seconds: l.layers.iter().map(|t| t.clone().map(Into::into)).collect(),
+            timed: (!l.words.is_empty()).then(|| Arc::new(l)),
+            backing: None,
+            backing_timed: None,
+            backing_first: false,
+            rtl: false,
+        })
+        .collect()
 }
 
 /// Discord art's server lookups. Only the art thread asks, so never in Private mode, with Discord
@@ -2098,7 +2324,6 @@ mod tests {
         match remote.taste_answer(remote.stations.as_ref()?, day) {
             TasteAnswer::Current(found) => Some((true, found.len())),
             TasteAnswer::Stale(found) => Some((false, found.len())),
-            TasteAnswer::Expired => None,
         }
     }
 
@@ -2120,6 +2345,6 @@ mod tests {
         let found = vec![("queen".to_string(), vec!["a".to_string(), "b".to_string()])];
         remote.land_taste(now, |r| r.stations = Some(TasteMemo { day: 7, generation: now, found }));
         assert_eq!(stations(&remote, 7), Some((true, 1)));
-        assert_eq!(stations(&remote, 8), None, "another day starts over");
+        assert_eq!(stations(&remote, 8), Some((false, 1)), "another day's shows while today's is asked");
     }
 }

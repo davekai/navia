@@ -7,6 +7,7 @@ use gpui::{AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, M
 
 use crate::color::{Srgb, player_fg, player_fg_dim, player_vivid};
 use crate::mini_player::MiniKind;
+use crate::persist::MiniLine;
 use crate::shell::Shell;
 use crate::theme::size::*;
 use crate::view_dock::ScrubVariant;
@@ -98,22 +99,30 @@ impl Shell {
 
         // The title and artists link to their pages. The line being sung shows when the song has synced lyrics.
         let title_size = if large { TEXT_LG } else { TEXT_MD };
-        let (title, artists) = self.player_names(&song, ("mini-title", "mini-artist"), crate::marquee::Host::Mini, (title_size, TEXT_SM), 1.3, (t.t_on_art().into(), dim), 1.0, cx);
+        let (title, artists) = self.player_names(&song, ("mini-title", "mini-artist"), crate::marquee::Host::Mini, (title_size, TEXT_SM), 1.3, (t.t_on_art().into(), dim), 1.0.into(), cx);
         let title = crate::ui::titled(&t, div().flex().min_w(px(0.0)).overflow_hidden().child(title), song.explicit, title_size)
             .font_weight(FontWeight::MEDIUM)
             .text_size(t.text(title_size))
             .text_color(t.t_on_art())
             .when(large, |d| d.justify_center());
-        let lyric = (!station && self.lyrics_synced()).then(|| self.current_lyric_line()).flatten().and_then(|i| self.lyrics.get(i)).map(|l| l.text.clone()).filter(|l| !l.is_empty());
+        let third = if station {
+            None
+        } else if self.prefs.mini_line == MiniLine::Lyrics && self.lyrics_synced() {
+            self.current_lyric_line().and_then(|i| self.lyrics.get(i)).filter(|l| !l.text.is_empty()).map(|l| (l.text.clone(), l.rtl && !large))
+        } else {
+            Some(song.album.clone()).filter(|a| !a.is_empty()).map(|a| (a, false))
+        };
+        let right = third.as_ref().is_some_and(|t| t.1);
         let info = div()
             .flex()
             .flex_col()
             .min_w(px(0.0))
             .line_height(relative(1.3))
             .when(large, |d| d.items_center())
+            .when(right, |d| d.w_full())
             .child(title)
             .child(div().flex().min_w(px(0.0)).max_w_full().text_size(t.text(TEXT_SM)).text_color(dim).child(artists))
-            .when_some(lyric, |d, line| d.child(div().max_w_full().truncate().text_size(t.text(TEXT_XS)).text_color(dim).child(line)));
+            .when_some(third, |d, (line, rtl)| d.child(div().max_w_full().truncate().when(rtl, |d| d.text_right()).text_size(t.text(TEXT_XS)).text_color(dim).child(line)));
 
         let (skip, play) = if large { (26.0, 38.0) } else { (20.0, 28.0) };
         let button = |b: gpui::Stateful<gpui::Div>| if large { b } else { b.size(t.s(MINI_BUTTON)) };
