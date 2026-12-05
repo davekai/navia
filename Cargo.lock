@@ -2510,6 +2510,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
+ "wayland-scanner",
  "xkbcommon",
 ]
 
@@ -4014,17 +4015,18 @@ dependencies = [
 
 [[package]]
 name = "navia-aubio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "navia-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "audioadapter-buffers",
+ "base64 0.22.1",
  "cpal",
  "directories",
  "fast_image_resize",
@@ -4051,6 +4053,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2 0.10.9",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",
@@ -4066,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "navia-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -4075,21 +4078,26 @@ dependencies = [
  "fast_image_resize",
  "futures",
  "gpui",
+ "gpui_linux",
  "gpui_platform",
  "image",
  "keyring",
  "ksni",
+ "libc",
  "lofty",
  "md5",
  "navia-core",
  "navia-integrations",
  "opusic-sys",
  "raw-window-handle",
+ "resvg",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tray-icon",
+ "ttf-parser",
  "unicode-segmentation",
  "velopack",
  "windows-sys 0.61.2",
@@ -4098,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "navia-integrations"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "log",
  "reqwest",
