@@ -1,0 +1,138 @@
+{
+ "data": {
+  "playlistV2": {
+   "__typename": "Playlist",
+   "name": "All Out 80s",
+   "description": "The biggest songs of the 1980s. Cover: Michael Jackson",
+   "uri": "spotify:playlist:37i9dQZF1DX4UtSsGT1Sbe",
+   "ownerV2": {
+    "data": {
+     "__typename": "User",
+     "name": "Spotify",
+     "uri": "spotify:user:spotify",
+     "avatar": {
+      "sources": [
+       {
+        "height": 64,
+        "url": "https://i.scdn.co/image/ab67757000003b8255c25988a6ac314394d3fbf5",
+        "width": 64
+       },
+       {
+        "height": 300,
+        "url": "https://i.scdn.co/image/ab6775700000ee8555c25988a6ac314394d3fbf5",
+        "width": 300
+       }
+      ]
+     }
+    }
+   },
+   "content": {
+    "__typename": "PlaylistItemsPage",
+    "totalCount": 150,
+    "pagingInfo": {
+     "limit": 2,
+     "offset": 100
+    },
+    "items": [
+     {
+      "itemV2": {
+       "__typename": "TrackResponseWrapper",
+       "data": {
+        "__typename": "Track",
+        "name": "Never Tear Us Apart",
+        "uri": "spotify:track:1GjbTNFImFrjFsNdleDe78",
+        "trackDuration": {
+         "totalMilliseconds": 184586
+        },
+        "discNumber": 1,
+        "trackNumber": 8,
+        "contentRating": {
+         "label": "NONE"
+        },
+        "artists": {
+         "items": [
+          {
+           "profile": {
+            "name": "INXS"
+           },
+           "uri": "spotify:artist:1eClJfHLoDI4rZe5HxzBFv"
+          }
+         ]
+        },
+        "albumOfTrack": {
+         "name": "Kick (Remastered 2011)",
+         "uri": "spotify:album:6p6RTnoHCJMnMx2jcK4oGu",
+         "artists": {
+          "items": [
+           {
+            "profile": {
+             "name": "INXS"
+            },
+            "uri": "spotify:artist:1eClJfHLoDI4rZe5HxzBFv"
+           }
+          ]
+         }
+        }
+       }
+      }
+     },
+     {
+      "itemV2": {
+       "__typename": "TrackResponseWrapper",
+       "data": {
+        "__typename": "Track",
+        "name": "It's My Life - 1997 Remaster",
+        "uri": "spotify:track:4jhsuQCUCJKA5f0bXb6XdJ",
+        "trackDuration": {
+         "totalMilliseconds": 232400
+        },
+        "discNumber": 1,
+        "trackNumber": 4,
+        "contentRating": {
+         "label": "NONE"
+        },
+        "artists": {
+         "items": [
+          {
+           "profile": {
+            "name": "Talk Talk"
+           },
+           "uri": "spotify:artist:7Fo8TAyGJr4VmhE68QamMf"
+          }
+         ]
+        },
+        "albumOfTrack": {
+         "name": "It's My Life",
+         "uri": "spotify:album:152Hw6E0tNz3EQNq9c1CDf",
+         "artists": {
+          "items": [
+           {
+            "profile": {
+             "name": "Talk Talk"
+            },
+            "uri": "spotify:artist:7Fo8TAyGJr4VmhE68QamMf"
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "images": {
+    "items": [
+     {
+      "sources": [
+       {
+        "height": null,
+        "url": "https://i.scdn.co/image/ab67706f000000028c767aab2034bb8fafd33124",
+        "width": null
+       }
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

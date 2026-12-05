@@ -31,6 +31,7 @@ pub struct Library {
     pub transcoded: HashMap<(String, String), Vec<u8>>,
     /// id -> `Last-Modified` sent with the raw file, if any.
     pub stamps: HashMap<String, String>,
+    pub json: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -153,6 +154,12 @@ fn handle(mut conn: TcpStream, st: Arc<ServerState>) -> std::io::Result<()> {
                 names.push(r#"{"name":"formPost","versions":[1]}"#);
             }
             let body = format!(r#"{{"subsonic-response":{{"status":"ok","openSubsonicExtensions":[{}]}}}}"#, names.join(","));
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+            continue;
+        }
+        let canned = st.library.lock().unwrap().json.get(&endpoint).cloned();
+        if let Some(inner) = canned {
+            let body = format!(r#"{{"subsonic-response":{{"status":"ok",{}}}}}"#, inner.trim().strip_prefix('{').and_then(|i| i.strip_suffix('}')).unwrap_or_default());
             write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
             continue;
         }

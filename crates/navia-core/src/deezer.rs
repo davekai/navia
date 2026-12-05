@@ -92,6 +92,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
 const QUOTA_CODE: i64 = 4;
 /// requests per hour at most, for everything Navia asks Deezer. past it, cached answers serve until the hour moves on.
 const HOURLY_CAP: usize = 3000;
+const IMPORT_RESERVE_SHARE: usize = 3;
+const PLAYLIST_TTL: Duration = Duration::from_secs(10 * 60);
+const PLAYLIST_PAGES: usize = 100;
+const TRACK_SEARCH_LIMIT: u32 = 10;
 /// What the answers kept in the library may take (`deezer_cache`), least recently used out first.
 const STORE_MAX_BYTES: i64 = 20 * 1024 * 1024;
 
@@ -166,6 +170,88 @@ pub struct FoundAlbum {
     pub artist: Named,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Priority {
+    Normal,
+    Low,
+}
+
+struct WaitingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> WaitingGuard<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UserAction(());
+
+impl UserAction {
+    pub fn by_listener() -> Self {
+        UserAction(())
+    }
+
+    pub fn unless_automatic(db: &Library) -> Option<Self> {
+        (AUTOMATIC.try_with(|_| ()).is_err() || gate(db).is_open()).then_some(UserAction(()))
+    }
+}
+
+tokio::task_local! {
+    static AUTOMATIC: ();
+}
+
+pub async fn automatic<F: std::future::Future>(work: F) -> F::Output {
+    AUTOMATIC.scope((), work).await
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct ListedTrack {
+    pub id: i64,
+    pub title: String,
+    pub title_short: String,
+    pub title_version: String,
+    pub isrc: Option<String>,
+    pub duration: Option<u64>,
+    pub artist: ListedName,
+    pub album: ListedAlbum,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct ListedName {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct ListedAlbum {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct DeezerPlaylist {
+    pub id: u64,
+    pub title: String,
+    pub description: String,
+    pub nb_tracks: u32,
+    pub creator: ListedName,
+    pub picture_big: String,
+    pub picture_xl: String,
+    #[serde(skip)]
+    pub tracks: Vec<ListedTrack>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 struct DeezerArtist {
@@ -187,6 +273,8 @@ struct Caches {
     backoff: Option<Duration>,
     /// When each request of the last hour went.
     recent: VecDeque<Instant>,
+    playlists: HashMap<u64, (Instant, DeezerPlaylist)>,
+    fans: HashMap<u64, (Instant, u64)>,
 }
 
 fn trim<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, (Instant, V)>, ttl: Duration) {
@@ -210,6 +298,7 @@ pub struct Deezer {
     caches: Mutex<Caches>,
     /// When the next request may go.
     next_slot: tokio::sync::Mutex<Instant>,
+    waiting: std::sync::atomic::AtomicUsize,
     pace: Duration,
     pub(crate) budget: Duration,
     hourly: usize,
@@ -226,6 +315,7 @@ impl Deezer {
             http: OnceLock::new(),
             caches: Mutex::default(),
             next_slot: tokio::sync::Mutex::new(Instant::now()),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
             pace: PACE,
             budget: BUDGET,
             hourly: HOURLY_CAP,
@@ -260,13 +350,21 @@ impl Deezer {
     /// One GET, paced, within `deadline`, with Deezer's errors read out of its 200 answers. The
     /// same request asked again while one is under way waits for that one's answer.
     pub(crate) async fn get(&self, path: &str, query: &[(&str, String)], deadline: Instant) -> Answer {
+        self.get_as(path, query, deadline, Priority::Normal).await
+    }
+
+    pub(crate) async fn get_low(&self, path: &str, query: &[(&str, String)], deadline: Instant) -> Answer {
+        self.get_as(path, query, deadline, Priority::Low).await
+    }
+
+    async fn get_as(&self, path: &str, query: &[(&str, String)], deadline: Instant, priority: Priority) -> Answer {
         let mut url = url::Url::parse(&format!("{}{path}", self.base)).map_err(|e| DeezerError::Connection(e.to_string()))?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
         }
         let name = url.to_string();
         let cell = self.inflight.lock().unwrap().entry(name.clone()).or_default().clone();
-        let answer = cell.get_or_init(|| self.send(url, deadline)).await.clone();
+        let answer = cell.get_or_init(|| self.send(url, deadline, priority)).await.clone();
         let mut inflight = self.inflight.lock().unwrap();
         if inflight.get(&name).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
             inflight.remove(&name);
@@ -274,7 +372,7 @@ impl Deezer {
         answer
     }
 
-    async fn send(&self, url: url::Url, deadline: Instant) -> Answer {
+    async fn send(&self, url: url::Url, deadline: Instant, priority: Priority) -> Answer {
         {
             let mut caches = self.caches.lock().unwrap();
             if caches.blocked_until.is_some_and(|until| Instant::now() < until) {
@@ -284,19 +382,41 @@ impl Deezer {
             while caches.recent.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(3600)) {
                 caches.recent.pop_front();
             }
-            if caches.recent.len() >= self.hourly {
+            let allowance = match priority {
+                Priority::Normal => self.hourly,
+                Priority::Low => self.hourly.saturating_sub(self.hourly / IMPORT_RESERVE_SHARE),
+            };
+            if caches.recent.len() >= allowance {
                 return Err(DeezerError::HourlyCap);
             }
             caches.recent.push_back(now);
         }
         {
-            let mut slot = self.next_slot.lock().await;
-            let at = (*slot).max(Instant::now());
-            if at >= deadline {
-                return Err(DeezerError::Timeout);
-            }
-            *slot = at + self.pace;
-            drop(slot);
+            use std::sync::atomic::Ordering;
+            let waiting = (priority == Priority::Normal).then(|| WaitingGuard::new(&self.waiting));
+            let at = loop {
+                let mut slot = self.next_slot.lock().await;
+                if priority == Priority::Low && self.waiting.load(Ordering::SeqCst) > 0 {
+                    drop(slot);
+                    if Instant::now() + self.pace >= deadline {
+                        return Err(DeezerError::Timeout);
+                    }
+                    tokio::time::sleep(self.pace).await;
+                    continue;
+                }
+                let at = (*slot).max(Instant::now());
+                if at >= deadline {
+                    return Err(DeezerError::Timeout);
+                }
+                if priority == Priority::Low && at > Instant::now() {
+                    drop(slot);
+                    tokio::time::sleep_until(at).await;
+                    continue;
+                }
+                *slot = at + self.pace;
+                break at;
+            };
+            drop(waiting);
             tokio::time::sleep_until(at).await;
         }
         let left = deadline.saturating_duration_since(Instant::now()).min(REQUEST_TIMEOUT);
@@ -375,6 +495,13 @@ impl Deezer {
             }
         }
         same.sort_by_key(|a| std::cmp::Reverse(a.nb_fan));
+        {
+            let mut caches = self.caches.lock().unwrap();
+            trim(&mut caches.fans, ARTIST_TTL);
+            for a in &same {
+                caches.fans.insert(a.id, (Instant::now(), a.nb_fan));
+            }
+        }
         let found = match same.len() {
             0 => None,
             1 => Some(same[0].id),
@@ -397,7 +524,18 @@ impl Deezer {
         Ok(found)
     }
 
-    /// Calls the artist's radio once more and returns every track seen so far.
+    pub(crate) async fn artist_fans(&self, artist: u64, deadline: Instant) -> Result<u64, DeezerError> {
+        if let Some(fans) = fresh(self.caches.lock().unwrap().fans.get(&artist), ARTIST_TTL) {
+            return Ok(fans);
+        }
+        let body = self.get_low(&format!("/artist/{artist}"), &[], deadline).await?;
+        let found: DeezerArtist = serde_json::from_value(body).map_err(|e| DeezerError::Parse(e.to_string()))?;
+        let mut caches = self.caches.lock().unwrap();
+        trim(&mut caches.fans, ARTIST_TTL);
+        caches.fans.insert(artist, (Instant::now(), found.nb_fan));
+        Ok(found.nb_fan)
+    }
+
     pub(crate) async fn radio_call(&self, artist: u64, deadline: Instant) -> Result<Vec<DeezerTrack>, DeezerError> {
         let body = self.get(&format!("/artist/{artist}/radio"), &[("limit", RADIO_LIMIT.to_string())], deadline).await?;
         let new = Self::data::<DeezerTrack>(body)?;
@@ -478,6 +616,37 @@ impl Deezer {
         isrc
     }
 
+    pub async fn playlist(&self, id: u64, deadline: Instant, _: UserAction) -> Result<DeezerPlaylist, DeezerError> {
+        if let Some(known) = fresh(self.caches.lock().unwrap().playlists.get(&id), PLAYLIST_TTL) {
+            return Ok(known);
+        }
+        let body = self.get_low(&format!("/playlist/{id}"), &[], deadline).await?;
+        let mut playlist: DeezerPlaylist = serde_json::from_value(body.clone()).map_err(|e| DeezerError::Parse(e.to_string()))?;
+        let listed = body.get("tracks").cloned().unwrap_or_default();
+        playlist.tracks = Self::data::<ListedTrack>(listed)?;
+        let total = playlist.nb_tracks as usize;
+        for _ in 0..PLAYLIST_PAGES {
+            if playlist.tracks.len() >= total {
+                break;
+            }
+            let query = [("index", playlist.tracks.len().to_string()), ("limit", PAGE_LIMIT.to_string())];
+            let page = Self::data::<ListedTrack>(self.get_low(&format!("/playlist/{id}/tracks"), &query, deadline).await?)?;
+            if page.is_empty() {
+                break;
+            }
+            playlist.tracks.extend(page);
+        }
+        let mut caches = self.caches.lock().unwrap();
+        trim(&mut caches.playlists, PLAYLIST_TTL);
+        caches.playlists.insert(id, (Instant::now(), playlist.clone()));
+        Ok(playlist)
+    }
+
+    pub async fn search_tracks(&self, words: &str, deadline: Instant, _: UserAction) -> Result<Vec<ListedTrack>, DeezerError> {
+        let body = self.get_low("/search/track", &[("q", words.to_string()), ("limit", TRACK_SEARCH_LIMIT.to_string())], deadline).await?;
+        Ok(Self::data::<ListedTrack>(body)?.into_iter().filter(|t| t.id > 0).collect())
+    }
+
 }
 
 /// A kept answer from `deezer_cache`, with its fetch time in ms.
@@ -514,4 +683,69 @@ pub(crate) fn touch(db: &Library, key: &str, now_ms: i64) {
         tx.execute("UPDATE deezer_cache SET used_ms = ?2 WHERE key = ?1", params![key, now_ms])?;
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []}))).mount(&server).await;
+        server
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    #[tokio::test]
+    async fn syncs_on_their_own_ask_deezer_only_with_the_switch_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Library::open(&crate::library::LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
+        assert!(UserAction::unless_automatic(&db).is_some(), "by hand");
+        assert!(automatic(async { UserAction::unless_automatic(&db) }).await.is_none(), "unset counts as off");
+        set_setting(&db, Some(true)).unwrap();
+        assert!(automatic(async { UserAction::unless_automatic(&db) }).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_import_leaves_a_third_of_the_hour_to_everything_else() {
+        let server = server().await;
+        let dz = Deezer::new(server.uri()).with_timing(Duration::from_millis(1), Duration::from_secs(5)).with_hourly_cap(9);
+        for i in 0..6 {
+            assert!(dz.get_low(&format!("/search/track?n={i}"), &[], later()).await.is_ok(), "import request {i}");
+        }
+        assert_eq!(dz.get_low("/search/track?n=6", &[], later()).await, Err(DeezerError::HourlyCap), "past two thirds");
+        for i in 0..3 {
+            assert!(dz.get(&format!("/artist/{i}/radio"), &[], later()).await.is_ok(), "the reserve still serves Autoplay");
+        }
+        assert_eq!(dz.get("/artist/9/radio", &[], later()).await, Err(DeezerError::HourlyCap));
+    }
+
+    #[tokio::test]
+    async fn waiting_requests_go_before_an_imports() {
+        let server = server().await;
+        let dz = Arc::new(Deezer::new(server.uri()).with_timing(Duration::from_millis(40), Duration::from_secs(5)));
+        let mut lows = Vec::new();
+        for i in 0..8 {
+            let dz = dz.clone();
+            lows.push(tokio::spawn(async move { dz.get_low(&format!("/search/track?low={i}"), &[], later()).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let normal = {
+            let dz = dz.clone();
+            tokio::spawn(async move { dz.get("/artist/1/radio", &[], later()).await })
+        };
+        assert!(normal.await.unwrap().is_ok());
+        for low in lows {
+            assert!(low.await.unwrap().is_ok());
+        }
+        let order: Vec<String> = server.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
+        let at = order.iter().position(|p| p == "/artist/1/radio").unwrap();
+        assert!(at <= 3, "{order:?}");
+        assert_eq!(order.len(), 9);
+    }
 }

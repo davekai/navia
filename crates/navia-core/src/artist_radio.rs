@@ -9,6 +9,8 @@ use tokio::time::Instant;
 
 use crate::autoplay::song_version;
 use crate::client::{Client, Song};
+use crate::engine::spotify_src;
+use crate::playlist_import::spotify_library::SpotifyLibrary;
 pub use crate::deezer::{Deezer, DeezerError, DeezerTrack, Gate};
 use crate::lanyard::matching::{find_named_or_bare, key, names};
 use crate::library::Library;
@@ -115,6 +117,7 @@ pub struct ArtistRadio {
     pub songs: Vec<Song>,
     /// How many songs at the start of `songs` came from Deezer.
     pub from_deezer: usize,
+    pub from_spotify: usize,
     pub deezer: DeezerUse,
 }
 
@@ -169,6 +172,11 @@ pub(crate) fn match_by_name(db: &Library, tracks: &[DeezerTrack], owned: &HashSe
 /// Artist Radio for a library artist, from Deezer's radio and the server's `getSimilarSongs2`.
 /// Needs a Tokio runtime.
 pub async fn artist_radio(client: &Client, db: &Library, deezer: &Deezer, artist_id: &str, artist_name: &str) -> ArtistRadio {
+    let spotify = crate::engine::spotify_src::reader();
+    artist_radio_with(client, db, deezer, spotify, artist_id, artist_name).await
+}
+
+pub async fn artist_radio_with(client: &Client, db: &Library, deezer: &Deezer, spotify: Option<std::sync::Arc<SpotifyLibrary>>, artist_id: &str, artist_name: &str) -> ArtistRadio {
     let gate = crate::deezer::gate(db);
     let name = if artist_name.trim().is_empty() { db.artist(artist_id).ok().flatten().map(|a| a.name).unwrap_or_default() } else { artist_name.to_string() };
     // Ask the server right away, and don't wait for it if Deezer fills the radio.
@@ -176,6 +184,10 @@ pub async fn artist_radio(client: &Client, db: &Library, deezer: &Deezer, artist
         let (client, id) = (client.clone(), artist_id.to_string());
         tokio::spawn(async move { client.similar_songs2(&id, RADIO_LEN as u32).await.unwrap_or_default() })
     };
+    let spotify = spotify.filter(|r| spotify_src::usable(db, Some(r)) && !name.trim().is_empty()).map(|reader| {
+        let (db, id, name) = (db.clone(), artist_id.to_string(), name.clone());
+        tokio::spawn(async move { spotify_src::artist_radio(&db, &reader, &id, &name).await })
+    });
     let deezer_answer = if gate.is_open() && !name.trim().is_empty() { Some(deezer.library_radio(db, &name).await) } else { None };
     let (first, used) = match deezer_answer {
         None => (Vec::new(), DeezerUse::NotAllowed(gate)),
@@ -187,26 +199,50 @@ pub async fn artist_radio(client: &Client, db: &Library, deezer: &Deezer, artist
     };
     // Like Autoplay, skip short tracks and instrumental versions.
     let junk = crate::engine::junk::Filter::default();
+    let no = db.not_recommended_filter();
     let mut taken = Taken::default();
     let mut songs = Vec::with_capacity(RADIO_LEN);
-    for song in first {
-        if songs.len() < RADIO_LEN && !junk.leaves_out(&song) && taken.take(&song) {
-            songs.push(song);
+    let mut add = |songs: &mut Vec<Song>, list: Vec<Song>, keep: &dyn Fn(&Song) -> bool| {
+        for song in list {
+            if songs.len() < RADIO_LEN && !junk.leaves_out(&song) && !no.blocks(&song) && keep(&song) && taken.take(&song) {
+                songs.push(song);
+            }
         }
-    }
+    };
+    let deezer_songs = first.clone();
+    add(&mut songs, first, &|_| true);
     let from_deezer = songs.len();
-    let server = if songs.len() < RADIO_LEN {
-        server.await.unwrap_or_default()
+    let (server, spotify) = if songs.len() < RADIO_LEN {
+        let spotify = async {
+            match spotify {
+                Some(task) => tokio::time::timeout(spotify_src::TIMEOUT, task).await.ok().and_then(Result::ok).unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (server, spotify) = tokio::join!(server, spotify);
+        (server.unwrap_or_default(), spotify)
     } else {
         server.abort();
-        Vec::new()
-    };
-    for song in server {
-        if songs.len() < RADIO_LEN && !junk.leaves_out(&song) && taken.take(&song) {
-            songs.push(song);
+        if let Some(task) = spotify {
+            task.abort();
         }
+        (Vec::new(), Vec::new())
+    };
+    if !spotify.is_empty() {
+        let mut hood: HashSet<String> = HashSet::from([artist_id.to_string()]);
+        hood.extend(db.similar_stored(&[artist_id.to_string()]).unwrap_or_default().into_values().flatten());
+        hood.extend(deezer_songs.iter().chain(&server).map(crate::recommend::artist_key));
+        let named: Vec<Song> = deezer_songs.into_iter().chain(server.iter().cloned()).chain(spotify.iter().cloned()).collect();
+        let close = crate::engine::plan::close_to_artist(db, artist_id, &hood, &named);
+        let fits = crate::engine::plan::fits_artist(db, artist_id, &hood, &named);
+        let spread = spotify_src::Spread::of(db);
+        let everywhere = crate::engine::plan::Everywhere::new(&spread, &HashSet::new(), &fits);
+        let mut ranked: Vec<(f32, Song)> = spotify.into_iter().enumerate().map(|(i, s)| (crate::engine::plan::rank_weight(i) * if fits(&s) { 1.0 } else { everywhere.factor(&s) }, s)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        add(&mut songs, ranked.into_iter().map(|(_, s)| s).collect(), &close);
     }
-    // The Navia mode spaces artists and albums like Autoplay does.
+    let from_spotify = songs.len() - from_deezer;
+    add(&mut songs, server, &|_| true);
     if crate::engine::mode(db) == crate::engine::AutoplayMode::Navia {
         use crate::engine::sequence;
         let items: Vec<sequence::Item> = songs.iter().map(|s| sequence::Item::of(s)).collect();
@@ -215,7 +251,10 @@ pub async fn artist_radio(client: &Client, db: &Library, deezer: &Deezer, artist
     if let DeezerUse::Used(radio) = &used {
         tracing::info!(tracks = radio.tracks, matched = radio.songs.len(), by_isrc = radio.by_isrc, from_deezer, total = songs.len(), "Artist Radio from Deezer");
     }
-    ArtistRadio { songs, from_deezer, deezer: used }
+    if from_spotify > 0 {
+        tracing::info!(from_spotify, total = songs.len(), "Artist Radio from Spotify");
+    }
+    ArtistRadio { songs, from_deezer, from_spotify, deezer: used }
 }
 
 #[cfg(test)]

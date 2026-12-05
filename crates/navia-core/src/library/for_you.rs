@@ -44,8 +44,10 @@ const META_MIXES: &str = "for_you_mixes";
 /// [`GENRE_SEEDS`]), and those answers can take seconds on the server's side, so this stays low on
 /// a shared server.
 pub const MIXES_AT_ONCE: usize = 3;
-/// how often [`keep_mixes_daily`] looks whether the local day turned.
-const DAY_CHECK: std::time::Duration = std::time::Duration::from_secs(600);
+pub const MIX_COVERS: usize = 4;
+pub const MIX_REFRESH_SECS: i64 = 6 * 3600;
+const PICKED_TOP_TIME: std::time::Duration = std::time::Duration::from_secs(6);
+const DUE_CHECK: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MixKind {
@@ -53,7 +55,6 @@ pub enum MixKind {
     Genre,
 }
 
-/// A mix as made for the day: its song ids in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mix {
     /// `artist:<artist id>` or `genre:<genre name>`, the mix page's address.
@@ -62,6 +63,12 @@ pub struct Mix {
     /// The artist's or genre's name. The title is "<name> Mix".
     pub name: String,
     pub songs: Vec<String>,
+}
+
+impl Mix {
+    pub fn seed(&self) -> Option<&str> {
+        if self.kind == MixKind::Artist { self.id.strip_prefix("artist:") } else { None }
+    }
 }
 
 /// A mix with its library rows, as the apps show it.
@@ -73,23 +80,38 @@ pub struct MixRows {
     pub songs: Vec<u32>,
     /// Main artists in order of first appearance, for the "A, B, C and more" line.
     pub artists: Vec<String>,
+    pub seed: Option<String>,
+    pub covers: Vec<String>,
+}
+
+pub fn cover_albums<'a>(albums: impl IntoIterator<Item = Option<&'a str>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(MIX_COVERS);
+    for al in albums.into_iter().flatten() {
+        if out.len() == MIX_COVERS {
+            break;
+        }
+        if !out.iter().any(|a| a == al) {
+            out.push(al.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredMixes {
-    day: i64,
-    /// what the page shows: the mixes made so far, ranked.
+    #[serde(default)]
+    made_at: i64,
     mixes: Vec<Mix>,
-    /// false while the day's mixes are still being made.
     #[serde(default = "complete_before")]
     complete: bool,
     /// while not complete: each mix made so far with its score, so a build that was cut short
     /// picks up where it stopped.
     #[serde(default)]
     built: Vec<Built>,
+    #[serde(default)]
+    filling: bool,
 }
 
-/// stored before this field existed, which was only ever a finished day.
 fn complete_before() -> bool {
     true
 }
@@ -109,9 +131,7 @@ pub struct ForYou {
     pub forgotten: Vec<u32>,
     pub on_this_day: Vec<u32>,
     pub not_played_recently: Vec<u32>,
-    /// today's mixes and similar artists haven't all been asked for yet ([`refresh_for_you`]).
     pub needs_refresh: bool,
-    /// today's mixes are being made right now; more may land.
     pub building: bool,
 }
 
@@ -126,9 +146,8 @@ fn hash(s: &str) -> u32 {
     h ^ (h >> 16)
 }
 
-/// The same order all day, a new one tomorrow.
-pub fn daily<T: Clone>(day: i64, key: &str, list: &[T], id: impl Fn(&T) -> &str) -> Vec<T> {
-    let mut keyed: Vec<(u32, T)> = list.iter().map(|t| (hash(&format!("{day}|{key}|{}", id(t))), t.clone())).collect();
+pub fn turn_order<T: Clone>(turn: i64, key: &str, list: &[T], id: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut keyed: Vec<(u32, T)> = list.iter().map(|t| (hash(&format!("{turn}|{key}|{}", id(t))), t.clone())).collect();
     keyed.sort_by_key(|(h, _)| *h);
     keyed.into_iter().map(|(_, t)| t).collect()
 }
@@ -159,15 +178,13 @@ fn credits(song: &Song, artist_id: &str) -> bool {
     song.artist_id.as_deref() == Some(artist_id) || song.artists.iter().any(|a| a.id == artist_id)
 }
 
-/// An artist mix: a third the artist's own songs, led by a different anchor each day, the rest the
-/// plan's other artists in order. `None` when the plan has no other artist or is too short.
-pub fn artist_mix(day: i64, artist_id: &str, name: &str, anchors: &[Song], plan: &[Song]) -> Option<Mix> {
+pub fn artist_mix(turn: i64, artist_id: &str, name: &str, anchors: &[Song], plan: &[Song]) -> Option<Mix> {
     let id = format!("artist:{artist_id}");
     let others: Vec<Song> = plan.iter().filter(|s| !credits(s, artist_id)).cloned().collect();
     if others.is_empty() {
         return None;
     }
-    let lead = (!anchors.is_empty()).then(|| day.rem_euclid(anchors.len() as i64) as usize);
+    let lead = (!anchors.is_empty()).then(|| turn.rem_euclid(anchors.len() as i64) as usize);
     let own: Vec<Song> = lead
         .map(|l| anchors[l].clone())
         .into_iter()
@@ -193,17 +210,15 @@ pub fn in_genre(song: &Song, genre: &str) -> bool {
     if song.genres.is_empty() { song.genre.as_deref() == Some(genre) } else { song.genres.iter().any(|g| g.name == genre) }
 }
 
-/// A genre mix: a seed first, a different one each day, then the other seeds, the plan's songs in
-/// the genre and the genre's other songs, without repeats and capped per artist.
-pub fn genre_mix(day: i64, genre: &str, seeds: &[Song], plan: &[Song], fill: &[Song]) -> Option<Mix> {
+pub fn genre_mix(turn: i64, genre: &str, seeds: &[Song], plan: &[Song], fill: &[Song]) -> Option<Mix> {
     if seeds.is_empty() {
         return None;
     }
     let id = format!("genre:{genre}");
     let seed_ids: HashSet<&str> = seeds.iter().map(|s| s.id.as_str()).collect();
-    let rest = plan.iter().cloned().chain(daily(day, &id, fill, |s| &s.id)).filter(|s| in_genre(s, genre) && !seed_ids.contains(s.id.as_str()));
-    let first = seeds[day.rem_euclid(seeds.len() as i64) as usize].clone();
-    let list: Vec<Song> = std::iter::once(first).chain(daily(day, &id, seeds, |s| &s.id).into_iter().take(4)).chain(rest).collect();
+    let rest = plan.iter().cloned().chain(turn_order(turn, &id, fill, |s| &s.id)).filter(|s| in_genre(s, genre) && !seed_ids.contains(s.id.as_str()));
+    let first = seeds[turn.rem_euclid(seeds.len() as i64) as usize].clone();
+    let list: Vec<Song> = std::iter::once(first).chain(turn_order(turn, &id, seeds, |s| &s.id).into_iter().take(4)).chain(rest).collect();
     let songs: Vec<String> = capped(distinct(list), None).into_iter().take(MIX_SIZE).map(|t| t.id).collect();
     (songs.len() >= MIX_MIN).then(|| Mix { id, kind: MixKind::Genre, name: genre.to_string(), songs })
 }
@@ -230,7 +245,7 @@ pub fn fresh_covers(mixes: Vec<Mix>, album_of: impl Fn(&str) -> Option<String>) 
             let mut front = Vec::new();
             let mut albums = HashSet::new();
             for id in &mix.songs {
-                if front.len() == 4 {
+                if front.len() == MIX_COVERS {
                     break;
                 }
                 if let Some(al) = album_of(id)
@@ -294,57 +309,61 @@ impl Library {
 
     pub fn for_you_at(&self, local_day: i64, now: i64) -> Result<ForYou> {
         let taste = self.taste()?;
-        let mut out = ForYou { mixes: self.mixes(local_day)?, ..Default::default() };
+        let mut out = ForYou { mixes: self.mixes()?, ..Default::default() };
         let top: Vec<&taste::Scored> = taste.artists.iter().take(TOP_ARTISTS).collect();
-        let stored_mixes = self.stored_mixes()?.is_some_and(|s| s.day == local_day && s.complete);
-        let mut similar_known = !top.is_empty();
-        let mut used = self.home_album_rowids(local_day, &taste)?;
+        let liked = liked_artists(&taste, &self.seed_artists_at(now)?);
+        let mixes_fresh = !mixes_due(self.stored_mixes()?.as_ref(), now);
+        let mut similar_known = !liked.is_empty();
+        let mut used = self.home_album_rowids()?;
+        let no = self.not_recommended_filter();
 
         // New to You.
-        let top_ids: HashSet<&str> = top.iter().map(|a| a.id.as_str()).collect();
+        let top_ids: HashSet<&str> = liked.iter().map(String::as_str).collect();
         let mut similar: Vec<String> = Vec::new();
-        for a in &top {
-            match crate::similar_artists::stored_for_day(self, &a.id, local_day) {
+        for id in &liked {
+            match crate::similar_artists::stored_for_day(self, id, local_day) {
                 Some(ids) => similar.extend(ids.into_iter().filter(|i| !top_ids.contains(i.as_str()))),
                 None => similar_known = false,
             }
         }
         let mut seen = HashSet::new();
-        similar.retain(|i| seen.insert(i.clone()));
+        similar.retain(|i| !no.blocks_artist(i) && seen.insert(i.clone()));
         let lists: Vec<Vec<u32>> = similar.iter().map(|id| self.unplayed_albums(id)).collect::<Result<_>>()?;
         out.new_to_you = round_robin(&lists, &mut used, ROW_LIMIT);
 
         // Unplayed from Your Top Artists.
-        let lists: Vec<Vec<u32>> = top.iter().map(|a| self.unplayed_albums(&a.id)).collect::<Result<_>>()?;
+        let lists: Vec<Vec<u32>> = top.iter().filter(|a| !no.blocks_artist(&a.id)).map(|a| self.unplayed_albums(&a.id)).collect::<Result<_>>()?;
         out.unplayed = round_robin(&lists, &mut used, ROW_LIMIT);
 
-        out.forgotten = self.forgotten_favorites(now)?;
+        out.forgotten = self.forgotten_favorites(now, &no)?;
 
         // On This Day.
         let (year, month, day) = civil(local_day);
-        let days: Vec<u32> = self.released_on(year as i32, month as i32, day as i32)?;
+        let days: Vec<u32> = self.suggestable_albums(self.released_on(year as i32, month as i32, day as i32)?, &no)?;
         out.on_this_day = round_robin(&[days], &mut used, ROW_LIMIT);
 
         // Not Played Recently.
-        let stale = self.stale_albums(now)?;
+        let stale = self.suggestable_albums(self.stale_albums(now)?, &no)?;
         out.not_played_recently = round_robin(&[stale], &mut used, ROW_LIMIT);
 
-        out.needs_refresh = !top.is_empty() && (!stored_mixes || !similar_known);
+        out.needs_refresh = !liked.is_empty() && (!mixes_fresh || !similar_known);
         out.building = self.for_you_building();
         Ok(out)
     }
 
-    /// Today's mixes with their library rows. Missing songs are left out, and so is a mix they
-    /// leave too short. Empty before today's are made.
-    pub fn mixes(&self, local_day: i64) -> Result<Vec<MixRows>> {
-        let Some(stored) = self.stored_mixes()?.filter(|s| s.day == local_day) else { return Ok(Vec::new()) };
+    pub fn mixes(&self) -> Result<Vec<MixRows>> {
+        let Some(stored) = self.stored_mixes()? else { return Ok(Vec::new()) };
+        let no = self.not_recommended_filter();
         let mut out = Vec::new();
         for mix in stored.mixes {
-            let rows = self.song_rowids_in_order(&mix.songs)?;
-            if rows.len() < MIX_MIN {
+            if mix.seed().is_some_and(|a| no.blocks_artist(a)) {
                 continue;
             }
-            let songs = self.songs_by_rowid(&rows)?;
+            let songs: Vec<(u32, Song)> = self.songs_by_rowid(&self.song_rowids_in_order(&mix.songs)?)?.into_iter().filter(|(_, s)| !no.blocks(s)).collect();
+            if songs.len() < MIX_MIN {
+                continue;
+            }
+            let rows: Vec<u32> = songs.iter().map(|(r, _)| *r).collect();
             let mut artists: Vec<String> = Vec::new();
             for (_, s) in &songs {
                 let a = main_artist(s).to_string();
@@ -352,23 +371,34 @@ impl Library {
                     artists.push(a);
                 }
             }
-            out.push(MixRows { id: mix.id, kind: mix.kind, name: mix.name, songs: rows, artists });
+            let covers = cover_albums(songs.iter().map(|(_, s)| s.album_id.as_deref()));
+            let seed = mix.seed().map(str::to_string);
+            out.push(MixRows { id: mix.id, kind: mix.kind, name: mix.name, songs: rows, artists, seed, covers });
         }
         Ok(out)
     }
 
-    /// One of today's mixes by its address.
-    pub fn mix(&self, local_day: i64, id: &str) -> Result<Option<MixRows>> {
-        Ok(self.mixes(local_day)?.into_iter().find(|m| m.id == id))
+    pub fn mix(&self, id: &str) -> Result<Option<MixRows>> {
+        Ok(self.mixes()?.into_iter().find(|m| m.id == id))
+    }
+
+    pub fn mixes_due(&self, now: i64) -> Result<bool> {
+        Ok(mixes_due(self.stored_mixes()?.as_ref(), now))
+    }
+
+    pub fn remake_mixes(&self) -> Result<()> {
+        if let Some(mut stored) = self.stored_mixes()? {
+            stored.made_at = 0;
+            stored.complete = true;
+            stored.built.clear();
+            self.put_mixes(&stored)?;
+        }
+        self.mixes_wake().notify_one();
+        Ok(())
     }
 
     fn stored_mixes(&self) -> Result<Option<StoredMixes>> {
         Ok(self.meta(META_MIXES)?.and_then(|v| serde_json::from_str(&v).ok()))
-    }
-
-    /// keeps the day's mixes, all made. nothing is derived from them, so the taste cache stays.
-    pub fn store_mixes(&self, local_day: i64, mixes: &[Mix]) -> Result<()> {
-        self.put_mixes(&StoredMixes { day: local_day, mixes: mixes.to_vec(), complete: true, built: Vec::new() })
     }
 
     fn put_mixes(&self, stored: &StoredMixes) -> Result<()> {
@@ -387,10 +417,10 @@ impl Library {
         Ok(out)
     }
 
-    /// Albums Home shows: this turn's World of, Recently Added and Most Played.
-    fn home_album_rowids(&self, local_day: i64, taste: &Taste) -> Result<HashSet<u32>> {
+    fn home_album_rowids(&self) -> Result<HashSet<u32>> {
+        let taste = self.home_taste()?;
         let mut out: HashSet<u32> = taste.albums.iter().take(HOME_SHELF as usize).map(|a| a.rowid).collect();
-        let world = taste.world_of(self.home_turn(local_day)?).map(|w| w.id.clone());
+        let world = taste.world_of(self.home_turn()?).map(|w| w.id.clone());
         self.read(|c| {
             let mut st = c.prepare_cached("SELECT rowid FROM album ORDER BY created DESC, sort_name LIMIT ?1")?;
             for r in st.query_map([HOME_SHELF], |r| r.get::<_, i64>(0))? {
@@ -415,9 +445,14 @@ impl Library {
         })
     }
 
-    /// Hearted songs last played over [`FORGOTTEN_DAYS`] ago, most played first, one per song and
-    /// its other versions. Songs never played aren't forgotten.
-    fn forgotten_favorites(&self, now: i64) -> Result<Vec<u32>> {
+    fn suggestable_albums(&self, rows: Vec<u32>, no: &super::not_recommended::NotRecommended) -> Result<Vec<u32>> {
+        if no.is_empty() {
+            return Ok(rows);
+        }
+        Ok(self.albums_by_rowid(&rows)?.into_iter().filter(|(_, a)| !no.blocks_album(a)).map(|(r, _)| r).collect())
+    }
+
+    fn forgotten_favorites(&self, now: i64, no: &super::not_recommended::NotRecommended) -> Result<Vec<u32>> {
         let rows: Vec<(u32, String)> = self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT rowid, data FROM song WHERE starred IS NOT NULL AND played IS NOT NULL AND unixepoch(played) < ?1
@@ -430,7 +465,7 @@ impl Library {
         Ok(rows
             .into_iter()
             .filter_map(|(r, data)| serde_json::from_str::<Song>(&data).ok().map(|s| (r, s)))
-            .filter(|(_, s)| seen.insert(song_version(s)))
+            .filter(|(_, s)| !no.blocks(s) && seen.insert(song_version(s)))
             .take(FORGOTTEN_LIMIT)
             .map(|(r, _)| r)
             .collect())
@@ -493,69 +528,128 @@ pub async fn refresh_for_you(client: &Client, library: &Library, local_day: i64)
     refresh_for_you_with(client, library, local_day, &|| {}).await
 }
 
-/// [`refresh_for_you`], calling `changed` each time something new is stored for the page (the
-/// similar artists, then each mix as it lands).
 pub async fn refresh_for_you_with(client: &Client, library: &Library, local_day: i64, changed: &(dyn Fn() + Send + Sync)) -> Result<()> {
+    refresh_for_you_at(client, library, local_day, taste::now_unix(), changed).await
+}
+
+pub async fn refresh_for_you_at(client: &Client, library: &Library, local_day: i64, now: i64, changed: &(dyn Fn() + Send + Sync)) -> Result<()> {
     let _gate = library.for_you_gate().await;
     let taste = library.taste()?;
+    let seeds = library.seed_artists_at(now)?;
+    let liked = liked_artists(&taste, &seeds);
     let mut asked = false;
-    for a in taste.artists.iter().take(TOP_ARTISTS) {
-        if library.similar_for_day(&a.id, local_day)?.is_some() {
+    for id in &liked {
+        if library.similar_for_day(id, local_day)?.is_some() {
             continue;
         }
-        let ids: Vec<String> = match client.artist_info2(&a.id, Some(30)).await {
+        let ids: Vec<String> = match client.artist_info2(id, Some(30)).await {
             Ok(info) => info.similar_artist.into_iter().map(|x| x.id).filter(|id| !id.is_empty()).collect(),
             Err(e) => {
-                tracing::warn!("similar artists for {}: {e}", a.id);
+                tracing::warn!("similar artists for {id}: {e}");
                 Vec::new()
             }
         };
-        library.store_similar(&a.id, local_day, &ids)?;
+        library.store_similar(id, local_day, &ids)?;
         asked = true;
     }
-    // Deezer's related artists for New to You, while the listener has Deezer on. They're cached
-    // for a week, so most are already there.
-    for a in taste.artists.iter().take(TOP_ARTISTS) {
-        if let Some(artist) = library.artist(&a.id)? {
+    for id in &liked {
+        if let Some(artist) = library.artist(id)? {
             crate::similar_artists::deezer_similar(library, crate::deezer::Deezer::shared(), &artist.name).await;
         }
     }
     if asked {
         changed();
     }
-    let stored = library.stored_mixes()?.filter(|s| s.day == local_day);
-    if stored.as_ref().is_some_and(|s| s.complete) {
+    let stored = library.stored_mixes()?;
+    if !mixes_due(stored.as_ref(), now) {
         return Ok(());
     }
-    let earlier: HashMap<String, Built> = stored.map(|s| s.built.into_iter().map(|b| (b.mix.id.clone(), b)).collect()).unwrap_or_default();
-    make_mixes(client, library, &taste, local_day, &earlier, changed).await
+    let build = match stored {
+        Some(s) if !s.complete && (0..MIX_REFRESH_SECS).contains(&(now - s.made_at)) => {
+            let filling = s.filling || s.mixes.is_empty();
+            Build { made_at: s.made_at, earlier: s.built.into_iter().map(|b| (b.mix.id.clone(), b)).collect(), shown: s.mixes, filling }
+        }
+        Some(s) => Build { made_at: now, earlier: HashMap::new(), filling: s.mixes.is_empty() || !s.complete && s.filling, shown: s.mixes },
+        None => Build { made_at: now, earlier: HashMap::new(), shown: Vec::new(), filling: true },
+    };
+    let picked = picked_anchors(library, &seeds).await?;
+    make_mixes(client, library, &taste, &picked, build, changed).await
 }
 
-/// makes today's mixes in the background: now, then again whenever the local day turns. runs
-/// until dropped; `changed` is called as in [`refresh_for_you_with`].
-pub async fn keep_mixes_daily(client: Client, library: Library, changed: std::sync::Arc<dyn Fn() + Send + Sync>) {
-    let mut made: Option<i64> = None;
+fn liked_artists(taste: &Taste, seeds: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = taste.artists.iter().take(TOP_ARTISTS).map(|a| a.id.clone()).collect();
+    for id in seeds {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+async fn picked_anchors(library: &Library, seeds: &[String]) -> Result<Vec<(String, String, Vec<Song>)>> {
+    let mut named = Vec::new();
+    for id in seeds {
+        if let Some(a) = library.artist(id)? {
+            named.push((id.clone(), a.name));
+        }
+    }
+    let popular = if crate::deezer::gate(library).is_open() && !named.is_empty() {
+        let names: Vec<String> = named.iter().map(|(_, n)| n.clone()).collect();
+        let deadline = tokio::time::Instant::now() + PICKED_TOP_TIME;
+        crate::engine::deezer_src::top_places(library, crate::deezer::Deezer::shared(), &names, deadline).await
+    } else {
+        HashMap::new()
+    };
+    let mut out = Vec::new();
+    for (id, name) in named {
+        let anchors = super::artist_picks::pick_anchors(library, &id, &popular, ARTIST_ANCHORS)?;
+        if !anchors.is_empty() {
+            out.push((id, name, anchors));
+        }
+    }
+    Ok(out)
+}
+
+fn mixes_due(stored: Option<&StoredMixes>, now: i64) -> bool {
+    stored.is_none_or(|s| !s.complete || !(0..MIX_REFRESH_SECS).contains(&(now - s.made_at)))
+}
+
+pub fn mix_turn(made_at: i64) -> i64 {
+    made_at.div_euclid(MIX_REFRESH_SECS)
+}
+
+pub async fn keep_mixes_fresh(client: Client, library: Library, changed: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    let mut asked_day: Option<i64> = None;
     loop {
-        let day = taste::local_day(taste::now_unix());
-        if made != Some(day) {
-            match refresh_for_you_with(&client, &library, day, &*changed).await {
-                Ok(()) => made = Some(day),
+        super::artist_picks::warm_artist_offer(&library, crate::deezer::Deezer::shared()).await;
+        let now = taste::now_unix();
+        let day = taste::local_day(now);
+        if asked_day != Some(day) || library.mixes_due(now).unwrap_or(true) {
+            match refresh_for_you_at(&client, &library, day, now, &*changed).await {
+                Ok(()) => asked_day = Some(day),
                 Err(e) => tracing::warn!("For You: {e}"),
             }
         }
-        tokio::time::sleep(DAY_CHECK).await;
+        tokio::select! {
+            _ = tokio::time::sleep(DUE_CHECK) => {}
+            _ = library.mixes_wake().notified() => {}
+        }
     }
 }
 
-/// The engine's list around `anchors`: the server's similar songs and, with Deezer on, Deezer's
-/// sources.
+struct Build {
+    made_at: i64,
+    earlier: HashMap<String, Built>,
+    shown: Vec<Mix>,
+    filling: bool,
+}
+
 async fn engine_plan(client: &Client, library: &Library, anchors: &[Song]) -> Vec<Song> {
     let ids: Vec<String> = anchors.iter().map(|s| s.id.clone()).collect();
     let answers = crate::autoplay::fetch_answers_with(client, library, crate::autoplay::Externals::shared(), &ids, crate::engine::AutoplayMode::Navia).await;
     crate::engine::list_from(Some(library), anchors, answers, PLAN_LEN)
 }
 
-/// a mix that could be made today, in the order they're tried.
 enum Candidate {
     Artist { id: String, name: String, anchors: Vec<Song>, score: f64 },
     Genre { name: String, seeds: Vec<Song>, score: f64 },
@@ -576,15 +670,15 @@ impl Candidate {
         }
     }
 
-    async fn make(&self, client: &Client, library: &Library, day: i64) -> Option<Built> {
+    async fn make(&self, client: &Client, library: &Library, turn: i64) -> Option<Built> {
         let (mix, score) = match self {
             Candidate::Artist { id, name, anchors, score } => {
                 let plan = engine_plan(client, library, anchors).await;
-                (artist_mix(day, id, name, anchors, &plan)?, *score)
+                (artist_mix(turn, id, name, anchors, &plan)?, *score)
             }
             Candidate::Genre { name, seeds, score } => {
                 let (plan, fill) = tokio::join!(engine_plan(client, library, seeds), client.random_songs(GENRE_FILL, Some(name)));
-                (genre_mix(day, name, seeds, &plan, &fill.unwrap_or_default())?, *score)
+                (genre_mix(turn, name, seeds, &plan, &fill.unwrap_or_default())?, *score)
             }
         };
         library_only(library, mix).ok().flatten().map(|mix| Built { mix, score })
@@ -600,20 +694,34 @@ fn library_only(library: &Library, mut mix: Mix) -> Result<Option<Mix>> {
     Ok((mix.songs.len() >= MIX_MIN).then_some(mix))
 }
 
-fn candidates(library: &Library, taste: &Taste) -> Result<Vec<Candidate>> {
+fn candidates(library: &Library, taste: &Taste, picked: &[(String, String, Vec<Song>)]) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    for a in taste.artists.iter().take(ARTIST_MIXES * 3) {
+    let no = library.not_recommended_filter();
+    for a in taste.artists.iter().filter(|a| !no.blocks_artist(&a.id)).take(ARTIST_MIXES * 3) {
         let Some(artist) = library.artist(&a.id)? else { continue };
         let anchors = library.artist_anchors(taste, &a.id)?;
         if !anchors.is_empty() {
             out.push(Candidate::Artist { id: a.id.clone(), name: artist.name, anchors, score: a.score.max(a.fallback) });
         }
     }
+    for (id, name, anchors) in picked.iter().filter(|(id, _, _)| !no.blocks_artist(id)) {
+        if !out.iter().any(|c| matches!(c, Candidate::Artist { id: have, .. } if have == id)) {
+            out.push(Candidate::Artist { id: id.clone(), name: name.clone(), anchors: anchors.clone(), score: 0.0 });
+        }
+    }
     for g in library.genre_overview()?.iter().filter(|g| g.played).take(GENRE_MIXES * 3) {
-        let seeds = library.genre_seeds(taste, &g.name)?;
+        let seeds: Vec<Song> = library.genre_seeds(taste, &g.name)?.into_iter().filter(|s| !no.blocks(s)).collect();
         if !seeds.is_empty() {
             out.push(Candidate::Genre { name: g.name.clone(), seeds, score: if g.taste > 0.0 { g.taste } else { g.taste_fallback } });
         }
+    }
+    for (_, _, anchors) in picked {
+        let Some(genre) = anchors.iter().map(crate::engine::genre_of).find(|g| !g.is_empty()) else { continue };
+        if out.iter().any(|c| matches!(c, Candidate::Genre { name, .. } if name.eq_ignore_ascii_case(genre))) {
+            continue;
+        }
+        let seeds: Vec<Song> = picked.iter().flat_map(|(_, _, a)| a.iter()).filter(|s| in_genre(s, genre)).take(GENRE_SEEDS).cloned().collect();
+        out.push(Candidate::Genre { name: genre.to_string(), seeds, score: 0.0 });
     }
     Ok(out)
 }
@@ -638,27 +746,26 @@ fn kept_of(kept: &[AtomicUsize; 2], kind: MixKind) -> &AtomicUsize {
     &kept[usize::from(kind == MixKind::Genre)]
 }
 
-async fn try_candidate(c: &Candidate, kept: &[AtomicUsize; 2], earlier: &HashMap<String, Built>, client: &Client, library: &Library, day: i64) -> Option<Built> {
+async fn try_candidate(c: &Candidate, kept: &[AtomicUsize; 2], earlier: &HashMap<String, Built>, client: &Client, library: &Library, turn: i64) -> Option<Built> {
     if kept_of(kept, c.kind()).load(Ordering::SeqCst) >= wanted(c.kind()) {
         return None;
     }
     match earlier.get(&c.id()) {
         Some(b) => Some(b.clone()),
-        None => c.make(client, library, day).await,
+        None => c.make(client, library, turn).await,
     }
 }
 
-/// makes the day's mixes, [`MIXES_AT_ONCE`] at a time, keeping the first [`ARTIST_MIXES`] and
 /// [`GENRE_MIXES`] that work out in the candidates' order (the same ones as one at a time). each is
-/// stored as it lands; mixes in `earlier` (from a build cut short today) aren't asked again.
-async fn make_mixes(client: &Client, library: &Library, taste: &Taste, day: i64, earlier: &HashMap<String, Built>, changed: &(dyn Fn() + Send + Sync)) -> Result<()> {
+async fn make_mixes(client: &Client, library: &Library, taste: &Taste, picked: &[(String, String, Vec<Song>)], build: Build, changed: &(dyn Fn() + Send + Sync)) -> Result<()> {
     use futures_util::StreamExt;
 
-    let list = candidates(library, taste)?;
+    let list = candidates(library, taste, picked)?;
     // kept so far by kind. answers come back in the candidates' order, so a candidate whose kind is
     // already full when it starts would never be kept, and isn't asked for.
     let kept = [AtomicUsize::new(0), AtomicUsize::new(0)];
-    let futures: Vec<_> = list.iter().map(|c| try_candidate(c, &kept, earlier, client, library, day)).collect();
+    let turn = mix_turn(build.made_at);
+    let futures: Vec<_> = list.iter().map(|c| try_candidate(c, &kept, &build.earlier, client, library, turn)).collect();
     let mut answers = futures_util::stream::iter(futures).buffered(MIXES_AT_ONCE);
     let (mut artists, mut genres): (Vec<Built>, Vec<Built>) = (Vec::new(), Vec::new());
     let mut next = list.iter();
@@ -671,11 +778,16 @@ async fn make_mixes(client: &Client, library: &Library, taste: &Taste, day: i64,
         kept_of(&kept, kind).fetch_add(1, Ordering::SeqCst);
         if kind == MixKind::Artist { artists.push(b) } else { genres.push(b) }
         let built: Vec<Built> = artists.iter().chain(&genres).cloned().collect();
-        library.put_mixes(&StoredMixes { day, mixes: ranked(library, &artists, &genres)?, complete: false, built })?;
-        changed();
+        let mixes = if build.filling { ranked(library, &artists, &genres)? } else { build.shown.clone() };
+        library.put_mixes(&StoredMixes { made_at: build.made_at, mixes, complete: false, built, filling: build.filling })?;
+        if build.filling {
+            changed();
+        }
     }
     drop(answers);
-    library.put_mixes(&StoredMixes { day, mixes: ranked(library, &artists, &genres)?, complete: true, built: Vec::new() })?;
+    let made = ranked(library, &artists, &genres)?;
+    let mixes = if made.is_empty() { build.shown } else { made };
+    library.put_mixes(&StoredMixes { made_at: build.made_at, mixes, complete: true, built: Vec::new(), filling: false })?;
     changed();
     Ok(())
 }
@@ -710,11 +822,27 @@ mod tests {
     }
 
     #[test]
-    fn daily_order_is_stable_for_a_day_and_changes_the_next() {
+    fn turn_order_is_stable_for_a_turn_and_changes_the_next() {
         let list = many("s", &["A"], 20, "Pop");
-        let a = daily(100, "k", &list, |s| &s.id);
-        assert_eq!(a, daily(100, "k", &list, |s| &s.id));
-        assert_ne!(a, daily(101, "k", &list, |s| &s.id));
+        let a = turn_order(100, "k", &list, |s| &s.id);
+        assert_eq!(a, turn_order(100, "k", &list, |s| &s.id));
+        assert_ne!(a, turn_order(101, "k", &list, |s| &s.id));
+    }
+
+    #[test]
+    fn mixes_are_due_every_six_hours_and_after_a_cut_short_build() {
+        const NOW: i64 = 1_800_000_000;
+        let stored = |made_at, complete| StoredMixes { made_at, mixes: Vec::new(), complete, built: Vec::new(), filling: false };
+        assert!(mixes_due(None, NOW), "none yet");
+        assert!(!mixes_due(Some(&stored(NOW, true)), NOW));
+        assert!(!mixes_due(Some(&stored(NOW, true)), NOW + MIX_REFRESH_SECS - 1));
+        assert!(mixes_due(Some(&stored(NOW, true)), NOW + MIX_REFRESH_SECS));
+        assert!(mixes_due(Some(&stored(NOW, false)), NOW + 60), "a build cut short");
+        assert!(mixes_due(Some(&stored(NOW, true)), NOW - 60), "the clock went back");
+        let old: StoredMixes = serde_json::from_str(r#"{"day": 20000, "mixes": [], "complete": true}"#).unwrap();
+        assert!(mixes_due(Some(&old), NOW));
+        assert_eq!(MIX_REFRESH_SECS, 6 * 3600);
+        assert_ne!(mix_turn(NOW), mix_turn(NOW + MIX_REFRESH_SECS));
     }
 
     #[test]
@@ -726,7 +854,7 @@ mod tests {
         let mix = artist_mix(7, "seed", "Seed", &anchors, &plan).unwrap();
         assert_eq!(mix.id, "artist:seed");
         assert_eq!(mix.songs.len(), MIX_SIZE);
-        assert_eq!(mix.songs[0], anchors[7 % 3].id, "today's anchor leads");
+        assert_eq!(mix.songs[0], anchors[7 % 3].id, "this turn's anchor leads");
         assert_eq!(mix.songs.iter().filter(|s| s.starts_with('a') || s.starts_with('p')).count(), 10);
         let picked: Vec<&String> = mix.songs.iter().filter(|s| s.starts_with('x')).collect();
         let order: Vec<&String> = others.iter().map(|s| &s.id).filter(|id| picked.contains(id)).collect();
@@ -778,6 +906,14 @@ mod tests {
         assert_eq!(out[0].songs[..4], ["a1", "b1", "c1", "d1"]);
         assert_eq!(out[1].songs[..4], ["e2", "f2", "g2", "h2"]);
         assert_eq!(out[1].songs.len(), 6);
+    }
+
+    #[test]
+    fn tile_covers_are_the_first_different_albums() {
+        let albums = [Some("a"), None, Some("a"), Some("b"), Some("c"), Some("b"), Some("d"), Some("e")];
+        assert_eq!(cover_albums(albums), ["a", "b", "c", "d"]);
+        assert_eq!(cover_albums([Some("a"), Some("a")]), ["a"]);
+        assert!(cover_albums([None]).is_empty());
     }
 
     #[test]

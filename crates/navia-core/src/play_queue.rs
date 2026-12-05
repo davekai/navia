@@ -12,6 +12,9 @@ use crate::queue_order;
 pub const WINDOW: usize = 2000;
 /// The rest feeds in when fewer list songs than this are left in the player.
 pub const FEED_AHEAD: usize = 32;
+pub const SMART_EVERY: usize = 3;
+pub const SMART_LOW: usize = 4;
+pub const SMART_BATCH: usize = 20;
 
 /// What an entry is to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +25,22 @@ pub enum Kind {
     Queued,
     /// A song from outside the list, such as Autoplay's or one played on its own.
     Other,
+    Recommended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pick<T> {
+    after: u64,
+    id: u64,
+    song: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartRequest<T> {
+    key: (u64, u64),
+    pub list: Vec<T>,
+    pub exclude: Vec<T>,
+    pub want: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +111,18 @@ pub struct PlayQueue<T> {
     window: usize,
     #[serde(default = "default_feed_ahead")]
     feed_ahead: usize,
-    /// Moves with every change, so answers worked out meanwhile can be checked for staleness.
+    #[serde(default)]
+    smart: bool,
+    #[serde(default = "Vec::new")]
+    picks: Vec<Pick<T>>,
+    #[serde(default = "Vec::new")]
+    offered: Vec<T>,
+    #[serde(default)]
+    smart_gen: u64,
+    #[serde(skip)]
+    smart_asking: Option<(u64, u64)>,
+    #[serde(default)]
+    smart_dry: Option<(u64, u64)>,
     #[serde(skip)]
     revision: u64,
 }
@@ -118,7 +148,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
 
     /// A queue holding `window` list songs in the player, feeding more when fewer than `feed_ahead` are left.
     pub fn with_window(window: usize, feed_ahead: usize) -> Self {
-        Self { entries: Vec::new(), pos: 0, list: Vec::new(), play: Vec::new(), fed: 0, shuffle: false, mixing: false, last_list: None, context: queue_order::random_seed(), next_id: 0, window: window.max(2), feed_ahead, revision: 0 }
+        Self { entries: Vec::new(), pos: 0, list: Vec::new(), play: Vec::new(), fed: 0, shuffle: false, mixing: false, last_list: None, context: queue_order::random_seed(), next_id: 0, window: window.max(2), feed_ahead, smart: false, picks: Vec::new(), offered: Vec::new(), smart_gen: 0, smart_asking: None, smart_dry: None, revision: 0 }
     }
 
     /// A queue known only as it stands, such as an old session or another device's queue.
@@ -321,7 +351,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         }
         let n = self.window.min(self.play.len() - self.fed);
         let ids: Vec<u64> = self.play[self.fed..self.fed + n].to_vec();
-        let new = self.list_entries(&ids);
+        let new = self.with_picks(self.list_entries(&ids));
         self.fed += n;
         let at = self.entries.len() - self.other_tail();
         let items = Self::items(&new);
@@ -341,6 +371,10 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         }
         let kept: Vec<Entry<T>> = if self.entries.is_empty() { Vec::new() } else { self.entries[self.pos + 1..self.pos + 1 + self.queued_run()].to_vec() };
         self.shuffle = shuffled;
+        self.smart = false;
+        self.picks.clear();
+        self.offered.clear();
+        self.forget_smart_answers();
         self.list = songs.into_iter().map(|s| (self.fresh_id(), s)).collect();
         self.entries.clear();
         self.pos = 0;
@@ -391,10 +425,13 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
             return Vec::new();
         }
         self.mixing = false;
+        let mut edits = self.drop_recommended();
         if self.play_is_own() {
-            return self.feed();
+            edits.extend(self.feed());
+            return edits;
         }
-        self.rebuild_in_order()
+        edits.extend(self.rebuild_in_order());
+        edits
     }
 
     /// Whether a mix makes sense, meaning the list has songs and the playing song belongs to it.
@@ -402,7 +439,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         let Some(cur) = self.current() else { return false };
         match cur.kind {
             Kind::List => self.list.len() > 1,
-            Kind::Queued => !self.list.is_empty() && self.next_play() < self.play.len(),
+            Kind::Queued | Kind::Recommended => !self.list.is_empty() && self.next_play() < self.play.len(),
             Kind::Other => false,
         }
     }
@@ -446,6 +483,8 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         self.entries = std::iter::once(cur).chain(after).collect();
         self.pos = 0;
         self.mixing = false;
+        self.picks.clear();
+        self.forget_smart_answers();
         self.new_context();
         self.changed();
         edits.extend(self.feed());
@@ -494,6 +533,8 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         edits.push(Edit::ReplaceUpcoming(Self::items(&after)));
         self.pos = head.len();
         self.entries = head.into_iter().chain(std::iter::once(cur)).chain(after).collect();
+        self.picks.clear();
+        self.forget_smart_answers();
         self.new_context();
         self.changed();
         edits.extend(self.feed());
@@ -657,13 +698,15 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         let songs: Vec<T> = self.list_entries(&self.play[next..]).into_iter().map(|e| e.song).collect();
         let gone_ids: std::collections::HashSet<u64> = self.play[next..].iter().copied().collect();
         let first = self.pos + 1;
-        let gone: Vec<usize> = (first..self.entries.len()).filter(|i| self.entries[*i].kind == Kind::List && gone_ids.contains(&self.entries[*i].id)).collect();
+        let gone: Vec<usize> = (first..self.entries.len()).filter(|i| (self.entries[*i].kind == Kind::List && gone_ids.contains(&self.entries[*i].id)) || self.entries[*i].kind == Kind::Recommended).collect();
         for &i in gone.iter().rev() {
             self.entries.remove(i);
         }
         self.play.truncate(next);
         self.list.retain(|(i, _)| !gone_ids.contains(i));
         self.fed = self.play.len();
+        self.picks.clear();
+        self.forget_smart_answers();
         self.new_context();
         self.changed();
         let edits = if gone.is_empty() { Vec::new() } else { vec![Edit::Remove(gone)] };
@@ -681,6 +724,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
             let revision = self.revision;
             *self = before;
             self.revision = revision;
+            self.forget_smart_answers();
             self.changed();
             return edits;
         }
@@ -710,6 +754,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         let mut entries = order.as_ref().map_or_else(|| self.entries.clone(), |o| queue_order::apply_order(&self.entries, o));
         let mut joined = Vec::new();
         let mut next_id = self.next_id;
+        self.picks.retain(|p| !moved_ids.contains(&p.id));
         for e in entries.iter_mut().filter(|e| moved_ids.contains(&e.id)) {
             let kind = if into_queued { Kind::Queued } else { Kind::List };
             if e.kind == Kind::List && kind == Kind::Queued {
@@ -783,7 +828,176 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         edits
     }
 
-    // Autoplay.
+    // ---- Smart Shuffle ----
+
+    pub fn smart(&self) -> bool {
+        self.smart
+    }
+
+    pub fn smart_active(&self) -> bool {
+        self.smart && self.shuffle && !self.mixing && !self.list.is_empty()
+    }
+
+    fn smart_key(&self) -> (u64, u64) {
+        (self.context, self.smart_gen)
+    }
+
+    fn forget_smart_answers(&mut self) {
+        self.smart_gen += 1;
+        self.smart_asking = None;
+    }
+
+    pub fn set_smart(&mut self, on: bool) -> Vec<Edit<T>> {
+        if on == self.smart {
+            return Vec::new();
+        }
+        self.smart = on;
+        let edits = self.drop_recommended();
+        self.changed();
+        edits
+    }
+
+    fn drop_recommended(&mut self) -> Vec<Edit<T>> {
+        self.picks.clear();
+        self.forget_smart_answers();
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let gone: Vec<usize> = (self.pos + 1..self.entries.len()).filter(|i| self.entries[*i].kind == Kind::Recommended).collect();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        for &i in gone.iter().rev() {
+            self.entries.remove(i);
+        }
+        vec![Edit::Remove(gone)]
+    }
+
+    fn smart_gap(&self, k: u64) -> usize {
+        let mut z = (self.play.first().copied().unwrap_or(0) ^ 0x5bd1_e995_9e37_79b9).wrapping_add(k.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        SMART_EVERY - 1 + ((z ^ (z >> 31)) % 3) as usize
+    }
+
+    fn smart_free(&self, want: usize) -> Vec<usize> {
+        let next = self.next_play();
+        let placed: std::collections::HashSet<u64> = self.picks.iter().map(|p| p.after).collect();
+        let (mut k, mut since) = (0u64, 0usize);
+        let mut gap = self.smart_gap(k);
+        let mut ahead = 0;
+        let mut free = Vec::new();
+        for (p, id) in self.play.iter().enumerate() {
+            since += 1;
+            let here = placed.contains(id);
+            if !here && since < gap {
+                continue;
+            }
+            if p >= next {
+                if here {
+                    ahead += 1;
+                } else {
+                    free.push(p);
+                }
+            }
+            k += 1;
+            gap = self.smart_gap(k);
+            since = 0;
+            if free.len() >= want || ahead + free.len() >= SMART_LOW + SMART_BATCH {
+                break;
+            }
+        }
+        if ahead >= SMART_LOW { Vec::new() } else { free }
+    }
+
+    pub fn smart_request(&mut self) -> Option<SmartRequest<T>> {
+        if !self.smart_active() || self.smart_asking.is_some() || self.entries.is_empty() {
+            return None;
+        }
+        let key = self.smart_key();
+        if self.smart_dry == Some(key) {
+            return None;
+        }
+        let want = self.smart_free(SMART_BATCH).len();
+        if want == 0 {
+            return None;
+        }
+        self.smart_asking = Some(key);
+        Some(SmartRequest { key, list: self.list_songs(), exclude: self.offered.clone(), want })
+    }
+
+    pub fn apply_smart(&mut self, request: &SmartRequest<T>, songs: Vec<T>) -> Vec<Edit<T>> {
+        if self.smart_asking == Some(request.key) {
+            self.smart_asking = None;
+        }
+        if request.key != self.smart_key() || !self.smart_active() || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let in_list: std::collections::HashSet<&T> = self.list.iter().map(|(_, s)| s).chain(self.entries.iter().map(|e| &e.song)).collect();
+        let mut seen: std::collections::HashSet<T> = self.offered.iter().cloned().collect();
+        let fresh: Vec<T> = songs.into_iter().filter(|s| !in_list.contains(s) && seen.insert(s.clone())).collect();
+        if fresh.len() < request.want {
+            self.smart_dry = Some(request.key);
+        }
+        let free = self.smart_free(fresh.len());
+        let placed = free.len().min(fresh.len());
+        let mut edits = Vec::new();
+        for (p, song) in free.into_iter().zip(fresh) {
+            let after = self.play[p];
+            let id = self.fresh_id();
+            self.offered.push(song.clone());
+            if p < self.fed
+                && let Some(i) = self.entries.iter().rposition(|e| e.id == after && e.kind == Kind::List).filter(|i| *i > self.pos)
+            {
+                self.entries.insert(i + 1, Entry { id, song: song.clone(), kind: Kind::Recommended });
+                edits.push(Edit::InsertAt { index: i + 1, items: vec![(song.clone(), false)] });
+            }
+            self.picks.push(Pick { after, id, song });
+        }
+        if placed > 0 {
+            self.changed();
+        }
+        edits
+    }
+
+    pub fn keep_recommended(&mut self, id: u64) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && e.kind == Kind::Recommended) else { return false };
+        let song = self.entries[i].song.clone();
+        let before = self.entries[..i].iter().rev().find(|e| e.kind == Kind::List).and_then(|e| self.play_index(e.id));
+        let at = match before {
+            Some(p) => p + 1,
+            None => self.entries[i + 1..].iter().find(|e| e.kind == Kind::List).and_then(|e| self.play_index(e.id)).unwrap_or(self.fed),
+        };
+        let in_list = if self.shuffle { self.list.len() } else { self.play.get(at).and_then(|next| self.list.iter().position(|(l, _)| l == next)).unwrap_or(self.list.len()) };
+        self.list.insert(in_list, (id, song));
+        self.play.insert(at, id);
+        if at <= self.fed {
+            self.fed += 1;
+        }
+        self.entries[i].kind = Kind::List;
+        self.picks.retain(|p| p.id != id);
+        self.changed();
+        true
+    }
+
+    fn with_picks(&self, list: Vec<Entry<T>>) -> Vec<Entry<T>> {
+        if self.picks.is_empty() {
+            return list;
+        }
+        let by_after: HashMap<u64, &Pick<T>> = self.picks.iter().map(|p| (p.after, p)).collect();
+        let held: std::collections::HashSet<u64> = self.entries.iter().map(|e| e.id).collect();
+        let mut out = Vec::with_capacity(list.len() + list.len() / SMART_EVERY);
+        for e in list {
+            let pick = by_after.get(&e.id).copied();
+            out.push(e);
+            if let Some(p) = pick.filter(|p| !held.contains(&p.id)) {
+                out.push(Entry { id: p.id, song: p.song.clone(), kind: Kind::Recommended });
+            }
+        }
+        out
+    }
+
+    // ---- Autoplay ----
 
     /// Autoplay's next song goes into the player at the end, so the join stays gapless.
     pub fn hand_over(&mut self, song: T) -> Vec<Edit<T>> {
@@ -1012,6 +1226,9 @@ mod tests {
         /// The list's own order as it started or as an in-order drag last left it.
         origin: Vec<u64>,
         pending_mix: Option<MixRequest<u32>>,
+        pending_smart: Option<SmartRequest<u32>>,
+        recs_played: usize,
+        recs_waiting: usize,
         list_undo: Option<ListUndo<u32>>,
         queued_undo: Vec<u32>,
         log: Vec<String>,
@@ -1034,6 +1251,9 @@ mod tests {
                 heard: HashSet::new(),
                 origin: Vec::new(),
                 pending_mix: None,
+                pending_smart: None,
+                recs_played: 0,
+                recs_waiting: 0,
                 list_undo: None,
                 queued_undo: Vec::new(),
                 log: Vec::new(),
@@ -1077,6 +1297,7 @@ mod tests {
         fn moved(&mut self, index: usize, left: Option<usize>) {
             let feed = self.q.track_changed(index, left);
             if let Some(e) = self.q.current() {
+                self.recs_played += usize::from(e.kind == Kind::Recommended);
                 self.heard.insert(e.song);
                 if e.kind == Kind::List {
                     self.cursor = Some(e.id);
@@ -1103,7 +1324,7 @@ mod tests {
 
         fn step(&mut self) {
             let up_next = self.q.up_next_len();
-            let op = self.rand(29);
+            let op = self.rand(31);
             if self.hold.is_some() && matches!(op, 2..=6 | 22 | 24..=28) {
                 return self.while_held(op);
             }
@@ -1111,6 +1332,10 @@ mod tests {
                 let p = self.q.pos();
                 let run = self.q.queued_run();
                 if self.q.is_empty() { Vec::new() } else { self.q.entries()[p + 1..p + 1 + run].iter().map(|e| e.song).collect() }
+            };
+            let past_recs: Vec<u32> = {
+                let p = self.q.pos();
+                if self.q.is_empty() { Vec::new() } else { self.q.entries()[p + 1..].iter().filter(|e| e.kind != Kind::Recommended).take_while(|e| e.kind == Kind::Queued).map(|e| e.song).collect() }
             };
             let mut shuffle_step = false;
             let mut mixed_now = false;
@@ -1121,8 +1346,7 @@ mod tests {
             };
             let list_before = members(&self.q);
             let mixed_before = !self.q.play_is_own();
-            // Ops that never add songs to the list or remove them.
-            let keeps_list = matches!(op, 2..=12 | 15 | 21 | 22) || (op == 16);
+            let keeps_list = matches!(op, 2..=12 | 15 | 21 | 22 | 29 | 30) || (op == 16);
             match op {
                 0 | 1 => {
                     let n = self.rand(14);
@@ -1144,6 +1368,10 @@ mod tests {
                     self.edits(e);
                     if n > 0 {
                         self.origin = self.q.list.iter().map(|(i, _)| *i).collect();
+                        if self.rand(2) == 0 {
+                            let e = self.q.set_smart(true);
+                            self.edits(e);
+                        }
                     }
                     if self.q.mixing() {
                         self.pending_mix = self.q.mix_request();
@@ -1317,6 +1545,7 @@ mod tests {
                     let back: PlayQueue<u32> = serde_json::from_str(&saved).unwrap();
                     let mut a = self.q.clone();
                     a.revision = 0;
+                    a.smart_asking = None;
                     assert_eq!(back, a, "a saved queue comes back the same");
                     self.q = back;
                     self.sim.entries.clear();
@@ -1339,6 +1568,13 @@ mod tests {
                         self.hold = Some(song);
                     }
                 }
+                29 => {
+                    let on = !self.q.smart();
+                    self.log.push(format!("smart shuffle {on}"));
+                    let e = self.q.set_smart(on);
+                    self.edits(e);
+                }
+                30 => self.smart_answer(),
                 26 => {
                     // Another device's queue, continued here.
                     let n = 1 + self.rand(10);
@@ -1374,8 +1610,15 @@ mod tests {
                     self.cursor = Some(e.id);
                 }
             }
-            // Shuffle off from a mix while a queued or Autoplay song plays. The list carries on after the
-            // list song that played last, including songs heard in the mix.
+            if let Some(req) = self.q.smart_request() {
+                self.pending_smart = Some(req);
+            }
+            if self.rand(3) == 0 {
+                self.smart_answer();
+            }
+            if !self.q.is_empty() && self.q.entries()[self.q.pos() + 1..].iter().any(|e| e.kind == Kind::Recommended) {
+                self.recs_waiting += 1;
+            }
             if (op == 7 || op == 8)
                 && mixed_before
                 && !self.q.shuffle()
@@ -1389,7 +1632,24 @@ mod tests {
             if keeps_list {
                 assert_eq!(members(&self.q), list_before, "no list song lost or added, after {:?}", &self.log[self.log.len().saturating_sub(12)..]);
             }
-            self.check(shuffle_step, mixed_now, &before_queued);
+            self.check(shuffle_step, mixed_now, &[&before_queued, &past_recs]);
+        }
+
+        fn smart_answer(&mut self) {
+            let Some(req) = self.pending_smart.take() else { return };
+            let n = if self.rand(4) == 0 { self.rand(req.want + 1) } else { req.want };
+            let mut songs = self.songs(n);
+            if !req.list.is_empty() && self.rand(3) == 0 {
+                let k = self.rand(req.list.len());
+                songs.insert(0, req.list[k]);
+            }
+            if !songs.is_empty() && self.rand(4) == 0 {
+                songs.push(songs[0]);
+            }
+            self.allowed.extend(&songs);
+            self.log.push(format!("smart answer {songs:?} for {}", req.want));
+            let e = self.q.apply_smart(&req, songs);
+            self.edits(e);
         }
 
         /// Next, Previous, a jump or the end while the player holds a station or a followed song.
@@ -1456,7 +1716,7 @@ mod tests {
             self.check(false, false, &[]);
         }
 
-        fn check(&self, shuffle_step: bool, mixed_now: bool, before_queued: &[u32]) {
+        fn check(&self, shuffle_step: bool, mixed_now: bool, before_queued: &[&[u32]]) {
             let q = &self.q;
             let ctx = || format!("session {}, after {:?}\nqueue {:?} at {}", self.session, &self.log[self.log.len().saturating_sub(12)..], q.entries.iter().map(|e| (e.song, e.kind)).collect::<Vec<_>>(), q.pos);
             // The player holds what the model says, and plays the same entry.
@@ -1513,7 +1773,20 @@ mod tests {
             if shuffle_step && !q.is_empty() {
                 let run = q.queued_run();
                 let now: Vec<u32> = q.entries[q.pos + 1..q.pos + 1 + run].iter().map(|e| e.song).collect();
-                assert_eq!(now, before_queued, "4. shuffle doesn't touch Next in Queue, {}", ctx());
+                assert!(before_queued.iter().any(|b| *b == now.as_slice()), "4. shuffle doesn't touch Next in Queue: {now:?}, was {before_queued:?}, {}", ctx());
+            }
+            let list_songs: HashSet<u32> = q.list.iter().map(|(_, s)| *s).collect();
+            let offered: HashSet<u32> = q.offered.iter().copied().collect();
+            assert_eq!(offered.len(), q.offered.len(), "6. no recommendation twice, {}", ctx());
+            for e in q.entries.iter().filter(|e| e.kind == Kind::Recommended) {
+                assert!(!q.list.iter().any(|(i, _)| *i == e.id), "6. a recommendation joined the list, {}", ctx());
+                assert!(offered.contains(&e.song) || !q.smart, "6. a recommendation that wasn't offered, {}", ctx());
+            }
+            if !q.is_empty() && !(q.smart && q.shuffle) && !self.sim.wrapped {
+                assert!(q.entries[q.pos + 1..].iter().all(|e| e.kind != Kind::Recommended || self.heard.contains(&e.song)), "6. recommendations wait only with Smart Shuffle and Shuffle on, {}", ctx());
+            }
+            for p in &q.picks {
+                assert!(!list_songs.contains(&p.song), "6. a recommendation from the list, {}", ctx());
             }
             // 5. Autoplay's songs come after the list's and never join it.
             for (_, s) in &q.list {
@@ -1592,6 +1865,143 @@ mod tests {
     }
 
     #[test]
+    fn smart_shuffle_slips_recommendations_into_a_shuffled_list_and_takes_them_back() {
+        let mut q: PlayQueue<u32> = PlayQueue::with_window(30, 8);
+        let mut sim = Sim { entries: Vec::new(), audible: 0, repeat_all: false, repeat_one: false, wrapped: false };
+        let go = |q: &mut PlayQueue<u32>, sim: &mut Sim, edits: Vec<Edit<u32>>| {
+            if let Some((i, l)) = sim.apply(&edits) {
+                let feed = q.track_changed(i, l);
+                assert!(sim.apply(&feed).is_none());
+            }
+            let mine: Vec<(u32, bool)> = q.entries().iter().map(|e| (e.song, e.kind == Kind::Queued)).collect();
+            assert_eq!(mine, sim.entries, "player and model agree");
+        };
+        let recommended = |q: &PlayQueue<u32>| q.entries()[q.pos() + 1..].iter().filter(|e| e.kind == Kind::Recommended).map(|e| e.song).collect::<Vec<_>>();
+        let e = q.start((0..60).collect(), 0, false);
+        go(&mut q, &mut sim, e);
+        assert!(q.set_smart(true).is_empty());
+        assert!(q.smart_request().is_none(), "not shuffled");
+        let e = q.set_shuffle(true);
+        go(&mut q, &mut sim, e);
+        assert!(q.smart_request().is_none(), "still mixing");
+        let r = q.mix_request().unwrap();
+        let order: Vec<usize> = (0..60).collect();
+        let e = q.apply_mix(&r, &order).unwrap();
+        go(&mut q, &mut sim, e);
+        let req = q.smart_request().expect("asked once mixed");
+        assert!(q.smart_request().is_none(), "one request at a time");
+        assert_eq!(req.list.len(), 60);
+        assert!(req.want > 0 && req.want <= SMART_BATCH);
+        let mut answer: Vec<u32> = vec![5];
+        answer.extend(1000..1000 + req.want as u32);
+        answer.push(1000);
+        let e = q.apply_smart(&req, answer);
+        go(&mut q, &mut sim, e);
+        let recs = recommended(&q);
+        assert!(!recs.is_empty() && recs.iter().all(|s| *s >= 1000), "{recs:?}");
+        assert!(!q.list_songs().iter().any(|s| *s >= 1000), "never part of the list");
+        let kinds: Vec<Kind> = q.entries()[q.pos() + 1..].iter().map(|e| e.kind).collect();
+        let marks: Vec<usize> = kinds.iter().enumerate().filter(|(_, k)| **k == Kind::Recommended).map(|(i, _)| i).collect();
+        assert!(marks.windows(2).all(|w| (3..=5).contains(&(w[1] - w[0]))), "{kinds:?}");
+        for _ in 0..40 {
+            if let Some((i, l)) = sim.next() {
+                let e = q.track_changed(i, l);
+                go(&mut q, &mut sim, e);
+            }
+            if let Some(req) = q.smart_request() {
+                let base = 2000 + q.offered.len() as u32;
+                let e = q.apply_smart(&req, (base..base + req.want as u32).collect());
+                go(&mut q, &mut sim, e);
+            }
+        }
+        let heard_recs = q.entries()[..q.pos()].iter().filter(|e| e.kind == Kind::Recommended).count();
+        assert!(heard_recs >= 7, "about one in four of 40 played: {heard_recs}");
+        assert!(!recommended(&q).is_empty());
+        let e = q.set_smart(false);
+        go(&mut q, &mut sim, e);
+        assert!(recommended(&q).is_empty());
+        assert_eq!(q.entries()[..q.pos()].iter().filter(|e| e.kind == Kind::Recommended).count(), heard_recs);
+        let _ = q.set_smart(true);
+        let req = q.smart_request().unwrap();
+        let e = q.apply_smart(&req, (3000..3000 + req.want as u32).collect());
+        go(&mut q, &mut sim, e);
+        assert!(!recommended(&q).is_empty());
+        let e = q.set_shuffle(false);
+        go(&mut q, &mut sim, e);
+        assert!(recommended(&q).is_empty());
+        let e = q.set_shuffle(true);
+        go(&mut q, &mut sim, e);
+        let r = q.mix_request().unwrap();
+        let first = r.current.unwrap_or(0);
+        let order: Vec<usize> = std::iter::once(first).chain((0..60).rev().filter(|i| *i != first)).collect();
+        let e = q.apply_mix(&r, &order).unwrap();
+        go(&mut q, &mut sim, e);
+        let stale = q.smart_request().unwrap();
+        let (e, _) = q.insert(vec![4000], 0, false);
+        go(&mut q, &mut sim, e);
+        let _ = q.clear_list();
+        assert!(q.apply_smart(&stale, vec![4001, 4002]).is_empty());
+        let e = q.start((100..110).collect(), 0, true);
+        go(&mut q, &mut sim, e);
+        assert!(!q.smart() && q.offered.is_empty() && q.picks.is_empty());
+    }
+
+    #[test]
+    fn a_saved_queue_keeps_its_recommendations_and_their_places() {
+        let mut q: PlayQueue<u32> = PlayQueue::with_window(10, 3);
+        let _ = q.start((0..40).collect(), 0, true);
+        let r = q.mix_request().unwrap();
+        let _ = q.apply_mix(&r, &(0..40).collect::<Vec<_>>()).unwrap();
+        let _ = q.set_smart(true);
+        let req = q.smart_request().unwrap();
+        let _ = q.apply_smart(&req, (500..500 + req.want as u32).collect());
+        let text = serde_json::to_string(&q).unwrap();
+        let back: PlayQueue<u32> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.entries(), q.entries());
+        assert_eq!(back.picks, q.picks);
+        assert!(back.smart());
+        let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for k in ["smart", "picks", "offered", "smart_gen", "smart_dry"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        let older: PlayQueue<u32> = serde_json::from_value(old).unwrap();
+        assert!(!older.smart() && older.picks.is_empty());
+    }
+
+    #[test]
+    fn a_kept_recommendation_joins_the_list_where_it_plays() {
+        let mut q: PlayQueue<u32> = PlayQueue::with_window(30, 8);
+        let _ = q.start((0..40).collect(), 0, true);
+        let r = q.mix_request().unwrap();
+        let _ = q.apply_mix(&r, &(0..40).collect::<Vec<_>>()).unwrap();
+        let _ = q.set_smart(true);
+        let req = q.smart_request().unwrap();
+        let _ = q.apply_smart(&req, (500..500 + req.want as u32).collect());
+        let i = q.entries().iter().position(|e| e.kind == Kind::Recommended).unwrap();
+        let (id, song) = (q.entries()[i].id, q.entries()[i].song);
+        let before = q.songs();
+        assert!(q.keep_recommended(id));
+        assert!(!q.keep_recommended(id), "only a recommendation can be kept");
+        assert_eq!(q.songs(), before, "the player holds the same songs");
+        assert_eq!(q.entries()[i].kind, Kind::List);
+        assert_eq!(q.list_songs().last(), Some(&song), "at the end of the list, as on the server");
+        let held: Vec<u64> = q.entries().iter().filter(|e| e.kind == Kind::List).map(|e| e.id).collect();
+        assert!(q.play.windows(held.len()).any(|w| w == held.as_slice()), "the player's list songs are still a run of the play order");
+        for _ in 0..10 {
+            let Some(req) = q.smart_request() else { break };
+            let base = 600 + q.offered.len() as u32;
+            let _ = q.apply_smart(&req, (base..base + req.want as u32).collect());
+        }
+        let kinds: Vec<Kind> = q.entries().iter().map(|e| e.kind).collect();
+        assert!(kinds.windows(2).all(|w| w != [Kind::Recommended, Kind::Recommended]), "{kinds:?}");
+        let _ = q.set_smart(false);
+        assert!(q.songs().contains(&song));
+        assert!(q.entries().iter().all(|e| e.kind != Kind::Recommended));
+        let _ = q.set_shuffle(false);
+        assert!(q.list_songs().contains(&song));
+    }
+
+    #[test]
     fn shuffle_off_during_a_queued_song_goes_on_after_the_last_list_song() {
         // The list cursor ignores queued and Autoplay songs.
         let mut q: PlayQueue<u32> = PlayQueue::new();
@@ -1656,6 +2066,7 @@ mod tests {
         let sessions = std::env::var("NAVIA_QUEUE_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(300u64);
         // NAVIA_QUEUE_FUZZ_ONLY=<session> replays one session, printing every step.
         let only: Option<u64> = std::env::var("NAVIA_QUEUE_FUZZ_ONLY").ok().and_then(|v| v.parse().ok());
+        let (mut recs_played, mut recs_waiting) = (0, 0);
         for seed in only.map_or(0..sessions, |s| s..s + 1) {
             let mut f = Fuzz::new(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 0xa5a5);
             f.session = seed;
@@ -1665,7 +2076,11 @@ mod tests {
                     eprintln!("{:<60} {:?} at {}", f.log.last().cloned().unwrap_or_default(), f.q.entries.iter().map(|e| (e.song, format!("{:?}", e.kind).chars().next().unwrap())).collect::<Vec<_>>(), f.q.pos);
                 }
             }
+            recs_played += f.recs_played;
+            recs_waiting += f.recs_waiting;
         }
+        let steps = sessions as usize * 400;
+        assert!(only.is_some() || (recs_waiting > steps / 100 && recs_played > 0), "Smart Shuffle exercised: {recs_waiting} steps of {steps} with some waiting, {recs_played} played");
     }
 
     #[test]

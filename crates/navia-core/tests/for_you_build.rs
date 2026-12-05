@@ -75,6 +75,10 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(true).await
+}
+
+async fn setup_with(plays_wanted: bool) -> Setup {
     let all = songs();
     let state = State { folders: vec![("1".into(), "Music".into())], open_subsonic: true, last_scan: Some("2026-01-01T00:00:00Z".into()), songs: all.clone(), ..Default::default() };
     let server = FakeServer::start(state).await;
@@ -84,22 +88,23 @@ async fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(&LibraryConfig { path: dir.path().join("l.sqlite") }).unwrap();
     Syncer::new(server.client(), library.clone(), SyncOptions::default()).full_sync(&|_| {}).await.unwrap();
-    // A is played most, then B, and so on.
     let now = navia_core::library::taste::now_unix();
     let mut plays = Vec::new();
     for (rank, a) in ARTISTS.iter().enumerate() {
-        for i in 1..=3 {
-            for n in 0..(12 - 2 * rank as i64) {
-                plays.push(ScrobbleEntry { id: plays.len() as i64, song_id: format!("{}{i}", a.to_lowercase()), played_at: now - DAY * (n + 1) });
+        for n in 0..12 {
+            for k in 0..(6 - rank as i64) {
+                plays.push(ScrobbleEntry { id: plays.len() as i64, song_id: format!("{}{}", a.to_lowercase(), k % 3 + 1), played_at: now - DAY * (n + 1) - k * 60 });
             }
         }
     }
-    library.replace_recent_plays(&plays).unwrap();
+    if plays_wanted {
+        library.replace_recent_plays(&plays).unwrap();
+    }
     Setup { _dir: dir, server, library, similar, top }
 }
 
-fn mix_artists(library: &Library, day: i64) -> Vec<String> {
-    let mut names: Vec<String> = library.mixes(day).unwrap().into_iter().map(|m| m.name).collect();
+fn mix_artists(library: &Library) -> Vec<String> {
+    let mut names: Vec<String> = library.mixes().unwrap().into_iter().map(|m| m.name).collect();
     names.sort();
     names
 }
@@ -112,21 +117,44 @@ async fn mixes_are_made_three_at_once_kept_as_they_land_and_the_same_as_one_at_a
     let seen = Arc::clone(&landed);
     let library = s.library.clone();
     let started = Instant::now();
-    for_you::refresh_for_you_with(&s.server.client(), &s.library, day, &move || seen.lock().unwrap().push(library.mixes(day).unwrap().len())).await.unwrap();
+    for_you::refresh_for_you_with(&s.server.client(), &s.library, day, &move || seen.lock().unwrap().push(library.mixes().unwrap().len())).await.unwrap();
     let took = started.elapsed();
     // C has no similar songs, so the four are the first four that work out, in taste order.
-    assert_eq!(mix_artists(&s.library, day), ["A", "B", "D", "E"]);
-    assert!(s.library.mixes(day).unwrap().len() == ARTIST_MIXES);
+    assert_eq!(mix_artists(&s.library), ["A", "B", "D", "E"]);
+    assert!(s.library.mixes().unwrap().len() == ARTIST_MIXES);
+    for mix in s.library.mixes().unwrap() {
+        assert_eq!(mix.seed.as_deref(), mix.id.strip_prefix("artist:"));
+        let distinct: std::collections::HashSet<&String> = mix.covers.iter().collect();
+        assert!(!mix.covers.is_empty() && mix.covers.len() <= for_you::MIX_COVERS && distinct.len() == mix.covers.len(), "{:?}", mix.covers);
+    }
     let counts = landed.lock().unwrap().clone();
     assert_eq!(counts.iter().filter(|n| **n > 0).take(4).copied().collect::<Vec<_>>(), [1, 2, 3, 4], "each mix shows as it lands: {counts:?}");
     // one at a time would be five slow rounds (A, B, C, D, E); three at once is two.
     assert!(took < SLOW * 4, "took {took:?}");
     let page = s.library.for_you(day).unwrap();
     assert!(!page.needs_refresh && !page.building);
-    // done for the day: nothing more is asked.
     let asked = s.similar.lock().unwrap().len();
     for_you::refresh_for_you(&s.server.client(), &s.library, day).await.unwrap();
     assert_eq!(s.similar.lock().unwrap().len(), asked);
+}
+
+#[tokio::test]
+async fn a_new_account_gets_mixes_and_new_to_you_from_the_artists_it_picked() {
+    let s = setup_with(false).await;
+    let day = 20_002;
+    assert!(s.library.artist_picks_offered().unwrap(), "nothing played yet");
+    for_you::refresh_for_you(&s.server.client(), &s.library, day).await.unwrap();
+    assert!(s.library.mixes().unwrap().is_empty(), "nothing to start from");
+    assert!(!s.library.for_you(day).unwrap().needs_refresh);
+    s.library.save_artist_picks(&["ar-E".into(), "ar-B".into()]).unwrap();
+    assert!(!s.library.artist_picks_offered().unwrap());
+    assert!(s.library.for_you(day).unwrap().needs_refresh, "the picks' similar artists aren't asked yet");
+    for_you::refresh_for_you(&s.server.client(), &s.library, day).await.unwrap();
+    assert_eq!(mix_artists(&s.library), ["B", "E"], "one per picked artist");
+    let first = s.library.mixes().unwrap().into_iter().find(|m| m.name == "E").unwrap();
+    let songs = s.library.songs_by_rowid(&first.songs[..1]).unwrap();
+    assert_eq!(songs[0].1.artist.as_deref(), Some("E"), "an artist mix starts with the artist");
+    assert!(!s.library.for_you(day).unwrap().needs_refresh);
 }
 
 #[tokio::test]
@@ -136,12 +164,12 @@ async fn a_build_cut_short_keeps_its_mixes_and_picks_up_where_it_stopped() {
     // the first round (A, B, C) lands; the second is cut off.
     let cut = tokio::time::timeout(SLOW + SLOW / 2, for_you::refresh_for_you(&s.server.client(), &s.library, day)).await;
     assert!(cut.is_err());
-    assert_eq!(mix_artists(&s.library, day), ["A", "B"], "kept as they landed");
+    assert_eq!(mix_artists(&s.library), ["A", "B"], "kept as they landed");
     assert!(s.library.for_you(day).unwrap().needs_refresh);
     let asked_a = |s: &Setup| s.similar.lock().unwrap().iter().filter(|id| id.starts_with('a')).count();
     let a_before = asked_a(&s);
     for_you::refresh_for_you(&s.server.client(), &s.library, day).await.unwrap();
-    assert_eq!(mix_artists(&s.library, day), ["A", "B", "D", "E"]);
+    assert_eq!(mix_artists(&s.library), ["A", "B", "D", "E"]);
     assert_eq!(asked_a(&s), a_before, "A's mix isn't made again");
 }
 
@@ -163,12 +191,12 @@ async fn a_second_build_waits_for_the_first_instead_of_asking_again() {
 }
 
 #[tokio::test]
-async fn keep_mixes_daily_makes_them_without_a_visit() {
+async fn keep_mixes_fresh_makes_them_without_a_visit() {
     let s = setup().await;
     let day = navia_core::library::taste::local_day(navia_core::library::taste::now_unix());
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
-    let task = tokio::spawn(for_you::keep_mixes_daily(s.server.client(), s.library.clone(), Arc::new(move || {
+    let task = tokio::spawn(for_you::keep_mixes_fresh(s.server.client(), s.library.clone(), Arc::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
     })));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -176,8 +204,41 @@ async fn keep_mixes_daily_makes_them_without_a_visit() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     task.abort();
-    assert_eq!(s.library.mixes(day).unwrap().len(), ARTIST_MIXES);
+    assert_eq!(s.library.mixes().unwrap().len(), ARTIST_MIXES);
     assert!(calls.load(Ordering::SeqCst) >= ARTIST_MIXES);
+}
+
+#[tokio::test]
+async fn mixes_are_made_again_after_six_hours_and_the_old_ones_show_until_then() {
+    let s = setup().await;
+    let (client, day) = (s.server.client(), 20_004);
+    let start = navia_core::library::taste::now_unix();
+    for_you::refresh_for_you_at(&client, &s.library, day, start, &|| {}).await.unwrap();
+    let first: Vec<Vec<u32>> = s.library.mixes().unwrap().into_iter().map(|m| m.songs).collect();
+    assert_eq!(first.len(), ARTIST_MIXES);
+    let asked = s.similar.lock().unwrap().len();
+    assert!(!s.library.mixes_due(start + 5 * 3600).unwrap());
+    for_you::refresh_for_you_at(&client, &s.library, day, start + 5 * 3600, &|| {}).await.unwrap();
+    assert_eq!(s.similar.lock().unwrap().len(), asked);
+    let later = start + for_you::MIX_REFRESH_SECS;
+    let next_run = Library::open(&LibraryConfig { path: s._dir.path().join("l.sqlite") }).unwrap();
+    assert!(next_run.mixes_due(later).unwrap());
+    let library = next_run.clone();
+    let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&shown);
+    let changed = move || seen.lock().unwrap().push(library.mixes().unwrap().len());
+    let (build, _) = tokio::join!(for_you::refresh_for_you_at(&client, &next_run, day, later, &changed), async {
+        tokio::time::sleep(SLOW + SLOW / 2).await;
+        assert!(next_run.for_you_building());
+        assert_eq!(next_run.mixes().unwrap().into_iter().map(|m| m.songs).collect::<Vec<_>>(), first, "the earlier set while building");
+    });
+    build.unwrap();
+    assert!(s.similar.lock().unwrap().len() > asked, "asked again");
+    assert_eq!(*shown.lock().unwrap(), [ARTIST_MIXES], "one change, when the new set is complete");
+    let second: Vec<Vec<u32>> = next_run.mixes().unwrap().into_iter().map(|m| m.songs).collect();
+    assert_eq!(second.len(), ARTIST_MIXES);
+    assert_ne!(second, first, "a new turn leads with other songs");
+    assert!(!next_run.mixes_due(later + 60).unwrap());
 }
 
 #[tokio::test]

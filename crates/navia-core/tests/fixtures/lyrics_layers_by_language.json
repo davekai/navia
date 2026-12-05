@@ -1,0 +1,8 @@
+{"lyricsList": {"structuredLyrics": [
+  {"kind": "main", "lang": "ja", "synced": true, "displayArtist": "Test", "displayTitle": "Greetings",
+   "line": [{"start": 1000, "value": "こんにちは"}, {"start": 4000, "value": "さようなら"}, {"start": 8000, "value": ""}]},
+  {"kind": "translation", "lang": "en", "synced": true, "line": [{"start": 1000, "value": "Hello"}, {"start": 4000, "value": "Goodbye"}]},
+  {"kind": "translation", "lang": "fr", "synced": true, "line": [{"start": 1000, "value": "Bonjour"}, {"start": 4000, "value": "Au revoir"}]},
+  {"kind": "translation", "lang": "es", "synced": true, "line": [{"start": 1000, "value": "Hola"}, {"start": 4000, "value": "Adiós"}]},
+  {"kind": "pronunciation", "lang": "ja-Latn", "synced": true, "line": [{"start": 1000, "value": "konnichiwa"}, {"start": 4000, "value": "sayōnara"}]}
+]}}

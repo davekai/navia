@@ -22,6 +22,9 @@ pub enum Error {
     #[error("waiting {seconds} s before asking the server for {endpoint} again")]
     Waiting { endpoint: String, seconds: u64 },
 
+    #[error("not sent to {endpoint}: the server refused this login, sign in again")]
+    LoginRefused { endpoint: String },
+
     /// The response was not what the protocol promises.
     #[error("could not understand the server's response to {endpoint}: {detail}")]
     Decode { endpoint: String, detail: String },
@@ -52,9 +55,8 @@ pub enum Error {
     #[error("AirPlay: {0}")]
     AirPlay(String),
 
-    /// A stream was canceled on purpose, and whoever canceled it handles what comes next.
-    #[error("cancelled")]
-    Cancelled,
+    #[error("canceled")]
+    Canceled,
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -73,6 +75,7 @@ pub mod codes {
     pub const MISSING_PARAMETER: i32 = 10;
     pub const WRONG_CREDENTIALS: i32 = 40;
     pub const TOKEN_AUTH_UNSUPPORTED: i32 = 41;
+    pub const INVALID_API_KEY: i32 = 44;
     pub const NOT_AUTHORIZED: i32 = 50;
     pub const NOT_FOUND: i32 = 70;
 }
@@ -80,7 +83,11 @@ pub mod codes {
 impl Error {
     /// True when the server rejected the login, so retrying is pointless.
     pub fn is_auth_failure(&self) -> bool {
-        matches!(self, Error::Subsonic { code, .. } if matches!(*code, codes::WRONG_CREDENTIALS | codes::TOKEN_AUTH_UNSUPPORTED))
+        self.refuses_login() || matches!(self, Error::LoginRefused { .. } | Error::Subsonic { code: codes::TOKEN_AUTH_UNSUPPORTED, .. })
+    }
+
+    pub fn refuses_login(&self) -> bool {
+        matches!(self, Error::Subsonic { code: codes::WRONG_CREDENTIALS | codes::INVALID_API_KEY, .. })
     }
 
     /// True when the server itself is unreachable, not when one track has a problem.

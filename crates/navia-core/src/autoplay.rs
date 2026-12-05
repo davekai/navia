@@ -67,7 +67,11 @@ pub fn starts_now(enabled: bool, repeat: Repeat, station: bool, left_after_curre
 
 /// A key shared by versions of a song. It's the folded title up to any bracket or spaced dash, plus the main artist.
 pub fn version_key(title: &str, artist: &str) -> String {
-    let lower = title.to_lowercase();
+    format!("{}|{}", title_key(title), artist.trim().to_lowercase())
+}
+
+fn title_key(title: &str) -> String {
+    let lower = title.to_lowercase().replace('\u{2019}', "'");
     let mut cut = lower.len();
     for mark in ["(", "[", " - ", " – ", " — ", " feat.", " ft."] {
         if let Some(i) = lower.find(mark)
@@ -76,8 +80,7 @@ pub fn version_key(title: &str, artist: &str) -> String {
             cut = cut.min(i);
         }
     }
-    let base: Vec<&str> = lower[..cut].split_whitespace().collect();
-    format!("{}|{}", base.join(" "), artist.trim().to_lowercase())
+    lower[..cut].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The main artist, the first credited one or else the display artist.
@@ -131,6 +134,14 @@ pub struct Autoplay {
     asking: Option<Vec<String>>,
     /// The server's answers, one list per seed, in seed order.
     answers: Vec<Vec<Song>>,
+    based: Option<Based>,
+}
+
+#[derive(Clone, Debug)]
+struct Based {
+    seeds: Vec<String>,
+    since: i64,
+    refreshed: bool,
 }
 
 /// The attached library, wrapped because it has no `Debug`.
@@ -247,16 +258,53 @@ impl Autoplay {
 
     fn start_context(&mut self, latest: Vec<String>) {
         self.seeds = latest.iter().take(SEED_COUNT).cloned().collect();
+        let anchors: Vec<String> = latest.iter().take(engine::ANCHORS).cloned().collect();
         if self.mode() == AutoplayMode::Navia {
             let lib = self.lib.clone();
-            self.navia.set_context(lib.as_ref().map(|a| &a.0), latest.iter().take(engine::ANCHORS).cloned().collect());
+            self.navia.set_context(lib.as_ref().map(|a| &a.0), anchors.clone());
         }
+        self.based = Some(Based { seeds: anchors, since: self.db().map_or(0, engine::playlog::last_row), refreshed: false });
         self.offer.clear();
         self.chosen = latest;
     }
 
-    /// Whether the offer for this context is final.
-    /// Until then apps show a finding state, so the rows shown never change order.
+    pub fn refresh(&mut self, playing: Option<&str>) {
+        self.refresh_mode();
+        let seeds = match self.db() {
+            Some(db) => engine::playlog::refresh_seeds(db, engine::playlog::now_ms(), playing, engine::ANCHORS),
+            None => playing.filter(|p| !p.is_empty()).map(str::to_string).into_iter().collect(),
+        };
+        if seeds.is_empty() {
+            return;
+        }
+        self.seeds = seeds.iter().take(SEED_COUNT).cloned().collect();
+        self.answered = None;
+        self.asking = None;
+        self.answers.clear();
+        if self.mode() == AutoplayMode::Navia {
+            let lib = self.lib.clone();
+            self.navia.restart(lib.as_ref().map(|a| &a.0), seeds.clone());
+        }
+        self.based = Some(Based { seeds: seeds.clone(), since: self.db().map_or(0, engine::playlog::last_row), refreshed: true });
+        self.offer.clear();
+        self.chosen = seeds;
+    }
+
+    pub fn stale(&self) -> bool {
+        let (Some(db), Some(based)) = (self.db(), self.based.as_ref()) else { return false };
+        let first = if based.refreshed { based.since + 1 } else { based.since };
+        let events = engine::playlog::events_from_row(db, first).unwrap_or_default();
+        stale_after(&events, &based.seeds, based.refreshed)
+    }
+
+    pub fn refreshed_from(&self) -> Option<&str> {
+        self.based.as_ref().filter(|b| b.refreshed).and_then(|b| b.seeds.first()).map(String::as_str)
+    }
+
+    pub fn fetch_wait(&self) -> std::time::Duration {
+        if self.based.as_ref().is_some_and(|b| b.refreshed) { std::time::Duration::ZERO } else { engine::EXTERNAL_DEBOUNCE }
+    }
+
     pub fn ready(&self) -> bool {
         match self.mode() {
             AutoplayMode::Navia => self.navia.anchors().is_empty() || self.navia.wanted_fetch().is_none() && !self.navia.fetching(),
@@ -375,7 +423,8 @@ impl Autoplay {
         }
         let order: Vec<String> = queue.iter().map(|t| t.id.clone()).collect();
         let junk = self.junk_filter(&order);
-        let out = self.server_songs(queue, limit, |s| self.lib.is_some() && junk.leaves_out(s));
+        let no = self.db().map(|db| db.not_recommended_filter()).unwrap_or_default();
+        let out = self.server_songs(queue, limit, |s| no.blocks(s) || self.lib.is_some() && junk.leaves_out(s));
         if let Some(db) = self.db() {
             db.engine_shared().note_offered(out.iter().map(|s| s.id.as_str()), AutoplayMode::Server);
         }
@@ -421,26 +470,39 @@ impl Autoplay {
     }
 }
 
-/// The answers to one ask, the server's similar songs per seed plus Deezer's in the Navia mode.
+pub fn stale_after(events: &[engine::playlog::PlayEvent], seeds: &[String], refreshed: bool) -> bool {
+    use engine::playlog::Origin;
+    let from = if refreshed {
+        0
+    } else {
+        let Some(lead) = seeds.first() else { return false };
+        match events.iter().rposition(|e| e.song_id == *lead) {
+            Some(i) => i + 1,
+            None => return false,
+        }
+    };
+    events[from..].iter().any(|e| e.origin == Origin::User && e.heard() && !seeds.contains(&e.song_id))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Answers {
     pub similar: Vec<Vec<Song>>,
     pub deezer: Option<engine::deezer_src::DeezerAnswers>,
     /// per seed song id: ListenBrainz's similar recordings as library songs.
     pub listenbrainz: Vec<(String, Vec<Song>)>,
+    pub spotify: Vec<Song>,
 }
 
-/// the outside services the Navia mode asks with the recommendations switch on.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Externals<'a> {
     pub deezer: &'a crate::deezer::Deezer,
     pub listenbrainz: &'a crate::listenbrainz::ListenBrainz,
+    pub spotify: Option<std::sync::Arc<crate::playlist_import::spotify_library::SpotifyLibrary>>,
 }
 
 impl Externals<'static> {
-    /// the ones the apps use.
     pub fn shared() -> Self {
-        Self { deezer: crate::deezer::Deezer::shared(), listenbrainz: crate::listenbrainz::ListenBrainz::shared() }
+        Self { deezer: crate::deezer::Deezer::shared(), listenbrainz: crate::listenbrainz::ListenBrainz::shared(), spotify: engine::spotify_src::reader() }
     }
 }
 
@@ -460,9 +522,12 @@ pub async fn fetch_answers_after(client: &Client, db: &Library, ext: Externals<'
     if mode == AutoplayMode::Server {
         return Answers { similar: fetch_count(client, seeds, PER_SEED).await, ..Default::default() };
     }
+    let spotify = ext.spotify.clone().filter(|r| engine::spotify_src::open(db, Some(r)));
+    let spotify = spotify_answer(db, spotify, seeds, wait);
     let similar = engine::server_src::similar(client, db, seeds, engine::plan::SIMILAR_ASK);
     if !crate::deezer::gate(db).is_open() {
-        return Answers { similar: similar.await, ..Default::default() };
+        let (similar, spotify) = tokio::join!(similar, spotify);
+        return Answers { similar, spotify, ..Default::default() };
     }
     let outside = async {
         if !wait.is_zero() {
@@ -476,7 +541,7 @@ pub async fn fetch_answers_after(client: &Client, db: &Library, ext: Externals<'
         let deezer = async {
             let mut found = engine::deezer_src::seed_sources(db, ext.deezer, &seed_songs).await;
             let mut names: Vec<String> = seed_songs.iter().map(|s| main_artist(s).to_string()).collect();
-            for (artist, _) in engine::plan::neighbours(Some(db), &seed_songs, Some(&found)).into_iter().take(engine::deezer_src::TOP_ARTISTS) {
+            for (artist, _) in engine::plan::neighbors(Some(db), &seed_songs, Some(&found)).into_iter().take(engine::deezer_src::TOP_ARTISTS) {
                 if let Some(a) = db.artist(&artist).ok().flatten() {
                     names.push(a.name);
                 }
@@ -488,8 +553,22 @@ pub async fn fetch_answers_after(client: &Client, db: &Library, ext: Externals<'
         let (deezer, listenbrainz) = tokio::join!(tokio::time::timeout(engine::EXTERNAL_TIMEOUT, deezer), tokio::time::timeout(engine::EXTERNAL_TIMEOUT, listenbrainz));
         (deezer.ok(), listenbrainz.unwrap_or_default())
     };
-    let (similar, (deezer, listenbrainz)) = tokio::join!(similar, outside);
-    Answers { similar, deezer, listenbrainz }
+    let (similar, (deezer, listenbrainz), spotify) = tokio::join!(similar, outside, spotify);
+    Answers { similar, deezer, listenbrainz, spotify }
+}
+
+async fn spotify_answer(db: &Library, reader: Option<std::sync::Arc<crate::playlist_import::spotify_library::SpotifyLibrary>>, seeds: &[String], wait: std::time::Duration) -> Vec<Song> {
+    let Some(reader) = reader else { return Vec::new() };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+        if !db.engine_shared().is_current(seeds) {
+            return Vec::new();
+        }
+    }
+    let Some(lead) = seeds.first().and_then(|id| db.song(id).ok().flatten()) else { return Vec::new() };
+    let db = db.clone();
+    let task = tokio::spawn(async move { engine::spotify_src::radio(&db, &reader, &lead).await });
+    tokio::time::timeout(engine::spotify_src::TIMEOUT, task).await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
 /// The BPM of an untagged song from Deezer, when the gate is open. Kept for good.
@@ -537,19 +616,51 @@ pub async fn radio_with(client: &Client, db: &Library, ext: Externals<'_>, song_
     let seed = db.song(song_id).ok().flatten().unwrap_or_else(|| Song { id: song_id.to_string(), ..Default::default() });
     let mode = engine::mode(db);
     if mode == AutoplayMode::Navia {
-        let answers = fetch_answers_with(client, db, ext, std::slice::from_ref(&seed.id), mode).await;
+        let mut answers = fetch_answers_with(client, db, ext, std::slice::from_ref(&seed.id), mode).await;
+        let songs = navia_radio_songs(db, &seed, answers.clone());
+        if !only_near_the_seed(&seed, &songs) || !widen(client, db, &seed, &mut answers).await {
+            return songs;
+        }
         return navia_radio_songs(db, &seed, answers);
     }
     let answers = fetch(client, std::slice::from_ref(&seed.id)).await;
-    let similar = radio_songs(&seed, &answers);
+    let no = db.not_recommended_filter();
+    let similar: Vec<Song> = radio_songs(&seed, &answers).into_iter().filter(|s| !no.blocks(s)).collect();
     if !similar.is_empty() {
         return similar;
     }
-    radio_songs(&seed, &[shuffled_same_artist_songs(db, &seed)])
+    radio_songs(&seed, &[shuffled_same_artist_songs(db, &seed)]).into_iter().filter(|s| !no.blocks(s)).collect()
 }
 
-/// The Navia mode's radio from `seed`, up to [`RADIO_LEN`] songs of the engine's sealed plan.
-/// Not recorded as Autoplay's offer, since the radio is the list the listener started.
+fn only_near_the_seed(seed: &Song, songs: &[Song]) -> bool {
+    let own = crate::recommend::artist_key(seed);
+    songs.iter().filter(|s| crate::recommend::artist_key(s) != own).count() < engine::plan::QUALIFY_MIN
+}
+
+async fn widen(client: &Client, db: &Library, seed: &Song, answers: &mut Answers) -> bool {
+    let day = crate::library::taste::local_day(crate::library::taste::now_unix());
+    let mut artists: Vec<&str> = seed.artists.iter().map(|a| a.id.as_str()).chain(seed.artist_id.as_deref()).filter(|id| !id.is_empty()).collect();
+    artists.dedup();
+    let mut found = false;
+    for id in artists {
+        if db.similar_for_day(id, day).ok().flatten().is_none() {
+            found |= crate::similar_artists::artist_page_info(client, db, id).await.is_some_and(|info| !info.similar_artist.is_empty());
+        }
+    }
+    if answers.similar.first().is_some_and(Vec::is_empty) {
+        let (first, second) = tokio::join!(client.similar_songs2(&seed.id, engine::plan::SIMILAR_ASK), client.similar_songs2(&seed.id, engine::plan::SIMILAR_ASK));
+        if let (Ok(first), Ok(second)) = (first, second) {
+            let head = engine::server_src::stable_head(&first, &second);
+            if !head.is_empty() {
+                db.engine_shared().keep_cleaned(&seed.id, head.clone());
+                answers.similar[0] = head;
+                found = true;
+            }
+        }
+    }
+    found
+}
+
 pub fn navia_radio_songs(db: &Library, seed: &Song, answers: Answers) -> Vec<Song> {
     let seeds = vec![seed.id.clone()];
     let mut navia = engine::Navia::default();
@@ -970,8 +1081,120 @@ mod tests {
         }
     }
 
-    /// Random sessions over the queue model and Autoplay, driven as the apps drive them.
-    /// Short of starting something, the offer is always the sealed plan minus heard, removed and queued songs.
+    fn event(id: i64, song: &str, heard_ms: Option<u64>, ended: Option<engine::playlog::Ended>, origin: engine::playlog::Origin) -> engine::playlog::PlayEvent {
+        engine::playlog::PlayEvent { id, song_id: song.into(), artist_id: None, session: 1, started_ms: id * 1000, ended_ms: None, heard_ms, duration_ms: Some(200_000), ended, origin }
+    }
+
+    #[test]
+    fn stale_once_a_song_the_list_wasnt_based_on_was_heard() {
+        use engine::playlog::{Ended::*, Origin};
+        let seeds: Vec<String> = ["l12", "l11", "l10"].map(String::from).to_vec();
+        let pick = Origin::Autoplay(AutoplayMode::Navia);
+        let heard = |id, song| event(id, song, Some(200_000), Some(Finished), Origin::User);
+        let lead_in = vec![heard(1, "l1"), heard(2, "l2"), heard(3, "l10"), heard(4, "l11")];
+        assert!(!stale_after(&lead_in, &seeds, false));
+        let mut events = lead_in.clone();
+        events.push(event(5, "l12", None, None, Origin::User));
+        assert!(!stale_after(&events, &seeds, false), "the last song still playing");
+        events.push(event(6, "p1", Some(200_000), Some(Finished), pick));
+        events.push(event(7, "queued", Some(10_000), Some(Skipped), Origin::User));
+        events.push(event(8, "queued2", Some(10_000), Some(Replaced), Origin::User));
+        events.push(event(9, "along", Some(200_000), Some(Finished), Origin::Along));
+        assert!(!stale_after(&events, &seeds, false));
+        let mut late = events.clone();
+        late.push(event(10, "queued3", Some(40_000), Some(Skipped), Origin::User));
+        assert!(stale_after(&late, &seeds, false));
+        events.push(heard(10, "queued3"));
+        assert!(stale_after(&events, &seeds, false));
+        assert!(!stale_after(&[heard(1, "l12"), heard(2, "l11")], &seeds, false));
+        assert!(stale_after(&[heard(1, "x")], &seeds, true));
+        assert!(!stale_after(&[heard(1, "l11"), event(2, "p", Some(200_000), Some(Finished), pick)], &seeds, true));
+        assert!(!stale_after(&[], &[], false));
+    }
+
+    #[test]
+    fn refresh_seeds_are_the_song_playing_and_the_last_ones_heard() {
+        use engine::playlog::{Ended::*, Origin, refresh_seeds_from};
+        let pick = Origin::Autoplay(AutoplayMode::Server);
+        let events = vec![
+            event(1, "old", Some(200_000), Some(Finished), Origin::User),
+            event(2, "p1", Some(200_000), Some(Finished), pick),
+            event(3, "skipped", Some(5_000), Some(Skipped), Origin::User),
+            event(4, "along", Some(200_000), Some(Finished), Origin::Along),
+            event(5, "late", Some(60_000), Some(Replaced), Origin::User),
+            event(6, "now", None, None, Origin::User),
+        ];
+        assert_eq!(refresh_seeds_from(&events, Some("now"), engine::ANCHORS), ["now", "late", "p1"], "Autoplay's picks the listener heard count");
+        assert_eq!(refresh_seeds_from(&events, None, engine::ANCHORS), ["late", "p1", "old"]);
+        assert_eq!(refresh_seeds_from(&events, Some("late"), 2), ["late", "p1"], "no repeats");
+        assert!(refresh_seeds_from(&[], None, 3).is_empty());
+    }
+
+    #[test]
+    fn refresh_starts_a_new_list_from_what_plays_now_in_both_modes() {
+        use crate::play_queue::PlayQueue;
+        use engine::playlog::{Ended, Origin, record_end, record_start};
+        for mode in [AutoplayMode::Navia, AutoplayMode::Server] {
+            let (_d, lib, mut a) = attached(Some(mode));
+            let mut q: PlayQueue<String> = PlayQueue::new();
+            q.start(vec!["own".to_string()], 0, false);
+            context_from(&mut a, &q);
+            fetched(&mut a, plan_answer);
+            let plan = a.songs(&taken_of(&q), SHOWN);
+            assert_eq!(a.refreshed_from(), None, "{mode:?}");
+            assert_eq!(a.fetch_wait(), engine::EXTERNAL_DEBOUNCE, "{mode:?}");
+            let gone = plan[1].clone();
+            a.remove(&gone);
+            let t = engine::playlog::now_ms() - 600_000;
+            let own = record_start(&lib, "own", Some(200_000), Origin::User, t).unwrap();
+            record_end(&lib, own, 200_000, Ended::Finished, false, t + 200_000).unwrap();
+            assert!(!a.stale(), "{mode:?}: the list's own song");
+            let p0 = record_start(&lib, &plan[0].id, Some(200_000), Origin::Autoplay(mode), t + 200_000).unwrap();
+            record_end(&lib, p0, 200_000, Ended::Finished, false, t + 400_000).unwrap();
+            assert!(!a.stale(), "{mode:?}: a pick is the list going on");
+            let queued = record_start(&lib, "queued", Some(200_000), Origin::User, t + 400_000).unwrap();
+            record_end(&lib, queued, 190_000, Ended::Finished, false, t + 590_000).unwrap();
+            assert!(a.stale(), "{mode:?}: a song the list wasn't based on");
+            record_start(&lib, &plan[2].id, Some(200_000), Origin::Autoplay(mode), t + 590_000).unwrap();
+
+            a.refresh(Some(&plan[2].id));
+            assert_eq!(a.seeds()[0], plan[2].id, "{mode:?}");
+            let seeds = a.seeds().to_vec();
+            assert_eq!(seeds, [plan[2].id.clone(), "queued".into(), plan[0].id.clone()], "{mode:?}");
+            assert_eq!(a.refreshed_from(), Some(plan[2].id.as_str()), "{mode:?}");
+            assert_eq!(a.fetch_wait(), std::time::Duration::ZERO, "{mode:?}");
+            assert!(!a.stale(), "{mode:?}");
+            assert!(!a.ready(), "{mode:?}: asked anew");
+            assert!(!a.offers(&plan[3].id), "{mode:?}: nothing of the old offer");
+            context_from(&mut a, &q);
+            assert_eq!(a.seeds(), seeds.as_slice(), "{mode:?}");
+            a.heard(&plan[0]);
+            fetched(&mut a, |seed| [vec![gone.clone(), plan[0].clone()], plan_answer(seed)].concat());
+            assert!(a.ready(), "{mode:?}");
+            let fresh = a.songs(&taken_of(&q), SHOWN);
+            assert!(!fresh.is_empty(), "{mode:?}");
+            assert!(fresh.iter().all(|s| s.id != gone.id && s.id != plan[0].id), "{mode:?}: removed and heard songs stay out");
+            assert!(fresh.iter().any(|s| s.id.starts_with("queued-")), "{mode:?}: from the new seeds");
+            a.refresh(Some(&plan[2].id));
+            assert!(!a.ready() && a.wanted_fetch().is_some(), "{mode:?}");
+            q.start(vec!["other".to_string()], 0, false);
+            context_from(&mut a, &q);
+            assert_eq!(a.seeds(), ["other"], "{mode:?}");
+            assert_eq!(a.refreshed_from(), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn refresh_without_a_library_seeds_from_the_song_playing() {
+        let mut a = Autoplay::new();
+        a.set_chosen(["s1", "s2"].into_iter());
+        a.refresh(Some("now"));
+        assert_eq!(a.seeds(), ["now"]);
+        assert!(!a.stale());
+        a.refresh(None);
+        assert_eq!(a.seeds(), ["now"], "nothing to seed from changes nothing");
+    }
+
     #[test]
     fn random_sessions_keep_the_plan_whole() {
         use crate::play_queue::{Kind, PlayQueue};

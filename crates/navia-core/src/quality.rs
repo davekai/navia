@@ -431,8 +431,18 @@ impl QualityControl {
                 return false;
             }
             let Ok(url) = self.client.extensions_url() else { return false };
-            let Ok(resp) = self.client.form_post().request_blocking(&self.http, &url).send() else { return false };
-            let Ok(value) = resp.json::<Value>() else { return false };
+            let form = self.client.form_post();
+            let Ok(request) = form.request_blocking(&self.http, &url) else { return false };
+            let Ok(resp) = request.send() else {
+                form.settle_reply(None, "");
+                return false;
+            };
+            let content_type = crate::client::content_type(resp.headers());
+            let Ok(body) = resp.bytes() else { return false };
+            if form.error_document("getOpenSubsonicExtensions", &content_type, &body).is_some() {
+                return false;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(&body) else { return false };
             value.get("subsonic-response").and_then(|r| r.get("openSubsonicExtensions")).and_then(Value::as_array).is_some_and(|list| {
                 list.iter().any(|e| e.get("name").and_then(Value::as_str) == Some("transcoding"))
             })

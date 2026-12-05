@@ -11,14 +11,13 @@ use crate::library::Library;
 pub const STATIONS_MAX: usize = 10;
 /// Top artists considered, so a few seeds without neighbors don't empty the row.
 pub const CANDIDATES: usize = 20;
-/// Neighbors with photos a station needs, for the two faces beside the seed's.
-pub const MIN_NEIGHBOURS: usize = 2;
+pub const MIN_NEIGHBORS: usize = 2;
 
 /// One station, the seed artist and its neighbors as library rows in merged order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Station {
     pub seed: (u32, Artist),
-    pub neighbours: Vec<(u32, Artist)>,
+    pub neighbors: Vec<(u32, Artist)>,
 }
 
 /// Whether the server has a real photo for the artist.
@@ -31,18 +30,19 @@ pub fn has_photo(artist: &Artist) -> bool {
 /// `None` with fewer than [`MIN_NEIGHBOURS`].
 pub fn station(seed: (u32, Artist), similar: Vec<(u32, Artist)>) -> Option<Station> {
     let mut seen = HashSet::from([seed.0]);
-    let neighbours: Vec<(u32, Artist)> = similar.into_iter().filter(|(row, a)| has_photo(a) && seen.insert(*row)).collect();
-    (neighbours.len() >= MIN_NEIGHBOURS).then_some(Station { seed, neighbours })
+    let neighbors: Vec<(u32, Artist)> = similar.into_iter().filter(|(row, a)| has_photo(a) && seen.insert(*row)).collect();
+    (neighbors.len() >= MIN_NEIGHBORS).then_some(Station { seed, neighbors })
 }
 
 /// Today's stations, best seed first. With `ask` false it reaches neither the server nor Deezer.
 pub async fn artist_stations(client: &Client, db: &Library, deezer: &Deezer, ask: bool) -> Vec<Station> {
-    let Ok(taste) = db.taste() else { return Vec::new() };
-    let rowids: Vec<u32> = taste.artists.iter().take(CANDIDATES).map(|a| a.rowid).collect();
+    let Ok(taste) = db.home_taste() else { return Vec::new() };
+    let no = db.not_recommended_filter();
+    let rowids: Vec<u32> = taste.artists_now().into_iter().filter(|a| !no.blocks_artist(&a.id)).take(CANDIDATES).map(|a| a.rowid).collect();
     let seeds = db.artists_by_rowid(&rowids).unwrap_or_default();
     let mut out = Vec::new();
     for (row, artist) in seeds {
-        let similar = crate::similar_artists::similar_artists(client, db, deezer, &artist.id, ask).await;
+        let similar: Vec<(u32, Artist)> = crate::similar_artists::similar_artists(client, db, deezer, &artist.id, ask).await.into_iter().filter(|(_, a)| !no.blocks_artist(&a.id)).collect();
         if let Some(found) = station((row, artist), similar) {
             out.push(found);
             if out.len() == STATIONS_MAX {
@@ -62,15 +62,15 @@ mod tests {
     }
 
     #[test]
-    fn keeps_neighbours_with_photos_in_order_without_the_seed_or_repeats() {
+    fn keeps_neighbors_with_photos_in_order_without_the_seed_or_repeats() {
         let seed = (1, artist("s", true));
         let similar = vec![(2, artist("a", true)), (1, artist("s", true)), (3, artist("b", false)), (4, artist("c", true)), (2, artist("a", true))];
         let found = station(seed, similar).unwrap();
-        assert_eq!(found.neighbours.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(found.neighbors.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![2, 4]);
     }
 
     #[test]
-    fn needs_two_neighbours_with_photos() {
+    fn needs_two_neighbors_with_photos() {
         let similar = vec![(2, artist("a", true)), (3, artist("b", false))];
         assert!(station((1, artist("s", true)), similar).is_none());
         assert!(station((1, artist("s", true)), Vec::new()).is_none());

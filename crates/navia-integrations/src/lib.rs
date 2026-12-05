@@ -6,6 +6,8 @@
 
 pub mod art;
 pub mod discord;
+#[cfg(target_os = "linux")]
+pub mod keep_awake;
 #[cfg(any(target_os = "linux", windows))]
 pub mod metered;
 #[cfg(target_os = "linux")]

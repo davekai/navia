@@ -21,11 +21,10 @@ pub const SIMILAR_ASK: u32 = 60;
 pub const RANK_HALF: f32 = 20.0;
 /// The anchor artist's songs taken, top first.
 pub const ARTIST_SONGS: usize = 30;
-/// Neighbor artists taken, and songs of each.
-pub const NEIGHBOURS: usize = 20;
-pub const NEIGHBOUR_SONGS: usize = 5;
+pub const NEIGHBORS: usize = 20;
+pub const NEIGHBOR_SONGS: usize = 5;
 /// ...and of each when too few songs by other artists than the anchors' qualify.
-pub const NEIGHBOUR_SONGS_SHORT: usize = 15;
+pub const NEIGHBOR_SONGS_SHORT: usize = 15;
 /// Below this many qualifying songs the plan widens.
 pub const QUALIFY_MIN: usize = 15;
 /// The neighbors' neighbors taken when widening, and songs of each.
@@ -34,7 +33,7 @@ pub const WIDEN_SONGS: usize = 3;
 /// The tag tier: songs within this many years of the anchor.
 pub const TAG_YEARS: i32 = 5;
 pub const TAG_SONGS: usize = 60;
-/// The lowest genre and era multiplier.
+const TAG_SCAN: i64 = 2000;
 pub const GENRE_FLOOR: f32 = 0.85;
 pub const ERA_FLOOR: f32 = 0.8;
 /// Years apart at which the era multiplier reaches its floor.
@@ -49,6 +48,11 @@ const LOOK: usize = 12;
 pub const INTERLEAVE_FLOOR: f32 = 0.3;
 /// How many songs on either side of the anchor judge a playlist's coherence.
 const PLAYLIST_NEAR: usize = 20;
+pub const CLOSE_YEARS: i32 = 15;
+
+pub const SPREAD_MIN: f32 = 3.0;
+pub const SPREAD_SHARE: f32 = 0.05;
+pub const SPREAD_FLOOR: f32 = 0.25;
 
 /// Where a candidate comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -56,8 +60,11 @@ pub enum Source {
     Similar,
     Artist,
     ListenBrainz,
+    Together,
     DeezerRadio,
-    Neighbour,
+    Spotify,
+    Picked,
+    Neighbor,
     Playlist,
     Widened,
     Tags,
@@ -70,8 +77,11 @@ impl Source {
             Source::Similar => 0.9,
             Source::Artist => 0.85,
             Source::ListenBrainz => 0.85,
+            Source::Together => 0.85,
             Source::DeezerRadio => 0.7,
-            Source::Neighbour => 0.5,
+            Source::Spotify => 0.9,
+            Source::Picked => 0.6,
+            Source::Neighbor => 0.5,
             Source::Playlist => 0.6,
             Source::Widened => 0.3,
             Source::Tags => 0.1,
@@ -88,10 +98,8 @@ impl Source {
     }
 }
 
-/// Weight of a neighbor artist named by both the server and Deezer. One only gets [`NEIGHBOUR_ONE`].
-pub const NEIGHBOUR_BOTH: f32 = 0.6;
-pub const NEIGHBOUR_ONE: f32 = 0.4;
-/// Relatedness of tag-tier songs, below anything with evidence.
+pub const NEIGHBOR_BOTH: f32 = 0.6;
+pub const NEIGHBOR_ONE: f32 = 0.4;
 const TAG_RELATED: f32 = 0.02;
 
 /// One list of candidates with its source, weight and each song's evidence from 0 to 1.
@@ -117,6 +125,7 @@ pub struct Inputs<'a> {
     pub deezer: Option<&'a DeezerAnswers>,
     /// ListenBrainz's similar recordings per anchor as library songs, when the switch is on.
     pub listenbrainz: &'a [(String, Vec<Song>)],
+    pub spotify: &'a [Song],
     /// Songs offered for the first anchor on an earlier day.
     pub recent: &'a HashSet<String>,
     /// Score multipliers for songs the listener is tired of, by id.
@@ -162,23 +171,21 @@ fn anchor_artists(anchors: &[Song]) -> Vec<String> {
     out
 }
 
-/// Neighbor artists of the anchors' artists with their weights, from the server's similar
-/// artists and Deezer's related ones. Those named by both come first.
-pub fn neighbours(db: Option<&Library>, anchors: &[Song], deezer: Option<&DeezerAnswers>) -> Vec<(String, f32)> {
+pub fn neighbors(db: Option<&Library>, anchors: &[Song], deezer: Option<&DeezerAnswers>) -> Vec<(String, f32)> {
     let own = anchor_artists(anchors);
     let server: Vec<String> = db.map(|db| db.similar_stored(&own).unwrap_or_default()).map(|m| own.iter().flat_map(|a| m.get(a).cloned().unwrap_or_default()).collect()).unwrap_or_default();
     let dz: Vec<String> = deezer.map(|d| own.iter().flat_map(|a| d.related.get(a).cloned().unwrap_or_default()).collect()).unwrap_or_default();
     let mut out: Vec<(String, f32)> = Vec::new();
     for a in server.iter().filter(|a| dz.contains(a)) {
-        out.push((a.clone(), NEIGHBOUR_BOTH));
+        out.push((a.clone(), NEIGHBOR_BOTH));
     }
     for a in server.iter().chain(dz.iter()) {
         if !out.iter().any(|(o, _)| o == a) {
-            out.push((a.clone(), NEIGHBOUR_ONE));
+            out.push((a.clone(), NEIGHBOR_ONE));
         }
     }
     out.retain(|(a, _)| !own.contains(a));
-    out.truncate(NEIGHBOURS);
+    out.truncate(NEIGHBORS);
     out
 }
 
@@ -216,11 +223,10 @@ fn playlist_lists(db: &Library, anchors: &[Song], hood: &HashSet<String>) -> Vec
 
 /// Every collaborative list for the inputs.
 pub fn lists(db: Option<&Library>, inp: &Inputs) -> Vec<List> {
-    lists_with(db, inp, NEIGHBOUR_SONGS)
+    lists_with(db, inp, NEIGHBOR_SONGS)
 }
 
-/// [`lists`] with `per_neighbour` songs of each neighbour artist.
-fn lists_with(db: Option<&Library>, inp: &Inputs, per_neighbour: usize) -> Vec<List> {
+fn lists_with(db: Option<&Library>, inp: &Inputs, per_neighbor: usize) -> Vec<List> {
     let mut out: Vec<List> = inp.similar.iter().map(|answer| List { source: Source::Similar, weight: Source::Similar.weight(), songs: answer.iter().enumerate().map(|(i, s)| (s.clone(), rank_weight(i))).collect() }).collect();
     let empty = HashMap::new();
     let popular = inp.deezer.map(|d| &d.popular).unwrap_or(&empty);
@@ -242,22 +248,113 @@ fn lists_with(db: Option<&Library>, inp: &Inputs, per_neighbour: usize) -> Vec<L
         }
     }
     if let Some(db) = db {
-        let near = neighbours(Some(db), inp.anchors, inp.deezer);
+        let near = neighbors(Some(db), inp.anchors, inp.deezer);
         let mut hood: HashSet<String> = anchor_artists(inp.anchors).into_iter().collect();
         hood.extend(near.iter().map(|(a, _)| a.clone()));
         hood.extend(out.iter().filter(|l| matches!(l.source, Source::Similar | Source::ListenBrainz | Source::DeezerRadio)).flat_map(|l| l.songs.iter().map(|(s, _)| artist_key(s))));
         for (artist, w) in near {
-            let songs = artist_songs(db, &artist, popular).into_iter().take(per_neighbour).enumerate().map(|(i, s)| (s, 1.0 / (1.0 + i as f32 / 2.0))).collect();
-            out.push(List { source: Source::Neighbour, weight: w, songs });
+            let songs = artist_songs(db, &artist, popular).into_iter().take(per_neighbor).enumerate().map(|(i, s)| (s, 1.0 / (1.0 + i as f32 / 2.0))).collect();
+            out.push(List { source: Source::Neighbor, weight: w, songs });
         }
         out.extend(playlist_lists(db, inp.anchors, &hood));
+        // played together reorders within the neighborhood: alone it brings favorites of any genre
+        for anchor in inp.anchors {
+            let songs: Vec<Song> = super::together::around(db, anchor).into_iter().filter(|s| hood.contains(&artist_key(s))).collect();
+            if !songs.is_empty() {
+                out.push(List { source: Source::Together, weight: Source::Together.weight(), songs: songs.into_iter().enumerate().map(|(i, s)| (s, rank_weight(i))).collect() });
+            }
+        }
+        if let Some(lead) = inp.anchors.first() {
+            let own = anchor_artists(inp.anchors);
+            let mut songs: Vec<(Song, f32)> = Vec::new();
+            for artist in db.seed_artists().unwrap_or_default().iter().filter(|a| !own.contains(a)) {
+                let near = artist_songs(db, artist, popular).into_iter().filter(|s| hood.contains(&artist_key(s)) || coherent(lead, s));
+                songs.extend(near.take(NEIGHBOR_SONGS).enumerate().map(|(i, s)| (s, rank_weight(i))));
+            }
+            if !songs.is_empty() {
+                out.push(List { source: Source::Picked, weight: Source::Picked.weight(), songs });
+            }
+        }
+        if let Some(lead) = inp.anchors.first() {
+            let songs: Vec<Song> = inp.spotify.iter().filter(|s| close(lead, s, &hood)).cloned().collect();
+            if !songs.is_empty() {
+                let spread = super::spotify_src::Spread::of(db);
+                let fit = |s: &Song| fits(lead, s, &hood);
+                let own: HashSet<String> = inp.anchors.iter().map(song_version).collect();
+                let everywhere = Everywhere::new(&spread, &own, &fit);
+                let songs = songs.into_iter().enumerate().map(|(i, s)| {
+                    let kept = if fit(&s) { 1.0 } else { everywhere.factor(&s) };
+                    (s, rank_weight(i) * kept)
+                });
+                out.push(List { source: Source::Spotify, weight: Source::Spotify.weight(), songs: songs.collect() });
+            }
+        }
     }
     out
 }
 
-/// The neighbors' neighbors, from the server's stored similar artists.
+fn close(anchor: &Song, song: &Song, hood: &HashSet<String>) -> bool {
+    let years = matches!((anchor.year, song.year), (Some(a), Some(b)) if a > 0 && b > 0 && (a - b).abs() <= CLOSE_YEARS);
+    hood.contains(&artist_key(song)) || genre_match(super::genre_of(anchor), super::genre_of(song)) > 0.0 || years
+}
+
+pub(crate) fn close_to_artist(db: &Library, artist_id: &str, hood: &HashSet<String>, named: &[Song]) -> impl Fn(&Song) -> bool {
+    near_artist(db, artist_id, hood, named, close)
+}
+
+fn fits(anchor: &Song, song: &Song, hood: &HashSet<String>) -> bool {
+    let (a, b) = (super::genre_of(anchor), super::genre_of(song));
+    let years = matches!((anchor.year, song.year), (Some(x), Some(y)) if x > 0 && y > 0 && (x - y).abs() <= TAG_YEARS);
+    hood.contains(&artist_key(song)) || (!a.is_empty() && !b.is_empty() && genre_match(a, b) >= 1.0) || years
+}
+
+pub(crate) fn fits_artist(db: &Library, artist_id: &str, hood: &HashSet<String>, named: &[Song]) -> impl Fn(&Song) -> bool {
+    near_artist(db, artist_id, hood, named, fits)
+}
+
+fn near_artist(db: &Library, artist_id: &str, hood: &HashSet<String>, named: &[Song], test: fn(&Song, &Song, &HashSet<String>) -> bool) -> impl Fn(&Song) -> bool {
+    let mut own: Vec<Song> = artist_songs(db, artist_id, &HashMap::new()).into_iter().take(ARTIST_SONGS).collect();
+    if own.is_empty() {
+        own = named.iter().filter(|s| artist_key(s) == artist_id).take(ARTIST_SONGS).cloned().collect();
+    }
+    let hood = hood.clone();
+    move |song| hood.contains(&artist_key(song)) || own.iter().any(|a| test(a, song, &hood))
+}
+
+pub(crate) struct Everywhere<'a> {
+    spread: &'a super::spotify_src::Spread,
+    unrelated: HashMap<&'a str, &'a str>,
+    total: usize,
+}
+
+impl<'a> Everywhere<'a> {
+    pub(crate) fn new(spread: &'a super::spotify_src::Spread, own: &HashSet<String>, fits: &dyn Fn(&Song) -> bool) -> Self {
+        let unrelated: HashMap<&str, &str> = spread.seeds().filter(|(_, s, v)| !own.contains(*v) && !fits(s)).map(|(id, _, v)| (id, v)).collect();
+        let total = unrelated.values().collect::<HashSet<_>>().len();
+        Self { spread, unrelated, total }
+    }
+
+    pub(crate) fn factor(&self, song: &Song) -> f32 {
+        let seeds: HashSet<&str> = self.spread.named_by(&song.id).iter().filter_map(|id| self.unrelated.get(id.as_str()).copied()).collect();
+        if seeds.is_empty() || self.total == 0 {
+            return 1.0;
+        }
+        let n = seeds.len() as f32;
+        let past = (n / SPREAD_MIN).min(n / (self.total as f32 * SPREAD_SHARE));
+        if past <= 1.0 { 1.0 } else { (1.0 / past).max(SPREAD_FLOOR) }
+    }
+}
+
+pub fn coherent(anchor: &Song, song: &Song) -> bool {
+    let (a, b) = (super::genre_of(anchor), super::genre_of(song));
+    if !a.is_empty() && !b.is_empty() {
+        return genre_match(a, b) >= 1.0;
+    }
+    matches!((anchor.year, song.year), (Some(x), Some(y)) if x > 0 && y > 0 && (x - y).abs() <= TAG_YEARS)
+}
+
 fn widened(db: &Library, inp: &Inputs) -> Vec<List> {
-    let near: Vec<String> = neighbours(Some(db), inp.anchors, inp.deezer).into_iter().map(|(a, _)| a).collect();
+    let near: Vec<String> = neighbors(Some(db), inp.anchors, inp.deezer).into_iter().map(|(a, _)| a).collect();
     let own = anchor_artists(inp.anchors);
     let second = db.similar_stored(&near).unwrap_or_default();
     let mut artists: Vec<String> = Vec::new();
@@ -270,10 +367,15 @@ fn widened(db: &Library, inp: &Inputs) -> Vec<List> {
     }
     let empty = HashMap::new();
     let popular = inp.deezer.map(|d| &d.popular).unwrap_or(&empty);
+    let Some(anchor) = inp.anchors.first() else { return Vec::new() };
     artists
         .into_iter()
         .take(WIDEN_ARTISTS)
-        .map(|a| List { source: Source::Widened, weight: Source::Widened.weight(), songs: artist_songs(db, &a, popular).into_iter().take(WIDEN_SONGS).enumerate().map(|(i, s)| (s, 1.0 / (1.0 + i as f32))).collect() })
+        .map(|a| {
+            let songs = artist_songs(db, &a, popular).into_iter().filter(|s| coherent(anchor, s)).take(WIDEN_SONGS).enumerate().map(|(i, s)| (s, 1.0 / (1.0 + i as f32))).collect();
+            List { source: Source::Widened, weight: Source::Widened.weight(), songs }
+        })
+        .filter(|l| !l.songs.is_empty())
         .collect()
 }
 
@@ -281,20 +383,19 @@ fn widened(db: &Library, inp: &Inputs) -> Vec<List> {
 /// tags are unreliable.
 fn tag_list(db: &Library, anchor: &Song) -> Option<List> {
     let year = anchor.year.filter(|y| *y > 0)?;
-    let ids: Vec<String> = db
+    let genre = super::genre_of(anchor);
+    if genre.is_empty() {
+        return None;
+    }
+    let rows: Vec<(String, String)> = db
         .read(|c| {
-            let mut st = c.prepare_cached("SELECT id FROM song WHERE year BETWEEN ?1 AND ?2 ORDER BY play_count DESC, id LIMIT 400")?;
-            let rows = st.query_map([year - TAG_YEARS, year + TAG_YEARS], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut st = c.prepare_cached("SELECT id, coalesce(json_extract(data, '$.genre'), json_extract(data, '$.genres[0].name'), '') FROM song WHERE year BETWEEN ?1 AND ?2 ORDER BY play_count DESC, id LIMIT ?3")?;
+            let rows = st.query_map(rusqlite::params![year - TAG_YEARS, year + TAG_YEARS, TAG_SCAN], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .unwrap_or_default();
-    let genre = super::genre_of(anchor);
-    let mut songs: Vec<Song> = ids.iter().filter_map(|id| db.song(id).ok().flatten()).collect();
-    songs.sort_by(|a, b| {
-        let g = |s: &Song| if genre.is_empty() { 0.0 } else { genre_match(genre, super::genre_of(s)) };
-        g(b).total_cmp(&g(a))
-    });
-    Some(List { source: Source::Tags, weight: 1.0, songs: songs.into_iter().take(TAG_SONGS).map(|s| (s, TAG_RELATED)).collect() })
+    let songs: Vec<Song> = rows.into_iter().filter(|(_, g)| genre_match(genre, g) >= 1.0).take(TAG_SONGS).filter_map(|(id, _)| db.song(&id).ok().flatten()).collect();
+    (!songs.is_empty()).then(|| List { source: Source::Tags, weight: 1.0, songs: songs.into_iter().map(|s| (s, TAG_RELATED)).collect() })
 }
 
 /// The genre multiplier against the anchor, only when both have a genre.
@@ -395,8 +496,7 @@ pub fn candidates(db: Option<&Library>, inp: &Inputs, skip: &dyn Fn(&Song, &str)
         && others(&picks) < QUALIFY_MIN
         && !inp.provisional
     {
-        // short: more of each neighbour artist's songs first, then their neighbours, then tags.
-        all = lists_with(Some(db), inp, NEIGHBOUR_SONGS_SHORT);
+        all = lists_with(Some(db), inp, NEIGHBOR_SONGS_SHORT);
         picks = score(&all, inp, skip);
     }
     if let Some(db) = db
@@ -444,7 +544,6 @@ pub fn sequence(picks: &[Pick], history: &[Item], seed_artists: &[String]) -> Ve
         let mut order = active.clone();
         order.sort_by(|a, b| credit[*b].total_cmp(&credit[*a]).then(a.cmp(b)));
         let fitting = |among: &[usize], look: usize, strict: Strict| among.iter().find_map(|&t| queues[t].2.iter().take(look).position(|&i| spacer.fits(&items[i], strict)).map(|k| (t, k)));
-        // when the turn's sources have nothing that fits, a later song that does (a neighbour's,
         // the continuation, a fallback tier) comes before a rule gives way
         let all: Vec<usize> = (0..queues.len()).filter(|&t| !queues[t].2.is_empty()).collect();
         // once an artist may come more often, the song whose artist the window holds least, so
@@ -478,7 +577,8 @@ pub fn sequence(picks: &[Pick], history: &[Item], seed_artists: &[String]) -> Ve
 
 /// The plan: the candidates in play order.
 pub fn build(db: Option<&Library>, inp: &Inputs, skip: &dyn Fn(&Song, &str) -> bool, history: &[Item]) -> Vec<Pick> {
-    let picks = candidates(db, inp, skip);
+    let no = db.map(|db| db.not_recommended_filter()).unwrap_or_default();
+    let picks = candidates(db, inp, &|s, v| no.blocks(s) || skip(s, v));
     let seed_artists = anchor_artists(inp.anchors);
     sequence(&picks, history, &seed_artists).into_iter().map(|i| picks[i].clone()).collect()
 }
@@ -504,7 +604,7 @@ mod tests {
     static NO_FATIGUE: std::sync::LazyLock<HashMap<String, f32>> = std::sync::LazyLock::new(HashMap::new);
 
     fn inputs<'a>(anchors: &'a [Song], similar: &'a [Vec<Song>], deezer: Option<&'a DeezerAnswers>, recent: &'a HashSet<String>) -> Inputs<'a> {
-        Inputs { anchors, similar, deezer, listenbrainz: &[], recent, fatigue: &NO_FATIGUE, day: 1, provisional: false }
+        Inputs { anchors, similar, deezer, listenbrainz: &[], spotify: &[], recent, fatigue: &NO_FATIGUE, day: 1, provisional: false }
     }
 
     #[test]
@@ -559,9 +659,8 @@ mod tests {
     #[test]
     fn the_seed_artist_fills_at_most_two_of_the_first_ten_even_with_few_candidates() {
         let pick = |id: String, artist: &str, tier: Source, score: f32| Pick { song: song(&id, artist, "", 0), related: score, score, tier };
-        // many strong songs by the seed artist, a few weak neighbours (under the interleave floor).
         let mut picks: Vec<Pick> = (0..30).map(|i| pick(format!("own{i}"), "Seed", Source::Artist, 0.8)).collect();
-        picks.extend((0..8).map(|i| pick(format!("n{i}"), &format!("N{i}"), Source::Neighbour, 0.2)));
+        picks.extend((0..8).map(|i| pick(format!("n{i}"), &format!("N{i}"), Source::Neighbor, 0.2)));
         let order = sequence(&picks, &[], &["ar-Seed".to_string()]);
         let first10: Vec<&str> = order.iter().take(10).map(|&i| picks[i].song.id.as_str()).collect();
         assert!(first10.iter().filter(|id| id.starts_with("own")).count() <= 2, "{first10:?}");
@@ -588,7 +687,7 @@ mod tests {
         for i in 0..8 {
             picks.extend((0..6).map(|k| spread_pick(format!("s{i}-{k}"), &format!("Strong{i}"), Source::Similar, 0.9 - k as f32 * 0.01)));
         }
-        picks.extend((0..80).map(|i| spread_pick(format!("n{i}"), &format!("Other{i}"), Source::Neighbour, 0.5)));
+        picks.extend((0..80).map(|i| spread_pick(format!("n{i}"), &format!("Other{i}"), Source::Neighbor, 0.5)));
         picks.extend((0..10).map(|i| spread_pick(format!("own{i}"), "Seed", Source::Artist, 0.85)));
         let order = sequence(&picks, &[], &["ar-Seed".to_string()]);
         assert_eq!(order.len(), picks.len(), "every candidate stays in the plan");
@@ -629,6 +728,126 @@ mod tests {
         let last_other = artists.iter().rposition(|a| *a != "C").unwrap();
         let first_pair = artists.windows(2).position(|w| w[0] == w[1]).unwrap();
         assert!(first_pair > last_other, "{artists:?}");
+    }
+
+    fn library_with(songs: &[Song]) -> (tempfile::TempDir, Library) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&crate::library::LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
+        lib.replace_libraries(&[crate::client::MusicFolder { id: "1".into(), name: "L".into() }]).unwrap();
+        let cursor = lib.begin_sync("1", None, false).unwrap();
+        lib.apply_songs("1", &cursor, songs.len() as u32, songs).unwrap();
+        (dir, lib)
+    }
+
+    fn played(mut s: Song, plays: i64) -> Song {
+        s.play_count = Some(plays);
+        s.artist_id = s.artists.first().map(|a| a.id.clone());
+        s
+    }
+
+    #[test]
+    fn a_thin_list_is_padded_only_with_the_anchors_genre_and_era() {
+        let anchor = played(song("a", "Anchor", "J-Pop", 2023), 0);
+        let mut songs = vec![anchor.clone()];
+        songs.extend((0..5).map(|i| played(song(&format!("same{i}"), &format!("S{i}"), "J-Pop", 2022), 10)));
+        songs.extend((0..20).map(|i| played(song(&format!("pop{i}"), &format!("P{i}"), "Pop", 2023), 500)));
+        songs.extend((0..5).map(|i| played(song(&format!("old{i}"), &format!("O{i}"), "J-Pop", 1990), 500)));
+        songs.extend((0..5).map(|i| played(song(&format!("bare{i}"), &format!("B{i}"), "", 2023), 500)));
+        let (_d, db) = library_with(&songs);
+        let none = HashSet::new();
+        let anchors = [anchor.clone()];
+        let picks = candidates(Some(&db), &inputs(&anchors, &[vec![]], None, &none), &|_, _| false);
+        let ids: Vec<&str> = picks.iter().map(|p| p.song.id.as_str()).collect();
+        assert_eq!(ids.len(), 5, "only the anchor's genre and era: {ids:?}");
+        assert!(ids.iter().all(|id| id.starts_with("same")), "{ids:?}");
+        // an anchor without a genre gets no tag tier at all: a shorter list beats filler
+        let bare = [played(song("x", "X", "", 2023), 0)];
+        assert!(candidates(Some(&db), &inputs(&bare, &[vec![]], None, &none), &|_, _| false).is_empty());
+        assert!(coherent(&anchor, &song("y", "Y", "j-pop", 1950)) && !coherent(&anchor, &song("y", "Y", "Pop", 2023)));
+        assert!(coherent(&anchor, &song("y", "Y", "", 2020)) && !coherent(&anchor, &song("y", "Y", "", 2010)));
+    }
+
+    #[test]
+    fn played_together_counts_only_for_artists_near_the_anchor() {
+        use crate::client::native::ScrobbleEntry;
+        let anchor = played(song("a", "Anchor", "Soul", 2020), 3);
+        let near = played(song("near1", "Near", "Soul", 2020), 1);
+        let near_too = played(song("near2", "Near", "Soul", 2020), 1);
+        let fav = played(song("fav", "Elsewhere", "Metal", 1990), 1);
+        let (_d, db) = library_with(&[anchor.clone(), near.clone(), near_too.clone(), fav.clone()]);
+        let now = crate::library::taste::now_unix();
+        let plays: Vec<ScrobbleEntry> = ["fav", "a", "near2"].iter().enumerate().map(|(i, id)| ScrobbleEntry { id: i as i64 + 1, song_id: id.to_string(), played_at: now - 3600 + i as i64 * 200 }).collect();
+        db.replace_recent_plays(&plays).unwrap();
+        let none = HashSet::new();
+        let anchors = [anchor.clone()];
+        let similar = [vec![near.clone()]];
+        let picks = candidates(Some(&db), &inputs(&anchors, &similar, None, &none), &|_, _| false);
+        let tier = |id: &str| picks.iter().find(|p| p.song.id == id).map(|p| p.tier);
+        assert_eq!(tier("near2"), Some(Source::Together), "an artist the server named");
+        assert_eq!(tier("fav"), None, "played next to it, but from nowhere near: {:?}", picks.iter().map(|p| &p.song.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_artists_picked_on_home_join_only_near_the_anchor_while_the_history_is_thin() {
+        let anchor = played(song("a", "Anchor", "Soul", 2020), 0);
+        let near = played(song("p1", "Picked", "Soul", 2020), 0);
+        let far = played(song("f1", "Far", "Metal", 1990), 0);
+        let songs = [anchor.clone(), near.clone(), far.clone()];
+        let (_d, db) = library_with(&songs);
+        let cursor = db.begin_sync("1", None, false).unwrap();
+        let artists: Vec<crate::client::Artist> = ["Anchor", "Picked", "Far"].iter().map(|n| crate::client::Artist { id: format!("ar-{n}"), name: n.to_string(), ..Default::default() }).collect();
+        db.apply_artists("1", &cursor, 3, &artists).unwrap();
+        let albums: Vec<crate::client::Album> = songs.iter().map(|s| crate::client::Album { id: format!("al-{}", s.id), name: s.id.clone(), artist_id: s.artist_id.clone(), ..Default::default() }).collect();
+        db.apply_albums("1", &cursor, 3, &albums).unwrap();
+        db.apply_songs("1", &cursor, 3, &songs).unwrap();
+        let none = HashSet::new();
+        let anchors = [anchor.clone()];
+        let picked = |db: &Library| -> Vec<String> { lists(Some(db), &inputs(&anchors, &[vec![]], None, &none)).into_iter().filter(|l| l.source == Source::Picked).flat_map(|l| l.songs.into_iter().map(|(s, _)| s.id)).collect() };
+        assert!(picked(&db).is_empty(), "nothing picked");
+        db.save_artist_picks(&["ar-Far".into(), "ar-Picked".into(), "ar-Anchor".into()]).unwrap();
+        assert_eq!(picked(&db), ["p1"], "the same genre; never another genre and era, nor the anchor's own artist");
+    }
+
+    #[test]
+    fn spotify_only_songs_stay_only_when_close_to_the_anchor() {
+        let anchor = played(song("a", "Anchor", "Indie Rock", 2015), 0);
+        let near = played(song("n", "Near", "Indie Rock", 2015), 0);
+        let word = played(song("w", "Word", "Rock", 1970), 0);
+        let years = played(song("y", "Years", "Ambient", 2005), 0);
+        let far = played(song("f", "Far", "Schlager", 1975), 0);
+        let (_d, db) = library_with(&[anchor.clone(), near.clone(), word.clone(), years.clone(), far.clone()]);
+        let none = HashSet::new();
+        let anchors = [anchor.clone()];
+        let similar = [vec![near.clone()]];
+        let spotify = [near.clone(), word.clone(), years.clone(), far.clone()];
+        let inp = Inputs { spotify: &spotify, ..inputs(&anchors, &similar, None, &none) };
+        let named: Vec<String> = lists(Some(&db), &inp).into_iter().filter(|l| l.source == Source::Spotify).flat_map(|l| l.songs.into_iter().map(|(s, _)| s.id)).collect();
+        assert_eq!(named, ["n", "w", "y"], "a nearby artist, a genre word, 15 years; never the rest");
+    }
+
+    #[test]
+    fn a_spotify_song_pushed_into_unrelated_seeds_radios_counts_less_unless_it_fits() {
+        let anchor = played(song("a", "Anchor", "Indie Rock", 2015), 0);
+        let hit = played(song("h", "Hit", "Pop", 2002), 0);
+        let fit = played(song("f", "Fit", "Indie Rock", 2014), 0);
+        let seeds: Vec<Song> = (0..5).map(|i| played(song(&format!("u{i}"), &format!("U{i}"), "Metal", 1985), 0)).collect();
+        let mut all = vec![anchor.clone(), hit.clone(), fit.clone()];
+        all.extend(seeds.iter().cloned());
+        let (_d, db) = library_with(&all);
+        let none = HashSet::new();
+        let anchors = [anchor.clone()];
+        let spotify = [hit.clone(), fit.clone()];
+        let similar = [vec![]];
+        let inp = Inputs { spotify: &spotify, ..inputs(&anchors, &similar, None, &none) };
+        let evidence = |db: &Library| -> Vec<(String, f32)> { lists(Some(db), &inp).into_iter().filter(|l| l.source == Source::Spotify).flat_map(|l| l.songs.into_iter().map(|(s, e)| (s.id, e))).collect() };
+        assert_eq!(evidence(&db), [("h".to_string(), rank_weight(0)), ("f".to_string(), rank_weight(1))], "nothing kept yet");
+        let now = super::super::playlog::now_ms();
+        for s in &seeds {
+            crate::deezer::store(&db, &format!("spotify_radio:{}", s.id), r#"["h","f"]"#, now);
+        }
+        let after = evidence(&db);
+        assert!(after[0].0 == "h" && after[0].1 < rank_weight(0) && after[0].1 > 0.0, "scored down, still there: {after:?}");
+        assert_eq!(after[1], ("f".to_string(), rank_weight(1)), "fits the anchor's genre and era");
     }
 
     #[test]

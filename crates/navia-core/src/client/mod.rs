@@ -5,6 +5,7 @@
 
 mod auth;
 mod form;
+mod login;
 pub mod models;
 pub mod native;
 
@@ -17,7 +18,7 @@ use serde_json::Value;
 use url::Url;
 
 pub use auth::Credentials;
-pub use form::FormPost;
+pub use form::{FormPost, content_type};
 pub use models::*;
 
 use crate::error::{Error, Result};
@@ -57,7 +58,6 @@ impl OfflineSwitch {
 pub const OFFLINE: &str = "offline";
 
 /// the client name Navia reports to the server (the `c` parameter). older builds sent "navia", so
-/// recognise it case-insensitively ([`is_navia_client`]).
 pub const CLIENT_NAME: &str = "Navia";
 /// The app's name wherever people read it. Only the wordmark is lowercase.
 pub const APP_DISPLAY_NAME: &str = "Navia";
@@ -264,8 +264,25 @@ impl Client {
     }
 
     /// a request for one of this client's URLs (cover art, a stream) with its own HTTP client.
-    pub(crate) async fn fetch(&self, url: &str) -> reqwest::RequestBuilder {
+    pub(crate) async fn fetch(&self, url: &str) -> Result<reqwest::RequestBuilder> {
         self.inner.form.request(&self.inner.http, url).await
+    }
+
+    pub(crate) async fn fetch_file(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let reply = request.send().await;
+        match &reply {
+            Ok(r) => self.inner.form.settle_reply(Some(r.status().as_u16()), &form::content_type(r.headers())),
+            Err(_) => self.inner.form.settle_reply(None, ""),
+        }
+        Ok(reply?)
+    }
+
+    pub fn login_refused(&self) -> bool {
+        self.inner.form.login_refused()
+    }
+
+    pub(crate) fn error_document(&self, endpoint: &str, content_type: &str, body: &[u8]) -> Option<Error> {
+        self.inner.form.error_document(endpoint, content_type, body)
     }
 
     pub fn credentials(&self) -> &Credentials {
@@ -341,6 +358,7 @@ impl Client {
     /// [`Self::endpoint_url`] with another client name (`c`).
     fn endpoint_url_as(&self, endpoint: &str, params: &[(&str, String)], client_name: &str) -> Result<Url> {
         self.inner.offline.check()?;
+        self.inner.form.check_login(endpoint)?;
         let cfg = &self.inner.config;
         let (token, salt) = cfg.credentials.token();
         let mut url = self
@@ -369,13 +387,19 @@ impl Client {
 
     async fn request_as(&self, endpoint: &'static str, params: &[(&str, String)], client_name: &str) -> Result<Value> {
         let url = self.endpoint_url_as(endpoint, params, client_name)?;
-        let response = self.fetch(url.as_str()).await.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus { status: status.as_u16(), endpoint: endpoint.to_string() });
+        let request = self.fetch(url.as_str()).await?;
+        let result = async {
+            let response = request.send().await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(Error::HttpStatus { status: status.as_u16(), endpoint: endpoint.to_string() });
+            }
+            let body = response.bytes().await?;
+            parse_envelope(endpoint, &body)
         }
-        let body = response.bytes().await?;
-        parse_envelope(endpoint, &body)
+        .await;
+        self.inner.form.settle(login::Verdict::of(&result));
+        result
     }
 
     /// A read. Retries transient failures with a short backoff.
@@ -427,13 +451,19 @@ impl Client {
             }
             form.finish()
         };
-        let response = self.inner.form.post_form(&self.inner.http, whole.as_str(), (url.as_str(), body)).await.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus { status: status.as_u16(), endpoint: endpoint.to_string() });
+        let request = self.inner.form.post_form(&self.inner.http, whole.as_str(), (url.as_str(), body)).await?;
+        let result = async {
+            let response = request.send().await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(Error::HttpStatus { status: status.as_u16(), endpoint: endpoint.to_string() });
+            }
+            let bytes = response.bytes().await?;
+            parse_envelope(endpoint, &bytes)
         }
-        let bytes = response.bytes().await?;
-        parse_envelope(endpoint, &bytes)
+        .await;
+        self.inner.form.settle(login::Verdict::of(&result));
+        result
     }
 
     async fn read_as<T: DeserializeOwned>(&self, endpoint: &'static str, key: &str, params: &[(&str, String)]) -> Result<T> {
@@ -444,7 +474,7 @@ impl Client {
     /// A `ping` request with no retries or error mapping, for the sign-in check in [`crate::connect`].
     pub(crate) async fn ping_request(&self) -> Result<reqwest::RequestBuilder> {
         let url = self.endpoint_url("ping", &[])?;
-        Ok(self.fetch(url.as_str()).await)
+        self.fetch(url.as_str()).await
     }
 
     // ---- reads --------------------------------------------------------------------------
@@ -901,7 +931,14 @@ impl Client {
         self.write("unstar", &[target.param()]).await.map(|_| ())
     }
 
-    /// `createPlaylist` with just a name. `None` if the server doesn't answer with the playlist.
+    pub async fn star_songs(&self, ids: &[String], on: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let params: Vec<(&str, String)> = ids.iter().map(|id| ("id", id.clone())).collect();
+        self.write(if on { "star" } else { "unstar" }, &params).await.map(|_| ())
+    }
+
     pub async fn create_playlist(&self, name: &str) -> Result<Option<Playlist>> {
         let response = self.write("createPlaylist", &[("name", name.to_string())]).await?;
         match response.get("playlist") {
@@ -1056,7 +1093,7 @@ mod display_name_tests {
 
     /// "Navia" and "navia", in any casing and with any marks, are Navia. Look-alikes aren't.
     #[test]
-    fn navia_is_recognised_in_any_casing() {
+    fn navia_is_recognized_in_any_casing() {
         assert_eq!(CLIENT_NAME, "Navia");
         for name in ["Navia", "navia", "NAVIA", " Navia ", "navia\u{200B}", &format!("Navia{SHARE_MARK}{CONTROL_MARK}{FOLLOW_MARK}"), &format!("navia{SHARE_MARK}{FOLLOW_MARK}")] {
             assert!(is_navia_client(name), "{name:?}");

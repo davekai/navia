@@ -20,6 +20,7 @@ pub mod processing;
 pub mod pulse;
 pub mod render;
 pub mod resample;
+pub mod sleep;
 pub mod stream;
 pub mod transition;
 

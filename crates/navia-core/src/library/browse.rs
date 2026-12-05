@@ -4,11 +4,12 @@
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
 
-use super::Library;
+use super::{Library, PERFORMER_SQL};
 use super::rows::SongOrder;
 use super::text::fts_query;
 use crate::client::{Album, Artist};
 use crate::error::{Error, Result};
+use crate::song_filters::{FilterId, FilterState, FilterValue};
 
 /// The order of an album list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,25 +97,33 @@ impl Library {
         })
     }
 
-    /// Album row ids in order, narrowed by a search string, a genre or a main artist when given.
-    pub fn album_order(&self, order: AlbumOrder, query: Option<&str>, genre: Option<&str>, artist_id: Option<&str>) -> Result<AlbumList> {
+    pub fn album_order(&self, order: AlbumOrder, query: Option<&str>, filters: &FilterState, artist_id: Option<&str>) -> Result<AlbumList> {
         let fts = query.filter(|q| !q.trim().is_empty()).and_then(fts_query);
-        let genre = genre.filter(|g| !g.is_empty());
+        let genres: Vec<&String> = match filters.get(FilterId::Genre) {
+            Some(FilterValue::List(picked)) => picked.iter().filter(|g| !g.is_empty()).collect(),
+            _ => Vec::new(),
+        };
         let mut sql = String::from("SELECT a.rowid, coalesce(json_extract(a.data, '$.songCount'), 0) FROM ");
         let mut values: Vec<Value> = Vec::new();
         sql.push_str(if fts.is_some() { "fts_album f JOIN album a ON a.rowid = f.rowid WHERE fts_album MATCH ?" } else { "album a WHERE 1" });
         if let Some(fts) = &fts {
             values.push(Value::Text(fts.clone()));
         }
-        if let Some(genre) = genre {
-            sql.push_str(" AND ");
-            sql.push_str(GENRE_MATCH_ALBUM);
-            values.push(Value::Text(genre.to_string()));
-            values.push(Value::Text(genre.to_string()));
+        if !genres.is_empty() {
+            sql.push_str(" AND (");
+            sql.push_str(&vec![GENRE_MATCH_ALBUM; genres.len()].join(" OR "));
+            sql.push(')');
+            for genre in genres {
+                values.push(Value::Text(genre.clone()));
+                values.push(Value::Text(genre.clone()));
+            }
         }
         if let Some(artist) = artist_id {
             sql.push_str(" AND a.artist_id = ?");
             values.push(Value::Text(artist.to_string()));
+        }
+        if filters.is_set(FilterId::Favorite) {
+            sql.push_str(" AND a.starred IS NOT NULL");
         }
         sql.push_str(" ORDER BY ");
         sql.push_str(order.clause());
@@ -164,7 +173,7 @@ impl Library {
     pub fn ranked_artists(&self, query: Option<&str>, limit: Option<u32>) -> Result<Vec<RankedArtist>> {
         let fts = query.filter(|q| !q.trim().is_empty()).and_then(fts_query);
         let from = if fts.is_some() { "fts_artist f JOIN artist a ON a.rowid = f.rowid" } else { "artist a" };
-        let filter = if fts.is_some() { "WHERE fts_artist MATCH ?" } else { "" };
+        let filter = if fts.is_some() { format!("WHERE fts_artist MATCH ? AND {PERFORMER_SQL}") } else { format!("WHERE {PERFORMER_SQL}") };
         let tail = if limit.is_some() { " LIMIT ?" } else { "" };
         let sql = format!(
             "SELECT a.rowid, a.data, coalesce(sum(al.play_count), 0) AS plays, count(al.id)
@@ -285,16 +294,47 @@ mod tests {
         (dir, lib)
     }
 
+    fn none() -> FilterState {
+        FilterState::default()
+    }
+
+    fn picks(genres: &[&str], favorites: bool) -> FilterState {
+        let mut s = FilterState::default();
+        for g in genres {
+            s.toggle_choice(FilterId::Genre, g);
+        }
+        if favorites {
+            s.set(FilterId::Favorite, Some(FilterValue::On));
+        }
+        s
+    }
+
     #[test]
     fn album_orders_and_filters() {
         let (_d, lib) = setup();
-        let plays = lib.album_order(AlbumOrder::MostPlayed, None, None, None).unwrap();
+        let plays = lib.album_order(AlbumOrder::MostPlayed, None, &none(), None).unwrap();
         assert_eq!(plays.total_songs, 30);
         let rows = lib.albums_by_rowid(&plays.rowids).unwrap();
         assert_eq!(rows.iter().map(|(_, a)| a.id.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
-        let by_ann = lib.album_order(AlbumOrder::Name, None, None, Some("ann")).unwrap();
+        let by_ann = lib.album_order(AlbumOrder::Name, None, &none(), Some("ann")).unwrap();
         assert_eq!(lib.albums_by_rowid(&by_ann.rowids).unwrap().iter().map(|(_, a)| a.name.as_str()).collect::<Vec<_>>(), ["Moo", "Zed"]);
-        assert_eq!(lib.album_order(AlbumOrder::Name, None, Some("Jazz"), None).unwrap().rowids.len(), 0);
+        assert_eq!(lib.album_order(AlbumOrder::Name, None, &picks(&["Jazz"], false), None).unwrap().rowids.len(), 0);
+    }
+
+    #[test]
+    fn album_order_keeps_only_favorites() {
+        let (_d, lib) = setup();
+        let names = |list: AlbumList| lib.albums_by_rowid(&list.rowids).unwrap().into_iter().map(|(_, a)| a.name).collect::<Vec<_>>();
+        assert!(lib.album_order(AlbumOrder::Name, None, &picks(&[], true), None).unwrap().rowids.is_empty());
+        lib.set_starred(StarTable::Album, "c", true).unwrap();
+        lib.set_starred(StarTable::Album, "a", true).unwrap();
+        let favorites = lib.album_order(AlbumOrder::Name, None, &picks(&[], true), None).unwrap();
+        assert_eq!(favorites.total_songs, 20);
+        assert_eq!(names(favorites), ["Moo", "Zed"]);
+        assert_eq!(names(lib.album_order(AlbumOrder::Name, None, &picks(&["Jazz", "Rock"], true), Some("ann")).unwrap()), ["Moo", "Zed"], "combines with any picked genre and an artist");
+        assert_eq!(names(lib.album_order(AlbumOrder::Name, Some("zed"), &picks(&[], true), None).unwrap()), ["Zed"]);
+        lib.set_starred(StarTable::Album, "a", false).unwrap();
+        assert_eq!(names(lib.album_order(AlbumOrder::MostPlayed, None, &picks(&[], true), None).unwrap()), ["Moo"]);
     }
 
     #[test]
@@ -315,6 +355,19 @@ mod tests {
         assert_eq!(lib.artist_by_name("ANN").unwrap().unwrap().id, "ann");
         assert_eq!(lib.ranked_artists(Some("bo"), None).unwrap().len(), 1);
         assert!(lib.starred_ids(StarTable::Artist).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ranked_artists_leave_out_songwriters() {
+        let (_d, lib) = setup();
+        let cur = lib.begin_sync("1", None, false).unwrap();
+        let roled = |id: &str, roles: &[&str]| Artist { id: id.into(), name: id.into(), roles: roles.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+        lib.apply_artists("1", &cur, 5, &[roled("singer", &["albumartist", "artist", "maincredit"]), roled("writer", &["composer", "lyricist"]), roled("guest", &["Artist"]), roled("plain", &[]), roled("blank", &[" "])]).unwrap();
+        let mut names: Vec<String> = lib.ranked_artists(None, None).unwrap().into_iter().map(|a| a.artist.name).collect();
+        names.sort();
+        assert_eq!(names, ["Ann", "Bob", "Cal", "blank", "guest", "plain", "singer"], "no roles at all keeps everyone");
+        assert!(lib.ranked_artists(Some("writer"), None).unwrap().is_empty());
+        assert_eq!(lib.ranked_artists(Some("singer"), None).unwrap().len(), 1);
     }
 
     #[test]

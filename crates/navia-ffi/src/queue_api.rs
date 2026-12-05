@@ -3,10 +3,10 @@
 //! can't drift apart. Durations come from the items the app passes in, or else the library.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use navia_core::audio::player::QueueItem as CoreQueueItem;
-use navia_core::play_queue::{Edit, Kind, ListUndo, PlayQueue};
+use navia_core::play_queue::{Edit, Kind, ListUndo, PlayQueue, SmartRequest};
 use navia_core::queue_order;
 
 use crate::{NaviaAutoplay, NaviaCore, NaviaPlayer, QueueItem, ShuffleStyle};
@@ -24,6 +24,7 @@ pub enum QueueKind {
     Queued,
     /// From outside the list, like Autoplay's songs, a followed song, or one played on its own.
     Other,
+    Recommended,
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -50,6 +51,7 @@ pub struct QueueView {
     pub list_left: u64,
     pub shuffle: bool,
     pub mixing: bool,
+    pub smart: bool,
     pub revision: u64,
 }
 
@@ -64,6 +66,7 @@ struct State {
 
 #[derive(uniffi::Object)]
 pub struct NaviaQueue {
+    me: Weak<NaviaQueue>,
     core: Arc<NaviaCore>,
     player: Arc<NaviaPlayer>,
     autoplay: Option<Arc<NaviaAutoplay>>,
@@ -74,7 +77,7 @@ pub struct NaviaQueue {
 impl NaviaCore {
     /// The queue model for `player`. `autoplay` gives Fewer Repeats this session's plays.
     pub fn make_queue(self: Arc<Self>, player: Arc<NaviaPlayer>, autoplay: Option<Arc<NaviaAutoplay>>) -> Arc<NaviaQueue> {
-        Arc::new(NaviaQueue { core: self, player, autoplay, state: Mutex::new(State { pq: PlayQueue::new(), holding: false, durations: HashMap::new(), undo: None, saved_revision: None }) })
+        Arc::new_cyclic(|me| NaviaQueue { me: me.clone(), core: self, player, autoplay, state: Mutex::new(State { pq: PlayQueue::new(), holding: false, durations: HashMap::new(), undo: None, saved_revision: None }) })
     }
 }
 
@@ -133,6 +136,22 @@ impl NaviaQueue {
                 Edit::JumpTo(index) => player.jump_to(index),
             }
         }
+        self.ask_smart(st);
+    }
+
+    fn ask_smart(&self, st: &mut State) {
+        if st.holding {
+            return;
+        }
+        let Some(request) = st.pq.smart_request() else { return };
+        let Some(me) = self.me.upgrade() else { return };
+        let (client, db) = (self.core.client.clone(), self.core.db.clone());
+        self.core.spawn(async move {
+            let ids = smart_picks(&client, &db, &request).await;
+            let mut st = me.state.lock().unwrap();
+            let edits = st.pq.apply_smart(&request, ids);
+            me.apply(&mut st, edits, 0, false);
+        });
     }
 
     fn edit(&self, f: impl FnOnce(&mut PlayQueue<String>) -> Vec<Edit<String>>) {
@@ -157,10 +176,15 @@ impl NaviaQueue {
                     Kind::List => QueueKind::List,
                     Kind::Queued => QueueKind::Queued,
                     Kind::Other => QueueKind::Other,
+                    Kind::Recommended => QueueKind::Recommended,
                 },
             })
             .collect();
-        QueueView { entries, pos: q.pos() as u64, queued_run: q.queued_run() as u64, current_queued: q.current_queued(), other_tail: q.other_tail() as u64, unfed: q.unfed() as u64, list_left: q.list_left() as u64, shuffle: q.shuffle(), mixing: q.mixing(), revision: q.revision() }
+        QueueView { entries, pos: q.pos() as u64, queued_run: q.queued_run() as u64, current_queued: q.current_queued(), other_tail: q.other_tail() as u64, unfed: q.unfed() as u64, list_left: q.list_left() as u64, shuffle: q.shuffle(), mixing: q.mixing(), smart: q.smart(), revision: q.revision() }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.state.lock().unwrap().pq.revision()
     }
 
     /// While a station plays or someone is followed, edits wait for the queue to come back.
@@ -215,8 +239,19 @@ impl NaviaQueue {
         self.edit(|q| q.set_shuffle(on));
     }
 
-    /// Computes and applies the pending shuffle. It reads every song's recency, so call it off the main thread. Returns
-    /// true when a mix was applied.
+    pub fn set_smart(&self, on: bool) {
+        self.edit(|q| q.set_smart(on));
+    }
+
+    pub fn keep_recommended(&self, entry_id: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let kept = st.pq.keep_recommended(entry_id);
+        if kept {
+            self.ask_smart(&mut st);
+        }
+        kept
+    }
+
     pub fn mix(&self, style: ShuffleStyle) -> bool {
         let style = match style {
             ShuffleStyle::FewerRepeats => queue_order::ShuffleStyle::FewerRepeats,
@@ -437,4 +472,9 @@ impl NaviaQueue {
         st.saved_revision = Some(st.pq.revision());
         true
     }
+}
+
+async fn smart_picks(client: &navia_core::client::Client, db: &navia_core::library::Library, request: &SmartRequest<String>) -> Vec<String> {
+    let list: Vec<navia_core::client::Song> = request.list.iter().filter_map(|id| db.song(id).ok().flatten()).collect();
+    navia_core::smart_shuffle::picks(client, db, &list, &request.exclude, request.want).await.into_iter().map(|s| s.id).collect()
 }

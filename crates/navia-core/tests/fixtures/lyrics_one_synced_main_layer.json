@@ -1,0 +1,271 @@
+{
+ "lyricsList": {
+  "structuredLyrics": [
+   {
+    "displayArtist": "Test Artist • Guest Singer",
+    "displayTitle": "Made-Up Song (feat Guest Singer)",
+    "kind": "main",
+    "lang": "xxx",
+    "line": [
+     {
+      "start": 18920,
+      "value": "Hey"
+     },
+     {
+      "start": 28830,
+      "value": "Line 1 of the river and the static"
+     },
+     {
+      "start": 30960,
+      "value": "Line 2 of the paper and the river"
+     },
+     {
+      "start": 33900,
+      "value": "Line 3 of the window and the harbor"
+     },
+     {
+      "start": 37910,
+      "value": "Line 4 of the echo and the compass"
+     },
+     {
+      "start": 39340,
+      "value": "Line 5 of the lantern and the garden"
+     },
+     {
+      "start": 41800,
+      "value": "Line 6 of the garden and the candle"
+     },
+     {
+      "start": 45840,
+      "value": "Line 7 of the silver and the echo"
+     },
+     {
+      "start": 50420,
+      "value": "Line 8 of the harbor and the velvet"
+     },
+     {
+      "start": 52580,
+      "value": "Line 9 of the meadow and the paper"
+     },
+     {
+      "start": 54510,
+      "value": "Line 10 of the static and the meadow"
+     },
+     {
+      "start": 56930,
+      "value": "Line 11 of the velvet and the morning"
+     },
+     {
+      "start": 58930,
+      "value": "Line 12 of the orbit and the silver"
+     },
+     {
+      "start": 60930,
+      "value": "Line 13 of the candle and the thunder"
+     },
+     {
+      "start": 62910,
+      "value": "Line 14 of the thunder and the lantern"
+     },
+     {
+      "start": 67940,
+      "value": "Line 15 of the compass and the orbit"
+     },
+     {
+      "start": 71890,
+      "value": "Line 16 of the morning and the window"
+     },
+     {
+      "start": 76010,
+      "value": "Line 17 of the river and the static"
+     },
+     {
+      "start": 79990,
+      "value": "Line 18 of the paper and the river"
+     },
+     {
+      "start": 81980,
+      "value": "Line 19 of the window and the harbor"
+     },
+     {
+      "start": 83960,
+      "value": "Line 20 of the echo and the compass"
+     },
+     {
+      "start": 85950,
+      "value": "Line 21 of the lantern and the garden"
+     },
+     {
+      "start": 87990,
+      "value": "Line 22 of the garden and the candle"
+     },
+     {
+      "start": 89940,
+      "value": "Line 23 of the silver and the echo"
+     },
+     {
+      "start": 91910,
+      "value": "Line 24 of the harbor and the velvet"
+     },
+     {
+      "start": 93990,
+      "value": "Line 25 of the meadow and the paper"
+     },
+     {
+      "start": 96360,
+      "value": "Line 26 of the static and the meadow"
+     },
+     {
+      "start": 97820,
+      "value": "Line 27 of the velvet and the morning"
+     },
+     {
+      "start": 102030,
+      "value": "Line 28 of the orbit and the silver"
+     },
+     {
+      "start": 105850,
+      "value": "Line 29 of the candle and the thunder"
+     },
+     {
+      "start": 109990,
+      "value": "Line 30 of the thunder and the lantern"
+     },
+     {
+      "start": 113950,
+      "value": "Line 31 of the compass and the orbit"
+     },
+     {
+      "start": 117890,
+      "value": "Line 32 of the morning and the window"
+     },
+     {
+      "start": 121850,
+      "value": "Line 33 of the river and the static"
+     },
+     {
+      "start": 125840,
+      "value": "Line 34 of the paper and the river"
+     },
+     {
+      "start": 131990,
+      "value": "Line 35 of the window and the harbor"
+     },
+     {
+      "start": 135890,
+      "value": "Line 36 of the echo and the compass"
+     },
+     {
+      "start": 139860,
+      "value": "Line 37 of the lantern and the garden"
+     },
+     {
+      "start": 143840,
+      "value": "Line 38 of the garden and the candle"
+     },
+     {
+      "start": 147920,
+      "value": "Line 39 of the silver and the echo"
+     },
+     {
+      "start": 151930,
+      "value": "Line 40 of the harbor and the velvet"
+     },
+     {
+      "start": 155970,
+      "value": "Line 41 of the meadow and the paper"
+     },
+     {
+      "start": 159850,
+      "value": "Line 42 of the static and the meadow"
+     },
+     {
+      "start": 161950,
+      "value": "Line 43 of the velvet and the morning"
+     },
+     {
+      "start": 164700,
+      "value": "Line 44 of the orbit and the silver"
+     },
+     {
+      "start": 167970,
+      "value": "Line 45 of the candle and the thunder"
+     },
+     {
+      "start": 169900,
+      "value": "Line 46 of the thunder and the lantern"
+     },
+     {
+      "start": 172300,
+      "value": "Line 47 of the compass and the orbit"
+     },
+     {
+      "start": 173860,
+      "value": "Line 48 of the morning and the window"
+     },
+     {
+      "start": 175890,
+      "value": "Line 49 of the river and the static"
+     },
+     {
+      "start": 177980,
+      "value": "Line 50 of the paper and the river"
+     },
+     {
+      "start": 181830,
+      "value": "Line 51 of the window and the harbor"
+     },
+     {
+      "start": 185930,
+      "value": "Line 52 of the echo and the compass"
+     },
+     {
+      "start": 189870,
+      "value": "Line 53 of the lantern and the garden"
+     },
+     {
+      "start": 193870,
+      "value": "Line 54 of the garden and the candle"
+     },
+     {
+      "start": 197850,
+      "value": "Line 55 of the silver and the echo"
+     },
+     {
+      "start": 201860,
+      "value": "Line 56 of the harbor and the velvet"
+     },
+     {
+      "start": 205820,
+      "value": "Line 57 of the meadow and the paper"
+     },
+     {
+      "start": 209960,
+      "value": "Line 58 of the static and the meadow"
+     },
+     {
+      "start": 212980,
+      "value": "Line 59 of the velvet and the morning"
+     },
+     {
+      "start": 215860,
+      "value": "Line 60 of the orbit and the silver"
+     },
+     {
+      "start": 219950,
+      "value": "Line 61 of the candle and the thunder"
+     },
+     {
+      "start": 223830,
+      "value": "Line 62 of the thunder and the lantern"
+     },
+     {
+      "start": 230540,
+      "value": ""
+     }
+    ],
+    "synced": true
+   }
+  ]
+ }
+}

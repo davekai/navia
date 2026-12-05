@@ -76,7 +76,7 @@ async fn setup() -> Setup {
 }
 
 fn ext<'a>(deezer: &'a Deezer, lb: &'a ListenBrainz) -> Externals<'a> {
-    Externals { deezer, listenbrainz: lb }
+    Externals { deezer, listenbrainz: lb, spotify: None }
 }
 
 fn fakes(s: &Setup) -> (Deezer, ListenBrainz) {

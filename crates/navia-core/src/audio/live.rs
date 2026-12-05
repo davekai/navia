@@ -91,7 +91,7 @@ impl TrackOpener for LiveOpener {
             }
             drop(state);
             if !alive() {
-                return Err(Error::Cancelled);
+                return Err(Error::Canceled);
             }
             if Instant::now() >= deadline {
                 break;
@@ -107,7 +107,7 @@ impl TrackOpener for LiveOpener {
         }
         let opened = Decoder::open_source(&TrackSource::Live(shared.clone()));
         if !alive() {
-            return Err(Error::Cancelled);
+            return Err(Error::Canceled);
         }
         Ok((opened.map_err(|_| station_err("the station's stream format can't be played"))?, 0))
     }
@@ -144,7 +144,7 @@ fn connect(client: &Client, start: &str, alive: &dyn Fn() -> bool) -> Result<(Re
     let mut url = start.to_string();
     for _ in 0..4 {
         if !alive() {
-            return Err(Error::Cancelled);
+            return Err(Error::Canceled);
         }
         let resp = client.get(&url).header("Icy-MetaData", "1").send().map_err(friendly_net)?;
         let status = resp.status();
@@ -212,7 +212,7 @@ impl LiveState {
 pub struct LiveShared {
     state: Mutex<LiveState>,
     cond: Condvar,
-    cancelled: AtomicBool,
+    canceled: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveShared {
@@ -223,12 +223,12 @@ impl std::fmt::Debug for LiveShared {
 
 impl LiveShared {
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.canceled.store(true, Ordering::Release);
         self.cond.notify_all();
     }
 
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+    fn canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
     }
 
     fn fail(&self, message: String) {
@@ -240,7 +240,7 @@ impl LiveShared {
     fn push(&self, data: &[u8]) -> bool {
         let mut state = self.state.lock().expect("live state");
         loop {
-            if self.cancelled() {
+            if self.canceled() {
                 return false;
             }
             if state.buf.len() + data.len() <= BUFFER_CAP {
@@ -276,7 +276,7 @@ fn pump(shared: Arc<LiveShared>, client: Client, url: String, first: Response, m
     let mut reconnects = 0u32;
     let mut delivered = 0u64;
     loop {
-        if shared.cancelled() || session.load(Ordering::Acquire) != id {
+        if shared.canceled() || session.load(Ordering::Acquire) != id {
             return;
         }
         let outcome = resp.read(&mut buf);
@@ -302,7 +302,7 @@ fn pump(shared: Arc<LiveShared>, client: Client, url: String, first: Response, m
                 reconnects += 1;
                 delivered = 0;
                 thread::sleep(Duration::from_millis(600 * u64::from(reconnects)));
-                if shared.cancelled() {
+                if shared.canceled() {
                     return;
                 }
                 match client.get(&url).header("Icy-MetaData", "1").send() {
@@ -450,8 +450,8 @@ impl Read for LiveReader {
                 self.shared.cond.notify_all();
                 return Ok(n);
             }
-            if self.shared.cancelled() {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+            if self.shared.canceled() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "canceled"));
             }
             if let Some(message) = state.error.clone() {
                 return Err(io::Error::other(message));

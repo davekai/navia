@@ -21,6 +21,7 @@ const ARTIST_KEEP_MS: i64 = 90 * DAY_MS;
 const ARTIST_MISS_KEEP_MS: i64 = 7 * DAY_MS;
 const RELATED_KEEP_MS: i64 = 7 * DAY_MS;
 const TOP_KEEP_MS: i64 = 7 * DAY_MS;
+const FANS_KEEP_MS: i64 = 30 * DAY_MS;
 const RADIO_FRESH_MS: i64 = 3_600_000;
 const RADIO_DRAWS: usize = 3;
 /// Top tracks asked per artist.
@@ -125,7 +126,30 @@ pub fn kept_related(db: &Library, artist_name: &str) -> Vec<String> {
     stored(db, &format!("related:{id}")).and_then(|(_, v)| serde_json::from_str(&v).ok()).unwrap_or_default()
 }
 
-/// An artist's top tracks, cached 7 days.
+pub async fn fans(db: &Library, deezer: &Deezer, name: &str, deadline: Instant) -> Option<u64> {
+    let k = format!("fans:{}", key(name));
+    let now = now_ms();
+    let stale = match kept(db, &k, FANS_KEEP_MS, now) {
+        Ok(v) => return v.parse().ok(),
+        Err(stale) => stale.and_then(|v| v.parse().ok()),
+    };
+    let found = match artist(db, deezer, name, deadline).await {
+        Some(id) => deezer.artist_fans(id, deadline).await.ok(),
+        None => stored(db, &format!("artist:{}", key(name))).filter(|(_, v)| v.is_empty()).map(|_| 0),
+    };
+    match found {
+        Some(f) => {
+            store(db, &k, &f.to_string(), now);
+            Some(f)
+        }
+        None => stale,
+    }
+}
+
+pub fn kept_fans(db: &Library, name: &str) -> Option<u64> {
+    stored(db, &format!("fans:{}", key(name))).and_then(|(_, v)| v.parse().ok())
+}
+
 pub async fn top(db: &Library, deezer: &Deezer, artist: u64, deadline: Instant) -> Vec<DeezerTrack> {
     let k = format!("top:{artist}");
     let now = now_ms();

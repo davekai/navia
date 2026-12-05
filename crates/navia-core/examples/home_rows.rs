@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ranked: Vec<_> = library.ranked_artists(None, Some(200))?.into_iter().filter(|a| a.plays > 0).collect();
     println!("Top artists: {}", names(ranked.iter().take(12).map(|a| format!("{} {}", a.artist.name, a.plays))));
     println!("World of: {}", ranked.iter().find(|a| a.own_albums >= 4).map_or("-".into(), |a| a.artist.name.clone()));
-    let most = library.album_order(AlbumOrder::MostPlayed, None, None, None)?;
+    let most = library.album_order(AlbumOrder::MostPlayed, None, &Default::default(), None)?;
     let most: Vec<_> = library.albums_by_rowid(&most.rowids[..most.rowids.len().min(10)])?.into_iter().filter(|(_, a)| a.play_count.unwrap_or(0) > 0).collect();
     println!("Most Played: {}", names(most.iter().map(|(_, a)| format!("{} ({})", a.name, a.play_count.unwrap_or(0)))));
 
@@ -48,11 +48,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n== Recent taste (after), {:?}, computed in {:.1} ms", t.source, started.elapsed().as_secs_f64() * 1000.0);
     let artists = library.taste_artists(Some(12))?;
     println!("Top artists: {}", names(artists.iter().map(|a| format!("{} {:.1}", a.artist.name, a.score))));
-    let day = taste::local_day(taste::now_unix());
     let candidates: Vec<String> = t.world_of_candidates().iter().map(|a| a.id.clone()).collect();
     let artist_name = |id: &str| library.artist(id).ok().flatten().map_or(id.to_string(), |a| a.name);
     println!("World of candidates: {}", names(candidates.iter().map(|id| artist_name(id))));
-    println!("World of, today and the next 5 days: {}", names((0..6).map(|d| t.world_of(day + d).map_or("-".into(), |a| artist_name(&a.id)))));
+    let turn = library.home_turn()?;
+    println!("World of, this turn and the next 7: {}", names((0..8).map(|n| t.world_of(turn + n).map_or("-".into(), |a| artist_name(&a.id)))));
     let albums = library.taste_albums(Some(10))?;
     println!("Most Played: {}", names(albums.iter().map(|(_, a)| a.name.clone())));
     let song_titles = |rows: &[u32]| names(library.songs_by_rowid(rows).unwrap_or_default().into_iter().map(|(_, s)| format!("{} - {}", s.title, s.artist.unwrap_or_default())));
@@ -60,8 +60,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("On Repeat: {}", song_titles(&t.on_repeat));
     println!("Back in Rotation: {}", names(library.artists_by_rowid(&t.back_in_rotation)?.into_iter().map(|(_, a)| a.name)));
     println!("From Your Top Artists: {}", names(library.deep_cuts(40, 8)?.into_iter().map(|a| format!("{} ({})", a.name, a.artist.unwrap_or_default()))));
-    println!("Because seeds today: {}", names(t.because_seeds(day).iter().map(|a| artist_name(&a.id))));
-    match taste::refresh_because(&client, &library, day).await? {
+    println!("Because seeds this turn: {}", names(t.because_seeds(turn).iter().map(|a| artist_name(&a.id))));
+    match taste::refresh_because(&client, &library, taste::local_day(taste::now_unix())).await? {
         Because::Ready { seed, artists } => {
             let seed = library.artists_by_rowid(&[seed])?.into_iter().next().map(|(_, a)| a.name).unwrap_or_default();
             println!("Because you've been playing {seed}: {}", names(library.artists_by_rowid(&artists)?.into_iter().map(|(_, a)| a.name)));

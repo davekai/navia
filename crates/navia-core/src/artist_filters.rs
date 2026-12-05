@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
-use crate::client::models::{ArtistRef, NamedRef, lenient_vec};
+use crate::album_filters::album_genres;
+use crate::client::models::{ArtistRef, lenient_vec};
 use crate::client::{Album, Artist};
 use crate::song_filters::{ADDED, DAY_MS, FilterId, FilterKind, FilterOption, FilterSource, FilterSpec, FilterState, FilterValue, MatchContext, OptionLabel, PLAYS, list, n_};
 
@@ -101,22 +102,6 @@ pub struct ArtistFilterBuilder {
     album_list: Vec<String>,
 }
 
-/// An album's genres, from OpenSubsonic `genres` or else its single genre.
-fn album_genres(a: &Album) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for g in a.genres.iter().map(|g: &NamedRef| g.name.trim()) {
-        if !g.is_empty() && !out.iter().any(|n| n == g) {
-            out.push(g.to_owned());
-        }
-    }
-    if out.is_empty()
-        && let Some(g) = a.genre.as_deref().map(str::trim).filter(|g| !g.is_empty())
-    {
-        out.push(g.to_owned());
-    }
-    out
-}
-
 impl ArtistFilterBuilder {
     fn name(&mut self, name: &str) -> Name {
         if let Some(&id) = self.name_ids.get(name) {
@@ -139,7 +124,7 @@ impl ArtistFilterBuilder {
     }
 
     pub fn add_artist(&mut self, a: &Artist) {
-        if a.id.is_empty() || self.by_id.contains_key(&a.id) {
+        if a.id.is_empty() || !a.is_performer() || self.by_id.contains_key(&a.id) {
             return;
         }
         self.by_id.insert(a.id.clone(), self.index.artists.len() as u32);
@@ -368,11 +353,12 @@ mod tests {
         b.add_artist(&artist("a", &["albumartist", "artist"], false));
         b.add_artist(&artist("b", &["artist"], true));
         b.add_artist(&artist("c", &[], false));
+        b.add_artist(&artist("w", &["composer", "lyricist"], false));
         b.add_album(&album("x", "a", &["Rock", "Pop"], "2026-01-01T00:00:00Z"));
         b.add_album(&album("y", "a", &["Rock"], "2020-01-01T00:00:00Z"));
         b.add_song(1, &song("x", &["a"], 3));
         b.add_song(2, &song("x", &["a", "b"], 0));
-        b.add_song(3, &song("y", &["a"], 0));
+        b.add_song(3, &song("y", &["a", "w"], 0));
         b.finish()
     }
 
@@ -412,6 +398,7 @@ mod tests {
         assert_eq!(index.counts("b"), Some(ArtistCounts { albums: 1, songs: 1 }), "featured on one song of one album");
         assert_eq!(index.counts("c"), Some(ArtistCounts { albums: 0, songs: 0 }));
         assert_eq!(index.counts("nobody"), None);
+        assert_eq!(index.counts("w"), None, "songwriters aren't listed");
     }
 
     #[test]

@@ -55,7 +55,7 @@ async fn setup(opted_in: bool) -> Setup {
 static NO_LISTENBRAINZ: std::sync::LazyLock<navia_core::listenbrainz::ListenBrainz> = std::sync::LazyLock::new(|| navia_core::listenbrainz::ListenBrainz::new("http://127.0.0.1:9"));
 
 fn ext(deezer: &Deezer) -> Externals<'_> {
-    Externals { deezer, listenbrainz: &NO_LISTENBRAINZ }
+    Externals { deezer, listenbrainz: &NO_LISTENBRAINZ, spotify: None }
 }
 
 fn fast(deezer: &MockServer) -> Deezer {

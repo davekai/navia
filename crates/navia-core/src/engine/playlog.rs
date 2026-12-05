@@ -108,6 +108,10 @@ impl PlayEvent {
     pub fn late_skip(&self) -> bool {
         self.ended == Some(Ended::Skipped) && self.heard_ms.unwrap_or(0) >= EARLY_SKIP_MS
     }
+
+    pub fn heard(&self) -> bool {
+        self.completed() || self.ended.is_some() && self.heard_ms.unwrap_or(0) >= EARLY_SKIP_MS
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -225,6 +229,37 @@ pub fn events_since(db: &Library, since_ms: i64) -> crate::Result<Vec<PlayEvent>
         let rows = st.query_map([since_ms], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
+}
+
+pub fn events_from_row(db: &Library, first_id: i64) -> crate::Result<Vec<PlayEvent>> {
+    db.read(|c| {
+        let mut st = c.prepare(&format!("SELECT {EVENT_COLUMNS} FROM play_event WHERE id >= ?1 ORDER BY id"))?;
+        let rows = st.query_map([first_id], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+pub fn last_row(db: &Library) -> i64 {
+    db.read(|c| Ok(c.query_row("SELECT coalesce(max(id), 0) FROM play_event", [], |r| r.get(0))?)).unwrap_or(0)
+}
+
+pub fn refresh_seeds(db: &Library, now: i64, playing: Option<&str>, limit: usize) -> Vec<String> {
+    let events = current_session(db, now).and_then(|s| session_events(db, s).ok()).unwrap_or_default();
+    refresh_seeds_from(&events, playing, limit)
+}
+
+pub fn refresh_seeds_from(events: &[PlayEvent], playing: Option<&str>, limit: usize) -> Vec<String> {
+    let mut out: Vec<String> = playing.filter(|p| !p.is_empty()).map(str::to_string).into_iter().collect();
+    for e in events.iter().rev() {
+        if out.len() >= limit {
+            break;
+        }
+        if e.origin != Origin::Along && e.heard() && !out.contains(&e.song_id) {
+            out.push(e.song_id.clone());
+        }
+    }
+    out.truncate(limit);
+    out
 }
 
 /// The plays of one session, oldest first.

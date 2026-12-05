@@ -39,7 +39,7 @@ const REFILL_WAIT_PLAYING: Duration = Duration::from_millis(100);
 const REFILL_WAIT_PAUSED: Duration = Duration::from_secs(1);
 
 /// How the output sample rate relates to the track's sample rate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputMode {
     /// Bit-perfect: the device follows the track. A rate change forces a device reopen.
     FollowTrack,
@@ -52,7 +52,7 @@ pub enum OutputMode {
 
 impl OutputMode {
     /// Whether a stream already at `rate` may stay there under this mode.
-    fn accepts(&self, rate: u32) -> bool {
+    pub(crate) fn accepts(&self, rate: u32) -> bool {
         match self {
             OutputMode::FollowTrack => true,
             OutputMode::FixedRate(r) => *r == rate,
@@ -850,7 +850,7 @@ impl Worker {
             self.poll()?;
             match job.rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Ok(opened)) => return Ok(Some(opened)),
-                Ok(Err(Error::Cancelled)) => {
+                Ok(Err(Error::Canceled)) => {
                     self.wait_for_interrupt()?;
                     return Ok(None);
                 }
@@ -972,7 +972,7 @@ impl Worker {
             }
             match decoder.seek_ms(ms) {
                 Ok(()) => return Ok(Some(ms)),
-                Err(Error::Cancelled) => match self.wait_for_interrupt() {
+                Err(Error::Canceled) => match self.wait_for_interrupt() {
                     Err(Interrupt::Leave(leave)) => return Err(leave),
                     Err(Interrupt::Seek(next)) | Err(Interrupt::Resume(next)) => ms = next,
                     // Interrupted with nothing to follow, so reopen the track at the target.
@@ -1071,7 +1071,7 @@ impl Worker {
             match decoder.next_block(&mut block) {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(Error::Cancelled) => {
+                Err(Error::Canceled) => {
                     self.wait_for_interrupt()?;
                     break;
                 }

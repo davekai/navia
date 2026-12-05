@@ -192,3 +192,63 @@ fn a_click_follows_the_songs_rate_with_a_crossfade() {
 fn a_click_follows_the_songs_rate_without_a_crossfade() {
     a_click_follows_the_songs_rate(0);
 }
+
+struct MovingDefault {
+    capture: CaptureBackend,
+    rates: Arc<Mutex<Vec<(u32, u32)>>>,
+    opens: Arc<Mutex<Vec<(Option<String>, u32)>>>,
+}
+
+impl OutputBackend for MovingDefault {
+    fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
+        Ok(vec![DeviceInfo { id: "default".into(), name: "Default".into(), is_default: true }])
+    }
+    fn caps(&self, _device: Option<&str>) -> Result<DeviceCaps> {
+        let rates = self.rates.lock().unwrap().clone();
+        Ok(DeviceCaps { default_rate: rates[0].0, rates })
+    }
+    fn open(&mut self, device: Option<&str>, rate: u32, core: Arc<Mutex<RenderCore>>) -> Result<Box<dyn OutputHandle>> {
+        self.opens.lock().unwrap().push((device.map(str::to_string), rate));
+        if !self.rates.lock().unwrap().iter().any(|(lo, hi)| (*lo..=*hi).contains(&rate)) {
+            return Err(Error::Audio(format!("device doesn't support {rate} Hz")));
+        }
+        self.capture.open(device, rate, core)
+    }
+}
+
+#[test]
+fn a_new_default_with_other_rates_plays_after_a_pause() {
+    let dir = tempdir("moving");
+    write_wav(&dir.join("a.wav"), &synth(44_100 * 6, 44_100, 0.1), 44_100);
+    let files = [("a".to_string(), dir.join("a.wav"))].into();
+    let rates = Arc::new(Mutex::new(vec![(44_100, 44_100), (48_000, 48_000)]));
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let capture = CaptureBackend { speed: 1.0, rates: (8_000, 384_000), default_rate: 48_000, ..Default::default() };
+    let backend = MovingDefault { capture, rates: rates.clone(), opens: opens.clone() };
+    let config = PlayerConfig { idle_close_after: Duration::from_millis(100), ..Default::default() };
+    let player = Player::with_backend(Arc::new(FileResolver(files)), Box::new(backend), config).unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = errors.clone();
+    player.add_listener(move |e| {
+        if matches!(e, PlayerEvent::Error(_) | PlayerEvent::OutputError { .. }) {
+            sink.lock().unwrap().push(e.clone());
+        }
+    });
+    player.set_queue(vec![QueueItem::new("a".into(), None)], 0, 0, false);
+    assert!(wait_for(Duration::from_secs(5), || player.snapshot().position_ms > 300), "a didn't play");
+    player.pause();
+    let closed_at = opens.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(400));
+
+    *rates.lock().unwrap() = vec![(48_000, 48_000), (96_000, 96_000)];
+    player.sync();
+    let paused_at = player.snapshot().position_ms;
+    player.play();
+    assert!(wait_for(Duration::from_secs(5), || player.snapshot().position_ms > paused_at + 300), "no play after the default changed: {:?} {:?}", opens.lock().unwrap(), errors.lock().unwrap());
+    player.sync();
+    assert_eq!(player.snapshot().output_rate, 48_000);
+    let reopened: Vec<u32> = opens.lock().unwrap()[closed_at..].iter().map(|(_, r)| *r).collect();
+    assert_eq!(reopened, [48_000], "the new default was asked for {reopened:?}");
+    assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -14,6 +14,8 @@ use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
 
 use super::{API_VERSION, CLIENT_NAME, OfflineSwitch};
+use super::login::{LoginGate, Verdict};
+use crate::error::{Error, Result};
 
 const UNKNOWN: u8 = 0;
 const GET: u8 = 1;
@@ -25,7 +27,6 @@ const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 const FORM: &str = "application/x-www-form-urlencoded";
 
-/// shared by a client, its copies, and the streams and downloads made from it.
 #[derive(Clone)]
 pub struct FormPost(Arc<Inner>);
 
@@ -37,6 +38,7 @@ struct Inner {
     asking: tokio::sync::Mutex<()>,
     asking_blocking: Mutex<()>,
     offline: OfflineSwitch,
+    login: LoginGate,
 }
 
 /// what an extension list said, or that it said nothing usable.
@@ -47,7 +49,7 @@ enum Answer {
 
 impl FormPost {
     pub(crate) fn new(rest_base: String, offline: OfflineSwitch) -> Self {
-        Self(Arc::new(Inner { rest_base, state: AtomicU8::new(UNKNOWN), unanswered_at: Mutex::new(None), asking: Default::default(), asking_blocking: Mutex::new(()), offline }))
+        Self(Arc::new(Inner { rest_base, state: AtomicU8::new(UNKNOWN), unanswered_at: Mutex::new(None), asking: Default::default(), asking_blocking: Mutex::new(()), offline, login: LoginGate::default() }))
     }
 
     /// `None` until the server's extension list was read.
@@ -63,6 +65,39 @@ impl FormPost {
         self.0.state.store(if on { POST } else { GET }, Ordering::Release);
     }
 
+    pub fn login_refused(&self) -> bool {
+        self.0.login.refused()
+    }
+
+    pub(crate) fn settle(&self, verdict: Verdict) {
+        self.0.login.settle(verdict);
+    }
+
+    pub(crate) fn settle_reply(&self, status: Option<u16>, content_type: &str) {
+        match status {
+            Some(200..300) if content_type.contains("json") => {}
+            Some(200..300) => self.settle(Verdict::Accepted),
+            _ => self.settle(Verdict::Unknown),
+        }
+    }
+
+    pub(crate) fn error_document(&self, endpoint: &str, content_type: &str, body: &[u8]) -> Option<Error> {
+        if !content_type.contains("json") {
+            return None;
+        }
+        let envelope = super::parse_envelope(endpoint, body);
+        self.settle(Verdict::of(&envelope));
+        envelope.err()
+    }
+
+    pub(crate) fn check_login(&self, endpoint: &str) -> Result<()> {
+        self.0.login.check(endpoint)
+    }
+
+    pub fn is_api(&self, url: &str) -> bool {
+        url.starts_with(&self.0.rest_base)
+    }
+
     /// the URL without its query and the query as a form body, when this URL should go as a POST.
     fn split<'a>(&self, url: &'a str) -> Option<(&'a str, &'a str)> {
         if self.0.state.load(Ordering::Acquire) != POST || !url.starts_with(&self.0.rest_base) {
@@ -71,32 +106,38 @@ impl FormPost {
         url.split_once('?')
     }
 
-    /// a request for `url` with the async client: a POST form when the server takes one.
-    pub async fn request(&self, http: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    pub async fn request(&self, http: &reqwest::Client, url: &str) -> Result<reqwest::RequestBuilder> {
         self.learn(http).await;
-        match self.split(url) {
+        if url.starts_with(&self.0.rest_base) {
+            self.0.login.turn(endpoint_name(url)).await?;
+        }
+        Ok(match self.split(url) {
             Some((path, body)) => http.post(path).header(CONTENT_TYPE, FORM).body(body.to_string()),
             None => http.get(url),
-        }
+        })
     }
 
     /// [`Self::request`] for a blocking client. never call it on an async runtime's thread.
-    pub fn request_blocking(&self, http: &reqwest::blocking::Client, url: &str) -> reqwest::blocking::RequestBuilder {
+    pub fn request_blocking(&self, http: &reqwest::blocking::Client, url: &str) -> Result<reqwest::blocking::RequestBuilder> {
         self.learn_blocking(http);
-        match self.split(url) {
+        if url.starts_with(&self.0.rest_base) {
+            self.0.login.turn_blocking(endpoint_name(url))?;
+        }
+        Ok(match self.split(url) {
             Some((path, body)) => http.post(path).header(CONTENT_TYPE, FORM).body(body.to_string()),
             None => http.get(url),
-        }
+        })
     }
 
     /// a POST of `url`'s parameters as a form when the server takes one. otherwise the URL is sent
     /// as is and `fallback` is the form body, as servers without `formPost` still read a POST form.
-    pub(crate) async fn post_form(&self, http: &reqwest::Client, url: &str, fallback: (&str, String)) -> reqwest::RequestBuilder {
+    pub(crate) async fn post_form(&self, http: &reqwest::Client, url: &str, fallback: (&str, String)) -> Result<reqwest::RequestBuilder> {
         self.learn(http).await;
-        match self.split(url) {
+        self.0.login.turn(endpoint_name(url)).await?;
+        Ok(match self.split(url) {
             Some((path, body)) => http.post(path).header(CONTENT_TYPE, FORM).body(body.to_string()),
             None => http.post(fallback.0).header(CONTENT_TYPE, FORM).body(fallback.1),
-        }
+        })
     }
 
     fn should_ask(&self) -> bool {
@@ -153,6 +194,15 @@ impl FormPost {
             Answer::Unanswered => *self.0.unanswered_at.lock().expect("form post") = Some(Instant::now()),
         }
     }
+}
+
+pub fn content_type(headers: &reqwest::header::HeaderMap) -> String {
+    headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
+}
+
+fn endpoint_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit('/').next().unwrap_or_default()
 }
 
 /// a server that answers without the extension, or with an error, is taken at its word until a

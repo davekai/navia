@@ -130,11 +130,24 @@ impl HttpFetcher {
         self
     }
 
-    fn get(&self, http: &Client, url: &str) -> reqwest::blocking::RequestBuilder {
-        match &self.form {
-            Some(form) => form.request_blocking(http, url),
-            None => http.get(url),
+    fn send(&self, http: &Client, url: &str, range: String) -> Result<Response> {
+        self.offline.check()?;
+        let Some(form) = self.form.as_ref().filter(|form| form.is_api(url)) else {
+            return http.get(url).header(RANGE, range).send().map_err(net_err);
+        };
+        let reply = form.request_blocking(http, url)?.header(RANGE, range).send();
+        match &reply {
+            Ok(r) => form.settle_reply(Some(r.status().as_u16()), &crate::client::content_type(r.headers())),
+            Err(_) => form.settle_reply(None, ""),
         }
+        reply.map_err(net_err)
+    }
+
+    fn error_document(&self, resp: Response) -> Result<Response> {
+        let content_type = crate::client::content_type(resp.headers());
+        let Some(form) = self.form.as_ref().filter(|_| content_type.contains("json")) else { return Ok(resp) };
+        let body = resp.bytes().map_err(net_err)?;
+        Err(form.error_document("stream", &content_type, &body).unwrap_or_else(|| Error::Decode { endpoint: "stream".to_string(), detail: "a JSON reply instead of audio".to_string() }))
     }
 
     pub fn status(&self) -> Arc<NetworkStatus> {
@@ -194,7 +207,7 @@ struct State {
     error: Option<String>,
     bytes: u64,
     requests: u64,
-    cancelled: bool,
+    canceled: bool,
     /// Set by [`HttpStream::interrupt`]. A reader blocked on missing bytes gives up its read.
     interrupted: bool,
     /// True when `error` is the server going away, not this track's own problem.
@@ -208,9 +221,7 @@ struct Shared {
     total: Option<u64>,
     ranged: bool,
     config: StreamConfig,
-    cancelled: AtomicBool,
-    /// While a track opens, losing the server fails the open and the engine retries it,
-    /// since a reader stuck on a dead probe couldn't be interrupted.
+    canceled: AtomicBool,
     opening: AtomicBool,
     content_type: String,
     last_modified: Option<String>,
@@ -278,7 +289,7 @@ impl HttpStream {
                 error: None,
                 bytes: 0,
                 requests: 1,
-                cancelled: false,
+                canceled: false,
                 interrupted: false,
                 lost: false,
             }),
@@ -287,7 +298,7 @@ impl HttpStream {
             total,
             ranged,
             config,
-            cancelled: AtomicBool::new(false),
+            canceled: AtomicBool::new(false),
             opening: AtomicBool::new(true),
             content_type: content_type_kept,
             last_modified,
@@ -364,8 +375,8 @@ impl HttpStream {
 
 impl Drop for HttpStream {
     fn drop(&mut self) {
-        self.shared.cancelled.store(true, Ordering::Release);
-        self.shared.state.lock().expect("stream state").cancelled = true;
+        self.shared.canceled.store(true, Ordering::Release);
+        self.shared.state.lock().expect("stream state").canceled = true;
         self.shared.cond.notify_all();
     }
 }
@@ -374,11 +385,10 @@ impl Drop for HttpStream {
 fn open_with_retries(fetcher: &HttpFetcher, url: &str, config: &StreamConfig) -> Result<Response> {
     let mut failures = 0u32;
     loop {
-        fetcher.offline.check()?;
-        let result = fetcher.get(&fetcher.sequential, url).header(RANGE, format!("bytes=0-{}", config.initial_chunk - 1)).send().map_err(net_err).and_then(|resp| {
+        let result = fetcher.send(&fetcher.sequential, url, format!("bytes=0-{}", config.initial_chunk - 1)).and_then(|resp| {
             let status = resp.status();
             if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT {
-                Ok(resp)
+                fetcher.error_document(resp)
             } else {
                 Err(Error::HttpStatus { status: status.as_u16(), endpoint: "stream".to_string() })
             }
@@ -463,8 +473,8 @@ impl Shared {
         self.cond.notify_all();
     }
 
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+    fn canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
     }
 }
 
@@ -495,7 +505,7 @@ enum Chunk {
 fn drain(shared: &Shared, mut resp: Response, offset: &mut u64, chunk: Chunk) -> io::Result<bool> {
     let mut buf = [0u8; 32 * 1024];
     loop {
-        if shared.cancelled() {
+        if shared.canceled() {
             return Ok(false);
         }
         match chunk {
@@ -546,7 +556,7 @@ enum Work {
     Fetch { start: u64, end: u64, fill: bool },
     /// Every byte is on disk.
     Complete,
-    Cancelled,
+    Canceled,
 }
 
 /// Decides what the worker should fetch next, or waits.
@@ -558,8 +568,8 @@ fn wait_for_work(shared: &Shared) -> Work {
         if st.buffered.first_gap(0).0 >= total {
             return Work::Complete;
         }
-        if st.cancelled {
-            return Work::Cancelled;
+        if st.canceled {
+            return Work::Canceled;
         }
         let (gap, gap_end) = st.buffered.first_gap(st.want);
         if gap < total && gap - st.want < shared.config.read_ahead {
@@ -607,7 +617,7 @@ impl Drop for Waiting<'_> {
 fn backoff(shared: &Shared, status: &NetworkStatus, delay: Duration) {
     let generation = status.generation();
     let until = Instant::now() + delay;
-    while Instant::now() < until && !shared.cancelled() && status.generation() == generation {
+    while Instant::now() < until && !shared.canceled() && status.generation() == generation {
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -636,13 +646,10 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
                     shared.complete(total);
                     return;
                 }
-                Work::Cancelled => return,
+                Work::Canceled => return,
             };
             let end = gap_end.min(gap + chunk);
-            let result = match fetcher.offline.check() {
-                Ok(()) => fetcher.get(&fetcher.ranged, &url).header(RANGE, format!("bytes={gap}-{}", end - 1)).send().map_err(|e| e.without_url().to_string()),
-                Err(e) => Err(e.to_string()),
-            };
+            let result = fetcher.send(&fetcher.ranged, &url, format!("bytes={gap}-{}", end - 1)).map_err(|e| e.to_string());
             shared.state.lock().expect("stream state").requests += 1;
             (gap, end, fill, result)
         };
@@ -662,7 +669,7 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
             }
         };
         match outcome {
-            Ok(_) if shared.cancelled() => continue,
+            Ok(_) if shared.canceled() => continue,
             Ok(finished) => {
                 waiting.leave();
                 delay = RETRY_MIN;
@@ -691,7 +698,7 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
                 }
                 backoff(&shared, &status, delay);
                 delay = (delay * 2).min(RETRY_MAX);
-                if shared.cancelled() {
+                if shared.canceled() {
                     return;
                 }
             }
@@ -760,8 +767,8 @@ impl Read for HttpReader {
                 let kind = if st.lost { io::ErrorKind::NotConnected } else { io::ErrorKind::Other };
                 return Err(io::Error::new(kind, err.clone()));
             }
-            if st.cancelled {
-                return Err(io_err("stream cancelled"));
+            if st.canceled {
+                return Err(io_err("stream canceled"));
             }
             // A blocked read gives way to a skip, a seek or a stop.
             if st.interrupted {
