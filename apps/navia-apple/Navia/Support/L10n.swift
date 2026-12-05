@@ -27,10 +27,23 @@ nonisolated private final class Catalogs: @unchecked Sendable {
     private var tables: [String: [String: CatalogText]] = [:]
     private var active = "en"
     private var formatter = NumberFormatter()
+    private let isoFractional = ISO8601DateFormatter()
+    private let isoPlain = ISO8601DateFormatter()
+    private var dateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
+    private var dateTimeStyle = Date.FormatStyle(date: .abbreviated, time: .shortened)
+    private var dates: [String: String] = [:]
+    private static let datesKept = 4000
 
     private init() {
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        isoPlain.formatOptions = [.withInternetDateTime]
         for code in Language.codes { tables[code] = Self.load(code) }
         setActive("en")
+        NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            lock.lock(); defer { lock.unlock() }
+            dates.removeAll()
+        }
     }
 
     private static func load(_ code: String) -> [String: CatalogText] {
@@ -59,6 +72,9 @@ nonisolated private final class Catalogs: @unchecked Sendable {
         f.numberStyle = .decimal
         f.usesGroupingSeparator = true
         formatter = f
+        dateStyle = Date.FormatStyle(date: .abbreviated, time: .omitted).locale(Locale(identifier: code))
+        dateTimeStyle = Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: code))
+        dates.removeAll()
     }
 
     private func entry(_ key: String) -> (CatalogText, String)? {
@@ -109,25 +125,22 @@ nonisolated private final class Catalogs: @unchecked Sendable {
     /// A date with a short month, like "Mar 4, 2025". Empty for a missing or bad date.
     func date(_ iso: String?) -> String {
         guard let iso, !iso.isEmpty else { return "" }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var day = parser.date(from: iso)
-        if day == nil { parser.formatOptions = [.withInternetDateTime]; day = parser.date(from: iso) }
-        guard let day else { return "" }
-        lock.lock(); let code = active; lock.unlock()
-        return Self.withNBSP(day.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(Locale(identifier: code))))
+        lock.lock(); defer { lock.unlock() }
+        if let known = dates[iso] { return known }
+        guard let day = moment(iso) else { return "" }
+        let text = Self.withNBSP(day.formatted(dateStyle))
+        if dates.count >= Self.datesKept { dates.removeAll(keepingCapacity: true) }
+        dates[iso] = text
+        return text
     }
 
-    /// A date with its local time, like "Apr 7, 2026 at 23:05" in the language's own form.
+    private func moment(_ iso: String) -> Date? { isoFractional.date(from: iso) ?? isoPlain.date(from: iso) }
+
     func dateTime(_ iso: String?) -> String {
         guard let iso, !iso.isEmpty else { return "" }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var at = parser.date(from: iso)
-        if at == nil { parser.formatOptions = [.withInternetDateTime]; at = parser.date(from: iso) }
-        guard let at else { return "" }
-        lock.lock(); let code = active; lock.unlock()
-        return Self.withNBSP(at.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: code))))
+        lock.lock(); defer { lock.unlock() }
+        guard let at = moment(iso) else { return "" }
+        return Self.withNBSP(at.formatted(dateTimeStyle))
     }
 
     /// A release date as precise as the server has it, with the full month.
@@ -190,6 +203,14 @@ nonisolated func pluralTemplate(_ one: String, _ other: String, _ n: Int) -> Str
 
 /// A date from an ISO 8601 time with a short month, like Mar 4, 2025.
 nonisolated func fmtDate(_ iso: String?) -> String { Catalogs.shared.date(iso) }
+
+nonisolated func fmtDay(_ day: Int) -> String {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(identifier: "UTC")!
+    let parts = utc.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: Double(day) * 86_400))
+    guard let local = Calendar.current.date(from: parts) else { return "" }
+    return fmtDate(ISO8601DateFormatter().string(from: local))
+}
 
 /// like 12.5 or 12,5.
 nonisolated func fmtDec(_ value: Double, _ digits: Int) -> String { Catalogs.shared.decimal(value, digits: digits) }

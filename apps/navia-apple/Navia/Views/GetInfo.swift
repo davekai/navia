@@ -37,14 +37,14 @@ struct GetInfoLayer: View {
         case .song(let id):
             if let s = core.songDetails(id: id) {
                 let album = s.albumId.flatMap { shell.library.album(id: $0) }
-                headView(kind: L("Song"), title: s.title, art: ArtworkView(url: album?.artworkURL, pixels: 300).clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))) {
+                headView(kind: L("Song"), title: s.title, art: ArtworkView(url: album?.artworkURL).clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))) {
                     LinkedText(pieces: [LinkPiece(id: 0, text: s.artist ?? "", route: s.artistId.map { .artist($0) })]
                         + (s.album.map { [LinkPiece(id: 1, text: " — ", route: nil), LinkPiece(id: 2, text: $0, route: s.albumId.map { .album($0) })] } ?? []), shell: shell)
                 }
             }
         case .album(let id):
             if let a = core.albumDetails(id: id) {
-                headView(kind: L("Album"), title: a.name, art: ArtworkView(url: shell.library.album(id: id)?.artworkURL, pixels: 300).clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))) {
+                headView(kind: L("Album"), title: a.name, art: ArtworkView(url: shell.library.album(id: id)?.artworkURL).clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))) {
                     LinkedText(pieces: [LinkPiece(id: 0, text: a.artist ?? "", route: a.artistId.map { .artist($0) })], shell: shell)
                 }
             }
@@ -57,20 +57,13 @@ struct GetInfoLayer: View {
             }
         case .artist(let id):
             if let a = core.artistDetails(id: id) {
-                headView(kind: L("Artist"), title: a.name, art: ArtworkView(url: shell.library.artist(id: id)?.photoURL, kind: .artist, pixels: 300).clipShape(Circle())) { EmptyView() }
+                headView(kind: L("Artist"), title: a.name, art: ArtworkView(url: shell.library.artist(id: id)?.photoURL, kind: .artist).clipShape(Circle())) { EmptyView() }
             }
         }
     }
 
-    private func headView(kind: String, title: String, art: some View, @ViewBuilder sub: () -> some View) -> some View {
-        HStack(spacing: T.px(16)) {
-            art.frame(width: T.infoArt, height: T.infoArt)
-            VStack(alignment: .leading, spacing: T.px(2)) {
-                Text(kind).font(.navia(T.textXS, .semibold)).foregroundStyle(T.tSection.color)
-                Text(title).font(.navia(T.textFeature, .bold)).foregroundStyle(T.tEm.color).lineLimit(3).fullTextHelp(title)
-                sub().font(.navia(T.textMD)).foregroundStyle(T.t2.color)
-            }
-        }
+    private func headView(kind: String, title: String, art: some View, @ViewBuilder sub: @escaping () -> some View) -> some View {
+        SheetHead(kind: kind, title: title, art: art, sub: sub)
     }
 
     // MARK: Sections
@@ -95,9 +88,8 @@ struct GetInfoLayer: View {
         } else if let artist = s.artist {
             song.append(.links(L("Artist"), [(artist, s.artistId.map { Route.artist($0) })]))
         }
-        for credit in s.credits.filter({ $0.role != "maincredit" }).sorted(by: { Self.roleRank($0.role) < Self.roleRank($1.role) }) {
-            song.append(.links(Self.roleName(credit.role, count: credit.names.count),
-                               credit.names.map { n in (n.subRole.map { "\(n.name) (\($0))" } ?? n.name, n.artistId.map { Route.artist($0) }) }))
+        for (label, names) in Self.creditRows(s.credits) {
+            song.append(.links(label, names.map { n in (n.subRole.map { "\(n.name) (\($0))" } ?? n.name, n.artistId.map { Route.artist($0) }) }))
         }
         if let name = s.album { song.append(.links(L("Album"), [(name, s.albumId.map { Route.album($0) })])) }
         if let track = s.track, track > 0 { song.append(.text(L("Track"), fmtInt(Int(track)))) }
@@ -349,8 +341,34 @@ struct GetInfoLayer: View {
     static func roleRank(_ role: String) -> Int { roles.firstIndex { $0.0 == role } ?? roles.count }
 
     static func roleName(_ role: String, count: Int) -> String {
-        guard let r = roles.first(where: { $0.0 == role }) else { return role.prefix(1).uppercased() + role.dropFirst() }
+        guard let r = roles.first(where: { $0.0 == role }) else { return capitalized(role) }
         return L(count > 1 ? r.2 : r.1)
+    }
+
+    private static func capitalized(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+
+    static func creditRows(_ credits: [CreditRow]) -> [(String, [CreditNameRow])] {
+        var out: [(String, [CreditNameRow])] = []
+        for credit in credits.filter({ $0.role != "maincredit" }).sorted(by: { roleRank($0.role) < roleRank($1.role) }) {
+            guard credit.role == "performer" else {
+                out.append((roleName(credit.role, count: credit.names.count), credit.names))
+                continue
+            }
+            let plain = credit.names.filter { ($0.subRole ?? "").isEmpty }
+            if !plain.isEmpty { out.append((roleName(credit.role, count: plain.count), plain)) }
+            var subs: [(String, [CreditNameRow])] = []
+            for n in credit.names {
+                guard let sub = n.subRole.map(capitalized), !sub.isEmpty else { continue }
+                let bare = CreditNameRow(name: n.name, artistId: n.artistId, subRole: nil)
+                if let i = subs.firstIndex(where: { $0.0 == sub }) {
+                    if !subs[i].1.contains(where: { $0.name == n.name }) { subs[i].1.append(bare) }
+                } else {
+                    subs.append((sub, [bare]))
+                }
+            }
+            out += subs
+        }
+        return out
     }
 }
 

@@ -11,9 +11,10 @@ struct AlbumPage: View {
             if let album = shell.library.album(id: id) {
                 AlbumDetail(shell: shell, album: album)
             } else {
-                PageScroll { EmptyStateView(symbol: "square.stack", title: L("This album isn't in your library")) }
+                PageScroll { EmptyStateView(symbol: "square.stack", title: L("This album isn't in the library")) }
             }
         }
+        .pageTone(hex: shell.library.album(id: id)?.tintHex)
     }
 }
 
@@ -23,18 +24,21 @@ struct AlbumDetail: View {
     let album: AlbumRow
     var embedded = false
     @State private var holder = Once<any SongsViewModel>()
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageMemory) private var memory
+    @Environment(\.pageContext.gutter) private var gutter
+    @Environment(\.pageContext.end) private var end
+    @Environment(\.pageContext.dockUnder) private var dockUnder
+    @Environment(\.pageContext.hasBar) private var hasBar
     @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
-        let songs = holder.get { shell.library.songs(forAlbum: album.id) }
-        // Decided here, where the page context is known: the table measures the header in a host of its own.
-        let header = AlbumHeader(shell: shell, album: album, songs: songs, embedded: embedded, stacked: ctx.cssWidth <= 620, searchWidth: pillSearchWidth(ctx))
-            .padding(.leading, ctx.sidebarUnder + ctx.gutter)
-            .padding(.trailing, ctx.end + ctx.gutter + ctx.dockUnder)
+        let songs = holder.get("songs-\(album.id)", in: memory) { shell.library.songs(forAlbum: album.id) }
+        let header = AlbumHeader(shell: shell, album: album, songs: songs, embedded: embedded)
+            .padding(.leading, gutter)
+            .padding(.trailing, end + gutter + dockUnder)
             .padding(.top, PagePadding.top)
             .padding(.bottom, T.albumSectionGap)
-        let hosted = header.background(alignment: .top) { if !embedded { PageTint(hex: album.tintHex ?? "2a2b33") } }
+        let hosted = header.background(alignment: .top) { if !embedded { PageBackdrop(top: .tint(album.tintHex ?? "2a2b33")) } }
 
         ZStack(alignment: .top) {
             if isSnapshot {
@@ -42,15 +46,16 @@ struct AlbumDetail: View {
             } else if songs.totalCount == 0 {
                 VStack(spacing: 0) {
                     hosted
-                    EmptyStateView(title: L("No songs in this album"), compact: true)
+                    if songs.isLoading { PageLoadingView(compact: true) } else { EmptyStateView(title: L("No songs in this album"), compact: true) }
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
             } else {
                 SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision,
                            nowPlayingID: shell.player.current?.id, variant: .album, pageHeader: AnyView(hosted),
-                           bottomInset: PagePadding.bottom(hasBar: ctx.hasBar), discs: discs(songs),
-                           trailing: shell.library.moreBy(album: album).map { .section(AnyView(moreBy($0))) },
-                           heat: shell.deezerChoice == true ? AlbumHeat(ranks: shell.library.albumHeat(album: album), tint: Tint(hex: album.tintHex).fg) : nil)
+                           bottomInset: PagePadding.bottom(hasBar: hasBar), discs: discs(songs),
+                           trailing: shell.library.moreBy(album: album).map { .section(AnyView(moreBy($0)), key: ([$0.artist.id] + $0.albums.map(\.id)).joined(separator: " ")) },
+                           heat: shell.deezerChoice == true ? AlbumHeat(ranks: shell.library.albumHeat(album: album), tint: Tint(hex: album.tintHex).fg) : nil,
+                           keep: "table-\(album.id)")
             }
             if songs.count == 0 && songs.totalCount > 0 && !isSnapshot {
                 EmptyStateView(symbol: "magnifyingglass", title: L("No songs match"),
@@ -75,9 +80,7 @@ extension AlbumDetail {
             }
         }
         .padding(.top, T.sectionGap)
-        .padding(.leading, ctx.sidebarUnder)
-        .padding(.trailing, ctx.end + ctx.dockUnder)
-        .environment(\.pageContext, ctx)
+        .padding(.trailing, end + dockUnder)
         .foregroundStyle(T.t1.color)
     }
 
@@ -92,9 +95,7 @@ private struct AlbumHeader: View {
     let album: AlbumRow
     let songs: any SongsViewModel
     let embedded: Bool
-    /// The art above the title instead of beside it, for narrow pages.
-    let stacked: Bool
-    let searchWidth: CGFloat
+    @Environment(\.pageContext[atMost: 620]) private var stacked
 
     private var tint: Tint { Tint(hex: album.tintHex) }
 
@@ -130,7 +131,7 @@ private struct AlbumHeader: View {
                 GlassGroup {
                     SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter songs"), options: SongFilter.allCases, title: \.label, current: songs.filter) { songs.filter = $0 }
                 }
-                SearchPill(placeholder: L("Search Album"), text: Binding(get: { songs.query }, set: { songs.query = $0 }), accent: shell.theme.accent, width: searchWidth)
+                SearchPill(placeholder: L("Search Album"), text: Binding(get: { songs.query }, set: { songs.query = $0 }), accent: shell.theme.accent)
             }
         }
         .foregroundStyle(T.t1.color)
@@ -178,7 +179,7 @@ struct AlbumHead<Info: View>: View {
 
     var body: some View {
         (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: T.albumHeadGap)) : AnyLayout(HStackLayout(alignment: .top, spacing: T.albumHeadGap))) {
-            ArtworkView(url: artworkURL, pixels: 600, animates: true)
+            ArtworkView(url: artworkURL, animates: true)
                 .frame(width: T.heroArt, height: T.heroArt)
                 .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
                 .artShadow()
@@ -194,12 +195,7 @@ struct AlbumTitle: View {
     let explicit: Bool
 
     var body: some View {
-        HStack(alignment: .lastTextBaseline, spacing: T.textTitle * 0.27) {
-            Text(name).font(.navia(T.textTitle, .bold)).foregroundStyle(T.tEm.color).tracking(-0.024 * T.textTitle).lineSpacing(T.px(2)).lineLimit(2).truncationMode(.tail).fullTextHelp(name)
-            if explicit {
-                ExplicitMark(size: T.textTitle).alignmentGuide(.lastTextBaseline) { $0[.bottom] - T.textTitle * 0.1 }
-            }
-        }
+        Text(title: name, explicit: explicit, size: T.textTitle, weight: .bold).font(.navia(T.textTitle, .bold)).foregroundStyle(T.tEm.color).tracking(-0.024 * T.textTitle).lineSpacing(T.px(2)).lineLimit(2).truncationMode(.tail).fullTextHelp(name)
     }
 }
 

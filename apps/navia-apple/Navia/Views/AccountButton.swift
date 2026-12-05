@@ -8,6 +8,7 @@ struct AccountButton: View {
     let shell: ShellModel
     @State private var hovering = false
     @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.chromeInactive) private var inactive
 
     private var name: String { shell.activeLogin?.user ?? (CoreMode.useSample ? "sample" : "") }
     private var initial: String { name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? "?" }
@@ -15,7 +16,7 @@ struct AccountButton: View {
     var body: some View {
         Text(initial)
             .font(.navia(T.textMD, .semibold))
-            .foregroundStyle(T.t1.color)
+            .foregroundStyle(T.chromeInk(T.t1, inactive: inactive).color)
             .frame(width: T.controlH, height: T.controlH)
             .background(HoverFillBackground(on: hovering || HoverDebug.forced(L("Account"))))
             .glassPill()
@@ -52,8 +53,14 @@ enum AccountMenu {
         offline.isSwitch = true
         var settings = MenuEntry(title: L("Settings…")) { shell.openSettings() }
         settings.shortcut = ","
-        return [
-            header, .divider, privateMode, offline, .divider, settings,
+        var update: [MenuEntry] = []
+        if let newer = AppUpdates.shared.newer {
+            var item = MenuEntry(title: L("Update to Navia {version}…", ["version": newer])) { AppUpdates.shared.openNotice(shell: shell) }
+            item.symbol = "arrow.down.circle"
+            update = [item, .divider]
+        }
+        return [header, .divider] + update + [
+            privateMode, offline, .divider, settings,
             MenuEntry(title: L("Change Server"), enabled: switchable, reason: reason) { shell.expanded = false; shell.openChangeServer() },
             MenuEntry(title: L("Sign Out"), enabled: switchable, reason: reason) { shell.requestSignOut() },
         ]

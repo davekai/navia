@@ -71,7 +71,7 @@ struct VolumeLevelingRow: View {
     var body: some View {
         if let quality = shell.library.quality {
             SettingsRow(label: L("Volume leveling"), hint: levelingHint) {
-                GlassSelect(shell: shell, label: L("Volume leveling"), value: quality.leveling, options: [SelectOption(value: "off", label: L("Off")), SelectOption(value: "album", label: L("Album")), SelectOption(value: "track", label: L("Track"))], width: T.px(240)) { quality.setLeveling($0) }
+                GlassSelect(shell: shell, label: L("Volume leveling"), value: quality.leveling, options: [SelectOption(value: "off", label: L("Off")), SelectOption(value: "album", label: L("Album")), SelectOption(value: "track", label: L("Track"))], width: T.settingsChoiceW) { quality.setLeveling($0) }
             }
         } else {
             SettingsRow(label: L("Volume leveling"), hint: L("Needs a connection to the server."), dim: true) { DisabledPill(value: L("Off")) }

@@ -21,7 +21,7 @@ struct DownloadsPage: View {
     @ViewBuilder private var content: some View {
         if let entries {
             if entries.isEmpty && (shell.library.synced?.rows.isEmpty ?? true) {
-                EmptyStateView(title: L("No downloads yet"), hint: L("Songs, albums and playlists you download are saved on this device and play without the server."))
+                EmptyStateView(title: L("No downloads yet"), hint: L("Choose Download in the menu of a song, album or playlist to play it offline."))
             } else {
                 list(entries)
             }
@@ -127,7 +127,7 @@ private struct CollectionRow: View {
         let route: Route = row.kind == .playlist ? .playlist(row.collectionID) : .album(row.collectionID)
         HStack(spacing: T.px(14)) {
             Group {
-                if let playlist { PlaylistCover(playlist: playlist, small: true) } else { ArtworkView(url: album?.artworkURL, pixels: 120) }
+                if let playlist { PlaylistCover(playlist: playlist, small: true) } else { ArtworkView(url: album?.artworkURL) }
             }
             .frame(width: T.px(42), height: T.px(42))
             .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
@@ -169,7 +169,7 @@ struct ListColumns {
     let side: CGFloat
 
     init(_ ctx: PageContext, buttons: Int) {
-        compact = ctx.cssWidth <= 620
+        compact = ctx[atMost: 620]
         let rowWidth = min(T.listPageW - 2 * T.gutter, (ctx.layoutWidth > 0 ? ctx.layoutWidth : ctx.pageWidth) - 2 * T.gutter) - 2 * T.listRowPadX
         let shared = max(0, rowWidth - T.thumb - T.px(72) - CGFloat(buttons) * T.px(38) - CGFloat(3 + buttons) * T.px(14))
         name = shared * 2 / 3.3
@@ -225,8 +225,7 @@ struct ListSongArt: View {
     let song: SongRow
 
     var body: some View {
-        ArtworkView(url: song.artworkURL, pixels: 120)
-            .frame(width: T.thumb, height: T.thumb)
+        ArtworkView(url: song.artworkURL, size: .square(T.thumb))
             .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
     }
 }

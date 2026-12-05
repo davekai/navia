@@ -243,7 +243,7 @@ import Observation
         let lg = Receiver(id: "airplay:lg", name: "[LG] webOS TV", model: "LG webOS TV", support: .ready, paired: !state.hasPrefix("pin") && state != "menu", needsPin: true, found: true, state: nil)
         var list: [Receiver] = [
             lg,
-            Receiver(id: "airplay:mba", name: "MacBook Air (sample)", model: "Mac16,12", support: .restricted, paired: false, needsPin: false, found: true, state: nil),
+            Receiver(id: "airplay:mba", name: "MacBook Air", model: "Mac16,12", support: .restricted, paired: false, needsPin: false, found: true, state: nil),
             Receiver(id: "airplay:s-living", name: "Living Room (sample)", model: "Sample TV", support: .ready, paired: false, needsPin: false, found: true, state: state == "connecting" ? .connecting : nil),
             Receiver(id: "airplay:s-bedroom", name: "Bedroom TV (sample)", model: "", support: .ready, paired: true, needsPin: true, found: false, state: nil),
             Receiver(id: "airplay:s-kitchen", name: "Kitchen (sample)", model: "Sample speaker", support: .needsPtp, paired: false, needsPin: false, found: true, state: nil),

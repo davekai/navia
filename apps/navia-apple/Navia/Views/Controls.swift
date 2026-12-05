@@ -4,7 +4,11 @@ import SwiftUI
 extension View {
     /// the system's own glass with no Navia tint or edge, so the system's look and transparency settings apply.
     func glassPill(interactive: Bool = false) -> some View {
-        modifier(NativeGlass(shape: Capsule(), interactive: interactive))
+        modifier(NativeGlass(shape: Capsule(), interactive: interactive, toned: true))
+    }
+
+    func materialPill(_ material: Material, flat: RGBA = T.glass) -> some View {
+        modifier(MaterialPill(material: material, flat: flat))
     }
 
     /// the system's own glass in `shape`, as `glassPill`; `flat` is what offscreen check images draw instead.
@@ -17,14 +21,15 @@ extension View {
         modifier(NativeGlass(shape: Capsule(), tint: tint, interactive: true))
     }
 
+    func dimsWhenInactive() -> some View { modifier(ChromeActivity()) }
+
     /// `veil` sits the glass closer to the window's color; `inactiveVeil` replaces it while the platform glass lifts itself.
-    func glassPanel(radius: CGFloat, tint: RGBA, veil: RGBA? = nil, inactiveVeil: RGBA? = nil) -> some View {
-        modifier(GlassFill(shape: AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous)), tint: tint, veil: veil, inactiveVeil: inactiveVeil))
+    func glassPanel(_ shape: some Shape, tint: RGBA, veil: RGBA? = nil, inactiveVeil: RGBA? = nil) -> some View {
+        modifier(GlassFill(shape: shape, tint: tint, veil: veil, inactiveVeil: inactiveVeil))
     }
 
-    /// The panel glass of the sidebar and Settings' cards. Its edge is the platform glass's own.
-    func panelGlass(radius: CGFloat) -> some View {
-        glassPanel(radius: radius, tint: T.panelGlass, veil: T.panelGlassVeil, inactiveVeil: T.panelGlassVeilInactive)
+    func panelGlass(_ shape: some Shape) -> some View {
+        glassPanel(shape, tint: T.panelGlass, veil: T.panelGlassVeil, inactiveVeil: T.panelGlassVeilInactive)
     }
 
     /// `--panel` as a plain fill: grouped rows such as Settings, which have no glass rim.
@@ -53,8 +58,18 @@ extension View {
     func artShadow() -> some View { shadow(T.shadowArt) }
 }
 
-/// A one-time question inside a panel, such as the queue's Deezer card. A title, one fact beside its glyph, then
-/// the answers side by side.
+extension Shape where Self == ConcentricRectangle {
+    static func windowPanel(fullScreen: Bool) -> ConcentricRectangle {
+        ConcentricRectangle(corners: fullScreen ? .fixed(T.rLG) : .concentric, isUniform: true)
+    }
+}
+
+extension View {
+    func glassEdge(_ shape: some Shape) -> some View {
+        overlay(shape.stroke(T.glassEdge.color, lineWidth: 2).clipShape(shape).allowsHitTesting(false))
+    }
+}
+
 struct PromptCard<Answers: View>: View {
     let title: String
     let symbol: String
@@ -92,13 +107,13 @@ private struct FloatPanel: ViewModifier {
     }
 
     @ViewBuilder private func glass(_ content: Content, _ shape: RoundedRectangle) -> some View {
-        if tinted { content.glassPanel(radius: radius, tint: T.floatGlass) } else { content.plainGlass(shape, flat: T.menuGlass) }
+        if tinted { content.glassPanel(shape, tint: T.floatGlass) } else { content.plainGlass(shape, flat: T.menuGlass) }
     }
 }
 
 /// offscreen check images can't draw glass, so they get its flat tint instead.
-private struct GlassFill: ViewModifier {
-    let shape: AnyShape
+private struct GlassFill<S: Shape>: ViewModifier {
+    let shape: S
     let tint: RGBA
     var veil: RGBA? = nil
     var inactiveVeil: RGBA? = nil
@@ -111,24 +126,43 @@ private struct GlassFill: ViewModifier {
         if isSnapshot {
             veiled.background(shape.fill(tint.color))
         } else {
-            veiled.glassEffect(.regular.tint(tint.color), in: shape)
+            veiled.environment(\.onSystemMaterial, true).glassEffect(.regular.tint(tint.color), in: shape)
         }
     }
 }
 
 /// offscreen check images can't draw glass, so they get a flat fill (`--glass` unless `flat` says otherwise).
+private struct MaterialPill: ViewModifier {
+    let material: Material
+    let flat: RGBA
+    @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.onSystemMaterial) private var inGlass
+
+    func body(content: Content) -> some View {
+        // a material inside the system's glass redraws the whole glass around it more see-through.
+        if isSnapshot || inGlass {
+            content.background(Capsule().fill(flat.color))
+        } else {
+            content.background(material, in: Capsule())
+        }
+    }
+}
+
 private struct NativeGlass<S: Shape>: ViewModifier {
     let shape: S
     var tint: RGBA? = nil
     var interactive = false
     var flat: RGBA? = nil
+    var toned = false
     @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.pageTone) private var tone
 
     func body(content: Content) -> some View {
+        let tint = tint ?? (toned ? tone?.ink.glass : nil)
         if isSnapshot {
             content.background(shape.fill((flat ?? tint ?? T.glass).color))
         } else {
-            content.glassEffect(.regular.tint(tint?.color).interactive(interactive), in: shape)
+            content.environment(\.onSystemMaterial, true).glassEffect(.regular.tint(tint?.color).interactive(interactive), in: shape)
         }
     }
 }
@@ -144,50 +178,28 @@ struct GlassGroup<Content: View>: View {
 }
 
 /// what a page's refresh does: `library` runs the library sync now and turns with any sync; `rows` reloads the rows of
-/// Home, New, Charts and Radio.
 enum PageRefresh { case library, rows }
 
-/// a page's refresh, the last of its controls, in its own pill: `arrow.clockwise` turning once per `T.spinPeriod` while
-/// a refresh runs, ending on a whole turn; still while motion is reduced. a click while it turns does nothing.
 struct RefreshButton: View {
     let library: any LibraryViewModel
     let kind: PageRefresh
-    @State private var turnStart: Date?
-    @State private var turnEnd: Date?
+    static let symbol = "arrow.clockwise"
 
     var body: some View {
         let busy = library.isRefreshing(library: kind == .library)
         GlassGroup {
-            IconButton(symbol: "arrow.clockwise", label: L("Refresh"), glyph: AnyView(glyph)) { if !busy { library.refreshNow() } }
-        }
-        .onChange(of: busy, initial: true) { _, on in turn(on) }
-    }
-
-    private var glyph: some View {
-        TimelineView(.animation(paused: Motion.shared.reduced || turnStart == nil)) { context in
-            Image(systemName: "arrow.clockwise")
-                .font(.system(size: T.px(17)))
-                .rotationEffect(.degrees(angle(at: context.date)))
-        }
-    }
-
-    private func angle(at now: Date) -> Double {
-        guard let turnStart, !Motion.shared.reduced, turnEnd.map({ now < $0 }) ?? true else { return 0 }
-        return now.timeIntervalSince(turnStart).truncatingRemainder(dividingBy: T.spinPeriod) / T.spinPeriod * 360
-    }
-
-    private func turn(_ on: Bool) {
-        let now = Date()
-        if on {
-            if turnStart == nil { turnStart = now }
-            turnEnd = nil
-        } else if let start = turnStart {
-            let end = start.addingTimeInterval(max(1, ceil(now.timeIntervalSince(start) / T.spinPeriod)) * T.spinPeriod)
-            turnEnd = end
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(end.timeIntervalSince(now)))
-                if turnEnd == end { turnStart = nil; turnEnd = nil }
+            IconButton(symbol: Self.symbol, label: L("Refresh"), glyph: AnyView(glyph(busy: busy))) {
+                guard !busy else { return }
+                library.refreshNow()
             }
+        }
+    }
+
+    @ViewBuilder private func glyph(busy: Bool) -> some View {
+        if busy {
+            Spinner(color: nil, side: T.refreshGlyph / T.spinnerGlyph)
+        } else {
+            Image(systemName: Self.symbol).font(.system(size: T.refreshGlyph))
         }
     }
 }
@@ -195,15 +207,24 @@ struct RefreshButton: View {
 struct PlayActions<Extra: View>: View {
     let songs: [SongRow]
     let shell: ShellModel
+    var smartPage: Route? = nil
     @ViewBuilder var extra: Extra
 
     var body: some View {
         let none = songs.isEmpty
+        let player = shell.player
+        let playing = smartPage != nil && player.queueSource?.link == smartPage
+        let mode: ShuffleMode = playing ? player.shuffleMode : smartPage != nil && player.smartShuffle ? .smart : .shuffle
+        let lit = playing && mode != .off
         GlassGroup {
             TextPillButton(symbol: "play.fill", title: L("Play"), disabled: none, key: "Play") { shell.playAll(songs) }
                 .help(none ? L("No songs to play") : L("Play"))
             GlassDivider()
-            IconButton(symbol: "shuffle", label: none ? L("No songs to play") : L("Shuffle"), disabled: none) { shell.playAll(songs, shuffle: true) }
+            IconButton(symbol: "shuffle", label: none ? L("No songs to play") : mode.title, active: lit, disabled: none,
+                       glyph: AnyView(ShuffleGlyph(smart: mode == .smart, size: T.px(17))
+                           .foregroundStyle(lit ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.foreground)))) {
+                if playing { player.cycleShuffle() } else { shell.playAll(songs, shuffle: true) }
+            }
         }
         if Extra.self != EmptyView.self { GlassGroup { extra } }
     }
@@ -217,28 +238,47 @@ struct TextPillButton: View {
     var disabled = false
     /// The name `-naviaForceHover` knows it by.
     var key: String? = nil
+    var glyph: AnyView? = nil
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: T.px(9)) {
-                if let symbol { Image(systemName: symbol).font(.system(size: T.px(16))) }
-                Text(title).font(.navia(T.textMD, .medium))
-            }
-            .padding(.leading, T.px(13))
-            .padding(.trailing, T.px(12))
-            .frame(height: T.iconButtonH)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(HoverFillStyle(key: key ?? title))
-        .disabled(disabled)
-        .opacity(disabled ? T.disabledOpacity : 1)
+        Button(action: action) { TextPillLabel(symbol: symbol, title: title, glyph: glyph) }
+            .buttonStyle(HoverFillStyle(key: key ?? title))
+            .disabled(disabled)
+            .opacity(disabled ? T.disabledOpacity : 1)
     }
 }
 
-/// An action button in a dialog, form or page, using the system's glass buttons. `.prominent` is tinted glass and
-/// `.secondary` is plain glass, with system hover, pressed and disabled looks. `compact` is the smaller size.
-/// `small` is drawn by Navia, since the system's glass buttons have no size that matches it.
+struct TextPillLabel: View {
+    let symbol: String?
+    let title: String
+    var glyph: AnyView? = nil
+
+    var body: some View {
+        HStack(spacing: T.px(9)) {
+            if let glyph { glyph } else if let symbol { Image(systemName: symbol).font(.system(size: T.px(16))) }
+            Text(title).font(.navia(T.textMD, .medium))
+        }
+        .padding(.leading, T.px(13))
+        .padding(.trailing, T.px(12))
+        .frame(height: T.iconButtonH)
+        .contentShape(Capsule())
+    }
+}
+
+struct Spinner: View {
+    var color: RGBA? = T.t2
+    let side: CGFloat
+
+    var body: some View {
+        let glyph = Image(systemName: "progress.indicator")
+            .font(.system(size: side * T.spinnerGlyph))
+            .symbolEffect(.variableColor.iterative, options: .repeating)
+            .frame(width: side, height: side)
+        if let color { glyph.foregroundStyle(color.color) } else { glyph }
+    }
+}
+
 struct ActionButton: View {
     /// `.primary` is a solid `fill` with `ink` text. Navia draws it when `small`, and uses prominent glass otherwise.
     enum Kind { case secondary, prominent(tint: RGBA), primary(fill: RGBA, ink: RGBA) }
@@ -254,18 +294,18 @@ struct ActionButton: View {
     let action: () -> Void
 
     var body: some View {
-        if small {
+        if small || isPrimary {
             Button(action: action) {
                 HStack(spacing: T.buttonGap) {
                     if let symbol { Image(systemName: symbol).font(.system(size: T.chipGlyph)) }
                     Text(title).lineLimit(1)
                 }
-                    .font(.navia(T.textXS, isPrimary ? .semibold : .medium))
+                    .font(.navia(small ? T.textXS : T.textMD, isPrimary ? .semibold : .medium))
                     .fixedSize()
-                    .padding(.horizontal, T.buttonSmallPad)
+                    .padding(.horizontal, small ? T.buttonSmallPad : T.buttonPad)
                     .frame(maxWidth: fill ? .infinity : nil)
-                    .frame(height: T.buttonSmallH)
-                    .modifier(SmallButtonFill(kind: kind, enabled: enabled))
+                    .frame(height: small ? T.buttonSmallH : T.controlH)
+                    .modifier(DrawnButtonFill(kind: kind, enabled: enabled))
                     .contentShape(Capsule())
             }
             .buttonStyle(HoverFillStyle(key: title, shrinks: isPrimary))
@@ -282,7 +322,7 @@ struct ActionButton: View {
     @ViewBuilder private var system: some View {
         let button = Button(action: action) {
             HStack(spacing: T.buttonGap) {
-                if busy { Spinner(color: T.tEm).frame(width: T.px(16), height: T.px(16)) }
+                if busy { Spinner(color: T.tEm, side: T.spinnerButton) }
                 if let symbol { Image(systemName: symbol) }
                 Text(title).lineLimit(1)
             }
@@ -299,8 +339,7 @@ struct ActionButton: View {
     }
 }
 
-/// A small button's fill. A disabled primary keeps `disabledOpacity` of its fill with the `t2` label.
-private struct SmallButtonFill: ViewModifier {
+private struct DrawnButtonFill: ViewModifier {
     let kind: ActionButton.Kind
     let enabled: Bool
     func body(content: Content) -> some View {
@@ -422,7 +461,8 @@ struct IconButton: View {
 
 /// A thin track for seeking and volume. The thumb fades in on hover and stays while dragging.
 struct TrackSlider: View {
-    let value: Double
+    private let value: Double
+    private let playhead: Playhead?
     let total: Double
     var rest: RGBA = T.barTrack
     /// The mini player's hairline track, with a smaller thumb.
@@ -431,45 +471,75 @@ struct TrackSlider: View {
     var grows = false
     /// set by a host that decides when the line counts as hovered (the bar, after its delay); nil uses the pointer.
     var raised: Bool? = nil
-    /// text in a float chip over the playhead while hovered, kept `T.scrubChipEdge` from the ends.
-    var chip: String? = nil
-    /// A wheel step while hovered, 1 up and -1 down. Nil leaves the wheel to whatever is behind the slider.
+    var chip: ((Double) -> String)? = nil
     var onWheel: ((Int) -> Void)? = nil
     let onChange: (Double) -> Void
     @State private var hovering = false
     @State private var dragging = false
     @State private var chipHeight: CGFloat = 0
+    @Environment(\.playerInk) private var ink
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    init(value: Double, total: Double, rest: RGBA = T.barTrack, onWheel: ((Int) -> Void)? = nil, onChange: @escaping (Double) -> Void) {
+        self.value = value
+        playhead = nil
+        self.total = total
+        self.rest = rest
+        self.onWheel = onWheel
+        self.onChange = onChange
+    }
+
+    init(playhead: Playhead, total: Double, rest: RGBA, thin: Bool = false, grows: Bool = false, raised: Bool? = nil,
+         chip: ((Double) -> String)? = nil, onChange: @escaping (Double) -> Void) {
+        value = 0
+        self.playhead = playhead
+        self.total = total
+        self.rest = rest
+        self.thin = thin
+        self.grows = grows
+        self.raised = raised
+        self.chip = chip
+        self.onChange = onChange
+    }
+
+    private func fraction(_ value: Double) -> Double { total > 0 ? min(1, max(0, value / total)) : 0 }
 
     var body: some View {
         GeometryReader { geo in
-            let fraction = total > 0 ? min(1, max(0, value / total)) : 0
             let shown = (raised ?? hovering) || dragging
             let restLine = thin ? T.scrubThin : grows ? T.barScrubRest : T.scrubLine
             let line = shown ? (thin ? T.scrubThinHover : grows ? T.barScrubHover : T.scrubLineHover) : restLine
             ZStack(alignment: .leading) {
                 Capsule().fill(rest.color).frame(height: line)
-                Capsule().fill(.foreground).frame(width: geo.size.width * fraction, height: line)
+                if let playhead, !isSnapshot {
+                    PlayheadLine(playhead: playhead, total: total, ink: ink ?? T.t1.color).frame(width: geo.size.width, height: line)
+                } else {
+                    Capsule().fill(.foreground).frame(width: geo.size.width * fraction(playhead?.seconds ?? value), height: line)
+                }
             }
             .animation(T.hover(shown), value: line)
             .frame(maxHeight: .infinity)
             .overlay(alignment: .topLeading) {
-                if let chip {
-                    let x = min(max(geo.size.width * fraction, T.scrubChipEdge), max(T.scrubChipEdge, geo.size.width - T.scrubChipEdge))
-                    Text(chip)
-                        .font(.navia(T.textXS).monospacedDigit())
-                        .foregroundStyle(T.t1.color)
-                        .lineLimit(1)
-                        .padding(.horizontal, T.px(8))
-                        .padding(.vertical, T.px(3))
-                        .glassPill()
-                        .fixedSize()
-                        .alignmentGuide(.leading) { $0[HorizontalAlignment.center] - x }
-                        // Sits 2 px above the bar. `.alignmentGuide(.top)` is ignored here, so the measured height places it.
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { chipHeight = $0 }
-                        .offset(y: -(chipHeight + T.px(2)))
-                        .opacity(hovering || HoverDebug.forced("ScrubChip") ? 1 : 0)
-                        .animation(T.hover(hovering), value: hovering)
-                        .allowsHitTesting(false)
+                if let chip, let playhead {
+                    let chipShown = hovering || HoverDebug.forced("ScrubChip")
+                    PlayheadReader(playhead: playhead, key: { chipShown ? $0 : 0 }) { seconds in
+                        let x = min(max(geo.size.width * fraction(seconds), T.scrubChipEdge), max(T.scrubChipEdge, geo.size.width - T.scrubChipEdge))
+                        Text(chip(seconds))
+                            .font(.navia(T.textXS).monospacedDigit())
+                            .foregroundStyle(T.t1.color)
+                            .lineLimit(1)
+                            .padding(.horizontal, T.px(8))
+                            .padding(.vertical, T.px(3))
+                            .glassPill()
+                            .fixedSize()
+                            .alignmentGuide(.leading) { $0[HorizontalAlignment.center] - x }
+                            // `.alignmentGuide(.top)` is ignored here, so the chip's measured height places it above the line.
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { chipHeight = $0 }
+                            .offset(y: -(chipHeight + T.px(2)))
+                            .opacity(chipShown ? 1 : 0)
+                            .animation(T.hover(hovering), value: hovering)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -503,14 +573,43 @@ struct ToggleSwitch: View {
 }
 
 
-/// The accent count pill on a drag card or a lifted row.
+struct Checkbox: View {
+    let checked: Bool
+    var mixed = false
+    let theme: Theme
+    let label: String
+    var enabled = true
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: T.checkboxR, style: .continuous)
+        let on = checked || mixed
+        Button { onChange(!checked) } label: {
+            ZStack {
+                shape.fill((on ? theme.accent : T.glass).color)
+                shape.strokeBorder(T.glassEdge.color, lineWidth: 1)
+                if on {
+                    Image(systemName: mixed ? "minus" : "checkmark").font(.system(size: T.checkboxGlyph * 0.8, weight: .bold))
+                        .foregroundStyle(theme.onAccent.color)
+                }
+            }
+            .frame(width: T.checkboxSize, height: T.checkboxSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : T.disabledOpacity)
+        .accessibilityLabel(label)
+        .accessibilityValue(mixed ? L("Some") : checked ? L("On") : L("Off"))
+    }
+}
 struct CountBadge: View {
     let text: String
     let accent: RGBA
     let onAccent: RGBA
     var body: some View {
         Text(text)
-            .font(.navia(T.px(12), .semibold))
+            .font(.navia(T.badgeText, .semibold))
             .foregroundStyle(onAccent.color)
             .padding(.horizontal, T.px(8))
             .frame(height: T.px(20))
@@ -531,7 +630,7 @@ struct FlowChips: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let layout = arrange(subviews, width: bounds.width)
+        let layout = arrange(subviews, width: max(bounds.width, proposal.width ?? 0))
         for (index, frame) in layout.frames.enumerated() {
             subviews[index].place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
         }
@@ -544,7 +643,8 @@ struct FlowChips: Layout {
         for (index, sub) in subviews.enumerated() {
             var size = sub.sizeThatFits(.unspecified)
             if size.width > width { size = sub.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
-            if x > 0 && x + size.width > width { lines.append([]); x = 0 }
+            // a hair of slack: the reported width is a sum of the same sizes, and rounding mustn't break a line.
+            if x > 0 && x + size.width > width + 0.5 { lines.append([]); x = 0 }
             lines[lines.count - 1].append(index)
             sizes.append(size)
             x += size.width + spacing
@@ -610,13 +710,16 @@ struct ChipValue: View {
 struct FilterChip<Label: View>: View {
     var on = false
     var menu = false
+    var entries: (() -> [MenuEntry])? = nil
     var remove: (() -> Void)? = nil
     var removeLabel = ""
-    let action: () -> Void
+    var removeOnHover = false
+    var action: () -> Void = {}
     @ViewBuilder var label: Label
     @State private var hovering = false
 
     var body: some View {
+        let hidesRemove = removeOnHover && !hovering
         HStack(spacing: 0) {
             Button(action: action) {
                 HStack(spacing: T.chipGap) {
@@ -629,6 +732,7 @@ struct FilterChip<Label: View>: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(PressStyle())
+            .overlay { if let entries { MenuHitArea(entries: entries) } }
             if let remove {
                 Button(action: remove) {
                     Image(systemName: "xmark").font(.system(size: T.chipGlyph * 0.8, weight: .bold))
@@ -640,6 +744,8 @@ struct FilterChip<Label: View>: View {
                 .buttonStyle(ChipRemoveStyle())
                 .help(removeLabel)
                 .accessibilityLabel(removeLabel)
+                .opacity(hidesRemove ? 0 : 1)
+                .allowsHitTesting(!hidesRemove)
             }
         }
         .font(.navia(T.textSM, .medium))
@@ -656,6 +762,13 @@ struct FilterChip<Label: View>: View {
             }
         }
         .onHover { hovering = $0 }
+    }
+}
+
+struct FilterChipToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        FilterChip(on: configuration.isOn, action: { configuration.isOn.toggle() }) { configuration.label }
+            .accessibilityAddTraits(configuration.isOn ? [.isToggle, .isSelected] : .isToggle)
     }
 }
 
@@ -743,14 +856,20 @@ extension View {
 
 private struct FullTextHelp: ViewModifier {
     let text: String
+    @State private var hovering = false
     @State private var shown: CGSize = .zero
     @State private var ideal: CGSize = .zero
 
     func body(content: Content) -> some View {
         content
-            .onGeometryChange(for: CGSize.self, of: { $0.size }) { shown = $0 }
-            .background { content.fixedSize().hidden().onGeometryChange(for: CGSize.self, of: { $0.size }) { ideal = $0 } }
-            .help(cut ? text : "")
+            .onHover { hovering = $0 }
+            .background {
+                if hovering {
+                    Color.clear.onGeometryChange(for: CGSize.self, of: { $0.size }) { shown = $0 }
+                    content.fixedSize().hidden().onGeometryChange(for: CGSize.self, of: { $0.size }) { ideal = $0 }
+                }
+            }
+            .help(hovering && cut ? text : "")
     }
 
     /// one line's full width past the room of the lines shown. A clamp wraps at words, so a few cut clamps read as fitting, never the reverse.
@@ -765,6 +884,16 @@ extension NSTextField {
     /// AppKit's `fullTextHelp`: the full string as the tooltip while the field's line is cut.
     func showFullTextWhenCut() {
         toolTip = !isHidden && (cell?.cellSize.width ?? 0) > bounds.width + 0.5 ? stringValue : nil
+    }
+}
+
+struct ChromeActivity: ViewModifier {
+    @Environment(\.appearsActive) private var active
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(active ? AnyShapeStyle(.foreground) : AnyShapeStyle(T.tInactive.color))
+            .environment(\.chromeInactive, !active)
     }
 }
 
@@ -932,11 +1061,12 @@ struct SearchClearButton: View {
     @Binding var text: String
     var size: CGFloat = T.searchClear
     @State private var hovering = false
+    @Environment(\.pageInk) private var ink
 
     var body: some View {
         if !text.isEmpty {
             Button { text = "" } label: {
-                Image(systemName: "xmark.circle.fill").font(.system(size: size)).foregroundStyle((hovering ? T.t1 : T.t3).color)
+                Image(systemName: "xmark.circle.fill").font(.system(size: size)).foregroundStyle((hovering ? T.t1 : ink.t3).color)
                     .animation(T.hover(hovering), value: hovering)
             }
             .buttonStyle(.plain)
@@ -1026,5 +1156,49 @@ private struct TitlebarDragBlock: NSViewRepresentable {
     final class Block: NSView {
         override var mouseDownCanMoveWindow: Bool { false }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+struct RowPlaceholder: View {
+    var artLead: CGFloat
+    var gap: CGFloat
+    var linesWidth: CGFloat? = nil
+
+    var body: some View {
+        let block = RoundedRectangle(cornerRadius: T.rXS, style: .continuous)
+        HStack(spacing: gap) {
+            block.fill(T.onArtPlaceholder.color).frame(width: T.thumb, height: T.thumb)
+            GeometryReader { geo in
+                VStack(alignment: .leading, spacing: T.rowPlaceholderGap) {
+                    block.fill(T.onArtPlaceholder.color).frame(width: geo.size.width * T.rowPlaceholderTitleW, height: T.rowPlaceholderLine)
+                    block.fill(T.onArtPlaceholder.color).frame(width: geo.size.width * T.rowPlaceholderArtistW, height: T.rowPlaceholderLine)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            }
+            .frame(width: linesWidth)
+        }
+        .padding(.leading, artLead)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+}
+
+struct CardPlaceholder: View {
+    var width: CGFloat = T.cardW
+
+    var body: some View {
+        let block = RoundedRectangle(cornerRadius: T.rXS, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            RoundedRectangle(cornerRadius: T.rMD, style: .continuous).fill(T.onArtPlaceholder.color).frame(width: width, height: width)
+            line(.medium, share: T.rowPlaceholderTitleW, block: block).padding(.top, T.cardTextGap)
+            line(.regular, share: T.rowPlaceholderArtistW, block: block)
+        }
+        .frame(width: width, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+
+    private func line(_ weight: Font.Weight, share: CGFloat, block: RoundedRectangle) -> some View {
+        Text(verbatim: " ").font(.navia(T.textMD, weight)).frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) { block.fill(T.onArtPlaceholder.color).frame(width: width * share, height: T.rowPlaceholderLine) }
     }
 }

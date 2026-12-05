@@ -19,6 +19,7 @@ import NaviaCoreFFI
     func reset(core: NaviaCore?) {
         self.core = core
         paths.removeAll()
+        pathUse.removeAll()
         tints.removeAll()
         loggedFailures.removeAll()
         placeholderUntil.removeAll()
@@ -32,6 +33,7 @@ import NaviaCoreFFI
     /// The core's artwork files were deleted, so paths are asked for again. Tints and decoded images stay.
     func forgetFiles() {
         paths.removeAll()
+        pathUse.removeAll()
         placeholderUntil.removeAll()
     }
 
@@ -56,6 +58,7 @@ import NaviaCoreFFI
     #endif
 
     private var paths: [String: URL] = [:]
+    private var pathUse = RecentUse<String>(limit: 2000)
     private var waiting: [String: [CheckedContinuation<URL?, Never>]] = [:]
     /// Newest last, so on a fast scroll the rows the user stopped on load first.
     private var pending: [String] = []
@@ -71,13 +74,34 @@ import NaviaCoreFFI
 
     private init() {}
 
-    /// The core keeps a few fixed sizes so Navidrome caches each one once.
-    private static func size(for pixels: Int) -> UInt32? { [128, 256, 512].first { $0 >= pixels }.map(UInt32.init) }
+    nonisolated static func step(for pixels: Int) -> Int { Int(coverStep(pixels: UInt32(clamping: max(1, pixels)))) }
 
-    private static func job(for url: URL, pixels: Int) -> String { "\(size(for: pixels).map(String.init) ?? "orig")@\(key(of: url))" }
+    static let glowPixels = 256
+
+    static let shapePixels = 128
+
+    static let tintPixels = 512
+
+    private static func job(for url: URL, pixels: Int) -> String { "\(step(for: pixels))@\(key(of: url))" }
+
+    nonisolated static var placeholderKeep: Duration { .seconds(Int64(placeholderTtlSeconds())) }
 
     /// the file last given for this art is the server's no-cover placeholder, so it isn't kept decoded.
     func isPlaceholder(_ url: URL, pixels: Int) -> Bool { placeholderUntil[Self.job(for: url, pixels: pixels)] != nil }
+
+    func forget(_ url: URL, pixels: Int) { paths[Self.job(for: url, pixels: pixels)] = nil }
+
+    func knownFile(for url: URL, pixels: Int) -> URL? {
+        let key = Self.key(of: url)
+        let want = Self.step(for: pixels)
+        let found = paths.compactMap { job, file -> (step: Int, file: URL)? in
+            let parts = job.split(separator: "@", maxSplits: 1)
+            guard parts.count == 2, parts[1] == key, let step = Int(parts[0]), placeholderUntil[job] == nil,
+                  FileManager.default.fileExists(atPath: file.path) else { return nil }
+            return (step, file)
+        }
+        return (found.filter { $0.step >= want }.min { $0.step < $1.step } ?? found.max { $0.step < $1.step })?.file
+    }
 
     func file(for url: URL, pixels: Int) async -> URL? {
         let job = Self.job(for: url, pixels: pixels)
@@ -88,6 +112,7 @@ import NaviaCoreFFI
         }
         // the core may have trimmed or lost the file since; then it fetches again.
         if let hit = paths[job] {
+            pathUse.touch(job)
             if FileManager.default.fileExists(atPath: hit.path) { return hit }
             paths[job] = nil
         }
@@ -148,16 +173,17 @@ import NaviaCoreFFI
     private let animated = NSMapTable<NSString, AnimatedFrames>.strongToWeakObjects()
 
     /// ask only where art is large.
-    func animatedFrames(for url: URL, pixels: Int) async -> AnimatedFrames? {
+    func animatedFrames(for url: URL, pixels: Int, screen: Bool) async -> AnimatedFrames? {
         guard let core, url.scheme == Self.scheme else { return nil }
         let key = Self.key(of: url)
         let size = Self.animatedSize(for: pixels)
-        let job = "\(size)@\(key)" as NSString
+        let space = screen ? ArtworkLoader.shared.displaySpace : nil
+        let job = "\(space == nil ? "" : "S\(ArtworkLoader.shared.displayTurn)-")\(size)@\(key)" as NSString
         if let hit = animated.object(forKey: job) { return hit }
         if core.coverIsAnimated(key: key) == false { return nil }
         let frames: AnimatedFrames? = await Task.detached(priority: .utility) {
             guard let art = try? await core.animatedArtwork(key: key, size: size) else { return nil }
-            return AnimatedFrames(art)
+            return AnimatedFrames(art, space: space)
         }.value
         if let frames { animated.setObject(frames, forKey: job) }
         return frames
@@ -169,11 +195,21 @@ import NaviaCoreFFI
         if let cover {
             url = URL(fileURLWithPath: cover.path)
             paths[job] = url
+            pathUse.touch(job)
+            for old in pathUse.overflow() {
+                paths[old] = nil
+                placeholderUntil[old] = nil
+            }
             placeholderUntil[job] = cover.placeholder ? Date().addingTimeInterval(TimeInterval(placeholderTtlSeconds())) : nil
-            let bytes = cover.tintRgb.prefix(3).map { String(format: "%02x", $0) }.joined()
-            if tints[key] != bytes {
-                tints[key] = bytes
-                onTint?()
+            if cover.placeholder {
+                if tints.removeValue(forKey: key) != nil { onTint?() }
+            } else {
+                let bytes = cover.tintRgb.prefix(3).map { String(format: "%02x", $0) }.joined()
+                let small = Int(job.prefix { $0 != "@" }).map { $0 <= Self.tintPixels } ?? false
+                if tints[key] != bytes, small || tints[key] == nil {
+                    tints[key] = bytes
+                    onTint?()
+                }
             }
         }
         waiting.removeValue(forKey: job)?.forEach { $0.resume(returning: url) }
@@ -202,7 +238,8 @@ nonisolated extension AlbumRow {
                   artworkURL: CoreArt.url(for: a.id), tintHex: nil, blurb: "", isFavorite: a.starred,
                   isExplicit: a.explicit, discTitles: Dictionary(a.discTitles.map { (Int($0.disc), $0.title) }, uniquingKeysWith: { a, _ in a }),
                   credits: a.artists.map { FeaturedArtist(name: $0.name, photoURL: CoreArt.url(for: "ar-\($0.id)"), artistID: $0.id) },
-                  edition: a.edition, isNewRelease: a.newRelease)
+                  edition: a.edition, isNewRelease: a.newRelease,
+                  releaseDay: a.releaseDay.map(Int.init), addedDay: a.addedDay.map(Int.init))
     }
 }
 

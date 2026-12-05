@@ -55,8 +55,8 @@ struct CoverPicker: View {
             .scrollIndicators(.never)
         }
         .frame(height: T.coverPickSize + 2 * ring)
-        .overlay(alignment: .leading) { if slot > 0, showsArrows { arrow("chevron.left", L("Previous cover"), -1).padding(.leading, T.coverPickArrowInset) } }
-        .overlay(alignment: .trailing) { if slot < slots.count - 1, showsArrows { arrow("chevron.right", L("Next cover"), 1).padding(.trailing, T.coverPickArrowInset) } }
+        .overlay(alignment: .leading) { if slot > 0, showsArrows { arrow(-1, L("Previous cover")).padding(.leading, T.coverPickArrowInset) } }
+        .overlay(alignment: .trailing) { if slot < slots.count - 1, showsArrows { arrow(1, L("Next cover")).padding(.trailing, T.coverPickArrowInset) } }
         .onHover { hovering = $0 }
         // keyboard focus only: a click leaves the typing in the name field.
         .focusable(interactions: .activate)
@@ -83,8 +83,8 @@ struct CoverPicker: View {
         return .handled
     }
 
-    private func arrow(_ symbol: String, _ label: String, _ step: Int) -> some View {
-        RoundArrowButton(symbol: symbol, label: label, key: "CoverArrow") { slot = min(max(0, slot + step), slots.count - 1) }
+    private func arrow(_ step: Int, _ label: String) -> some View {
+        ScrollArrowButton(direction: CGFloat(step), label: label, key: "CoverArrow") { slot = min(max(0, slot + step), slots.count - 1) }
     }
 
     @ViewBuilder private func option(_ index: Int) -> some View {

@@ -7,17 +7,15 @@ struct NaviaCommands: Commands {
     private var player: any PlayerViewModel { shell.player }
 
     var body: some Commands {
-        // it opens Settings, where About shows the answer.
         CommandGroup(after: .appInfo) {
-            Button(L("Check for Updates…")) {
-                shell.openSettings()
-                AppUpdates.shared.check()
-            }
+            Button(L("Check for Updates…")) { AppUpdates.shared.checkFromMenu(shell: shell) }
         }
         CommandGroup(replacing: .appSettings) {
             Button(L("Settings…")) { shell.openSettings() }.keyboardShortcut(",", modifiers: .command)
         }
         CommandGroup(after: .newItem) {
+            Button(L("Import Playlists…")) { shell.openImport() }
+            Divider()
             Button(L("Get Info")) { shell.infoShortcut() }.keyboardShortcut("i", modifiers: .command)
         }
         // its keys are caught before the menus (ShellModel), so AppKit's Minimize All never takes them.

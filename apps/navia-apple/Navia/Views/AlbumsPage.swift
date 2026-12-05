@@ -4,10 +4,12 @@ struct AlbumsPage: View {
     let shell: ShellModel
     let scope: AlbumScope
     @State private var holder = Once<any AlbumsViewModel>()
-    @State private var selectedAll = false
-    @State private var selected: String?
+    @State private var filtersHolder = Once<FiltersModel>()
+    @State private var listed = Once<any SongsViewModel>()
+    @State private var pick = AlbumPick.first
     @AppStorage("albumLayout") private var layout = PageLayout.grid.rawValue
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageMemory) private var memory
+    @Environment(\.pageContext.dockUnder) private var dockUnder
     @Environment(\.isSnapshot) private var isSnapshot
 
     private var heading: String {
@@ -27,49 +29,71 @@ struct AlbumsPage: View {
     }
 
     var body: some View {
-        let albums = holder.get {
+        let albums = holder.get("albums", in: memory, read: { $0.query }, restore: { $0.query = $1 }) {
             let model = shell.library.albums(scope: scope)
             // A link can ask for a sort, such as Home's Recently Added opening Albums by date added.
             if let sort = shell.takeAlbumsSort() { model.sort = sort }
             return model
         }
-        let genres = shell.library.genres
+        let filters = filtersHolder.get("filters", in: memory, read: { $0.pageState }, restore: { $0.pageState = $1 }) {
+            let model = FiltersModel(core: (shell.library as? CoreLibraryModel)?.core, page: .albums)
+            model.onChange = { [weak albums] settings in albums?.filterSettings = settings }
+            return model
+        }
         PageFrame(shell: shell, nav: .none, title: heading, detail: ownerName, edgeFade: layout == PageLayout.split.rawValue && albums.count > 0, refresh: .library) {
             GlassGroup {
-                SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: sorts, title: \.label, current: albums.sort) { albums.sort = $0 }
-                GlassDivider()
-                MenuIconButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), size: T.px(16)) {
-                    [MenuEntry(title: L("All Genres"), checked: albums.genre == nil) { albums.genre = nil }]
-                        + genres.prefix(10).map { g in MenuEntry(title: g, checked: albums.genre == g) { albums.genre = g } }
-                }
+                SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: sorts, title: \.label, current: albums.sort, descending: sortDirection(true, get: { albums.descending }, set: { albums.descending = $0 })) { albums.sort = $0 }
             }
             LayoutToggle(layout: $layout)
-            SearchPill(placeholder: L("Search Albums"), text: Binding(get: { albums.query }, set: { albums.query = $0 }), accent: shell.theme.accent, width: pillSearchWidth(ctx))
+            SearchPill(placeholder: L("Search Albums"), text: Binding(get: { albums.query }, set: { albums.query = $0 }), accent: shell.theme.accent)
         } content: {
-            if albums.count == 0 {
-                PageScroll { emptyState(albums) }
-            } else if layout == PageLayout.split.rawValue {
-                split(albums)
-            } else {
-                grid(albums)
+            Group {
+                if albums.count == 0 {
+                    PageScroll(row: { filterRow(filters) }) { emptyState(albums, filters: filters) }
+                } else if layout == PageLayout.split.rawValue {
+                    split(albums, filters: filters)
+                } else {
+                    grid(albums, filters: filters)
+                }
             }
+            .task(id: albums.count > 0) { await filters.load() }
+        }
+    }
+
+    @ViewBuilder private func filterRow(_ filters: FiltersModel) -> some View {
+        if !filters.available.isEmpty {
+            FilterRow(shell: shell, filters: filters)
+                .padding(.horizontal, T.gutter)
         }
     }
 
     private var sorts: [AlbumSort] { [.plays, .recent, .name, .year] }
 
-    @ViewBuilder private func emptyState(_ albums: any AlbumsViewModel) -> some View {
-        if !albums.query.isEmpty || albums.genre != nil {
+    @ViewBuilder private func emptyState(_ albums: any AlbumsViewModel, filters: FiltersModel) -> some View {
+        if albums.isLoading {
+            PageLoadingView()
+        } else if filters.isFiltering {
             EmptyStateView(symbol: "magnifyingglass", title: L("No albums match"),
-                           hint: albums.query.isEmpty ? L("No albums here are in this genre.") : L("Nothing here matches “{query}”.", ["query": albums.query]),
-                           actionTitle: L("Clear Filters")) { albums.query = ""; albums.genre = nil }
+                           hint: albums.query.isEmpty ? filteredHint(filters) : L("Nothing matches “{query}” with these filters.", ["query": albums.query]),
+                           actionTitle: L("Clear All")) {
+                albums.query = ""
+                filters.clear()
+            }
+        } else if !albums.query.isEmpty {
+            EmptyStateView(symbol: "magnifyingglass", title: L("No albums match"), hint: L("Nothing here matches “{query}”.", ["query": albums.query]),
+                           actionTitle: L("Clear Search")) { albums.query = "" }
         } else {
-            LibraryEmptyState(library: shell.library, symbol: "square.stack", title: L("No albums"), hint: L("Albums on the server show up here."))
+            LibraryEmptyState(library: shell.library, symbol: "square.stack", title: L("No albums"))
         }
     }
 
-    private func grid(_ albums: any AlbumsViewModel) -> some View {
-        PageScroll {
+    private func filteredHint(_ filters: FiltersModel) -> String {
+        if filters.value(.favorite) == nil { return L("No albums here are in this genre.") }
+        return filters.value(.genre) == nil ? L("No favorite albums here.") : L("No favorite albums here are in this genre.")
+    }
+
+    private func grid(_ albums: any AlbumsViewModel, filters: FiltersModel) -> some View {
+        PageScroll(row: { filterRow(filters) }) {
             LazyCardGrid(count: albums.count) { index, width in
                 if let album = albums.album(at: index) {
                     AlbumCard(album: album, width: width, byArtist: byArtist, shell: shell) { shell.go(.album(album.id)) }
@@ -78,33 +102,81 @@ struct AlbumsPage: View {
         }
     }
 
-    private func split(_ albums: any AlbumsViewModel) -> some View {
-        let current: AlbumRow? = selectedAll ? nil : (selected.flatMap { id in (0..<albums.count).lazy.compactMap { albums.album(at: $0) }.first { $0.id == id } } ?? albums.album(at: 0))
-        return SplitView {
-            SplitItem(on: current == nil, title: L("All Albums"), subtitle: "\(albumCount(albums.count)) • \(songCount(albums.totalSongs))", action: { selectedAll = true; selected = nil }) {
-                Image(systemName: "square.stack").font(.system(size: T.splitGlyph))
-            }
-            ForEach(0..<albums.count, id: \.self) { index in
-                if let album = albums.album(at: index) {
-                    SplitItem(on: album.id == current?.id, title: album.name, subtitle: [album.year.map(String.init), songCount(album.songCount)].compactMap { $0 }.joined(separator: " • "),
-                              action: { selectedAll = false; selected = album.id }) {
-                        ArtworkView(url: album.artworkURL, pixels: Int(T.splitArt * 2))
-                            .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
-                    }
-                }
-            }
-        } detail: {
-            if let current {
-                AlbumDetail(shell: shell, album: current, embedded: true).id(current.id)
-            } else {
-                allSongs(albums)
-            }
+    private func split(_ albums: any AlbumsViewModel, filters: FiltersModel) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            filterRow(filters)
+                .padding(.top, PagePadding.rowTop)
+                .padding(.bottom, T.filterRowGap)
+                .padding(.trailing, dockUnder)
+            splitView(albums, top: filters.available.isEmpty ? PagePadding.top : 0)
         }
     }
 
-    private func allSongs(_ albums: any AlbumsViewModel) -> some View {
-        let songs = albums.listedAlbumsSongs()
-        return SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision, nowPlayingID: shell.player.current?.id,
-                          bottomInset: PagePadding.bottom(hasBar: ctx.hasBar))
+    private func splitView(_ albums: any AlbumsViewModel, top: CGFloat) -> some View {
+        SplitView(top: top) {
+            SplitItem(on: pick == .all, last: albums.count == 0, title: L("All Albums"), subtitle: "\(albumCount(albums.count)) • \(songCount(albums.totalSongs))", action: { pick = .all }) {
+                Image(systemName: "square.stack").font(.system(size: T.splitGlyph))
+            }
+            ForEach(0..<albums.count, id: \.self) { index in
+                AlbumSplitRow(albums: albums, index: index, pick: pick, shell: shell) { pick = .album($0, index: index) }
+            }
+        } detail: {
+            AlbumSplitDetail(shell: shell, albums: albums, pick: pick, songs: { listed.get { albums.listedAlbumsSongs() } })
+        }
+    }
+}
+
+private enum AlbumPick: Equatable {
+    case first, all
+    case album(AlbumRow, index: Int)
+
+    func shows(_ album: AlbumRow, at index: Int) -> Bool {
+        switch self {
+        case .first: index == 0
+        case .all: false
+        case .album(let picked, _): picked.id == album.id
+        }
+    }
+}
+
+private struct AlbumSplitRow: View {
+    let albums: any AlbumsViewModel
+    let index: Int
+    let pick: AlbumPick
+    let shell: ShellModel
+    let action: (AlbumRow) -> Void
+
+    var body: some View {
+        let album = albums.album(at: index)
+        SplitItem(on: album.map { pick.shows($0, at: index) } ?? false, last: index == albums.count - 1, title: album?.name ?? "",
+                  subtitle: album.map { [$0.year.map(String.init), songCount($0.songCount)].compactMap { $0 }.joined(separator: " • ") } ?? "",
+                  action: { if let album { action(album) } }) {
+            ArtworkView(url: album?.artworkURL)
+                .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
+        }
+        .rightClickMenu { album.map { AlbumMenu.entries($0, shell: shell) } ?? [] }
+        .collectionDrag({ album.map { .album($0, shell: shell) } }, shell: shell)
+    }
+}
+
+private struct AlbumSplitDetail: View {
+    let shell: ShellModel
+    let albums: any AlbumsViewModel
+    let pick: AlbumPick
+    let songs: () -> any SongsViewModel
+    @Environment(\.pageContext.hasBar) private var hasBar
+
+    var body: some View {
+        switch pick {
+        case .all:
+            let songs = songs()
+            SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision, nowPlayingID: shell.player.current?.id,
+                       bottomInset: PagePadding.bottom(hasBar: hasBar), keep: "table-all")
+        case .first:
+            if let album = albums.album(at: 0) { AlbumDetail(shell: shell, album: album, embedded: true).id(album.id) }
+        case .album(let picked, let index):
+            let album = albums.album(at: index).flatMap { $0.id == picked.id ? $0 : nil } ?? picked
+            AlbumDetail(shell: shell, album: album, embedded: true).id(album.id)
+        }
     }
 }

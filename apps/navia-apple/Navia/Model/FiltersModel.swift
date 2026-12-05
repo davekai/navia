@@ -2,8 +2,7 @@ import Foundation
 import NaviaCoreFFI
 import Observation
 
-/// Which page's filters, Songs or Artists.
-enum FilterPage { case songs, artists }
+enum FilterPage { case songs, artists, albums }
 
 /// A page's filters. The core owns the catalog, the choices and the matching. This keeps what's set, in order,
 /// and hands it to the page's list.
@@ -17,30 +16,47 @@ enum FilterPage { case songs, artists }
     private(set) var settings: [SongFilterSetting] = []
     /// Filters added from More Filters stay as chips for the visit, even once cleared.
     var added: [SongFilterId] = []
-    /// A filter just added from More Filters, whose chip opens its popover once it's in place.
-    var pendingOpen: SongFilterId?
+    var popover: SongFilterId?
     @ObservationIgnored private var optionsCache: [SongFilterId: [SongFilterOptionRow]] = [:]
     @ObservationIgnored private var quickCache: [SongFilterId: [SongFilterQuickRow]] = [:]
     @ObservationIgnored var onChange: (([SongFilterSetting]) -> Void)?
+    private static var lastAvailable: [String: [SongFilterId]] = [:]
+    private var lastKey: String? { core.map { "\(ObjectIdentifier($0).hashValue)-\(page)" } }
 
     init(core: NaviaCore?, page: FilterPage, genre: String? = nil) {
         self.core = core
         self.page = page
-        catalog = page == .songs ? songFilterCatalog() : artistFilterCatalog()
+        switch page {
+        case .songs: catalog = songFilterCatalog()
+        case .artists: catalog = artistFilterCatalog()
+        case .albums: catalog = albumFilterCatalog()
+        }
         #if DEBUG
-        if page == .songs { FiltersDebug.songs = self } else { FiltersDebug.artists = self }
+        switch page {
+        case .songs: FiltersDebug.songs = self
+        case .artists: FiltersDebug.artists = self
+        case .albums: FiltersDebug.albums = self
+        }
         #endif
         if let genre { settings = [SongFilterSetting(id: .genre, value: .list(values: [genre]))] }
+        if let lastKey, let last = Self.lastAvailable[lastKey] { available = last }
     }
 
     /// Reads which filters the library can offer, off the main thread.
     func load() async {
         guard let core else { return }
-        let songs = page == .songs
-        let found = await Task.detached(priority: .userInitiated) { songs ? core.songFiltersAvailable() : core.artistFiltersAvailable() }.value
+        let page = page
+        let found = await Task.detached(priority: .userInitiated) {
+            switch page {
+            case .songs: core.songFiltersAvailable()
+            case .artists: core.artistFiltersAvailable()
+            case .albums: core.albumFiltersAvailable()
+            }
+        }.value
         optionsCache = [:]
         quickCache = [:]
-        available = found
+        if found != available { available = found }
+        if let lastKey { Self.lastAvailable[lastKey] = found }
     }
 
     func info(_ id: SongFilterId) -> SongFilterInfo { catalog.first { $0.id == id }! }
@@ -80,6 +96,15 @@ enum FilterPage { case songs, artists }
         onChange?(next)
     }
 
+    var pageState: (settings: [SongFilterSetting], added: [SongFilterId]) {
+        get { (settings, added) }
+        set {
+            settings = newValue.settings
+            added = newValue.added
+            onChange?(settings)
+        }
+    }
+
     func clear() {
         settings = []
         onChange?([])
@@ -95,7 +120,12 @@ enum FilterPage { case songs, artists }
 
     func options(_ id: SongFilterId) -> [SongFilterOptionRow] {
         if let cached = optionsCache[id] { return cached }
-        let found = (page == .songs ? core?.songFilterOptions(id: id) : core?.artistFilterOptions(id: id)) ?? []
+        let found: [SongFilterOptionRow]
+        switch page {
+        case .songs: found = core?.songFilterOptions(id: id) ?? []
+        case .artists: found = core?.artistFilterOptions(id: id) ?? []
+        case .albums: found = core?.albumFilterOptions(id: id) ?? []
+        }
         optionsCache[id] = found
         return found
     }
@@ -138,19 +168,28 @@ enum FilterPage { case songs, artists }
 enum FiltersDebug {
     nonisolated(unsafe) static weak var songs: FiltersModel?
     nonisolated(unsafe) static weak var artists: FiltersModel?
+    nonisolated(unsafe) static weak var albums: FiltersModel?
+
+    @MainActor private static func model(_ page: String) -> FiltersModel? {
+        switch page {
+        case "songs": songs
+        case "albums": albums
+        default: artists
+        }
+    }
 
     @MainActor static func apply(_ spec: String) {
         let parts = spec.split(separator: ":", maxSplits: 2).map(String.init)
-        guard parts.count == 3, let model = parts[0] == "songs" ? songs : artists,
+        guard parts.count == 3, let model = model(parts[0]),
               let id = model.catalog.first(where: { "\($0.id)" == parts[1] })?.id else { return }
         switch parts[2] {
         case "on": model.set(id, .on)
         case "clear": model.set(id, nil)
-        case "open": model.pendingOpen = id
+        case "open": model.popover = id
         default: model.set(id, .list(values: parts[2].split(separator: "|").map(String.init)))
         }
     }
 
-    @MainActor static func clear(_ page: String) { (page == "songs" ? songs : artists)?.clear() }
+    @MainActor static func clear(_ page: String) { model(page)?.clear() }
 }
 #endif

@@ -1,18 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// how far the sidebar, side player and bar are in, 0 to 1.
 struct PanelShown: Equatable {
-    var sidebar: CGFloat
     var dock: CGFloat
     var bar: CGFloat
 
-    static let none = PanelShown(sidebar: 0, dock: 0, bar: 0)
+    static let none = PanelShown(dock: 0, bar: 0)
 
     /// these flags with `coming`'s added, cleared for each panel `target` leaves out.
     func keeping(_ coming: PanelShown, in target: PanelShown) -> PanelShown {
-        PanelShown(sidebar: target.sidebar > 0 ? max(sidebar, coming.sidebar) : 0, dock: target.dock > 0 ? max(dock, coming.dock) : 0,
-                   bar: target.bar > 0 ? max(bar, coming.bar) : 0)
+        PanelShown(dock: target.dock > 0 ? max(dock, coming.dock) : 0, bar: target.bar > 0 ? max(bar, coming.bar) : 0)
     }
 }
 
@@ -29,9 +26,9 @@ struct PanelSlide<Content: View>: View, Animatable {
     var shown: PanelShown
     @ViewBuilder let content: (PanelShown) -> Content
 
-    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-        get { AnimatablePair(shown.sidebar, AnimatablePair(shown.dock, shown.bar)) }
-        set { shown = PanelShown(sidebar: newValue.first, dock: newValue.second.first, bar: newValue.second.second) }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(shown.dock, shown.bar) }
+        set { shown = PanelShown(dock: newValue.first, bar: newValue.second) }
     }
 
     var body: some View {
@@ -74,8 +71,7 @@ struct PanelStage<Content: View>: View {
         let animation = live ? T.ease(T.panelSlide) : nil
         // only a panel that's fully out now; one still sliding turns back from where it is.
         let now = drawn.shown
-        let coming = PanelShown(sidebar: now.sidebar == 0 && new.sidebar > 0 ? 1 : 0,
-                                dock: now.dock == 0 && new.dock > 0 ? 1 : 0,
+        let coming = PanelShown(dock: now.dock == 0 && new.dock > 0 ? 1 : 0,
                                 bar: now.bar == 0 && new.bar > 0 ? 1 : 0)
         var settle = Transaction(animation: nil)
         settle.disablesAnimations = true
@@ -134,12 +130,32 @@ private final class Drawn {
     }
 }
 
-/// what a `Swap` cross-fades: the player's song (artwork and title) or its view (artwork, lyrics, queue), which rises as it comes in.
 enum SwapKind {
     case song, view
 
-    var duration: Double { self == .song ? T.songFade : T.viewFade }
-    var rise: CGFloat { self == .song ? 0 : T.viewRise }
+    var animation: Animation? {
+        guard !Motion.isReduced else { return nil }
+        return self == .song ? T.ease(T.songFade) : .smooth(duration: T.viewFade)
+    }
+    var insertion: AnyTransition { self == .song ? .opacity : .opacity.combined(with: .scale(scale: T.viewZoom)) }
+}
+
+struct LiveSeconds: TimelineSchedule {
+    let live: Bool
+
+    func entries(from start: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        var next: Date? = start
+        let live = live
+        return AnyIterator {
+            let now = next
+            next = live ? now?.addingTimeInterval(1) : nil
+            return now
+        }
+    }
+}
+
+extension TimelineSchedule where Self == LiveSeconds {
+    static func seconds(live: Bool) -> LiveSeconds { LiveSeconds(live: live) }
 }
 
 /// cross-fades its content when `key` changes: the old one fades out over the new one, which fades in.
@@ -154,13 +170,12 @@ struct Swap<Key: Hashable, Content: View>: View {
         ZStack(alignment: alignment) {
             content()
                 .id(key)
-                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: kind.rise)), removal: .opacity))
+                .transition(.asymmetric(insertion: kind.insertion, removal: .opacity))
         }
-        .animation(live ? T.ease(kind.duration) : nil, value: key)
+        .animation(live ? kind.animation : nil, value: key)
     }
 }
 
-/// A new page fading in over `T.pageFade`, rising `T.pageRise` (`entry` 1), or falling after Back (-1); nil for the first page.
 struct PageEntrance: ViewModifier {
     let entry: CGFloat?
     @State private var entered: Bool
@@ -206,7 +221,6 @@ struct LikePopEffect: ViewModifier {
 }
 
 extension NSView {
-    /// `LikePop` for an AppKit control, about its centre.
     func likePop() {
         guard !Motion.isReduced else { return }
         wantsLayer = true
@@ -319,5 +333,239 @@ struct LandSection: ViewModifier {
                 guard !shown else { return }
                 withAnimation(live ? T.ease(T.landFade)?.delay(Double(min(index, T.landStaggerMax)) * T.landStagger) : nil) { shown = true }
             }
+    }
+}
+
+struct GlideCapsule: ViewModifier {
+    let lit: Int?
+    let cell: CGFloat
+    let height: CGFloat
+    let fill: RGBA
+    let pressed: Bool
+    var lead: GlideLead? = nil
+    var dips = false
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    func body(content: Content) -> some View {
+        content.background(alignment: .leading) {
+            if isSnapshot {
+                Capsule().fill(fill.color).frame(width: cell, height: height).offset(x: CGFloat(lit ?? 0) * cell).opacity(lit == nil ? 0 : 1)
+            } else {
+                GlideLayer(lit: lit, cell: cell, height: height, fill: fill, pressed: pressed, dips: dips, lead: lead).allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+@MainActor final class GlideLead {
+    fileprivate weak var view: GlideLayerView?
+
+    func go(to cell: Int) {
+        guard let view else { return }
+        view.move(to: cell)
+        CATransaction.flush()
+    }
+}
+
+private struct GlideLayer: NSViewRepresentable {
+    let lit: Int?
+    let cell: CGFloat
+    let height: CGFloat
+    let fill: RGBA
+    let pressed: Bool
+    let dips: Bool
+    let lead: GlideLead?
+
+    func makeNSView(context: Context) -> GlideLayerView { GlideLayerView() }
+
+    func updateNSView(_ view: GlideLayerView, context: Context) {
+        lead?.view = view
+        view.dips = dips
+        view.update(lit: lit, cell: cell, height: height, fill: fill, pressed: pressed && !Motion.isReduced)
+    }
+}
+
+final class GlideLayerView: NSView {
+    var dips = false
+    private let root = CALayer()
+    private let mover = CALayer()
+    private let dip = CALayer()
+    private let press = CALayer()
+    private let capsule = CALayer()
+    private var at: Int?
+    private var shown = false
+    private var pressed = false
+    private var cell: CGFloat = 0
+    private var height: CGFloat = 0
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.addSublayer(root)
+        root.addSublayer(mover)
+        mover.addSublayer(dip)
+        dip.addSublayer(press)
+        press.addSublayer(capsule)
+        capsule.cornerCurve = .circular
+        root.opacity = 0
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(lit: Int?, cell: CGFloat, height: CGFloat, fill: RGBA, pressed: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        capsule.backgroundColor = CGColor(srgbRed: fill.r, green: fill.g, blue: fill.b, alpha: fill.a)
+        if cell != self.cell || height != self.height {
+            self.cell = cell
+            self.height = height
+            place()
+        }
+        CATransaction.commit()
+        move(to: lit)
+        squeeze(pressed)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        place()
+        CATransaction.commit()
+    }
+
+    private func place() {
+        root.frame = bounds
+        for layer in [mover, dip, press, capsule] { layer.bounds = CGRect(x: 0, y: 0, width: cell, height: height) }
+        mover.position = CGPoint(x: x(at), y: bounds.midY)
+        dip.position = CGPoint(x: cell / 2, y: height / 2)
+        press.position = CGPoint(x: cell / 2, y: height / 2)
+        capsule.position = CGPoint(x: capsule.anchorPoint.x * cell, y: height / 2)
+        capsule.cornerRadius = height / 2
+    }
+
+    private func x(_ index: Int?) -> CGFloat { (CGFloat(index ?? 0) + 0.5) * cell }
+
+    func move(to lit: Int?) {
+        guard let lit else {
+            if shown { shown = false; fade(to: 0) }
+            return
+        }
+        if shown, let from = at {
+            guard from != lit else { return }
+            at = lit
+            glide(from: from, to: lit)
+        } else {
+            at = lit
+            shown = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            mover.removeAnimation(forKey: "glide")
+            mover.position.x = x(lit)
+            CATransaction.commit()
+            fade(to: 1)
+        }
+    }
+
+    private func fade(to opacity: Float) {
+        let from = root.presentation()?.opacity ?? root.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.opacity = opacity
+        CATransaction.commit()
+        guard !Motion.isReduced else { root.removeAnimation(forKey: "fade"); return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = opacity
+        fade.duration = T.pillFade
+        fade.timingFunction = Self.curve(T.ease)
+        root.add(fade, forKey: "fade")
+    }
+
+    private func glide(from: Int, to: Int) {
+        let start = mover.presentation()?.position.x ?? mover.position.x
+        let forward = to > from
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mover.position.x = x(to)
+        capsule.anchorPoint = CGPoint(x: forward ? 0 : 1, y: 0.5)
+        capsule.position = CGPoint(x: capsule.anchorPoint.x * cell, y: height / 2)
+        CATransaction.commit()
+        guard !Motion.isReduced else {
+            mover.removeAnimation(forKey: "glide")
+            capsule.removeAnimation(forKey: "stretch")
+            dip.removeAnimation(forKey: "dip")
+            return
+        }
+        let glide = CABasicAnimation(keyPath: "position.x")
+        glide.fromValue = start
+        glide.toValue = x(to)
+        glide.duration = T.pillSlide
+        glide.timingFunction = Self.curve(T.pillEase)
+        mover.add(glide, forKey: "glide")
+        let stretch = CAKeyframeAnimation(keyPath: "transform")
+        let steps = Self.stretchSteps
+        stretch.values = (0...steps).map { i in
+            let k = GlideStretch.amount(Double(i) / Double(steps))
+            return CATransform3DMakeScale(1 + (T.pillStretch - 1) * k, 1 + (T.pillStretchY - 1) * k, 1)
+        }
+        stretch.duration = T.pillSlide
+        capsule.add(stretch, forKey: "stretch")
+        if dips { dip.add(SwitchDip.animation(), forKey: "dip") }
+    }
+
+    private func squeeze(_ on: Bool) {
+        guard on != pressed else { return }
+        pressed = on
+        let from = press.presentation()?.transform ?? press.transform
+        let to = on ? CATransform3DMakeScale(T.pillPress, T.pillPress, 1) : CATransform3DIdentity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        press.transform = to
+        CATransaction.commit()
+        guard !Motion.isReduced else { press.removeAnimation(forKey: "press"); return }
+        let squeeze = CABasicAnimation(keyPath: "transform")
+        squeeze.fromValue = from
+        squeeze.toValue = to
+        squeeze.duration = on ? T.pressIn : T.pillSlide
+        squeeze.timingFunction = on ? CAMediaTimingFunction(name: .easeOut) : Self.curve(T.pillEase)
+        press.add(squeeze, forKey: "press")
+    }
+
+    private static let stretchSteps = 30
+
+    private static func curve(_ c: (Double, Double, Double, Double)) -> CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: Float(c.0), Float(c.1), Float(c.2), Float(c.3))
+    }
+}
+
+enum GlideStretch {
+    static func amount(_ progress: Double) -> CGFloat {
+        let e = UnitCurve.easeInOut.value(at: min(max(progress, 0), 1))
+        return e < T.pillStretchPeak ? e / T.pillStretchPeak : (1 - e) / (1 - T.pillStretchPeak)
+    }
+}
+
+enum SwitchDip {
+    private static let rate = 120.0
+    private static let back = Spring.smooth(duration: T.switchDipBack)
+
+    static func scale(at t: Double) -> CGFloat {
+        let depth = 1 - T.switchDip
+        if t <= T.switchDipIn { return 1 - depth * UnitCurve.easeOut.value(at: t / T.switchDipIn) }
+        return T.switchDip + CGFloat(back.value(target: Double(depth), time: t - T.switchDipIn))
+    }
+
+    static func animation() -> CAKeyframeAnimation {
+        let steps = Int((T.switchDipIn + back.settlingDuration) * rate)
+        let dip = CAKeyframeAnimation(keyPath: "transform")
+        dip.values = (0...steps).map { i in
+            let s = scale(at: Double(i) / rate)
+            return CATransform3DMakeScale(s, s, 1)
+        } + [CATransform3DIdentity]
+        dip.duration = Double(steps + 1) / rate
+        return dip
     }
 }

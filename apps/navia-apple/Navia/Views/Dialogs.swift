@@ -20,11 +20,9 @@ struct DialogLayer<Content: View>: View {
         let shape = RoundedRectangle(cornerRadius: T.rLG, style: .continuous)
         GeometryReader { geo in
             ZStack {
-                T.scrim.color
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: dismiss)
+                DialogScrim(dismiss: dismiss)
                 VStack(alignment: .leading, spacing: T.dialogGap) {
-                    Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.t1.color)
+                    DialogTitle(text: title)
                     content
                 }
                 .padding(T.dialogPad)
@@ -41,7 +39,7 @@ extension View {
     /// shows, so the dialog's own color is laid inside it to keep the panel dark.
     func dialogPanel(_ shape: RoundedRectangle) -> some View {
         self
-            .plainGlass(shape, flat: T.floatGlass)
+            .background(T.dialogFill.color, in: shape)
             .shadow(T.shadowFloat)
             .contentShape(Rectangle())
             .onTapGesture {}
@@ -65,9 +63,7 @@ struct DialogSheet<Head: View, Content: View, Actions: View>: View {
             let tallest = min(T.sheetMaxH, geo.size.height - T.px(40))
             let room = max(T.px(80), tallest - chromeHeight - 2 * T.dialogGap - T.dialogPad * 2 + T.dialogActionsTop)
             ZStack {
-                T.scrim.color
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: dismiss)
+                DialogScrim(dismiss: dismiss)
                 VStack(alignment: .leading, spacing: T.dialogGap) {
                     head.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headHeight = $0 }
                     ScrollView(.vertical) {
@@ -117,9 +113,7 @@ struct DialogCoverSheet<Content: View>: View {
         let shape = RoundedRectangle(cornerRadius: T.rLG, style: .continuous)
         GeometryReader { geo in
             ZStack {
-                T.scrim.color
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: dismiss)
+                DialogScrim(dismiss: dismiss)
                 ZStack(alignment: .topLeading) {
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 0) {
@@ -155,6 +149,118 @@ struct DialogCoverSheet<Content: View>: View {
 enum CoverSheet {
     /// How far a picture-less cover sheet's first line stays clear of the close button.
     static var headInset: CGFloat { T.dialogGap * 2 + T.controlH - T.dialogPad }
+}
+
+struct DialogTitle: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.t1.color)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct DialogSectionHead<Sub: View>: View {
+    var mark: String? = nil
+    let title: String
+    @ViewBuilder let sub: () -> Sub
+
+    var body: some View {
+        HStack(spacing: T.serviceMarkGap) {
+            if let mark { ServiceMark(service: mark) }
+            Text(title).font(.navia(T.textMD, .semibold)).foregroundStyle(T.t1.color)
+            sub().font(.navia(T.textSM)).foregroundStyle(T.t3.color).lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct SheetHead<Art: View, Sub: View>: View {
+    let kind: String
+    let title: String
+    var mark: String? = nil
+    let art: Art
+    @ViewBuilder let sub: () -> Sub
+
+    var body: some View {
+        HStack(spacing: T.px(16)) {
+            art.frame(width: T.infoArt, height: T.infoArt)
+            VStack(alignment: .leading, spacing: T.px(2)) {
+                HStack(spacing: T.serviceMarkGap) {
+                    if let mark { ServiceMark(service: mark) }
+                    Text(kind).font(.navia(T.textXS, .semibold)).foregroundStyle(T.tSection.color)
+                }
+                Text(title).font(.navia(T.textFeature, .bold)).foregroundStyle(T.tEm.color).lineLimit(3).fullTextHelp(title)
+                sub().font(.navia(T.textMD)).foregroundStyle(T.t2.color)
+            }
+        }
+    }
+}
+
+struct ServiceMark: View {
+    let service: String
+    var body: some View {
+        Image("\(service)Mark").resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+            .frame(width: T.serviceMark, height: T.serviceMark)
+            .accessibilityLabel(service)
+    }
+}
+
+struct DialogField: View {
+    var label: String? = nil
+    let placeholder: String
+    @Binding var text: String
+    let accent: RGBA
+    var icon: AnyView? = nil
+    var invalid = false
+    var disabled = false
+    var autoFocus = false
+    var onSubmit: () -> Void = {}
+    var onEscape: () -> Void = {}
+
+    var body: some View {
+        let field = PillTextField(placeholder: placeholder, text: $text, accent: accent, invalid: invalid, onSubmit: onSubmit, onEscape: onEscape,
+                                  autoFocus: autoFocus, leading: icon)
+            .disabled(disabled)
+        if let label { DialogBlock(label: label) { field } } else { field }
+    }
+}
+
+struct DialogDisclosure<Content: View>: View {
+    let label: String
+    @State var open = false
+    @ViewBuilder let content: Content
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: T.px(8)) {
+            Button { open.toggle() } label: {
+                HStack(spacing: T.px(6)) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: T.px(10), weight: .bold))
+                    Text(label).font(.navia(T.textSM))
+                }
+                .foregroundStyle((hovering ? T.hoverInk : T.t2).color)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering = $0 }
+            .accessibilityAddTraits(open ? .isSelected : [])
+            if open { content }
+        }
+    }
+}
+
+struct DialogRowText<Line: View>: View {
+    let name: String
+    @ViewBuilder let line: () -> Line
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: T.px(1)) {
+            Text(name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(name)
+            line().font(.navia(T.textSM)).foregroundStyle(T.t2.color)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
 
 struct DialogText: View {

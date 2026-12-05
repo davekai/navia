@@ -6,25 +6,26 @@ struct MixPage: View {
     let shell: ShellModel
     let id: String
     @State private var holder = Once<any SongsViewModel>()
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageContext.dockUnder) private var dockUnder
+    @Environment(\.pageContext.hasBar) private var hasBar
     @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
         if let mix = shell.library.mix(id: id) {
             let songs = holder.get { shell.library.songs(forMix: mix) }
             let header = MixHeader(shell: shell, mix: mix)
-                .padding(.leading, ctx.sidebarUnder + T.gutter)
-                .padding(.trailing, T.gutter + ctx.dockUnder)
+                .padding(.leading, T.gutter)
+                .padding(.trailing, T.gutter + dockUnder)
                 .padding(.top, PagePadding.top)
                 .padding(.bottom, T.sectionGap)
-                .background(alignment: .top) { PlaylistPageTint(id: mix.id, source: PlaylistCoverSource(collage: mix.collage)) }
+                .background(alignment: .top) { PlaylistPageTint(id: mix.id, source: PlaylistCoverSource(collage: mix.covers)) }
             PageFrame(shell: shell, nav: .icons, edgeFade: true) {
                 if isSnapshot {
                     header.frame(maxHeight: .infinity, alignment: .top)
                 } else {
                     SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision,
                                nowPlayingID: shell.player.current?.id, pageHeader: AnyView(header),
-                               bottomInset: PagePadding.bottom(hasBar: ctx.hasBar),
+                               bottomInset: PagePadding.bottom(hasBar: hasBar),
                                sort: songs.sort, descending: songs.descending, reorder: nil, remove: nil)
                 }
             }
@@ -44,7 +45,7 @@ private struct MixHeader: View {
     @State private var saving = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: T.sectionGap + T.px(6)) {
+        VStack(alignment: .leading, spacing: T.headActionsGap) {
             HStack(alignment: .center, spacing: T.px(25)) {
                 PlaylistCover(mix: mix)
                     .frame(width: T.heroArt, height: T.heroArt)
@@ -58,7 +59,7 @@ private struct MixHeader: View {
                         .padding(.top, T.px(14))
                 }
             }
-            HStack(spacing: T.px(8)) {
+            HStack(spacing: T.actionRowGap) {
                 PlayActions(songs: mix.songs, shell: shell) {
                     TextPillButton(symbol: "plus.square.fill", title: L("Save as Playlist"), disabled: saving) { save() }
                 }
@@ -70,14 +71,8 @@ private struct MixHeader: View {
     /// Saves today's songs as a regular playlist. Test runs are refused.
     private func save() {
         saving = true
-        let (title, songs) = (mix.title, mix.songs)
         Task { @MainActor in
-            do {
-                _ = try await shell.library.createPlaylist(name: title, songs: songs)
-                shell.showToast(L("Saved as {name}", ["name": title]))
-            } catch {
-                shell.showToast((error as? LocalizedError)?.errorDescription ?? "\(error)")
-            }
+            await shell.saveAsPlaylist(mix.songs, name: mix.title)
             saving = false
         }
     }

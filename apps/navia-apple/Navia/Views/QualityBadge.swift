@@ -106,7 +106,7 @@ struct QualityBadge: View {
     var body: some View {
         if let quality = shell.player.quality {
             let open = shell.popups.quality != nil
-            let text = T.px(bar ? 11.5 : 12)
+            let text = bar ? T.qualityBarText : T.qualityText
             HStack(spacing: T.px(4)) {
                 if quality.transcoded {
                     Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: T.px(9), weight: .bold)).opacity(0.75)

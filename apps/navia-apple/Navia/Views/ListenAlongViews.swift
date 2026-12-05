@@ -54,8 +54,7 @@ struct PersonRow: View {
         HStack(spacing: T.px(6)) {
             Button { if !song.albumID.isEmpty { shell.go(.album(song.albumID)) } } label: {
                 HStack(spacing: T.px(12)) {
-                    ArtworkView(url: song.artworkURL, pixels: Int(T.personArt * 2))
-                        .frame(width: T.personArt, height: T.personArt)
+                    ArtworkView(url: song.artworkURL, size: .square(T.personArt))
                         .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: T.px(6)) {
@@ -185,7 +184,7 @@ struct FriendRow: View {
                             Text(friend.name).font(.navia(T.textMD, .medium)).foregroundStyle(T.tNav.color).lineLimit(1)
                             if song != nil { LiveMark(state: .playing, accent: shell.theme.accent) }
                         }
-                        Text(song != nil ? line : "\(L("Not in your library")) · \(line)")
+                        Text(song != nil ? line : "\(L("Not in the library")) · \(line)")
                             .font(.navia(T.textXS)).foregroundStyle(T.tNav.color).lineLimit(1).truncationMode(.tail)
                     }
                     Spacer(minLength: 0)
@@ -195,7 +194,7 @@ struct FriendRow: View {
             .buttonStyle(.plain)
             .help(song != nil
                   ? L("{user} on Spotify: {song} by {artist}", ["user": friend.name, "song": friend.title, "artist": friend.artist])
-                  : L("{user} on Spotify: {song} by {artist}. Not in your library.", ["user": friend.name, "song": friend.title, "artist": friend.artist]))
+                  : L("{user} on Spotify: {song} by {artist}. Not in the library.", ["user": friend.name, "song": friend.title, "artist": friend.artist]))
             IconButton(symbol: "headphones", label: on ? L("Stop listening along") : L("Listen along with {user}", ["user": friend.name]), active: on) {
                 if on { shell.player.stopFollowing() } else { shell.askListenAlongFriend(friend.id) }
             }
@@ -222,11 +221,11 @@ struct ListenAlongFriendLayer: View {
             let own = shell.player.followingUser == nil && shell.player.station == nil ? shell.player.current?.title : nil
             DialogLayer(title: L("Listen along with {user}?", ["user": friend.name]), dismiss: { shell.closeListenAlong() }) {
                 DialogText(text: friend.song != nil
-                    ? L("{user} is playing “{song}” by {artist} on Spotify. You’ll hear it from your library, from the same moment, and follow along as they change songs.", vars)
-                    : L("{user} is playing “{song}” by {artist} on Spotify, which isn’t in your library. You’ll hear their next song that is, from the same moment.", vars))
+                    ? L("{user} is playing “{song}” by {artist} on Spotify. You’ll hear it from the library, from the same moment, and follow along as they change songs.", vars)
+                    : L("{user} is playing “{song}” by {artist} on Spotify, which isn’t in the library. You’ll hear their next song that is, from the same moment.", vars))
                 DialogText(text: (own.map { L("Your queue waits. When you stop, it carries on from “{song}”.", ["song": $0]) } ?? L("Your queue isn’t changed.")) + " "
                     + L("Playing, pausing or skipping yourself stops listening along."))
-                DialogNote(text: L("Songs that aren’t in your library are skipped. Navia reads only what your friend shares through Lanyard, and nothing you play is shared with them."))
+                DialogNote(text: L("Songs that aren’t in the library are skipped. Navia reads only what your friend shares through Lanyard, and nothing you play is shared with them."))
                 DialogActions {
                     ActionButton(title: L("Cancel")) { shell.closeListenAlong() }
                     ActionButton(title: friend.song != nil ? L("Listen Along") : L("Listen Along Anyway"), kind: .prominent(tint: shell.theme.accent)) {

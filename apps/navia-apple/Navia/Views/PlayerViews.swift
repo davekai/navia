@@ -1,10 +1,12 @@
+import AppKit
+import NaviaCoreFFI
+import QuartzCore
 import SwiftUI
 
 /// the dock's left edge, a `dockGrabW` strip; double-click resets to the default width.
 struct DockResizeHandle: NSViewRepresentable {
     let shell: ShellModel
-    let windowWidth: CGFloat
-    let sidebar: CGFloat?
+    let pageWidth: CGFloat
 
     func makeNSView(context: Context) -> EdgeResizeView {
         let view = EdgeResizeView()
@@ -14,7 +16,6 @@ struct DockResizeHandle: NSViewRepresentable {
     }
 
     func updateNSView(_ view: EdgeResizeView, context: Context) {
-        view.growsRight = false
         view.onDrag = { delta in shell.dockDragWidth = clamped(shell.dockWidthSaved + delta) }
         view.onEnd = {
             if let drag = shell.dockDragWidth { shell.dockWidthSaved = drag }
@@ -24,43 +25,12 @@ struct DockResizeHandle: NSViewRepresentable {
     }
 
     private func clamped(_ tokens: CGFloat) -> CGFloat {
-        let sidebar = sidebar.map { $0 + T.windowInset } ?? 0
-        let room = (windowWidth - sidebar - T.windowInset - T.pageMinW) / T.scale
+        let room = (pageWidth - T.panelGap - T.pageMinW) / T.scale
         return min(max(T.dockMinW, min(tokens, T.dockMaxW)), max(T.dockMinW, room))
     }
 }
 
-/// the sidebar's right edge, the dock edge's twin.
-struct SidebarResizeHandle: NSViewRepresentable {
-    let shell: ShellModel
-    let windowWidth: CGFloat
-    let docked: Bool
-
-    func makeNSView(context: Context) -> EdgeResizeView {
-        let view = EdgeResizeView()
-        view.toolTip = L("Drag to resize. Double-click to reset.")
-        view.setAccessibilityLabel(L("Resize sidebar"))
-        return view
-    }
-
-    func updateNSView(_ view: EdgeResizeView, context: Context) {
-        view.growsRight = true
-        view.onDrag = { delta in
-            let room = shell.sidebarRoomTokens(windowWidth: windowWidth, docked: docked)
-            shell.sidebarDragWidth = min(max(T.sidebarWMin, shell.sidebarWidthSaved + delta), room)
-        }
-        view.onEnd = {
-            if let drag = shell.sidebarDragWidth { shell.sidebarWidthSaved = drag }
-            shell.sidebarDragWidth = nil
-        }
-        view.onReset = { shell.sidebarWidthSaved = T.sidebarW }
-    }
-}
-
-/// AppKit, so the resize cursor and drag are exact and the strip takes only its own width.
-/// `growsRight` is true when the panel widens as the pointer moves right (the sidebar).
 final class EdgeResizeView: NSView {
-    var growsRight = false
     var onDrag: (CGFloat) -> Void = { _ in }
     var onEnd: () -> Void = {}
     var onReset: () -> Void = {}
@@ -78,7 +48,7 @@ final class EdgeResizeView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard let startX else { return }
         let moved = event.locationInWindow.x - startX
-        onDrag((growsRight ? moved : -moved) / T.scale)
+        onDrag(-moved / T.scale)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -95,11 +65,13 @@ struct PlayerDock: View {
     let windowHeight: CGFloat
     @Environment(\.isSnapshot) private var isSnapshot
     @State private var artScrolled: CGFloat = 0
+    @State private var coverPixels: [UInt8]?
     private var player: any PlayerViewModel { shell.player }
+    private var artHeight: CGFloat { min(T.px(502), windowHeight * 0.56 * T.scale) } // 56vh inside the mockup's root zoom.
 
     var body: some View {
         let tint = Tint(hex: player.current?.tintHex)
-        let shape = RoundedRectangle(cornerRadius: T.rLG, style: .continuous)
+        let shape = ConcentricRectangle.windowPanel(fullScreen: shell.inFullScreen)
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
                 bodyView(tint: tint)
@@ -109,19 +81,29 @@ struct PlayerDock: View {
             footer(tint: tint)
         }
         .frame(width: width)
-        .foregroundStyle(tint.playerFg.color)
-        .environment(\.playerDim, tint.playerFgDim.color)
-        .environment(\.hoverInk, tint.playerFg.color)
+        .playerInks(tint)
         .environment(\.springPress, true)
-        .background(
+        .background {
             LinearGradient(stops: [.init(color: tint.playerVivid.color, location: 0.35),
                                    .init(color: tint.playerVivid.mixed(with: T.dockShade, amount: T.playerShadeMix).color, location: 1)],
                            startPoint: .top, endPoint: .bottom)
-        )
+            DuetWash(light: shell.duetLight, dock: true)
+        }
         .clipShape(shape)
-        .overlay(shape.strokeBorder(T.glassEdge.color, lineWidth: 1).allowsHitTesting(false))
-        // Matches GPUI's dock shadow.
+        .glassEdge(shape)
         .shadow(T.shadowDock)
+        .task(id: player.current?.artworkURL) {
+            coverPixels = nil
+            let pixels = await GlowScrim.loadPixels(player.current?.artworkURL)
+            if !Task.isCancelled { coverPixels = pixels }
+        }
+    }
+
+    private var headExtra: Double {
+        guard shell.shownPlayerView == .artwork, let coverPixels else { return 0 }
+        let peak = GlowScrim.coverPeak(cover: coverPixels, fill: CGSize(width: width, height: artHeight),
+                                       rect: CGRect(x: 0, y: artScrolled, width: width, height: T.topbarH))
+        return GlowScrim.headAlpha(peak: peak, under: T.dockHeadShade.a * (1 - T.headShadeHold))
     }
 
     private func bodyView(tint: Tint) -> some View {
@@ -137,34 +119,30 @@ struct PlayerDock: View {
 
     private var header: some View {
         ZStack {
-            LinearGradient(colors: [T.dockHeadShade.color, .clear], startPoint: .top, endPoint: .bottom)
-                .frame(height: T.px(100))
-                .frame(maxHeight: .infinity, alignment: .top)
-                .allowsHitTesting(false)
-            // Expand and the mini player on the left, the switcher centered regardless.
+            HeadShade(base: T.dockHeadShade, extra: headExtra)
             ZStack {
                 HStack {
                     FullScreenButton(shell: shell, size: T.px(18))
                     MiniPlayerButton(shell: shell, size: T.px(18))
                     Spacer()
+                    if LyricLayerButton.shows(shell) { LyricLayerButton(shell: shell).transition(.opacity) }
                     IconButton(symbol: "rectangle.bottomthird.inset.filled", label: L("Move player to the bottom"), size: T.px(18)) { shell.playerMode = .bar }
                 }
                 ViewSwitcher(shell: shell)
             }
             .padding(.horizontal, T.px(12))
-            .frame(height: T.px(76))
+            .frame(height: T.topbarH)
             .frame(maxHeight: .infinity, alignment: .top)
             .foregroundStyle(T.tOnArt.color)
         }
     }
 
     private func artworkScroll(tint: Tint) -> some View {
-        let artHeight = min(T.px(502), windowHeight * 0.56 * T.scale) // 56% of the window height, at the interface scale.
         let kind: ArtworkKind = player.station == nil ? .album : .station
         let content = VStack(alignment: .leading, spacing: 0) {
             Swap(key: player.current?.id, kind: .song) {
             ZStack(alignment: .top) {
-                ArtworkView(url: player.current?.artworkURL, kind: kind, alignment: .bottom)
+                ArtworkView(url: player.current?.artworkURL, kind: kind, alignment: .bottom, blurred: true)
                     .frame(width: settledWidth, height: T.px(240))
                     .scaleEffect(x: width / max(1, settledWidth), y: -1)
                     .frame(width: width)
@@ -208,9 +186,9 @@ struct PlayerDock: View {
                 .font(.navia(T.textSection, .semibold))
                 .tracking(-0.012 * T.textSection)
                 .foregroundStyle(T.tOnArt.color)
-            HScrollRow(leading: T.px(32), trailing: T.px(32), spacing: T.px(20), arrowTop: T.px(40), edgeFade: T.px(40)) {
+            HScrollRow(leading: T.px(32), trailing: T.px(32), spacing: T.px(20), arrowMid: T.px(60), edgeFade: T.px(40)) {
                 ForEach(player.featuredArtists) { artist in
-                    FeaturedArtistCell(artist: artist) {
+                    FeaturedArtistCell(artist: artist, shell: shell) {
                         if let id = artist.artistID { shell.go(.artist(id)) }
                     }
                 }
@@ -232,13 +210,13 @@ struct PlayerDock: View {
 
 private struct FeaturedArtistCell: View {
     let artist: FeaturedArtist
+    let shell: ShellModel
     let open: () -> Void
 
     var body: some View {
         Button(action: open) {
             VStack(spacing: T.px(8)) {
-                ArtworkView(url: artist.photoURL, kind: .artist, pixels: 300)
-                    .frame(width: T.px(116), height: T.px(116))
+                ArtworkView(url: artist.photoURL, kind: .artist, size: .square(T.px(116)))
                     .clipShape(Circle())
                 Text(artist.name)
                     .font(.navia(T.textMD))
@@ -251,6 +229,7 @@ private struct FeaturedArtistCell: View {
         }
         .buttonStyle(.plain)
         .disabled(artist.artistID == nil)
+        .rightClickMenu { artist.artistID.flatMap { shell.library.artist(id: $0) }.map { ArtistMenu.entries($0, shell: shell) } ?? [] }
     }
 }
 
@@ -274,12 +253,18 @@ struct PlayerControls: View {
                     // The title links to its album and each artist to theirs.
                     if let song = player.current {
                         MarqueeText {
-                            HStack(spacing: T.textLG * 0.27) {
+                            HStack(spacing: T.textLG * ExplicitMark.gap) {
                                 LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textLG, .medium)).foregroundStyle(T.tOnArt.color)
                                 if song.isExplicit { ExplicitMark(size: T.textLG) }
                             }
                         }
-                        MarqueeText { LinkedText(pieces: LinkPiece.artist(song), shell: shell).font(.navia(T.textMD)).playerDim(dim) }
+                        MarqueeText {
+                            HStack(spacing: 0) {
+                                if player.currentRecommended != nil { RecommendedMark(accent: shell.theme.accentSoft) }
+                                LinkedText(pieces: LinkPiece.artist(song), shell: shell)
+                            }
+                            .font(.navia(T.textMD)).playerDim(dim)
+                        }
                         OutputBadge(shell: shell).playerDim(dim).padding(.top, T.px(2))
                     }
                 }
@@ -320,7 +305,11 @@ struct PlayerControls: View {
 
 struct ViewSwitcher: View {
     let shell: ShellModel
+    var layerButton = false
+    @State private var pressed = false
+    @State private var lead = GlideLead()
     private var hasLyrics: Bool { shell.player.mayHaveLyrics && shell.player.station == nil }
+    private static let views: [PlayerView] = [.lyrics, .artwork, .queue]
 
     var body: some View {
         HStack(spacing: 0) {
@@ -328,25 +317,36 @@ struct ViewSwitcher: View {
             tab("music.note", label: L("Artwork"), view: .artwork, disabled: false)
             tab("list.bullet", label: L("Queue"), view: .queue, disabled: false)
         }
-        .padding(T.px(4))
+        .modifier(GlideCapsule(lit: Self.views.firstIndex(of: shell.shownPlayerView), cell: T.switcherCellW, height: T.switcherCellH, fill: T.switcherOn, pressed: pressed, lead: lead, dips: true))
+        .padding(T.switcherInset)
         .plainGlass(Capsule(), flat: T.glassOn)
+        .overlay(alignment: .trailing) {
+            if layerButton && LyricLayerButton.shows(shell) {
+                LyricLayerButton(shell: shell, round: true)
+                    .offset(x: T.switcherH + T.switcherSideGap)
+                    .transition(.opacity)
+            }
+        }
     }
 
     private func tab(_ symbol: String, label: String, view: PlayerView, disabled: Bool) -> some View {
         let on = shell.shownPlayerView == view
-        return Button { if !on { shell.playerView = view } } label: {
+        return Button {
+            guard !on else { return }
+            if let index = Self.views.firstIndex(of: view) { lead.go(to: index) }
+            shell.playerView = view
+        } label: {
             Image(systemName: symbol)
                 .font(.system(size: T.px(18)))
                 .symbolVariant(on && view == .artwork ? .fill : .none)
                 // The selected segment's icon is pure white. The others keep the player's ink.
                 .foregroundStyle(on ? AnyShapeStyle(T.tEm.color) : AnyShapeStyle(.foreground))
-                .frame(width: T.px(50), height: T.px(40))
-                .background(Capsule().fill(on ? T.switcherOn.color : .clear))
+                .frame(width: T.switcherCellW, height: T.switcherCellH)
                 .animation(T.toggle, value: on)
                 .contentShape(Capsule())
                 .opacity(disabled ? 0.3 : on ? 1 : T.switcherRest)
         }
-        .buttonStyle(HoverBrightenStyle(selected: on, key: label))
+        .buttonStyle(HoverBrightenStyle(selected: on, key: label, pressing: on ? { pressed = $0 } : nil))
         .modifier(QueueTabDrop(view: view, shell: shell))
         .disabled(disabled)
         .help(disabled ? L("No lyrics for this song") : label)
@@ -354,7 +354,59 @@ struct ViewSwitcher: View {
     }
 }
 
-/// The Queue tab takes songs dropped on it. The other tabs don't.
+struct LyricLayerButton: View {
+    let shell: ShellModel
+    var round = false
+    @State private var hovering = false
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    static func shows(_ shell: ShellModel) -> Bool { shell.shownPlayerView == .lyrics && !shell.player.lyrics.layers.isEmpty }
+
+    var body: some View {
+        let layers = shell.player.lyrics.layers
+        let shown = shell.shownLyricLayer(in: layers)
+        let on = shown != nil
+        let next = shell.lyricLayerLast.flatMap { layers.contains($0) ? $0 : nil } ?? shell.defaultLyricLayer(in: layers)
+        let label = switch (shown ?? next)?.kind {
+        case .translation: on ? L("Hide Translation") : L("Show Translation")
+        case .pronunciation: on ? L("Hide Pronunciation") : L("Show Pronunciation")
+        case nil: L("Translation")
+        }
+        let glyph = Image(systemName: "translate")
+            .font(.system(size: round ? T.px(17) : T.px(18)))
+            .foregroundStyle(on ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.foreground))
+            .frame(width: round ? T.switcherH : T.iconW, height: round ? T.switcherH : T.iconButtonH)
+            .background { if on { (round ? AnyShape(Circle()) : AnyShape(Capsule())).fill(T.glassOn.color) } }
+            .animation(T.toggle, value: on)
+            .modifier(HoverBrighten(on: hovering || HoverDebug.forced(label)))
+        Group {
+            if round {
+                glyph.plainGlass(Circle(), flat: T.glassOn)
+            } else {
+                glyph.opacity(on || hovering ? 1 : T.iconRest)
+            }
+        }
+        .overlay { if !isSnapshot { MenuHitArea(entries: { entries(layers, shown: shown) }, click: { shell.toggleLyricLayer(layers) }) } }
+        .contentShape(round ? AnyShape(Circle()) : AnyShape(Capsule()))
+        .onHover { hovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func entries(_ layers: [LyricLayer], shown: LyricLayer?) -> [MenuEntry] {
+        let pronunciations = layers.filter { $0.kind == .pronunciation }.count
+        return [MenuEntry(title: L("Off"), checked: shown == nil) { shell.chooseLyricLayer(nil) }]
+            + layers.map { layer in
+                let title = switch layer.kind {
+                case .translation: layer.nativeName ?? L("Translation")
+                case .pronunciation: pronunciations > 1 ? layer.nativeName.map { "\(L("Pronunciation")) (\($0))" } ?? L("Pronunciation") : L("Pronunciation")
+                }
+                return MenuEntry(title: title, checked: shown == layer) { shell.chooseLyricLayer(layer) }
+            }
+    }
+}
+
 private struct QueueTabDrop: ViewModifier {
     let view: PlayerView
     let shell: ShellModel
@@ -382,21 +434,22 @@ private struct ScrubberStacked: View {
                 HStack {
                     Text(L("Live")).fontWeight(.semibold)
                     PrivateBadge(player: player)
+                    SleepBadge(player: player).padding(.leading, T.px(8))
                     Spacer()
-                    Text(clock(player.position))
+                    PlayheadReader(playhead: player.playhead, key: clock) { Text(clock($0)) }
                 }
                 .font(.navia(T.textSM).monospacedDigit())
                 .playerDim(dim)
                 .opacity(dim == nil ? 0.78 : 1)
             } else {
-                TrackSlider(value: player.position, total: Double(player.current?.duration ?? 0), rest: T.playerTrack) { player.seek(to: $0) }
-                // Between the times: Private mode's mark, Waiting for server and the quality badge.
+                TrackSlider(playhead: player.playhead, total: Double(player.current?.duration ?? 0), rest: T.playerTrack) { player.seek(to: $0) }
                 HStack(spacing: 0) {
                     ScrubTime(shell: shell, side: .elapsed)
                     Spacer(minLength: T.px(8))
                     HStack(spacing: T.px(10)) {
                         PrivateBadge(player: player)
                         WaitingBadge(player: player)
+                        SleepBadge(player: player)
                         QualityBadge(shell: shell)
                     }
                     Spacer(minLength: T.px(8))
@@ -419,15 +472,17 @@ struct ScrubTime: View {
     var body: some View {
         let remaining = shell.timeShowsRemaining
         Button { shell.timeShowsRemaining.toggle() } label: {
-            Text(side == .elapsed ? clock(shell.player.position) : Self.endText(shell)).contentShape(Rectangle())
+            PlayheadReader(playhead: shell.player.playhead, key: text) { Text(text($0)).contentShape(Rectangle()) }
         }
         .buttonStyle(PressStyle(pill: true, key: side == .elapsed ? "time-elapsed" : "time-end"))
         .help(remaining ? L("Show song length") : L("Show remaining time"))
     }
 
-    static func endText(_ shell: ShellModel) -> String {
+    private func text(_ seconds: Double) -> String { side == .elapsed ? clock(seconds) : Self.endText(shell, at: seconds) }
+
+    static func endText(_ shell: ShellModel, at seconds: Double) -> String {
         let total = Double(shell.player.current?.duration ?? 0)
-        return shell.timeShowsRemaining ? "\u{2212}" + clock(max(0, total - shell.player.position)) : clock(total)
+        return shell.timeShowsRemaining ? "\u{2212}" + clock(max(0, total - seconds)) : clock(total)
     }
 }
 
@@ -521,8 +576,12 @@ private struct TrackMenuButton: View {
     } else {
         entries = []
     }
+    if player.station == nil, let entry = player.currentRecommended, let home = shell.recommendationHome {
+        entries.insert(contentsOf: [MenuEntry(title: L("Add to {name}", ["name": home]), symbol: "plus") { shell.keepRecommended(entry) }, .divider], at: 0)
+    }
     entries.append(.divider)
     entries.append(MenuEntry(title: L("Mini Player"), shortcut: MiniPlayer.shortcutKey, shortcutModifiers: MiniPlayer.shortcutModifiers) { MiniPlayer.shared.open(shell: shell) })
+    entries.append(MenuEntry(title: L("Sleep Timer"), submenu: sleepTimerEntries(player), symbol: "moon.zzz"))
     entries.append(MenuEntry(title: L("Private Mode"), checked: player.privateMode) { player.privateMode.toggle() })
     return entries
 }
@@ -536,7 +595,9 @@ struct ModeButton: View {
     let label: String
     let size: CGFloat
     let on: Bool
+    var lit = false
     var badge = false
+    var sparkle = false
     let accent: RGBA
     let onAccent: RGBA
     let disabled: Bool
@@ -548,13 +609,17 @@ struct ModeButton: View {
         let box = size + T.px(12)
         Button(action: action) {
             ZStack {
-                Image(systemName: symbol).font(.system(size: size * 0.78, weight: .bold))
+                if sparkle {
+                    ShuffleGlyph(smart: true, size: size * 0.78, weight: .bold)
+                } else {
+                    Image(systemName: symbol).font(.system(size: size * 0.78, weight: .bold))
+                }
                 if on {
-                    Circle().frame(width: T.px(4), height: T.px(4)).frame(maxHeight: .infinity, alignment: .bottom)
+                    Circle().frame(width: T.modeDot, height: T.modeDot).frame(maxHeight: .infinity, alignment: .bottom)
                 }
                 if badge {
                     Text("1")
-                        .font(.system(size: T.px(9.5), weight: .bold).monospacedDigit())
+                        .font(.navia(T.modeBadgeText, .bold).monospacedDigit())
                         .foregroundStyle(onAccent.color)
                         .frame(minWidth: T.px(13), minHeight: T.px(13))
                         .padding(.horizontal, T.px(2))
@@ -565,14 +630,16 @@ struct ModeButton: View {
                 }
             }
             .frame(width: box, height: box)
-            .foregroundStyle(on ? AnyShapeStyle(accent.color) : AnyShapeStyle(.foreground))
+            .foregroundStyle(on || lit ? AnyShapeStyle(accent.color) : AnyShapeStyle(.foreground))
             .animation(T.toggle, value: on)
+            .animation(T.toggle, value: lit)
             .animation(T.toggle, value: badge)
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverBrightenStyle(key: label, glyph: size * 0.78))
-        .opacity(disabled ? T.modeDisabled : on || hovering ? 1 : T.modeRest)
+        .opacity(disabled ? T.modeDisabled : on || lit || hovering ? 1 : T.modeRest)
         .animation(T.toggle, value: on)
+        .animation(T.toggle, value: lit)
         .disabled(disabled)
         .onHover { hovering = $0 }
         .help(help ?? label)
@@ -581,14 +648,98 @@ struct ModeButton: View {
     }
 }
 
+struct SmartSparkle: View {
+    let size: CGFloat
+    var body: some View {
+        Image(systemName: "sparkle")
+            .font(.system(size: size * T.smartSparkle, weight: .bold))
+            .offset(x: size * T.smartSparkleOut, y: -size * T.smartSparkleOut)
+    }
+}
+
+struct ShuffleGlyph: View {
+    let smart: Bool
+    let size: CGFloat
+    var weight: Font.Weight = .regular
+    var body: some View {
+        Image(systemName: "shuffle").font(.system(size: size, weight: weight))
+            .overlay(alignment: .topTrailing) { if smart { SmartSparkle(size: size) } }
+    }
+}
+
+struct RecommendedMark: View {
+    let accent: RGBA
+
+    var body: some View {
+        Image(systemName: "sparkle").font(.system(size: T.recommendedGlyph, weight: .semibold))
+            .foregroundStyle(accent.color)
+            .padding(.trailing, T.recommendedGap)
+            .fixedSize()
+            .help(L("Recommended"))
+            .accessibilityLabel(L("Recommended"))
+    }
+}
+
+@MainActor func sleepTimerEntries(_ player: any PlayerViewModel) -> [MenuEntry] {
+    let now = player.sleepTimer
+    var entries = [(15, N_("15 Minutes")), (30, N_("30 Minutes")), (45, N_("45 Minutes")), (60, N_("1 Hour"))].map { minutes, title in
+        let timer = SleepTimerChoice.after(ms: UInt64(minutes) * 60_000)
+        return MenuEntry(title: L(title), checked: now == timer) { player.setSleepTimer(timer) }
+    }
+    if player.station == nil {
+        entries.append(MenuEntry(title: L("End of Song"), checked: now == .endOfSong) { player.setSleepTimer(.endOfSong) })
+        entries.append(MenuEntry(title: L("End of Album"), checked: now == .endOfAlbum) { player.setSleepTimer(.endOfAlbum) })
+    }
+    if now != nil {
+        entries.append(.divider)
+        entries.append(MenuEntry(title: L("Off")) { player.setSleepTimer(nil) })
+    }
+    return entries
+}
+
+struct SleepBadge: View {
+    let player: any PlayerViewModel
+    @State private var hovering = false
+    @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.motionLive) private var live
+
+    var body: some View {
+        if player.sleepTimer != nil {
+            TimelineView(.seconds(live: live)) { _ in
+                HStack(spacing: T.px(4)) {
+                    Image(systemName: "moon.zzz").font(.system(size: T.px(13)))
+                    if let ms = player.sleepRemainingMs() { Text(sleepClock(ms)).monospacedDigit() }
+                }
+            }
+            .font(.navia(T.textXS))
+            .padding(.horizontal, T.sleepBadgePad)
+            .frame(height: T.sleepBadgeH)
+            .background(HoverFillBackground(on: hovering))
+            .padding(.horizontal, -T.sleepBadgePad)
+            .opacity(hovering ? 1 : 0.8)
+            .contentShape(Capsule())
+            .overlay { if !isSnapshot { MenuHitArea(entries: { sleepTimerEntries(player) }) } }
+            .onHover { hovering = $0 }
+            .help(L("Sleep Timer"))
+            .accessibilityLabel(L("Sleep Timer"))
+            .accessibilityAddTraits(.isButton)
+        }
+    }
+}
+
+func sleepClock(_ ms: UInt64) -> String {
+    let s = Int((ms + 999) / 1000)
+    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+}
+
 struct ShuffleButton: View {
     let shell: ShellModel
     let size: CGFloat
-    var label = L("Shuffle")
     var body: some View {
         let player = shell.player
-        ModeButton(symbol: "shuffle", label: label, size: size, on: player.shuffle, accent: shell.theme.accentSoft, onAccent: shell.theme.onAccent,
-                   disabled: player.station != nil, help: player.station != nil ? L(noStationModes) : nil) { player.shuffle.toggle() }
+        let mode = player.shuffleMode
+        ModeButton(symbol: "shuffle", label: mode.title, size: size, on: mode != .off, sparkle: mode == .smart, accent: shell.theme.accentSoft, onAccent: shell.theme.onAccent,
+                   disabled: player.station != nil, help: player.station != nil ? L(noStationModes) : nil) { player.cycleShuffle() }
     }
 }
 
@@ -642,6 +793,151 @@ struct PlayPauseButton: View {
     }
 }
 
+struct BarGlow: View {
+    let cover: URL?
+    let tintHex: String?
+    @State private var held: [RGBA]?
+
+    var body: some View {
+        let single = [Tint(hex: tintHex).barGlow]
+        let known = cover.flatMap { PlaylistTints.shared.cachedPalette($0) }
+        BarGlowLayer(colors: known.map { $0.isEmpty ? single : $0 } ?? held ?? single, still: Motion.shared.reduced)
+            .frame(height: T.panelGap + T.barH + T.barGlowRise)
+            .padding(.horizontal, -T.barGlowSpill)
+            .frame(maxWidth: T.barW)
+            .padding(.horizontal, T.panelGap)
+            .allowsHitTesting(false)
+            .task(id: cover) {
+                guard let cover else { held = nil; return }
+                if let found = await PlaylistTints.shared.readPalette(cover) { held = found.isEmpty ? single : found }
+            }
+    }
+}
+
+struct BarUnderBlur: View {
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    var body: some View {
+        if !isSnapshot {
+            EdgeBlurView(edge: .bottom, radius: T.barUnderBlur, fade: T.barUnderBlurFade, corner: T.rLG)
+                .frame(height: T.barUnderBlurH)
+                .frame(maxWidth: T.barW + 2 * T.barUnderBlurSpill)
+                .padding(.horizontal, max(0, T.panelGap - T.barUnderBlurSpill))
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct BarGlowLayer: NSViewRepresentable {
+    let colors: [RGBA]
+    let still: Bool
+
+    func makeNSView(context: Context) -> BarGlowView { BarGlowView() }
+
+    func updateNSView(_ view: BarGlowView, context: Context) { view.show(colors, still: still) }
+}
+
+final class BarGlowView: NSView {
+    private let blend = CAGradientLayer()
+    private let dome = CALayer()
+    private var domeSize: CGSize = .zero
+    private var colors: [RGBA] = []
+    private var still = false
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        blend.startPoint = CGPoint(x: 0, y: 0.5)
+        blend.endPoint = CGPoint(x: 1, y: 0.5)
+        blend.opacity = Float(T.barGlowStrength)
+        dome.contentsGravity = .resize
+        blend.mask = dome
+        layer?.addSublayer(blend)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blend.frame = bounds
+        dome.frame = blend.bounds
+        if bounds.size != domeSize {
+            domeSize = bounds.size
+            dome.contents = Self.domeMask(bounds.size)
+        }
+        CATransaction.commit()
+    }
+
+    static func strength(x: CGFloat, y: CGFloat, size: CGSize) -> CGFloat {
+        let half = size.width / 2, side = min(T.barGlowSide, half)
+        let u = max(0, abs(x - half) - (half - side)) / max(side, 1)
+        let v = y / max(size.height, 1)
+        return pow(max(0, 1 - (u * u + v * v).squareRoot()), T.barGlowFalloff)
+    }
+
+    private static func domeMask(_ size: CGSize) -> CGImage? {
+        let w = max(1, Int((size.width / T.barGlowMaskStep).rounded(.up))), h = max(1, Int((size.height / T.barGlowMaskStep).rounded(.up)))
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+              let data = context.data?.bindMemory(to: UInt8.self, capacity: w * h) else { return nil }
+        for row in 0..<h {
+            let y = (CGFloat(h - row) - 0.5) / CGFloat(h) * size.height
+            for col in 0..<w {
+                let x = (CGFloat(col) + 0.5) / CGFloat(w) * size.width
+                data[row * w + col] = UInt8((strength(x: x, y: y, size: size) * 255).rounded())
+            }
+        }
+        return context.makeImage()
+    }
+
+    func show(_ next: [RGBA], still: Bool) {
+        guard next != colors || still != self.still || blend.colors == nil else { return }
+        let fades = blend.colors != nil && next != colors && !Motion.isReduced
+        let restart = next.count != colors.count || still != self.still
+        colors = next
+        self.still = still
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if fades {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = T.tintFade
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            blend.add(fade, forKey: "swap")
+        }
+        blend.colors = (next.count == 1 ? next + next : next).map(\.ns.cgColor)
+        blend.locations = next.count == 1 ? nil : Self.stops(next.count, at: nil)
+        if restart { drift() }
+        CATransaction.commit()
+    }
+
+    private func drift() {
+        blend.removeAnimation(forKey: "drift")
+        guard !still, colors.count > 1 else { return }
+        let period = T.barGlowDriftPeriod, steps = T.barGlowDriftSteps
+        let move = CAKeyframeAnimation(keyPath: "locations")
+        move.values = (0...steps).map { Self.stops(colors.count, at: period * Double($0) / Double(steps)) }
+        move.duration = period
+        move.repeatCount = .infinity
+        move.calculationMode = .linear
+        move.timeOffset = CACurrentMediaTime().truncatingRemainder(dividingBy: period)
+        move.preferredFrameRateRange = CAFrameRateRange(minimum: T.barGlowDriftRate, maximum: T.barGlowDriftRate, preferred: T.barGlowDriftRate)
+        move.isRemovedOnCompletion = false
+        blend.add(move, forKey: "drift")
+    }
+
+    static func stops(_ count: Int, at time: Double?) -> [NSNumber] {
+        (0..<count).map { i in
+            let rest = T.barGlowSpreadStart + T.barGlowSpread * Double(i) / Double(count - 1)
+            let swing = time.map { T.barGlowDriftReach * sin($0 * 2 * .pi / T.barGlowDriftPeriod + Double(i) * T.barGlowDriftPhase) } ?? 0
+            return NSNumber(value: min(1, max(0, rest + swing)))
+        }
+    }
+}
+
 struct PlayerBar: View {
     let shell: ShellModel
     let canDock: Bool
@@ -654,14 +950,10 @@ struct PlayerBar: View {
     private var player: any PlayerViewModel { shell.player }
 
     var body: some View {
-        let tint = Tint(hex: player.current?.tintHex)
         ZStack(alignment: .bottom) {
-            // fractions apply to both axes, so the frame is 1 / 0.52 taller for an ellipse 52% wide and full height.
-            EllipticalGradient(colors: [tint.barGlow.opacity(T.barGlowStrength).color, .clear], center: .bottom, startRadiusFraction: 0, endRadiusFraction: 0.52)
-                .frame(height: T.px(150) / 0.52)
-                .frame(height: T.px(150), alignment: .bottom)
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
+            BarUnderBlur()
+                .opacity(shown)
+            BarGlow(cover: player.current?.artworkURL, tintHex: player.current?.tintHex)
                 .opacity(shown)
 
             GeometryReader { geo in
@@ -683,10 +975,11 @@ struct PlayerBar: View {
             }
             .frame(height: T.barH)
             .frame(maxWidth: T.barW)
-            .padding(.horizontal, T.px(14))
-            .padding(.bottom, T.windowInset)
-            .offset(y: (T.barH + T.windowInset) * (1 - shown))
+            .padding(.horizontal, T.panelGap)
+            .padding(.bottom, T.panelGap)
+            .offset(y: (T.barH + T.panelGap) * (1 - shown))
         }
+        .frame(maxWidth: .infinity)
         .environment(\.activeFills, true)
         .environment(\.springPress, true)
         // the first click on an inactive window presses the control at once.
@@ -718,7 +1011,7 @@ struct PlayerBar: View {
     private func bar(drop: Int, compact: Bool) -> some View {
         // the bar is neutral, never the cover tint.
         let fg = T.tOnArt.color, dim = T.barInk.color
-        return CentredRow(gap: T.px(BarFit.gap)) {
+        return CenteredRow(gap: T.px(BarFit.gap)) {
             // over the progress line it rises and the times show over the rows, blurred behind them.
             let timesShown = player.station == nil && barScrubHover
             // the line's slot is taller than the line, so it overlaps upward by its empty half.
@@ -727,12 +1020,12 @@ struct PlayerBar: View {
                     HStack(spacing: T.px(BarFit.gap)) {
                         Button { openExpanded() } label: {
                             Swap(key: player.current?.id, kind: .song) {
-                                ArtworkView(url: player.current?.artworkURL, kind: player.station == nil ? .album : .station, pixels: 120)
+                                ArtworkView(url: player.current?.artworkURL, kind: player.station == nil ? .album : .station)
                             }
                                 .frame(width: T.barArt, height: T.barArt)
                                 .overlay {
                                     ArtOverlay(shown: barArtHover) {
-                                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: T.barArtExpand, weight: .bold))
+                                        Image(systemName: "arrow.down.left.and.arrow.up.right").font(.system(size: T.barArtExpand, weight: .bold))
                                     }
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
@@ -750,17 +1043,23 @@ struct PlayerBar: View {
                                 MarqueeText { HStack(spacing: 0) {
                                     if let song = player.current {
                                         LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textMD, .medium)).foregroundStyle(T.barTitle.color).layoutPriority(1)
-                                        if song.isExplicit { ExplicitMark(size: T.textMD).padding(.leading, T.textMD * 0.27) }
+                                        if song.isExplicit { ExplicitMark(size: T.textMD).padding(.leading, T.textMD * ExplicitMark.gap) }
                                     }
                                 } }
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                SleepBadge(player: player).foregroundStyle(dim)
                                 QualityBadge(shell: shell, bar: true, glyphOnly: drop >= 1).foregroundStyle(dim)
                                 PrivateBadge(player: player).foregroundStyle(dim)
                                 WaitingBadge(player: player).foregroundStyle(dim)
                                 OutputBadge(shell: shell, compact: true, glyphOnly: drop >= 1).foregroundStyle(dim)
                             }
                             if let song = player.current, !song.artist.isEmpty {
-                                MarqueeText { LinkedText(pieces: LinkPiece.artist(song), shell: shell) }
+                                MarqueeText {
+                                    HStack(spacing: 0) {
+                                        if player.currentRecommended != nil { RecommendedMark(accent: shell.theme.accentSoft) }
+                                        LinkedText(pieces: LinkPiece.artist(song), shell: shell)
+                                    }
+                                }
                                 .font(.navia(T.textSM))
                                 .foregroundStyle(dim)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -779,7 +1078,10 @@ struct PlayerBar: View {
                         HStack(spacing: T.px(12)) {
                             ScrubTime(shell: shell, side: .elapsed).lineLimit(1).fixedSize()
                             Spacer(minLength: 0)
-                            QualityBadge(shell: shell, bar: true)
+                            HStack(spacing: T.px(10)) {
+                                SleepBadge(player: player)
+                                QualityBadge(shell: shell, bar: true)
+                            }
                             Spacer(minLength: 0)
                             ScrubTime(shell: shell, side: .end).lineLimit(1).fixedSize()
                         }
@@ -801,8 +1103,8 @@ struct PlayerBar: View {
                 } else {
                     // hover is tracked on the unmoved slot, so the rise can't carry the line out from under the pointer.
                     ZStack {
-                        TrackSlider(value: player.position, total: Double(player.current?.duration ?? 0), rest: T.barTrack, grows: true, raised: timesShown) { player.seek(to: $0) }
-                            .foregroundStyle(fg)
+                        TrackSlider(playhead: player.playhead, total: Double(player.current?.duration ?? 0), rest: T.barTrack, grows: true, raised: timesShown) { player.seek(to: $0) }
+                            .playerInk(fg)
                             .offset(y: timesShown ? -T.barScrubRise : 0)
                             .animation(T.reveal(timesShown), value: timesShown)
                     }
@@ -860,7 +1162,7 @@ struct PlayerBar: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(maxHeight: .infinity)
-        .plainGlass(RoundedRectangle(cornerRadius: T.px(22), style: .continuous), flat: T.floatGlass)
+        .plainGlass(RoundedRectangle(cornerRadius: T.rLG, style: .continuous), flat: T.floatGlass)
         .shadow(T.shadowFloat)
     }
 }
@@ -890,8 +1192,7 @@ struct BarFit {
     }
 }
 
-/// Three views in a row: the middle one at the exact center, the outer two given equal widths `gap` from it.
-private struct CentredRow: Layout {
+private struct CenteredRow: Layout {
     let gap: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -1005,7 +1306,7 @@ struct FullScreenButton: View {
     var size: CGFloat = T.px(17)
     var body: some View {
         let on = shell.expanded
-        IconButton(symbol: on ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+        IconButton(symbol: on ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right",
                    label: on ? L("Collapse player") : L("Expand player"), size: size,
                    help: "\(on ? L("Collapse player") : L("Expand player")) (⇧⌘F)") { shell.setExpanded(!on) }
             .contentTransition(.symbolEffect(.replace))

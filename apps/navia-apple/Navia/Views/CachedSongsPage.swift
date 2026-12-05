@@ -37,8 +37,8 @@ struct CachedSongsPage: View {
         if let entries {
             if entries.isEmpty {
                 let off = shell.library.storage?.limit == 0
-                EmptyStateView(symbol: "music.note", title: L("No cached songs"),
-                               hint: off ? L("Nothing is kept while the song cache is off.") : L("Songs you play are kept here as they stream, so they start at once and play offline."))
+                EmptyStateView(symbol: "music.note", title: off ? L("Song cache is off") : L("No cached songs"),
+                               hint: off ? L("Turn it on in Settings to keep the songs you play.") : L("Songs you play are kept here, so they start faster and play offline."))
             } else {
                 list(sorted)
             }

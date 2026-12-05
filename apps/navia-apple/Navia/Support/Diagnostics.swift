@@ -94,10 +94,10 @@ struct DiagnosticsRunner: NSViewRepresentable {
 
         let h = window.contentView!.bounds.height
         let w = window.contentView!.bounds.width
-        func dockWidth() -> CGFloat { shell.dockPoints(windowWidth: window.contentView!.bounds.width, sidebar: shell.sidebarPreferred ? shell.sidebarPoints(windowWidth: window.contentView!.bounds.width, docked: true) : nil) }
-        func dockLeft() -> CGFloat { window.contentView!.bounds.width - T.windowInset - dockWidth() }
-        func switcherPoint(_ tab: Int) -> NSPoint { // 0 lyrics, 1 artwork, 2 queue. Window coordinates are bottom-left.
-            NSPoint(x: dockLeft() + dockWidth() / 2 + CGFloat(tab - 1) * T.px(50), y: h - T.windowInset - T.px(38))
+        func dockWidth() -> CGFloat { shell.dockPoints(pageWidth: window.contentView!.bounds.width - shell.pageLeading) }
+        func dockLeft() -> CGFloat { window.contentView!.bounds.width - T.panelGap - dockWidth() }
+        func switcherPoint(_ tab: Int) -> NSPoint { // 0 lyrics, 1 artwork, 2 queue; window coordinates are bottom-left.
+            NSPoint(x: dockLeft() + dockWidth() / 2 + CGFloat(tab - 1) * T.px(50), y: h - T.panelGap - T.px(38))
         }
 
         if wanted("player") {
@@ -117,7 +117,7 @@ struct DiagnosticsRunner: NSViewRepresentable {
 
             // Real hover and clicks on the queue rows. A double-click plays the row.
             let queueX = dockLeft() + dockWidth() / 2
-            let firstRowY = h - T.windowInset - T.px(76) - T.px(8) - T.px(6) - T.px(30) - T.px(29)
+            let firstRowY = h - T.panelGap - T.px(76) - T.px(8) - T.px(6) - T.px(30) - T.px(29)
             let before = shell.player.current?.id
             await click(window, at: NSPoint(x: queueX, y: firstRowY))
             report["queueSingleClickDidNotPlay"] = shell.player.current?.id == before
@@ -127,7 +127,7 @@ struct DiagnosticsRunner: NSViewRepresentable {
 
             shell.playerView = .lyrics
             try? await Task.sleep(for: .milliseconds(300))
-            await click(window, at: NSPoint(x: dockLeft() + T.px(12) + T.iconW / 2, y: h - T.windowInset - T.px(38)))
+            await click(window, at: NSPoint(x: dockLeft() + T.px(12) + T.iconW / 2, y: h - T.panelGap - T.px(38)))
             try? await Task.sleep(for: .seconds(1))
             report["expandClicked"] = shell.expanded
             await shot("expanded-lyrics")
@@ -161,7 +161,7 @@ struct DiagnosticsRunner: NSViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(300))
                 // Song n is table row `lead + n`, since the headers are rows above the songs.
                 let lead = table.controller?.leadRows ?? 0
-                func at(_ song: Int) -> NSPoint { let r = table.rect(ofRow: lead + song); return table.convert(NSPoint(x: shell.sidebarPoints(windowWidth: w, docked: shell.player.current != nil) + T.gutter + r.width / 3, y: r.midY), to: nil) }
+                func at(_ song: Int) -> NSPoint { let r = table.rect(ofRow: lead + song); return table.convert(NSPoint(x: T.gutter + r.width / 3, y: r.midY), to: nil) }
                 let before = shell.player.current?.id
                 await click(window, at: at(1))
                 report["rowClickSelects"] = table.selectedRowIndexes == IndexSet(integer: lead + 1)
@@ -185,7 +185,7 @@ struct DiagnosticsRunner: NSViewRepresentable {
                 }
                 await click(window, at: at(1))
                 if let menu = table.controller?.menu(forRow: 1) { report["rowMenuItems"] = menu.items.map(\.title) }
-                if let away = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: T.windowInset + 4, y: h - T.windowInset - 2), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                if let away = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: T.panelGap + 4, y: h - T.panelGap - 2), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
                     NSApp.sendEvent(away) // Local event monitors see this path, not window.sendEvent.
                     try? await Task.sleep(for: .milliseconds(200))
                     report["clickAwayClears"] = table.selectedRowIndexes.isEmpty
@@ -211,7 +211,7 @@ struct DiagnosticsRunner: NSViewRepresentable {
                                                ("album", .album(sampleAlbum(shell))), ("artists", .artists), ("artist", .artist(sampleArtist(shell))),
                                                ("playlists", .playlists), ("playlist", .playlist(samplePlaylist(shell))),
                                                ("browse", .browse()), ("genres", .browse(genres: true)), ("search", .search("mal")), ("discover", .discover(.forYou)),
-                                               ("new", .discover(.new)), ("charts", .discover(.charts)), ("radio", .discover(.radio)),
+                                               ("new", .discover(.new)), ("radio", .discover(.radio)),
                                                ("genre", .songs(genre: shell.library.genres.first ?? "Pop"))] {
             guard wanted(name) else { continue }
             shell.go(route)
@@ -395,9 +395,8 @@ struct DiagnosticsRunner: NSViewRepresentable {
 
         // coordinates are from the bottom-left.
         let h = root.bounds.height, w = root.bounds.width
-        report["hitTopBarBack"] = describeHit(root, NSPoint(x: shell.sidebarPoints(windowWidth: w, docked: shell.player.current != nil) + T.windowInset + T.gutter + 20, y: h - T.topbarH / 2))
+        report["hitTopBarBack"] = describeHit(root, NSPoint(x: shell.pageLeading + T.gutter + 20, y: h - T.topbarH / 2))
         report["hitTopBarCenter"] = describeHit(root, NSPoint(x: w / 2, y: h - T.topbarH / 2))
-        report["hitSidebarToggle"] = describeHit(root, NSPoint(x: T.windowInset + shell.sidebarPoints(windowWidth: w, docked: shell.player.current != nil) - T.px(12) - T.iconW / 2, y: h - T.windowInset - T.px(31)))
         for (name, kind) in [("close", NSWindow.ButtonType.closeButton), ("zoom", .zoomButton)] {
             if let button = window.standardWindowButton(kind) {
                 report["\(name)Button"] = NSStringFromRect(button.convert(button.bounds, to: nil))
@@ -435,11 +434,6 @@ struct DiagnosticsRunner: NSViewRepresentable {
             table.layoutSubtreeIfNeeded()
         }
 
-        // Real click routing, sent into this window only. Covers the sidebar toggle over its scroll view, and a table row.
-        let before = shell.sidebarPreferred
-        await click(window, at: NSPoint(x: T.windowInset + shell.sidebarPoints(windowWidth: w, docked: shell.player.current != nil) - T.px(12) - T.iconW / 2, y: h - T.windowInset - T.px(31)))
-        report["clickSidebarToggleWorked"] = shell.sidebarPreferred != before
-        shell.sidebarPreferred = before
         let modeBefore = shell.playerMode
         await click(window, at: NSPoint(x: 1948 * 0.7, y: h - 60 * 0.7))
         report["clickDockBarButtonWorked"] = shell.playerMode != modeBefore

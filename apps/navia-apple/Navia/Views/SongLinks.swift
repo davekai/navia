@@ -104,11 +104,10 @@ nonisolated private struct LinkRow: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        // A piece with room for only an ellipsis is dropped, along with the separator before it.
+        let ideals = subviews.map { $0.sizeThatFits(.unspecified).width }
         var widths: [CGFloat] = []
         var x: CGFloat = 0
-        for view in subviews {
-            let ideal = view.sizeThatFits(.unspecified).width
+        for ideal in ideals {
             let room = bounds.width - x
             var width = min(ideal, max(0, room))
             if width < ideal && width < 24 { width = 0 }
@@ -116,6 +115,10 @@ nonisolated private struct LinkRow: Layout {
             x += width
         }
         for i in subviews.indices.dropFirst() where widths[i] == 0 && subviews[i - 1][LinkRowSeparator.self] { widths[i - 1] = 0 }
+        if let last = widths.lastIndex(where: { $0 > 0 }), widths[last] >= ideals[last],
+           widths.indices.contains(where: { $0 > last && ideals[$0] > 0 }) {
+            widths[last] = ideals[last] - 1
+        }
         x = bounds.minX
         for (view, width) in zip(subviews, widths) {
             guard width > 0 else {
@@ -148,8 +151,33 @@ private struct LinkPieceView: View {
             .contentShape(Rectangle())
             .padding(.vertical, -3)
             .onHover { hovering = $0 }
-            .pointerStyle(.link)
+            .linkPointer(hovering)
             .onTapGesture(perform: action)
             .accessibilityAddTraits(.isLink)
+            // a tap gesture alone doesn't answer an accessibility press.
+            .accessibilityAction { action() }
     }
 }
+
+extension View {
+    func linkPointer(_ on: Bool = true) -> some View {
+        pointerStyle(on ? .link : nil)
+            .onContinuousHover { phase in
+                guard on, case .active = phase else { return }
+                NSCursor.pointingHand.set()
+                #if DEBUG
+                LinkPointerLog.note()
+                #endif
+            }
+    }
+}
+
+#if DEBUG
+@MainActor enum LinkPointerLog {
+    static let on = UserDefaults.standard.bool(forKey: "naviaLogLinkPointer")
+    static func note(_ source: String = "swiftui") {
+        guard on else { return }
+        DispatchQueue.main.async { NSLog("link pointer %@: %@", source, NSCursor.current == NSCursor.pointingHand ? "hand" : "other") }
+    }
+}
+#endif

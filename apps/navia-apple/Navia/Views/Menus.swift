@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 struct MenuEntry {
@@ -54,6 +55,7 @@ enum MenuIcons {
             ("Album Collage", "photo"), ("Generated Cover", "sparkle"), ("Upload Image", "square.and.arrow.up.on.square"),
             ("Remove Image", "trash"), ("Export as M3U", "square.and.arrow.up.on.square"),
             ("New Playlist", "music.note.list"), ("New Smart Playlist", "bolt"), ("Remove from Playlist", "minus.circle"),
+            ("Import Playlists…", "square.and.arrow.down"), ("Stop Syncing", "xmark"),
         ]
         let built = Dictionary(pairs.map { (L($0.0), $0.1) }, uniquingKeysWith: { a, _ in a })
         cached = built
@@ -72,7 +74,7 @@ enum MenuIcons {
         let glyph = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil)?.withSymbolConfiguration(config) }
         let image = NSImage(size: T.menuIconCell, flipped: false) { rect in
             guard let glyph else { return true }
-            let scale = min(1, T.menuIconFitW / glyph.size.width)
+            let scale = min(1, T.menuIconFitW / glyph.size.width, rect.height / glyph.size.height)
             let s = NSSize(width: glyph.size.width * scale, height: glyph.size.height * scale)
             glyph.draw(in: NSRect(x: rect.midX - s.width / 2, y: rect.midY - s.height / 2, width: s.width, height: s.height))
             return true
@@ -422,7 +424,6 @@ final class MenuQuickButton: NSView {
     }
 }
 
-/// takes the keyboard when the submenu opens; Return picks the first match. system label colours, so it reads in a
 /// light menu and a dark one.
 final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
     /// the field editor paints an opaque background while typing unless it's told not to once it's in place.
@@ -506,7 +507,7 @@ final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
 
     private var box: NSView?
 
-    // layer colours don't follow the appearance on their own.
+    // layer colors don't follow the appearance on their own.
     override func viewDidChangeEffectiveAppearance() { tint() }
     override func viewDidMoveToWindow() { tint() }
     private func tint() {
@@ -565,9 +566,14 @@ enum SongMenu {
     /// most recently changed first.
     static func addToPlaylist(_ songs: [SongRow], name: String, title: String = L("Add to Playlist"), shell: ShellModel) -> MenuEntry {
         guard !songs.isEmpty else { return MenuEntry(title: title, enabled: false, reason: L("No songs to add"), symbol: "text.badge.plus") }
-        var rows = [MenuEntry(title: L("New Playlist"), symbol: "plus") { shell.openNewPlaylist(songs: songs, name: name) }]
+        return addToPlaylist(name: name, title: title, shell: shell) { songs }
+    }
+
+    static func addToPlaylist(name: String, title: String = L("Add to Playlist"), shell: ShellModel, songs: @escaping @MainActor () async -> [SongRow]?) -> MenuEntry {
+        let run = picked(songs)
+        var rows = [MenuEntry(title: L("New Playlist"), symbol: "plus", action: run { found in shell.openNewPlaylist(songs: found, name: name) })]
         rows += shell.library.playlistTargets().map { target in
-            MenuEntry(title: target.name, filterable: true) { shell.addSongs(songs, toPlaylist: target) }
+            MenuEntry(title: target.name, filterable: true, action: run { found in shell.addSongs(found, toPlaylist: target) })
         }
         return MenuEntry(title: title, submenu: rows, find: L("Find a playlist"), empty: L("No playlists match"), symbol: "text.badge.plus")
     }
@@ -582,32 +588,58 @@ enum SongMenu {
         MenuEntry(title: count > 1 ? L("Remove {n} from Queue", ["n": fmtInt(count)]) : L("Remove from Queue"), symbol: "minus.circle", action: action)
     }
 
-    /// for several songs each acts on all of them.
-    static func quick(_ songs: [SongRow], shell: ShellModel) -> [MenuEntry] {
+    static func quick(_ songs: [SongRow], shell: ShellModel, list: SongList? = nil) -> [MenuEntry] {
         let library = shell.library
-        let one = songs.count == 1
+        let one = songs.count == 1 || list != nil
+        let run = acting(songs, list: list)
+        let can = list?.playable ?? !songs.isEmpty
         let favorite = songs.allSatisfy { library.isFavorite(song: $0) }
         let downloaded = songs.allSatisfy { library.isDownloaded(song: $0) }
         let downloading = !downloaded && songs.contains { library.isDownloading(song: $0) } && songs.allSatisfy { library.isDownloaded(song: $0) || library.isDownloading(song: $0) }
         // A song a downloaded playlist or album holds stays until that collection's download is turned off.
         let singles = library.synced?.singleIDs()
         let removable = singles.map { ids in songs.contains { ids.contains($0.id) } } ?? true
-        let download = downloaded
+        let songsDownload = downloaded
             ? MenuEntry(title: one ? L("Remove Download") : L("Remove Downloads"), enabled: removable, reason: L("Kept by a downloaded playlist or album"), symbol: "arrow.down.circle", quick: true) { library.setDownloaded(songs: songs, false) }
             : downloading
             ? MenuEntry(title: L("Cancel Download"), symbol: "xmark", quick: true) { library.setDownloaded(songs: songs, false) }
             : MenuEntry(title: one ? L("Download") : L("Download Selected"), symbol: "arrow.down", quick: true) { library.setDownloaded(songs: songs, true) }
-        var add = addToPlaylist(songs, name: one ? songs[0].title : "", title: one ? L("Add to Playlist") : L("Add {n} to Playlist", ["n": fmtInt(songs.count)]), shell: shell)
+        var add = adding(songs, list: list, title: one ? L("Add to Playlist") : L("Add {n} to Playlist", ["n": fmtInt(songs.count)]), shell: shell)
         add.symbol = "plus"
         add.quick = true
-        return [
-            MenuEntry(title: L("Favorite"), checked: favorite, symbol: "heart", quick: true) {
-                for song in songs where library.isFavorite(song: song) == favorite { library.toggleFavorite(song: song) }
-            },
-            download,
-            MenuEntry(title: one ? L("Play Next") : L("Play {n} Next", ["n": fmtInt(songs.count)]), symbol: "arrow.turn.up.right", quick: true) { songs.reversed().forEach { shell.player.playNext($0) }; RowFlash.shared.flash(songs.map(\.id)) },
+        let songsHeart = MenuEntry(title: L("Favorite"), checked: favorite, symbol: "heart", quick: true) {
+            for song in songs where library.isFavorite(song: song) == favorite { library.toggleFavorite(song: song) }
+        }
+        let heart = list.map { $0.favorite.map(asQuick) } ?? songsHeart
+        let download = list.map { list in list.download.map(asQuick) ?? (list.downloads ? songsDownload : nil) } ?? songsDownload
+        return [heart, download].compactMap { $0 } + [
+            MenuEntry(title: one ? L("Play Next") : L("Play {n} Next", ["n": fmtInt(songs.count)]), enabled: can, symbol: "arrow.turn.up.right", quick: true,
+                      action: run { found in found.reversed().forEach { shell.player.playNext($0) }; RowFlash.shared.flash(found.map(\.id)) }),
             add,
         ]
+    }
+
+    private static func acting(_ songs: [SongRow], list: SongList?) -> (@escaping @MainActor ([SongRow]) -> Void) -> () -> Void {
+        if let fetch = list?.fetch { return picked(fetch) }
+        return { act in { if !songs.isEmpty { act(songs) } } }
+    }
+
+    private static func adding(_ songs: [SongRow], list: SongList?, title: String, shell: ShellModel) -> MenuEntry {
+        let name = list?.source.title ?? (songs.count == 1 ? songs[0].title : "")
+        if let list, let fetch = list.fetch {
+            return list.playable == false ? MenuEntry(title: title, enabled: false, reason: L("No songs to add"), symbol: "text.badge.plus") : addToPlaylist(name: name, title: title, shell: shell, songs: fetch)
+        }
+        return addToPlaylist(songs, name: name, title: title, shell: shell)
+    }
+
+    private static func asQuick(_ entry: MenuEntry) -> MenuEntry {
+        var entry = entry
+        entry.quick = true
+        return entry
+    }
+
+    static func picked(_ songs: @escaping @MainActor () async -> [SongRow]?) -> (@escaping @MainActor ([SongRow]) -> Void) -> () -> Void {
+        { act in { Task { @MainActor in if let found = await songs(), !found.isEmpty { act(found) } } } }
     }
 
     /// what a double-click on the row does (`action`); without one, a queued song is jumped to, anything else plays as
@@ -633,6 +665,7 @@ enum SongMenu {
             .divider,
             MenuEntry(title: L("Add to Queue")) { shell.player.addToQueue(song); RowFlash.shared.flash([song.id]) },
             MenuEntry(title: L("Song Radio"), enabled: !library.knownNoRadio(song)) { shell.startSongRadio(song) },
+        ] + [shell.notRecommendedEntry(song: song)].compactMap { $0 } + [
             .divider,
             addToPlaylist([song], name: song.title, shell: shell),
         ]
@@ -656,43 +689,140 @@ enum SongMenu {
         })
     }
 
-    static func several(_ songs: [SongRow], shell: ShellModel, remove: MenuEntry? = nil) -> [MenuEntry] {
-        quick(songs, shell: shell) + [
-            play(songs, shell: shell),
+    static func playing(enabled: Bool = true, start: @escaping (Bool) -> Void) -> [MenuEntry] {
+        [MenuEntry(title: L("Play"), enabled: enabled, reason: L("No songs to play"), symbol: "play") { start(false) },
+         MenuEntry(title: L("Shuffle"), enabled: enabled, reason: L("No songs to play"), symbol: "shuffle") { start(true) }]
+    }
+
+    static func several(_ songs: [SongRow], shell: ShellModel, remove: MenuEntry? = nil, list: SongList? = nil) -> [MenuEntry] {
+        let player = shell.player
+        let run = acting(songs, list: list)
+        let can = list?.playable ?? !songs.isEmpty
+        let playing: [MenuEntry] = list.map { list in
+            playing(enabled: can, start: list.play ?? { shuffle in run { found in player.nextSource = list.source; shell.playAll(found, shuffle: shuffle) }() })
+        } ?? [play(songs, shell: shell)]
+        let save: [MenuEntry] = list.flatMap { list in
+            list.saves ? [MenuEntry(title: L("Save as Playlist"), enabled: can, symbol: "plus.square", action: run { found in Task { await shell.saveAsPlaylist(found, name: list.source.title) } })] : nil
+        } ?? []
+        let counted = list == nil
+        return quick(songs, shell: shell, list: list) + playing + [
             .divider,
-            MenuEntry(title: L("Add {n} to Queue", ["n": fmtInt(songs.count)]), symbol: "text.line.first.and.arrowtriangle.forward") { songs.forEach { shell.player.addToQueue($0) }; RowFlash.shared.flash(songs.map(\.id)) },
+            MenuEntry(title: counted ? L("Add {n} to Queue", ["n": fmtInt(songs.count)]) : L("Add to Queue"), enabled: can, symbol: "text.line.first.and.arrowtriangle.forward",
+                      action: run { found in found.forEach { player.addToQueue($0) }; RowFlash.shared.flash(found.map(\.id)) }),
+        ] + (list?.radio ?? []) + [
             .divider,
-            addToPlaylist(songs, name: "", title: L("Add {n} to Playlist", ["n": fmtInt(songs.count)]), shell: shell),
-        ] + (remove.map { [$0] } ?? []) + [
+            adding(songs, list: list, title: counted ? L("Add {n} to Playlist", ["n": fmtInt(songs.count)]) : L("Add to Playlist"), shell: shell),
+        ] + save + (remove.map { [$0] } ?? []) + [
             .divider,
-            shell.shareEntry(songs: songs),
-        ]
+        ] + [list?.artist, list?.shares == false ? nil : list?.share ?? shell.shareEntry(songs: songs), list?.info].compactMap { $0 } + (list?.tail ?? [])
+    }
+}
+
+struct SongList {
+    let source: PlaySource
+    var favorite: MenuEntry? = nil
+    var download: MenuEntry? = nil
+    var downloads = true
+    var fetch: (@MainActor () async -> [SongRow]?)? = nil
+    var play: ((Bool) -> Void)? = nil
+    var playable: Bool? = nil
+    var radio: [MenuEntry] = []
+    var saves = false
+    var artist: MenuEntry? = nil
+    var share: MenuEntry? = nil
+    var shares = true
+    var info: MenuEntry? = nil
+    var tail: [MenuEntry] = []
+
+    @MainActor static func collectionDownload(_ kind: CollectionKind, id: String, name: String, hasSongs: Bool, shell: ShellModel) -> MenuEntry? {
+        guard let synced = shell.library.synced else { return nil }
+        let on = synced.status(kind, id) != nil
+        return MenuEntry(title: on ? L("Remove Download") : L("Download"), enabled: hasSongs, reason: L("No songs to download"), symbol: on ? "arrow.down.circle" : "arrow.down") {
+            shell.toggleCollectionDownload(kind, id: id, name: name)
+        }
+    }
+}
+
+enum ArtistMenu {
+    static func radio(_ artist: ArtistRow, shell: ShellModel) -> [MenuEntry] {
+        let library = shell.library
+        let current = library.artist(id: artist.id) ?? artist
+        return SongMenu.several([], shell: shell, list: SongList(
+            source: PlaySource(name: current.name, radio: true),
+            favorite: favorite(current, shell: shell),
+            downloads: false,
+            fetch: { await shell.artistRadio(current) },
+            playable: true,
+            radio: [shell.notRecommendedEntry(artist: current)].compactMap { $0 },
+            saves: true,
+            artist: MenuEntry(title: L("Go to Artist")) { shell.go(.artist(artist.id)) },
+            share: shell.shareEntry(artist: current),
+            info: SongMenu.info(.artist(artist.id), shell: shell)))
+    }
+
+    static func entries(_ artist: ArtistRow, shell: ShellModel) -> [MenuEntry] {
+        let library = shell.library
+        let current = library.artist(id: artist.id) ?? artist
+        return SongMenu.several([], shell: shell, list: SongList(
+            source: PlaySource(name: current.name, link: .artist(current.id)),
+            favorite: favorite(current, shell: shell),
+            downloads: false,
+            fetch: { await library.playableSongsNow(for: current) },
+            playable: true,
+            radio: [MenuEntry(title: L("Artist Radio"), symbol: "radio") { shell.startArtistRadio(current) }] + [shell.notRecommendedEntry(artist: current)].compactMap { $0 },
+            share: shell.shareEntry(artist: current),
+            info: SongMenu.info(.artist(artist.id), shell: shell)))
+    }
+
+    private static func favorite(_ artist: ArtistRow, shell: ShellModel) -> MenuEntry {
+        MenuEntry(title: L("Favorite"), checked: artist.isFavorite, symbol: "heart") { shell.library.toggleFavorite(artist: artist.id) }
+    }
+}
+
+enum AlbumMenu {
+    static func entries(_ album: AlbumRow, shell: ShellModel) -> [MenuEntry] {
+        let library = shell.library
+        let current = library.album(id: album.id) ?? album
+        let songs = library.albumSongsNow(id: album.id)
+        return SongMenu.several(songs, shell: shell, list: SongList(
+            source: PlaySource(name: current.name, link: .album(album.id)),
+            favorite: MenuEntry(title: L("Favorite"), checked: current.isFavorite, symbol: "heart") { library.toggleFavorite(album: album.id) },
+            download: SongList.collectionDownload(.album, id: album.id, name: current.name, hasSongs: !songs.isEmpty, shell: shell),
+            artist: artistEntry(current, shell: shell),
+            share: shell.shareEntry(album: current),
+            info: SongMenu.info(.album(album.id), shell: shell)))
+    }
+
+    private static func artistEntry(_ album: AlbumRow, shell: ShellModel) -> MenuEntry {
+        let credited = album.credits.compactMap { credit in credit.artistID.map { (credit.name, $0) } }
+        if credited.count > 1 {
+            return MenuEntry(title: L("Go to Artist"), submenu: credited.map { name, id in MenuEntry(title: name) { shell.go(.artist(id)) } })
+        }
+        let id = credited.first?.1 ?? album.artistID
+        return MenuEntry(title: L("Go to Artist"), enabled: id != nil) { if let id { shell.go(.artist(id)) } }
     }
 }
 
 /// editing and deleting only on playlists the user owns (admins count).
 enum PlaylistMenu {
+    static func newItems(shell: ShellModel) -> [MenuEntry] {
+        [MenuEntry(title: L("New Playlist")) { shell.openNewPlaylist() },
+         MenuEntry(title: L("New Smart Playlist")) { shell.go(.smartEditor(nil)) },
+         .divider,
+         MenuEntry(title: L("Import Playlists…")) { shell.openImport() }]
+    }
+
     static func entries(_ playlist: PlaylistRow, shell: ShellModel) -> [MenuEntry] {
-        let none = playlist.songCount == 0
-        var items = [
-            MenuEntry(title: L("Play"), enabled: !none, reason: L("No songs to play"), symbol: "play") { shell.playPlaylist(playlist, shuffle: false) },
-            MenuEntry(title: L("Shuffle"), enabled: !none, reason: L("No songs to play"), symbol: "shuffle") { shell.playPlaylist(playlist, shuffle: true) },
-            .divider,
-        ]
-        if let synced = shell.library.synced {
-            let on = synced.status(.playlist, playlist.id) != nil
-            items.append(MenuEntry(title: on ? L("Remove Download") : L("Download"), enabled: !none, reason: L("No songs to download"), symbol: on ? "xmark" : "arrow.down") {
-                shell.toggleCollectionDownload(.playlist, id: playlist.id, name: playlist.name)
-            })
-        }
-        items += [
-            shell.shareEntry(playlist: playlist),
-            SongMenu.addToPlaylist(shell.library.playlistSongsNow(id: playlist.id), name: playlist.name, shell: shell),
-            SongMenu.info(.playlist(playlist.id), shell: shell),
-        ]
-        if let pin = shell.pinEntry(playlist.id) { items.append(pin) }
-        if playlist.isOwned { items += [.divider, editDetails(playlist, shell: shell), delete(playlist, shell: shell)] }
-        return items
+        let owned: [MenuEntry] = playlist.isOwned ? [.divider, editDetails(playlist, shell: shell), delete(playlist, shell: shell)] : []
+        return SongMenu.several([], shell: shell, list: SongList(
+            source: PlaySource(name: playlist.name, link: .playlist(playlist.id)),
+            download: SongList.collectionDownload(.playlist, id: playlist.id, name: playlist.name, hasSongs: playlist.songCount > 0, shell: shell),
+            fetch: { await shell.library.playlistSongsToPlay(id: playlist.id) },
+            play: { shuffle in shell.playPlaylist(playlist, shuffle: shuffle) },
+            playable: playlist.songCount > 0,
+            share: shell.shareEntry(playlist: playlist),
+            info: SongMenu.info(.playlist(playlist.id), shell: shell),
+            tail: [shell.pinEntry(playlist.id)].compactMap { $0 } + owned))
     }
 
     static func editDetails(_ playlist: PlaylistRow, shell: ShellModel) -> MenuEntry {
@@ -701,6 +831,33 @@ enum PlaylistMenu {
 
     static func delete(_ playlist: PlaylistRow, shell: ShellModel) -> MenuEntry {
         MenuEntry(title: L("Delete Playlist…"), symbol: "trash") { shell.askDeletePlaylist(playlist) }
+    }
+}
+
+enum GenreMenu {
+    static func entries(_ genre: String, shell: ShellModel) -> [MenuEntry] {
+        SongMenu.playing { shuffle in shell.player.play(genre: genre, shuffle: shuffle) }
+    }
+}
+
+enum StationMenu {
+    static func entries(_ station: RadioStation, shell: ShellModel) -> [MenuEntry] {
+        let player = shell.player
+        guard player.station == station else { return [MenuEntry(title: L("Play"), symbol: "play") { player.playStation(station) }] }
+        return [MenuEntry(title: player.isPlaying ? L("Pause") : L("Play"), symbol: player.isPlaying ? "pause" : "play") { player.togglePlayPause() },
+                MenuEntry(title: L("Stop Station")) { player.stopStation() }]
+    }
+}
+
+enum UpcomingMenu {
+    static func entries(_ album: UpcomingAlbum, shell: ShellModel) -> [MenuEntry] {
+        shell.upcomingArtist(album).map { id in [MenuEntry(title: L("Go to Artist")) { shell.go(.artist(id)) }] } ?? []
+    }
+}
+
+enum RoundupMenu {
+    static func entries(_ year: Int, shell: ShellModel) -> [MenuEntry] {
+        [MenuEntry(title: L("Play Your Story"), symbol: "play") { shell.openRoundup(year: year) }]
     }
 }
 
@@ -718,11 +875,13 @@ struct MenuHitArea: NSViewRepresentable {
     var press = false
     /// the held fill's diameter, where the surface has one.
     var fill: CGFloat? = nil
+    var click: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> MenuOpeningView { MenuOpeningView() }
 
     func updateNSView(_ view: MenuOpeningView, context: Context) {
         view.entries = entries
+        view.click = click
         view.live = live
         view.opened = opened
         view.trailing = trailing
@@ -739,6 +898,8 @@ final class MenuOpeningView: NSView {
     var trailing = false
     var press = false
     var fill: CGFloat?
+    var click: (() -> Void)?
+    private var holding: Timer?
     private var host: NSHostingView<AnyView>?
     private let fillLayer = CALayer()
 
@@ -771,6 +932,25 @@ final class MenuOpeningView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         if press { playPress() }
+        guard click != nil else { open(); return }
+        holding?.invalidate()
+        holding = Timer.scheduledTimer(withTimeInterval: T.menuHold, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.holding = nil
+                self?.open()
+            }
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let holding else { return }
+        holding.invalidate()
+        self.holding = nil
+        click?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard click != nil else { super.rightMouseDown(with: event); return }
         open()
     }
 
@@ -878,23 +1058,22 @@ struct MenuIconButton: View {
     }
 }
 
-struct MenuTextButton: View {
+struct MenuPillButton: View {
+    let symbol: String?
     let title: String
+    var disabled = false
     let entries: () -> [MenuEntry]
     @State private var hovering = false
     @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
-        HStack(spacing: T.px(6)) {
-            Text(title).font(.navia(T.textMD, .medium))
-            Image(systemName: "chevron.up.chevron.down").font(.system(size: T.px(11), weight: .bold))
-        }
-        .padding(.horizontal, T.px(12))
-        .frame(height: T.iconButtonH)
-        .background(HoverFillBackground(on: hovering || HoverDebug.forced(title)))
-        .contentShape(Capsule())
-        .overlay { if !isSnapshot { MenuHitArea(entries: entries) } }
-        .onHover { hovering = $0 }
+        TextPillLabel(symbol: symbol, title: title)
+            .background(HoverFillBackground(on: !disabled && (hovering || HoverDebug.forced(title))))
+            .overlay { if !isSnapshot && !disabled { MenuHitArea(entries: entries) } }
+            .onHover { hovering = $0 }
+            .opacity(disabled ? T.disabledOpacity : 1)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(.isButton)
     }
 }
 

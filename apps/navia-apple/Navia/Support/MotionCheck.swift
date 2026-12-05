@@ -111,6 +111,172 @@ import SwiftUI
     }
 }
 
+@MainActor enum FrameCheck {
+    private final class Ticker: NSObject {
+        @objc func tick(_ link: CADisplayLink) { MainActor.assumeIsolated { FrameCheck.tick(link) } }
+    }
+    private static var ticks: [(at: CFTimeInterval, period: CFTimeInterval)] = []
+    private static var busy: [(CFTimeInterval, CFTimeInterval)] = []
+    private static var named: [(String, CFTimeInterval, CFTimeInterval)] = []
+    private static var counts: [String: Int] = [:]
+    private static var events: [(String, CFTimeInterval)] = []
+    private static var values: [(String, CFTimeInterval, Double)] = []
+
+    static func value(_ name: String, _ v: Double) {
+        if recording, values.count < 40000 { values.append((name, CACurrentMediaTime(), v)) }
+    }
+    static func atCommit(_ name: String, before: Double, _ read: @escaping () -> Double) {
+        guard recording else { return }
+        value(name + "Before", before)
+        committing.append((name, read))
+    }
+    private static var committing: [(String, () -> Double)] = []
+    private static var recording = false
+    private static var wake: CFTimeInterval?
+    private static var observers: [CFRunLoopObserver] = []
+
+    private static func cpu() -> Double {
+        var info = thread_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+        let port = mach_thread_self()
+        defer { mach_port_deallocate(mach_task_self_, port) }
+        let ok = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count) } }
+        guard ok == KERN_SUCCESS else { return 0 }
+        return Double(info.user_time.seconds + info.system_time.seconds) + Double(info.user_time.microseconds + info.system_time.microseconds) / 1e6
+    }
+    private static var cpuAtTap = 0.0, cpuAfter = 0.0, cpuBefore = 0.0
+
+    static func tick(_ link: CADisplayLink) {
+        guard recording else { return }
+        ticks.append((link.timestamp, link.targetTimestamp - link.timestamp))
+    }
+
+    static func count(_ name: String) {
+        guard recording else { return }
+        counts[name, default: 0] += 1
+        if events.count < 4000 { events.append((name, CACurrentMediaTime())) }
+    }
+
+    static func span(_ name: String, since start: CFTimeInterval) {
+        if recording { named.append((name, start, CACurrentMediaTime())) }
+    }
+
+    private static func observe() {
+        guard observers.isEmpty else { return }
+        let woke = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.afterWaiting.rawValue, true, CFIndex.min) { _, _ in
+            MainActor.assumeIsolated { FrameCheck.wake = CACurrentMediaTime() }
+        }
+        let sleeps = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, CFIndex.max) { _, _ in
+            MainActor.assumeIsolated {
+                for (name, read) in FrameCheck.committing { FrameCheck.value(name + "Committed", read()) }
+                FrameCheck.committing = []
+                if FrameCheck.recording, let w = FrameCheck.wake { FrameCheck.busy.append((w, CACurrentMediaTime())) }
+                FrameCheck.wake = nil
+            }
+        }
+        for o in [woke, sleeps].compactMap({ $0 }) { CFRunLoopAddObserver(CFRunLoopGetMain(), o, .commonModes); observers.append(o) }
+    }
+
+    static func tap(_ value: String, shell: ShellModel, player: CorePlayerModel, window: NSWindow?) async -> [String: Any] {
+        let parts = value.split(separator: ":").map(String.init)
+        let ms = parts.count > 1 ? Double(parts[1]) ?? 2000 : 2000
+        let lines = WordTimingCheck.lines(player.lyrics).withGaps(paced: shell.lyricPaceOn)
+        guard !lines.isEmpty, let window else { return ["lyricTap": value, "error": "no lyrics or window"] }
+        let shown = lines.shownIndex(atMs: Int(player.position * 1000), paced: shell.lyricPaceOn)
+        let spec = parts.first ?? "0"
+        var target = spec.hasPrefix("+") || spec.hasPrefix("-") ? shown + (Int(spec) ?? 0) : Int(spec) ?? 0
+        target = max(0, min(lines.count - 1, target))
+        while target < lines.count - 1, lines[target].start == nil { target += 1 }
+        guard let start = lines[target].start else { return ["lyricTap": value, "error": "no start"] }
+        observe()
+        let link = window.contentView?.displayLink(target: Ticker(), selector: #selector(Ticker.tick(_:)))
+        link?.add(to: .main, forMode: .common)
+        ticks = []; busy = []; named = []; counts = [:]; events = []; values = []
+        recording = true
+        cpuBefore = cpu()
+        try? await Task.sleep(for: .milliseconds(300))
+        let tapAt = CACurrentMediaTime()
+        cpuAtTap = cpu()
+        player.seek(to: Double(start) / 1000)
+        span("seek", since: tapAt)
+        try? await Task.sleep(for: .milliseconds(Int(ms)))
+        cpuAfter = cpu()
+        recording = false
+        link?.invalidate()
+        return summary(value: value, from: shown, to: target, tapAt: tapAt)
+    }
+
+    static func layers(_ value: String) -> [String: Any] {
+        guard let fill = LyricFillView.alive.allObjects.first(where: { $0.window != nil }) else { return ["lyricLayers": "no fill view"] }
+        var view: NSView? = fill
+        while let v = view, !(v is NSScrollView) { view = v.superview }
+        guard let scroll = view, let root = scroll.layer else { return ["lyricLayers": "no scroll view"] }
+        let limit = Int(value) ?? 400
+        var out: [String] = []
+        func walk(_ layer: CALayer, _ depth: Int) {
+            guard out.count < limit else { return }
+            let f = layer.convert(layer.bounds, to: root)
+            var line = String(repeating: " ", count: depth) + "\(type(of: layer)) \(Int(f.minX)),\(Int(f.minY)) \(Int(f.width))x\(Int(f.height)) op \(layer.opacity)"
+            if let filters = layer.filters, !filters.isEmpty {
+                line += " filters " + filters.map { f in
+                    let o = f as AnyObject
+                    let name = (o.value(forKey: "name") as? String) ?? "?"
+                    let type = (o.value(forKey: "type") as? String) ?? String(describing: Swift.type(of: o))
+                    let radius = (o.value(forKey: "inputRadius") as? NSNumber)?.doubleValue ?? -1
+                    let extra = ["inputNormalizeEdges", "inputHardEdges", "inputQuality", "inputIntermediateBitDepth", "inputDither"].compactMap { k in (o.value(forKey: k)).map { "\(k)=\($0)" } }
+                    return "\(type)/\(name) r=\(radius) \(extra.joined(separator: " "))"
+                }.joined(separator: ", ")
+            }
+            if let c = layer.contents {
+                let ref = c as CFTypeRef
+                let kind = CFGetTypeID(ref) == CGImage.typeID ? "cg \((ref as! CGImage).width)x\((ref as! CGImage).height)" : String(describing: type(of: c))
+                line += " contents \(kind) scale \(layer.contentsScale) gravity \(layer.contentsGravity.rawValue)"
+            }
+            if layer.mask != nil { line += " mask" }
+            if layer.masksToBounds { line += " clips" }
+            if layer.compositingFilter != nil { line += " comp \(String(describing: layer.compositingFilter!))" }
+            if let d = layer.delegate { line += " <\(type(of: d))>" }
+            out.append(line)
+            for sub in layer.sublayers ?? [] { walk(sub, depth + 1) }
+        }
+        walk(root, 0)
+        return ["lyricLayers": out]
+    }
+
+    private static func summary(value: String, from: Int, to: Int, tapAt: CFTimeInterval) -> [String: Any] {
+        func ms(_ t: CFTimeInterval) -> Double { (t * 10000).rounded() / 10 }
+        let period = ticks.map(\.period).sorted().dropFirst(ticks.count / 2).first ?? 1.0 / 60
+        var deltas: [Double] = [], missed = 0, hitches: [[Double]] = []
+        for (a, b) in zip(ticks, ticks.dropFirst()) {
+            let d = b.at - a.at
+            deltas.append(ms(d))
+            let lost = Int((d / period).rounded()) - 1
+            if lost > 0 { missed += lost; hitches.append([ms(a.at - tapAt), ms(d)]) }
+        }
+        var perFrame: [(Double, Double)] = []
+        for (a, b) in zip(ticks, ticks.dropFirst()) {
+            let used = busy.reduce(0.0) { $0 + max(0, min($1.1, b.at) - max($1.0, a.at)) }
+            perFrame.append((a.at - tapAt, used))
+        }
+        let after = perFrame.filter { $0.0 >= 0 }.map { ms($0.1) }.sorted()
+        let before = perFrame.filter { $0.0 < 0 }.map { ms($0.1) }.sorted()
+        func pct(_ a: [Double], _ p: Double) -> Double { a.isEmpty ? 0 : a[min(a.count - 1, Int(Double(a.count) * p))] }
+        let total = busy.filter { $0.0 >= tapAt }.reduce(0.0) { $0 + $1.1 - $1.0 }
+        let window = ticks.last.map { $0.at - tapAt } ?? 1
+        let afterFrames = Double(max(1, perFrame.filter { $0.0 >= 0 }.count))
+        return ["mainCpuMs": Int((cpuAfter - cpuAtTap) * 1000), "mainCpuPerFrameMs": ((cpuAfter - cpuAtTap) * 1000 / afterFrames * 100).rounded() / 100,
+                "restCpuPerFrameMs": ((cpuAtTap - cpuBefore) * 1000 / Double(max(1, perFrame.count - Int(afterFrames))) * 100).rounded() / 100,
+                "lyricTap": value, "from": from, "to": to, "periodMs": ms(period), "frames": ticks.count, "missedFrames": missed,
+                "hitches": hitches, "mainBusyShare": (total / max(0.001, window) * 1000).rounded() / 1000,
+                "busyPerFrameMs": ["p50": pct(after, 0.5), "p90": pct(after, 0.9), "max": after.last ?? 0, "restP50": pct(before, 0.5)],
+                "longBusy": busy.filter { $0.1 - $0.0 > 0.008 }.map { [ms($0.0 - tapAt), ms($0.1 - $0.0)] },
+                "named": named.map { "\($0.0) at \(ms($0.1 - tapAt)) took \(ms($0.2 - $0.1))" },
+                "counts": counts, "events": Dictionary(grouping: events, by: \.0).mapValues { $0.map { Int(ms($0.1 - tapAt)) } },
+                "values": Dictionary(grouping: values, by: \.0).mapValues { $0.map { [ms($0.1 - tapAt), ($0.2 * 10000).rounded() / 10000] } }, "series": perFrame.map { [ms($0.0), ms($0.1)] },
+                "ticks": ticks.map { [ms($0.at - tapAt), ms($0.at + $0.period - tapAt)] }]
+    }
+}
+
 /// `-naviaFakeWordTiming YES`: spreads each synced line's words evenly, on a server without word timing. never in release.
 enum WordTimingCheck {
     private static let on = UserDefaults.standard.bool(forKey: "naviaFakeWordTiming")

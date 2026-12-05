@@ -105,7 +105,7 @@ struct ShareSubjectLine: View {
                 if let playlist = subject.playlist {
                     PlaylistCover(playlist: playlist, small: true)
                 } else {
-                    ArtworkView(url: subject.art, kind: subject.round ? .artist : .album, pixels: 120)
+                    ArtworkView(url: subject.art, kind: subject.round ? .artist : .album)
                 }
             }
             .frame(width: T.thumb, height: T.thumb)
@@ -302,10 +302,10 @@ struct SharesPage: View {
         let links = shell.library.shareLinks
         Group {
             if links?.sharingOn != true {
-                EmptyStateView(symbol: "link", title: L("Sharing is turned off on this server"), hint: L("Links can be made once the server’s admin turns sharing on."))
+                EmptyStateView(symbol: "link", title: L("Sharing is turned off on this server"), hint: L("Whoever runs the server can turn it on."))
             } else if let list = links?.links {
                 if list.isEmpty {
-                    EmptyStateView(symbol: "link", title: L("No share links yet"), hint: L("Choose Share… in the menu of a song, album or playlist to make a link anyone can open, without an account."))
+                    EmptyStateView(symbol: "link", title: L("No share links yet"), hint: L("Choose Share… in the menu of a song, album or playlist to make one."))
                 } else {
                     VStack(alignment: .leading, spacing: T.listPageGap) {
                         Text(L("Anyone with one of these links can play what it shares, without an account, until its date.")).font(.navia(T.textMD)).foregroundStyle(T.t2.color)

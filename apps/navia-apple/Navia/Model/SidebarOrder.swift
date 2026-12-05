@@ -25,6 +25,13 @@ nonisolated enum SidebarOrder {
 
     static func load(account: String) -> [String] { UserDefaults.standard.stringArray(forKey: key(account)) ?? [] }
     static func save(_ ids: [String], account: String) { UserDefaults.standard.set(ids, forKey: key(account)) }
+
+    static func save(group: [PlaylistRef], all: [PlaylistRef], account: String) -> [String] {
+        let rest = merged(saved: load(account: account), current: all).map(\.id).filter { id in !group.contains { $0.id == id } }
+        let ids = group.map(\.id) + rest
+        save(ids, account: account)
+        return ids
+    }
 }
 
 /// Navidrome has no pins either, so they stay on the device per account. own playlists start pinned and others' don't;

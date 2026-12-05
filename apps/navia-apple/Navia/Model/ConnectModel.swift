@@ -24,9 +24,8 @@ import Observation
     private(set) var outcome: Outcome?
     /// "<server> · <API>" once a check found the server, until the address changes.
     private(set) var serverLine: String?
-    /// shown with the account already open behind it.
-    var deezerStep = false
-    /// The saved login was refused. Cancel reads Browse Offline, since the app keeps what's on this device.
+    enum Step { case deezer, spotifyAccount }
+    var step: Step?
     private(set) var rejected = false
 
     init(mode: Mode, address: String = "", user: String = "") {
@@ -38,7 +37,7 @@ import Observation
     /// Notes under the account fields that the server refused the saved login.
     func noteRejected() {
         rejected = true
-        outcome = .bad(field: .account, title: L("Wrong username or password"), detail: L("The server rejected the saved login (error 40). Sign in again, or keep browsing what's on this device."))
+        outcome = .bad(field: .account, title: L("Wrong username or password"), detail: L("Error 40. Sign in again to reconnect. Downloaded music still plays until then."))
     }
 
     var isChecking: Bool { outcome == .checking(test: true) || outcome == .checking(test: false) }

@@ -11,17 +11,18 @@ nonisolated final class AnimatedFrames: @unchecked Sendable {
     var duration: Double { delays.reduce(0, +) }
     var aspect: CGFloat { images.first.map { CGFloat($0.width) / CGFloat(max(1, $0.height)) } ?? 1 }
 
-    /// call off the main thread.
-    init?(_ art: NaviaAnimatedArt) {
+    init?(_ art: NaviaAnimatedArt, space: CGColorSpace? = nil) {
         let width = Int(art.width()), height = Int(art.height())
         guard width > 0, height > 0, let raw = try? art.frames(), raw.count > 1 else { return nil }
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         // the core's frames are straight (not premultiplied) RGBA.
         let info = CGBitmapInfo(rawValue: (art.opaque() ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.last).rawValue)
         let images = raw.compactMap { data -> CGImage? in
             guard data.count == width * height * 4, let provider = CGDataProvider(data: data as CFData) else { return nil }
-            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: space,
-                           bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: srgb,
+                                      bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            else { return nil }
+            return space.map { ArtworkLoader.forDisplay(image, space: $0) } ?? image
         }
         let delays = art.delaysMs().map { Double($0) / 1000 }
         guard images.count == raw.count, delays.count == images.count, delays.reduce(0, +) > 0 else { return nil }

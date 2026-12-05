@@ -386,6 +386,11 @@ import NaviaCoreFFI
 
     func mix(id: String) -> MixInfo? { nil }
     func songs(forMix mix: MixInfo) -> any SongsViewModel { LocalSongsModel(rows: mix.songs, collection: collection, defaultSort: .order) }
+    func songRows(ids: [String]) async -> [SongRow] {
+        let byID = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byID[$0].map { collection.apply($0) } }
+    }
+
     func songs(forArtistTop rows: [SongRow]) -> any SongsViewModel { LocalSongsModel(rows: rows, collection: collection, defaultSort: .order, sortable: false) }
     func songs(forUpcoming album: UpcomingAlbum) -> any SongsViewModel { LocalSongsModel(rows: album.tracks, collection: collection, defaultSort: .order) }
 
@@ -397,7 +402,6 @@ import NaviaCoreFFI
         return firstTracks.prefix(limit).map { collection.apply($0) }
     }
 
-    func topSongs(limit: Int) -> [SongRow] { allRows.prefix(limit).map { collection.apply($0) } }
     func topArtists(limit: Int) -> [ArtistRow] { artistList.filter { $0.plays > 0 }.prefix(limit).map { applied($0.row) } }
 
     private func similar(_ a: Artist) -> [SongRow] {
@@ -414,13 +418,9 @@ import NaviaCoreFFI
         let byName = Dictionary(artistList.map { ($0.row.name, $0) }, uniquingKeysWith: { a, _ in a })
         return artistList.filter { $0.plays > 0 }.prefix(20).compactMap { seed -> ArtistStation? in
             var seen = Set([seed.row.id])
-            let neighbours = seed.similar.compactMap { byName[$0] }.filter { $0.row.photoURL != nil && seen.insert($0.row.id).inserted }
-            return neighbours.count >= 2 ? ArtistStation(seed: applied(seed.row), neighbours: neighbours.map { applied($0.row) }) : nil
+            let neighbors = seed.similar.compactMap { byName[$0] }.filter { $0.row.photoURL != nil && seen.insert($0.row.id).inserted }
+            return neighbors.count >= 2 ? ArtistStation(seed: applied(seed.row), neighbors: neighbors.map { applied($0.row) }) : nil
         }.prefix(10).map { $0 }
-    }
-
-    func radioArtists(limit: Int) -> [ArtistRow] {
-        Array(artistList.filter { !similar($0).isEmpty }.prefix(limit).map { applied($0.row) })
     }
 
     func topSongs(for artist: ArtistRow) -> [SongRow] { essentialsSongs(for: artist) }
@@ -461,7 +461,7 @@ import NaviaCoreFFI
 
     @ObservationIgnored private var lastSearch: (key: String, results: SearchResults, revision: Int)?
 
-    func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool) async -> SearchResults { search(query, sort: sort, favoritesOnly: favoritesOnly) }
+    func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool, limit: Int?) async -> SearchResults { search(query, sort: sort, favoritesOnly: favoritesOnly) }
 
     func search(_ query: String, sort: SearchSort, favoritesOnly: Bool) -> SearchResults {
         let key = "\(query)\u{1}\(sort.rawValue)\u{1}\(favoritesOnly)"
@@ -479,7 +479,9 @@ import NaviaCoreFFI
             .map { collection.apply($0) }.filter { !favoritesOnly || $0.isFavorite }.prefix(12)
         let top = artists.first
         let topRows = top.map { self.topSongs(for: $0) } ?? []
-        let results = SearchResults(topArtist: top, topArtistSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(20)), songs: Array(songs))
+        let lists = favoritesOnly ? [] : playlists.filter { $0.name.lowercased().contains(needle) }.compactMap { playlist(id: $0.id) }
+        let results = SearchResults(topArtist: top, topArtistSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(20)), songs: Array(songs),
+                                    playlists: sort == .name ? lists.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : lists)
         lastSearch = (key, results, collection.revision)
         return results
     }
@@ -511,8 +513,9 @@ import NaviaCoreFFI
     private(set) var totalSongs = 0
     private(set) var revision = 0
     var query = "" { didSet { if query != oldValue { rebuild() } } }
-    var sort: AlbumSort { didSet { if sort != oldValue { rebuild() } } }
-    var genre: String? = nil { didSet { if genre != oldValue { rebuild() } } }
+    var sort: AlbumSort { didSet { if sort != oldValue { if descending != sort.startsDescending { descending = sort.startsDescending } else { rebuild() } } } }
+    var descending = AlbumSort.plays.startsDescending { didSet { if descending != oldValue { rebuild() } } }
+    var filterSettings: [SongFilterSetting] = [] { didSet { rebuild() } }
 
     init(library: SampleLibrary, scope: AlbumScope, rows: [AlbumRow], collection: LocalCollection, addedOrder: [String: String], plays: [String: Int]) {
         self.library = library
@@ -527,13 +530,16 @@ import NaviaCoreFFI
 
     private func rebuild() {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var found = all.filter { (genre == nil || $0.genre == genre) && (needle.isEmpty || $0.name.lowercased().contains(needle) || $0.artist.lowercased().contains(needle)) }
+        let genres: [String]? = filterSettings.lazy.compactMap { s -> [String]? in if s.id == .genre, case .list(let values) = s.value { return values }; return nil }.first
+        let favoritesOnly = filterSettings.contains { $0.id == .favorite }
+        var found = all.filter { album in (genres?.contains(album.genre) ?? true) && (!favoritesOnly || collection.favoriteAlbums.contains(album.id)) && (needle.isEmpty || album.name.lowercased().contains(needle) || album.artist.lowercased().contains(needle)) }
         switch sort {
         case .name: found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .year: found.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .recent: found.sort { (added[baseID($0.id)] ?? "") > (added[baseID($1.id)] ?? "") }
         case .plays: found.sort { (plays[baseID($0.id)] ?? 0) > (plays[baseID($1.id)] ?? 0) }
         }
+        if descending != sort.startsDescending { found.reverse() }
         visible = found
         count = found.count
         totalSongs = found.reduce(0) { $0 + $1.songCount }
@@ -580,7 +586,8 @@ import NaviaCoreFFI
     private var visible: [PlaylistRow] = []
     private(set) var count = 0
     var query = "" { didSet { if query != oldValue { rebuild() } } }
-    var sort: PlaylistSort = .library { didSet { if sort != oldValue { rebuild() } } }
+    var sort: PlaylistSort = .library { didSet { if sort != oldValue { if descending != sort.startsDescending { descending = sort.startsDescending } else { rebuild() } } } }
+    var descending = false { didSet { if descending != oldValue { rebuild() } } }
     var kind: PlaylistKind = .all { didSet { if kind != oldValue { rebuild() } } }
     var scope: PlaylistScope = .all { didSet { if scope != oldValue { rebuild() } } }
     var downloadedIDs: Set<String> = [] { didSet { if downloadedIDs != oldValue && scope == .downloaded { rebuild() } } }
@@ -600,6 +607,7 @@ import NaviaCoreFFI
         case .name: found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .songs: found.sort { $0.songCount > $1.songCount }
         }
+        if sort.hasDirection, descending != sort.startsDescending { found.reverse() }
         visible = found
         count = visible.count
     }
@@ -609,10 +617,12 @@ import NaviaCoreFFI
 
 /// Keeps the state a real player would have, but makes no sound. The position just counts up.
 @Observable final class SamplePlayerModel: PlayerViewModel {
+    @ObservationIgnored var takeover: PlaybackTakeover?
     private var entries: [QueueEntry] = []
     private var index = 0
     private(set) var isPlaying = false
-    private(set) var position: Double = 0
+    private(set) var position: Double = 0 { didSet { playhead.report(position) } }
+    @ObservationIgnored let playhead = Playhead()
     private(set) var station: RadioStation?
     var shuffle = false
     var repeatMode = PlayerRepeat.off
@@ -626,6 +636,7 @@ import NaviaCoreFFI
     @ObservationIgnored private let collection: LocalCollection
     @ObservationIgnored private let nowLyrics: [LyricLine]
     @ObservationIgnored private let nowID: String?
+    @ObservationIgnored private let librarySongs: [SongRow]
     @ObservationIgnored private var nextUID = 1
 
     init(library: SampleLibrary) {
@@ -634,6 +645,7 @@ import NaviaCoreFFI
         collection = library.collection
         nowLyrics = library.nowLyrics
         nowID = library.nowPlaying?.id
+        librarySongs = library.allRows
         let defaults = UserDefaults.standard
         volume = defaults.object(forKey: "volume") as? Double ?? 80
         isMuted = defaults.bool(forKey: "muted")
@@ -734,6 +746,12 @@ import NaviaCoreFFI
         index = start
         position = 0
         startIfStopped()
+    }
+
+    func play(genre: String, shuffle: Bool) {
+        let songs = librarySongs.filter { $0.genre == genre }
+        guard !songs.isEmpty else { return }
+        play(songs, at: shuffle ? Int.random(in: 0..<songs.count) : 0, shuffle: shuffle)
     }
 
     func playNext(_ song: SongRow) {

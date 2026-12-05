@@ -46,6 +46,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     /// The position views draw. It holds still while the window is hidden (`setViewsLive`), so position reports
     /// don't redraw anything. Everything else reads `heardPosition`.
     private(set) var position: Double = 0
+    @ObservationIgnored let playhead = Playhead()
     /// kept current whether or not the window shows.
     @ObservationIgnored private(set) var heardPosition: Double = 0
     @ObservationIgnored private var viewsLive = true
@@ -130,6 +131,52 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             publishModes()
             scheduleAutoplayUpdate()
         }
+    }
+
+    private(set) var sleepTimer: SleepTimerChoice?
+
+    func setSleepTimer(_ timer: SleepTimerChoice?) {
+        player?.setSleepTimer(timer: timer)
+        sleepTimer = timer
+    }
+
+    func sleepRemainingMs() -> UInt64? { player?.sleepTimer()?.remainingMs }
+
+    var smartShuffle: Bool {
+        didSet {
+            guard smartShuffle != oldValue else { return }
+            UserDefaults.standard.set(smartShuffle, forKey: "smartShuffle")
+            let on = smartShuffle && smartShuffleFits
+            edit { $0.setSmart(on: on) }
+        }
+    }
+
+    var smartShuffleFits: Bool {
+        switch queueSource?.link {
+        case .playlist(let id)?: library.playlists.contains { $0.id == id && $0.isMine && !$0.isSmart }
+        case .liked?: true
+        default: false
+        }
+    }
+
+    var shuffleMode: ShuffleMode { !shuffle ? .off : smartShuffle && smartShuffleFits ? .smart : .shuffle }
+
+    func cycleShuffle() {
+        guard smartShuffleFits else { shuffle.toggle(); return }
+        switch shuffleMode {
+        case .off: smartShuffle = false; shuffle = true
+        case .shuffle: smartShuffle = true
+        case .smart: shuffle = false
+        }
+    }
+
+    var currentRecommended: QueueEntry? {
+        _ = queueVersion
+        return entries.indices.contains(queueIndex) && entries[queueIndex].recommended ? entries[queueIndex] : nil
+    }
+
+    func keepRecommended(entryID: Int) {
+        edit { _ = $0.keepRecommended(entryId: UInt64(truncatingIfNeeded: entryID)) }
     }
 
     var shuffleStyle: ShuffleStyle {
@@ -458,6 +505,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         autoplayMode = core?.autoplayMode() ?? .navia
         shareListening = defaults.bool(forKey: "shareListening")
         shuffleStyle = defaults.string(forKey: "shuffleStyle") == "standard" ? .standard : .fewerRepeats
+        smartShuffle = defaults.bool(forKey: "smartShuffle")
         matchSampleRate = defaults.string(forKey: "outputPolicy") != "device"
         guard let core else { return }
         autoplayCore = core.makeAutoplay()
@@ -619,9 +667,13 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         deviceVolume = level.map { (Double($0.squareRoot()) * 100).rounded() }
     }
 
-    private func applyVolume() {
+    private var curvedVolume: Float {
         let v = min(1, max(0, volume / 100))
-        player?.setVolume(volume: Float(v * v))
+        return Float(v * v)
+    }
+
+    private func applyVolume() {
+        player?.setVolume(volume: curvedVolume)
         player?.setMuted(muted: isMuted)
     }
 
@@ -638,7 +690,10 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     private func setPosition(_ value: Double) {
         heardPosition = value
-        if viewsLive, position != value { position = value }
+        if viewsLive, position != value {
+            position = value
+            playhead.report(value)
+        }
     }
 
     /// Turns position updates to views off while the window is hidden. Turning it on pushes the current position.
@@ -646,7 +701,10 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     func setViewsLive(_ live: Bool) {
         guard live != viewsLive else { return }
         viewsLive = live
-        if live, position != heardPosition { position = heardPosition }
+        if live, position != heardPosition {
+            position = heardPosition
+            playhead.report(heardPosition)
+        }
     }
 
     private func handle(_ event: PlayerEventRow) {
@@ -664,6 +722,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
                 resumeAfterAlong = nil
                 if resume.index == queueIndex, resume.id == item.id, resume.seconds > 0 { player?.seekMs(ms: UInt64(resume.seconds * 1000)) }
             }
+            if let song = currentSong, song.id == item.id, let core { Task { await refreshLyrics(song, core: core) } }
             if entries.indices.contains(queueIndex), entries[queueIndex].song.id == item.id {
                 setCurrent(entries[queueIndex].song)
             } else if let song = core?.songById(id: item.id).map({ SongRow(core: $0) }) {
@@ -741,7 +800,12 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             deviceRate = rate
             refreshQuality()
         case .queueChanged:
-            break
+            if let queue, backgroundPending == 0, along == nil, station == nil, queue.revision() != queueView?.revision {
+                mirror()
+                saveSession()
+            }
+        case .sleepTimerChanged(let timer):
+            if sleepTimer != timer { sleepTimer = timer }
         }
     }
 
@@ -793,14 +857,17 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private func loadTint(for song: SongRow) {
         guard let core, let key = song.artworkURL.map({ _ in song.albumID }), !key.isEmpty else { return }
         let id = song.id
+        let pixels = CoreArt.tintPixels
         Task.detached(priority: .utility) { [weak self] in
-            let cover = try? await core.cover(key: key, size: 512)
+            let cover = try? await core.cover(key: key, size: UInt32(pixels))
             let hex = cover.map { $0.tintRgb.prefix(3).map { String(format: "%02x", $0) }.joined() }
+            // the file can be the full-size original, decoded whole it would be held for as long as the song plays.
+            let art = cover.flatMap { ArtworkLoader.decode(URL(fileURLWithPath: $0.path), pixels: pixels, space: nil) }
             await MainActor.run {
                 guard let self, let hex, self.currentSong?.id == id, var song = self.currentSong else { return }
                 song.tintHex = hex
                 self.currentSong = song
-                if let path = cover?.path { self.nowPlaying.setArtwork(path: path, songID: id) }
+                if let art { self.nowPlaying.setArtwork(art, songID: id) }
             }
         }
     }
@@ -815,22 +882,36 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             await MainActor.run {
                 guard let self, self.lyricsFor == id else { return }
                 self.lyricsPending = false
-                let lines = found?.lines.map { row in
-                    LyricLine(start: row.startMs.map(Int.init), text: row.text, endMs: row.endMs.map(Int.init),
-                              words: row.words.map { LyricWord(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs) })
-                } ?? []
-                self.lyrics = lines
-                self.lyricsSynced = found?.synced ?? false
-                guard !lines.isEmpty, var song = self.currentSong, song.id == id else { return }
-                song.hasLyrics = true
-                self.currentSong = song
+                self.show(found, for: id)
             }
+            await self?.refreshLyrics(song, core: core)
         }
+    }
+
+    private func refreshLyrics(_ song: SongRow, core: NaviaCore) async {
+        let id = song.id
+        guard let change = try? await core.refreshLyrics(songId: id, artist: song.artist, title: song.title), lyricsFor == id else { return }
+        show(change.lyrics, for: id)
+    }
+
+    private func show(_ found: LyricsRow?, for id: String) {
+        let layers = found?.layers.map { LyricLayer(kind: $0.translation ? .translation : .pronunciation, lang: $0.lang) } ?? []
+        let lines = found?.lines.map { row in
+            LyricLine(start: row.startMs.map(Int.init), text: row.text, endMs: row.endMs.map(Int.init),
+                      words: row.words.map { LyricWord(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: Int($0.voice)) }, voice: Int(row.voice),
+                      layers: layers, seconds: row.layers)
+        } ?? []
+        lyrics = lines
+        lyricsSynced = found?.synced ?? false
+        guard var song = currentSong, song.id == id, song.hasLyrics != !lines.isEmpty else { return }
+        song.hasLyrics = !lines.isEmpty
+        currentSong = song
     }
 
     // MARK: Playback
 
     func togglePlayPause() {
+        if let takeover { return takeover.toggle() }
         guard current != nil else { return }
         if alongToggle() { return }
         noteHostChange()
@@ -851,6 +932,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     /// Skip, previous, seek and play or pause end following first.
     func next() {
+        if let takeover { return takeover.next() }
         if alongSkip(forward: true) { return }
         noteHostChange()
         takeControlFromAlong()
@@ -858,6 +940,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     func previous() {
+        if let takeover { return takeover.previous() }
         if alongSkip(forward: false) { return }
         noteHostChange()
         takeControlFromAlong()
@@ -903,7 +986,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         if along?.waiting == false { along?.waiting = true }
         guard skippedKey != key else { return }
         skippedKey = key
-        library.onNotice?(L("“{song}” by {artist} isn’t in your library, so it was skipped.", ["song": song, "artist": artist]))
+        library.onNotice?(L("“{song}” by {artist} isn’t in the library, so it was skipped.", ["song": song, "artist": artist]))
     }
 
     func applyFollowStep(_ step: FollowStep) {
@@ -1033,9 +1116,17 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         saveSession()
     }
 
-    /// Media keys ask to play or pause outright, while the buttons toggle.
-    func playIfPaused() { if alongToggle(true) { return }; if !isPlaying { togglePlayPause() } }
-    func pauseIfPlaying() { if alongToggle(false) { return }; if isPlaying { togglePlayPause() } }
+    func playIfPaused() {
+        if let takeover { return takeover.play() }
+        if alongToggle(true) { return }
+        if !isPlaying { togglePlayPause() }
+    }
+
+    func pauseIfPlaying() {
+        if let takeover { return takeover.pause() }
+        if alongToggle(false) { return }
+        if isPlaying { togglePlayPause() }
+    }
 
     func seek(to seconds: Double) {
         guard let player else { return }
@@ -1064,6 +1155,20 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             let rows = songs.allSongs()
             guard rows.indices.contains(rowIndex) else { return }
             startList(.rows(rows), at: rowIndex, first: rows[rowIndex], shuffle: shuffle)
+        }
+    }
+
+    func play(genre: String, shuffle wanted: Bool) {
+        guard let core else { return }
+        let filters = [SongFilterSetting(id: .genre, value: .list(values: [genre]))]
+        Task {
+            let order = await Task.detached(priority: .userInitiated) { core.songOrderWithFilters(order: .mostPlayed, query: nil, filters: filters) }.value
+            guard !order.isEmpty else { return }
+            shuffle = wanted
+            let start = wanted ? Int.random(in: 0..<order.count) : 0
+            let first = core.songsByRowid(rowids: [order[start]]).first.map { library.collection.apply(SongRow(core: $0)) }
+            nextSource = PlaySource(name: genre, link: .songs(genre: genre))
+            startList(.rowids(order), at: start, first: first, shuffle: wanted)
         }
     }
 
@@ -1101,13 +1206,13 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         publishNowPlaying()
         if case .rows(let rows) = list { remember(rows) }
         let style = shuffleStyle
-        // Reading a whole library's ids and mixing them take a moment, so they run off the main thread in order with
-        // other queue work.
+        let smart = smartShuffle && smartShuffleFits
         background { queue in
             switch list {
             case .rowids(let rowids): _ = queue.startRowids(rowids: rowids, index: UInt64(start), shuffled: wantShuffle)
             case .rows(let rows): queue.start(songs: rows.map(Self.item), index: UInt64(start), shuffled: wantShuffle)
             }
+            if smart { queue.setSmart(on: true) }
             if wantShuffle { _ = queue.mix(style: style) }
         }
     }
@@ -1151,7 +1256,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         queueView = view
         entries = view.entries.map { e in
             let song = songCache[e.songId] ?? SongRow(id: e.songId, title: "", artist: "", album: "", albumID: "", duration: 0, genre: "", year: nil, plays: 0, isFavorite: false, isDownloaded: false, artworkURL: nil, tintHex: nil)
-            return QueueEntry(id: Int(truncatingIfNeeded: e.id), song: song, queued: e.kind == .queued, auto: e.kind == .other)
+            return QueueEntry(id: Int(truncatingIfNeeded: e.id), song: song, queued: e.kind == .queued, auto: e.kind == .other, recommended: e.kind == .recommended)
         }
         queueIndex = entries.isEmpty ? 0 : pos
     }
@@ -1181,6 +1286,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .mix(let id): .mix(id: id)
         case .liked: .liked
         case .songs(let genre): genre.map { .genre(name: $0) } ?? .songs
+        case .publicPlaylist(let id): .publicPlaylist(id: id)
         default: nil
         }
         return QueueSource(name: s.name, radio: s.radio, link: link)
@@ -1196,6 +1302,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .liked: .liked
         case .genre(let name): .songs(genre: name)
         case .songs: .songs(genre: nil)
+        case .publicPlaylist(let id): .publicPlaylist(id)
         case nil: nil
         }
         return PlaySource(name: s.name, radio: s.radio, link: link)
@@ -1251,9 +1358,9 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     @ObservationIgnored private var radioPending: Int?
     private var radioWaiting: Bool { radioPending == generation }
 
-    func playAsRadio(_ song: SongRow, radio: @escaping @MainActor () async -> [SongRow]) {
+    @discardableResult func playAsRadio(_ song: SongRow, radio: @escaping @MainActor () async -> [SongRow]) -> Bool {
         play([song], at: 0, shuffle: false)
-        guard currentSong?.id == song.id else { return }
+        guard currentSong?.id == song.id else { return false }
         let generation = generation
         radioPending = generation
         Task { [weak self] in
@@ -1272,6 +1379,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             self.edit { $0.appendToList(songs: songs.map(Self.item), play: ended) }
             self.saveSession()
         }
+        return true
     }
 
     /// Play Next. Puts the song right after the one playing, ahead of earlier queued songs.
@@ -1339,6 +1447,20 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     @ObservationIgnored private var liveItemID: String?
     func setOutputDevice(_ id: String?) { player?.setOutputDevice(device: id) }
 
+    @ObservationIgnored var takeover: PlaybackTakeover?
+
+    func makeRoundupSound(device: String?) -> RoundupSound? {
+        guard let core, let quiet = try? core.makeQuietPlayer(policy: matchSampleRate ? .followTrack : .deviceDefault) else { return nil }
+        if let device { quiet.setOutputDevice(device: device) }
+        return RoundupSound(player: quiet, level: { [weak self] in
+            guard let self, !self.isMuted else { return 0 }
+            return self.curvedVolume
+        }, chorus: { song in
+            guard let found = try? await core.lyrics(songId: song.id, artist: song.artist, title: song.title), found.synced else { return nil }
+            return lyricsChorusMs(lines: found.lines)
+        })
+    }
+
     /// the song and queue stay ready underneath for when it ends.
     func playStation(_ station: RadioStation) {
         guard let player else { return }
@@ -1387,7 +1509,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         let at = queueIndex + 1 + offset
         guard offset < upcomingCount, entries.indices.contains(at) else { return nil }
         var entry = entries[at]
-        entry = QueueEntry(id: entry.id, song: library.collection.apply(entry.song), queued: entry.queued, auto: entry.auto)
+        entry = QueueEntry(id: entry.id, song: library.collection.apply(entry.song), queued: entry.queued, auto: entry.auto, recommended: entry.recommended)
         return entry
     }
 
@@ -1433,6 +1555,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private var autoplaySongs: [SongRow] = []
     /// Whether the offer is final. Until then the section shows none, so rows never reorder under the listener.
     private var autoplayReady = false
+    private(set) var autoplayStale = false
+    private var autoplayRefreshedFrom: String?
     @ObservationIgnored private var queueVisible = false
     @ObservationIgnored private var autoplayScheduled = false
     @ObservationIgnored private var autoplayAsking = false
@@ -1483,12 +1607,34 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     var autoplayBasedOn: String? {
         _ = queueVersion
+        if let id = autoplayRefreshedFrom { return songTitle(id) }
         if let source = queueSource, source.radio || source.link != nil {
             if case .songs(genre: nil)? = source.link {} else { return source.title }
         }
         guard let id = queue?.anchorSongs(count: 1).last else { return nil }
+        return songTitle(id)
+    }
+
+    private func songTitle(_ id: String) -> String? {
         let title = entries.first { $0.song.id == id }?.song.title
         return title?.isEmpty == false ? title : nil
+    }
+
+    func refreshAutoplay() {
+        guard let autoplay = autoplayCore, autoplayAllowed else { return }
+        if station == nil, pendingAutoCount > 0 { edit { $0.dropOtherTail() } }
+        autoplay.refresh(playingId: currentSong?.id)
+        autoplaySongs = []
+        autoplayReady = false
+        refreshAutoplaySongs()
+        updateAutoplay()
+    }
+
+    func recommendationsChanged() {
+        guard autoplayCore != nil, autoplayAllowed else { return }
+        if station == nil, pendingAutoCount > 0 { edit { $0.dropOtherTail() } }
+        refreshAutoplaySongs()
+        updateAutoplay()
     }
 
     func autoplay(at offset: Int) -> QueueEntry? {
@@ -1601,7 +1747,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         if (queueVisible || leftAfterCurrent <= 2), !autoplayAsking, !radioWaiting {
             autoplayAsking = true
             Task { [weak self] in
-                let changed = await autoplay.refresh()
+                let changed = await autoplay.fetch()
                 guard let self else { return }
                 self.autoplayAsking = false
                 if changed { self.updateAutoplay() }
@@ -1617,6 +1763,10 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         if songs.map(\.id) != autoplaySongs.map(\.id) { autoplaySongs = songs }
         let ready = autoplay.ready()
         if ready != autoplayReady { autoplayReady = ready }
+        let stale = autoplay.stale()
+        if stale != autoplayStale { autoplayStale = stale }
+        let from = autoplay.refreshedFrom()
+        if from != autoplayRefreshedFrom { autoplayRefreshedFrom = from }
     }
 
     /// Puts Autoplay's first song in the player once nothing of the listener's own is left, so the join is gapless.
@@ -1675,6 +1825,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .mix(let id): "mix:\(id)"
         case .liked: "liked"
         case .songs(let genre): genre.map { "genre:\($0)" } ?? "songs"
+        case .publicPlaylist(let id): "public-playlist:\(id)"
         default: nil
         }
         return SavedSource(name: s.name, radio: s.radio, link: link)
@@ -1693,6 +1844,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             case "liked": return .liked
             case "genre": return .songs(genre: value)
             case "songs": return .songs(genre: nil)
+            case "public-playlist": return .publicPlaylist(value)
             default: return nil
             }
         }
@@ -1836,8 +1988,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         center.changeShuffleModeCommand.currentShuffleType = shuffle ? .items : .off
     }
 
-    func setArtwork(path: String, songID: String) {
-        guard let image = NSImage(contentsOfFile: path) else { return }
+    func setArtwork(_ image: NSImage, songID: String) {
         artwork = (songID, Self.makeArtwork(image))
         if let current = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             var info = current
@@ -1947,7 +2098,12 @@ extension LyricLine {
     nonisolated func sungFraction(atMs ms: Int) -> Double? {
         guard !words.isEmpty else { return nil }
         let row = LyricLineRow(startMs: start.map { UInt32(max(0, $0)) }, text: text, endMs: endMs.map { UInt32(max(0, $0)) },
-                               words: words.map { LyricWordRow(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs) })
+                               words: words.map { LyricWordRow(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: UInt32(max(0, $0.voice))) }, voice: UInt32(max(0, voice)),
+                               layers: [])
         return lyricSungFraction(line: row, ms: UInt32(max(0, ms))).map(Double.init)
     }
+}
+
+extension LyricWord {
+    nonisolated static let everyVoice = Int(lyricEveryVoice())
 }

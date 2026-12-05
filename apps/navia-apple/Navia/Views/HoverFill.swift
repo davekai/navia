@@ -31,9 +31,10 @@ struct HoverBrightenStyle: ButtonStyle {
     var key: String? = nil
     /// in the bar (`\.activeFills`) a round `--active-fill` shows behind the glyph while held.
     var glyph: CGFloat? = nil
+    var pressing: ((Bool) -> Void)? = nil
 
     func makeBody(configuration: Configuration) -> some View {
-        HoverBrightenBody(label: configuration.label, pressed: configuration.isPressed, selected: selected, key: key, glyph: glyph)
+        HoverBrightenBody(label: configuration.label, pressed: configuration.isPressed, selected: selected, key: key, glyph: glyph, pressing: pressing)
     }
 }
 
@@ -168,6 +169,7 @@ private struct HoverBrightenBody<Label: View>: View {
     let selected: Bool
     let key: String?
     let glyph: CGFloat?
+    let pressing: ((Bool) -> Void)?
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
 
@@ -178,6 +180,7 @@ private struct HoverBrightenBody<Label: View>: View {
             .modifier(PressShrink(pressed: pressed))
             .modifier(ActiveFill(pressed: pressed, shape: glyph.map { .round($0) }, key: key))
             .onHover { hovering = $0 }
+            .onChange(of: pressed) { _, now in pressing?(now) }
     }
 }
 

@@ -11,6 +11,8 @@ nonisolated struct MixInfo: Identifiable, Sendable {
     let songs: [SongRow]
     /// Main artists in order of first appearance.
     let artists: [String]
+    let seed: ArtistRow?
+    let covers: [URL]
 
     var title: String { L("{name} Mix", ["name": name]) }
     var artistsLine: String {
@@ -18,15 +20,6 @@ nonisolated struct MixInfo: Identifiable, Sendable {
         return artists.count > 3 ? L("{names} and more", ["names": names]) : names
     }
     var duration: Int { songs.reduce(0) { $0 + $1.duration } }
-    /// The first four different album covers, laid out like a playlist's grid.
-    var collage: [URL] {
-        var seen = Set<URL>(), out: [URL] = []
-        for url in songs.compactMap(\.artworkURL) where seen.insert(url).inserted {
-            out.append(url)
-            if out.count == 4 { break }
-        }
-        return out
-    }
 }
 
 /// For You's rows. Each is empty when the server has no data for it.
@@ -43,9 +36,46 @@ nonisolated struct ForYouRows: Sendable {
     var isEmpty: Bool { mixes.isEmpty && newToYou.isEmpty && unplayed.isEmpty && forgotten.isEmpty && onThisDay.isEmpty && notPlayedRecently.isEmpty }
 }
 
+nonisolated enum TopRange: Hashable, Sendable {
+    case month, year, allTime
+
+    var label: String {
+        switch self {
+        case .month: L("This Month")
+        case .year: L("This Year")
+        case .allTime: L("All Time")
+        }
+    }
+
+    init(core r: NaviaCoreFFI.TopRangeKind) {
+        switch r {
+        case .month: self = .month
+        case .year: self = .year
+        case .allTime: self = .allTime
+        }
+    }
+}
+
+nonisolated struct TopList: Sendable {
+    let range: TopRange
+    let songs: [SongRow]
+    let albums: [AlbumRow]
+    let artists: [ArtistRow]
+}
+
+nonisolated extension TopList {
+    init(core t: NaviaCoreFFI.TopListRow) {
+        range = TopRange(core: t.range)
+        songs = t.songs.map { SongRow(core: $0) }
+        albums = t.albums.map { AlbumRow(core: $0) }
+        artists = t.artists.map { ArtistRow(core: $0) }
+    }
+}
+
 nonisolated extension MixInfo {
     init(core m: NaviaCoreFFI.MixRow) {
-        self.init(id: m.id, isGenre: m.isGenre, name: m.name, songs: m.songs.map { SongRow(core: $0) }, artists: m.artists)
+        self.init(id: m.id, isGenre: m.isGenre, name: m.name, songs: m.songs.map { SongRow(core: $0) }, artists: m.artists,
+                  seed: m.seed.map { ArtistRow(core: $0) }, covers: m.coverAlbumIds.compactMap { CoreArt.url(for: $0) })
     }
 }
 

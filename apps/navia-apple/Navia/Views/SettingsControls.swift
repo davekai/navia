@@ -56,11 +56,14 @@ struct SettingsRow<Control: View>: View {
     let label: String
     var hint: String?
     var dim = false
+    var problem = false
+    var keywords: String? = nil
+    var lead: AnyView? = nil
     @ViewBuilder let control: Control
     @Environment(\.settingsQuery) private var query
 
     var body: some View {
-        if settingsMatch(query, label, hint) {
+        if settingsMatch(query, label, hint, keywords) {
             let gap = T.px(24)
             SettingsRowLayout(gap: gap, stackGap: T.px(8), textMin: T.settingsTextMin) {
                 text
@@ -72,16 +75,44 @@ struct SettingsRow<Control: View>: View {
         }
     }
 
-    private var text: some View {
+    @ViewBuilder private var text: some View {
+        if let lead {
+            HStack(spacing: T.importRowGap) {
+                HStack(spacing: T.serviceMarkGap) { lead }
+                plainText
+            }
+        } else {
+            plainText
+        }
+    }
+
+    private var plainText: some View {
         VStack(alignment: .leading, spacing: T.px(1)) {
             Text(label).font(.navia(T.textMD, .medium)).foregroundStyle((dim ? T.t2 : T.t1).color)
             if let hint {
-                Text(hint).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true)
+                Text(hint).font(.navia(T.textSM)).foregroundStyle((problem ? T.dangerInk : T.t2).color).fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
+
+struct GatedSettingsRow<Control: View>: View {
+    let label: String
+    let hint: String?
+    let blocked: String?
+    @ViewBuilder let control: (_ enabled: Bool) -> Control
+
+    var body: some View {
+        SettingsRow(label: label, hint: blocked ?? hint, dim: blocked != nil) {
+            control(blocked == nil)
+                .disabled(blocked != nil)
+                .opacity(blocked != nil ? T.disabledOpacity : 1)
+        }
+    }
+}
+
+func settingsNeeds(_ parentOn: Bool, _ reason: String) -> String? { parentOn ? nil : reason }
 
 /// the text and the control side by side while the text keeps `textMin`; narrower, the control goes under the text.
 private struct SettingsRowLayout: Layout {
@@ -164,7 +195,8 @@ struct SettingsLinkRow: View {
 /// A row control with no backend yet, dimmed, with the current value and a caret.
 struct DisabledPill: View {
     let value: String
-    var width: CGFloat? = T.px(240)
+    var width: CGFloat? = T.settingsChoiceW
+    var dimmed = true
 
     var body: some View {
         HStack(spacing: T.px(6)) {
@@ -175,7 +207,7 @@ struct DisabledPill: View {
         .padding(.trailing, T.px(12))
         .frame(width: width, height: T.controlH)
         .glassPill()
-        .opacity(T.disabledOpacity)
+        .opacity(dimmed ? T.disabledOpacity : 1)
     }
 }
 
@@ -190,16 +222,29 @@ struct SegmentedChoice<Value: Hashable>: View {
     let options: [Option]
     let accent: RGBA
     let label: String
+    var collapses = false
     let onChange: (Value) -> Void
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
+        if collapses {
+            ViewThatFits(in: .horizontal) {
+                picker.pickerStyle(.segmented)
+                picker.pickerStyle(.menu)
+            }
+        } else {
+            picker.pickerStyle(.segmented)
+        }
+    }
+
+    private var picker: some View {
         Picker(label, selection: Binding(get: { value }, set: { if $0 != value { onChange($0) } })) {
             ForEach(options.indices, id: \.self) { Text(options[$0].label).tag(options[$0].value) }
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(look == .glass ? .large : .regular)
-        .tint(accent.color)
+        // the native control keeps its tint at full strength under an opacity, so a disabled one dims its tint itself.
+        .tint(accent.opacity(enabled ? 1 : T.disabledOpacity).color)
         .fixedSize()
     }
 }
@@ -224,13 +269,36 @@ struct PlainSlider: View {
     var valueText: String? = nil
     let onChange: (Double) -> Void
     var onEnd: () -> Void = {}
+    var onPreview: ((Double) -> Void)? = nil
+    @State private var dragging = false
+    @State private var previewed: Double?
+
+    private var shown: Double { previewed ?? value }
+
+    private func move(to next: Double) {
+        if onPreview != nil && dragging {
+            previewed = next
+            onPreview?(next)
+        } else {
+            onChange(next)
+        }
+    }
+
+    private func release() {
+        dragging = false
+        if let next = previewed {
+            previewed = nil
+            onChange(next)
+        }
+        onEnd()
+    }
 
     var body: some View {
         if case .native(let accent) = look {
-            Slider(value: Binding(get: { value }, set: { next in
+            Slider(value: Binding(get: { shown }, set: { next in
                 let stepped = step > 0 ? (next / step).rounded() * step : next
-                onChange(Swift.min(max, Swift.max(min, stepped)))
-            }), in: min...max, onEditingChanged: { editing in if !editing { onEnd() } })
+                move(to: Swift.min(max, Swift.max(min, stepped)))
+            }), in: min...max, onEditingChanged: { editing in if editing { dragging = true } else { release() } })
             .labelsHidden()
             .tint(accent.color)
             .disabled(disabled)
@@ -246,7 +314,7 @@ struct PlainSlider: View {
         GeometryReader { geo in
             let thumb = T.px(14)
             let usable = Swift.max(1, geo.size.width - thumb)
-            let fraction = Swift.min(1, Swift.max(0, (value - min) / (max - min)))
+            let fraction = Swift.min(1, Swift.max(0, (shown - min) / (max - min)))
             ZStack(alignment: .leading) {
                 track(usable: usable, thumb: thumb)
                 Circle().fill(look == .hue ? T.knob.color : T.t1.color)
@@ -259,12 +327,13 @@ struct PlainSlider: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { drag in
                     guard !disabled else { return }
+                    dragging = true
                     let f = Swift.min(1, Swift.max(0, (drag.location.x - thumb / 2) / usable))
                     var next = min + f * (max - min)
                     if step > 0 { next = (next / step).rounded() * step }
-                    onChange(Swift.min(max, Swift.max(min, next)))
+                    move(to: Swift.min(max, Swift.max(min, next)))
                 }
-                .onEnded { _ in onEnd() })
+                .onEnded { _ in release() })
         }
         .frame(width: width, height: T.px(16))
         .opacity(disabled ? T.disabledOpacity : 1)
@@ -316,16 +385,20 @@ struct PillTextField: View {
     var autoFocus = false
     /// Room kept at the right end for an action laid over it.
     var trailingRoom: CGFloat = 0
+    var leading: AnyView? = nil
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(T.t3.color))
-            .textFieldStyle(.plain)
-            .font(font)
-            .focused($focused)
-            .onSubmit(onSubmit)
-            .onKeyPress(.escape) { onEscape(); return .ignored }
-            .onChange(of: focused) { _, now in if !now { onBlur() } }
+        HStack(spacing: T.px(9)) {
+            if let leading { leading.foregroundStyle(T.t2.color) }
+            TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(T.t3.color))
+                .textFieldStyle(.plain)
+                .font(font)
+                .focused($focused)
+                .onSubmit(onSubmit)
+                .onKeyPress(.escape) { onEscape(); return .ignored }
+                .onChange(of: focused) { _, now in if !now { onBlur() } }
+        }
             .padding(.horizontal, filled ? T.px(12) : T.fieldPad)
             .padding(.trailing, trailingRoom)
             .frame(width: width, height: height)
@@ -352,11 +425,10 @@ private struct FieldBackground: ViewModifier {
 
 struct AccentPicker: View {
     let theme: Theme
-    @Environment(\.pageContext) private var ctx
+    @Environment(\.pageContext[atMost: 760]) private var wrap
     @State private var text = ""
 
     var body: some View {
-        let wrap = ctx.cssWidth <= 760
         let layout = wrap ? AnyLayout(FlowLayoutWrap(spacing: T.px(12))) : AnyLayout(HStackLayout(spacing: T.px(12)))
         layout {
             HStack(spacing: T.px(7)) {
