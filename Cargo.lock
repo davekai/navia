@@ -4015,14 +4015,14 @@ dependencies = [
 
 [[package]]
 name = "navia-aubio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "navia-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "audioadapter-buffers",
@@ -4040,6 +4040,7 @@ dependencies = [
  "navia-airplay",
  "navia-aubio",
  "objc2-core-audio",
+ "objc2-core-foundation",
  "opusic-sys",
  "pulseaudio",
  "rand 0.10.3",
@@ -4069,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "navia-gpui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -4106,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "navia-integrations"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "reqwest",

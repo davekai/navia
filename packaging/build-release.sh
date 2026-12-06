@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# builds the Linux release packages in containers: .deb and .rpm through nFPM, an Arch package and
+# an AppImage that updates itself through Velopack. output goes to packaging/dist/<arch>/. needs
+# Docker, rsync and curl on the host, and the .NET SDK and vpk that packaging/windows/build-installer.sh
+# uses, under $NAVIA_WINTC.
 #
 #   packaging/build-release.sh              build the binary, then package it
 #   packaging/build-release.sh --binary     only build the binary
@@ -123,7 +127,8 @@ build_binary() {
         -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
         -e NAVIA_PACKAGE_NAME="$APP_NAME" \
         -e NAVIA_UPDATE_FEED="$UPDATE_FEED" \
-        -e RUSTFLAGS="--remap-path-prefix=/build/navia=/navia --remap-path-prefix=/build/cargo-home=/cargo" \
+        -e RUSTFLAGS="--remap-path-prefix=/opt/rustup=/rustup --remap-path-prefix=/build/cargo-home=/cargo --remap-path-prefix=/build/navia=/navia" \
+        -e CFLAGS="-ffile-prefix-map=/build/cargo-home=/cargo -ffile-prefix-map=/build/navia=/navia" \
         "${cross[@]}" \
         -w /build/navia "$image" \
         nice -n 15 cargo build --release --locked -j "${NAVIA_PKG_JOBS:-8}" -p navia-gpui

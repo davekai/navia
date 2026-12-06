@@ -45,7 +45,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/windows}
 # Keep this machine's paths out of the binary: Rust's panic messages and C's __FILE__ name the
 # source files. The last matching prefix wins, so the most specific comes last. cargo-xwin adds
 # CL_FLAGS to the target's C flags only, and clang-cl takes clang's own options after /clang:.
-REMAP="$HOME=/home $CARGO_HOME/registry/src=/cargo $CARGO_HOME/git/checkouts=/cargo-git $ROOT=/navia"
+REMAP="$HOME=/home $CARGO_HOME/registry/src=/cargo $CARGO_HOME/git/checkouts=/cargo-git $RUSTUP_HOME=/rustup $ROOT=/navia"
 RUST_REMAP="" C_REMAP=""
 for m in $REMAP; do
     RUST_REMAP="$RUST_REMAP --remap-path-prefix=$m"
