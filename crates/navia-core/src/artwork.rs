@@ -31,6 +31,7 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// sends its no-cover placeholder that way, so a cover added later shows up within this.
 pub const NO_STORE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// remembers the images seen marked `no-store` (length and md5 per line), so copies cached before
+/// they were recognized are dropped when next read.
 const NO_STORE_LIST: &str = "no-store.txt";
 /// file name start of the shared copies of `no-store` images.
 const NO_STORE_PREFIX: &str = "no-store-";

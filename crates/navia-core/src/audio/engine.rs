@@ -14,6 +14,7 @@ use ringbuf::traits::{Observer as _, Producer as _, Split};
 use ringbuf::{HeapProd, HeapRb};
 
 use crate::audio::decode::Decoder;
+use crate::audio::output::RateHold;
 use crate::audio::processing::ProcessingChain;
 use crate::audio::render::{Marker, MarkerKind, NO_HELD_POSITION, RenderCore, RenderShared};
 use crate::audio::resample::StreamResampler;
@@ -81,11 +82,13 @@ pub struct EngineConfig {
     pub ring_frames: usize,
     /// Stages applied to the final mix. Leave empty for bit-exact playback.
     pub processing: ProcessingChain,
+    /// asked as each song starts, to keep the device's rate where switching would break something.
+    pub rate_hold: Option<RateHold>,
 }
 
 impl EngineConfig {
     pub fn new(output: OutputMode) -> Self {
-        Self { output, crossfade_frames: 0, smart_joins: false, smart_transitions: false, ring_frames: 48_000, processing: ProcessingChain::new() }
+        Self { output, crossfade_frames: 0, smart_joins: false, smart_transitions: false, ring_frames: 48_000, processing: ProcessingChain::new(), rate_hold: None }
     }
 }
 
@@ -235,6 +238,7 @@ pub(crate) enum EngineCommand {
     SetSmartJoins(bool),
     SetSmartTransitions(bool),
     SetOutputMode(OutputMode),
+    SetRateHold(Option<RateHold>),
     /// Stop waiting out a backoff and try the server now.
     RetryNow,
     /// The queue changed. Audio decoded ahead that no longer follows the song being heard is
@@ -297,13 +301,17 @@ impl EngineControl {
         let _ = self.tx.send(EngineCommand::SetSmartJoins(on));
     }
 
-    /// with a crossfade set, shape each join from the songs' measured edges.
+    /// smart transitions: with a crossfade set, each join is shaped from the songs' measured edges.
     pub fn set_smart_transitions(&self, on: bool) {
         let _ = self.tx.send(EngineCommand::SetSmartTransitions(on));
     }
 
     pub fn set_output_mode(&self, mode: OutputMode) {
         let _ = self.tx.send(EngineCommand::SetOutputMode(mode));
+    }
+
+    pub fn set_rate_hold(&self, hold: Option<RateHold>) {
+        let _ = self.tx.send(EngineCommand::SetRateHold(hold));
     }
 
     pub(crate) fn shutdown(&self) {
@@ -362,6 +370,8 @@ pub fn spawn_feed(feed: Box<dyn TrackFeed>, config: EngineConfig, first: Option<
                 cmds: cmd_rx,
                 feed,
                 mode: config.output,
+                rate_hold: config.rate_hold,
+                hold_decided: None,
                 crossfade_frames: config.crossfade_frames,
                 next_crossfade: None,
                 smart_joins: config.smart_joins,
@@ -514,6 +524,9 @@ struct Worker {
     cmds: Receiver<EngineCommand>,
     feed: Box<dyn TrackFeed>,
     mode: OutputMode,
+    rate_hold: Option<RateHold>,
+    /// the hold decided for the song with this token, kept through its seeks and reloads.
+    hold_decided: Option<(usize, Option<u32>)>,
     crossfade_frames: usize,
     next_crossfade: Option<usize>,
     smart_joins: bool,
@@ -677,6 +690,10 @@ impl Worker {
                 EngineCommand::SetSmartJoins(on) => self.smart_joins = on,
                 EngineCommand::SetSmartTransitions(on) => self.smart_transitions = on,
                 EngineCommand::SetOutputMode(mode) => self.mode = mode,
+                EngineCommand::SetRateHold(hold) => {
+                    self.rate_hold = hold;
+                    self.hold_decided = None;
+                }
                 EngineCommand::Exit => return None,
                 EngineCommand::Seek(_) | EngineCommand::Stop | EngineCommand::RetryNow => {}
                 #[cfg(test)]
@@ -711,6 +728,10 @@ impl Worker {
                 Ok(EngineCommand::SetSmartJoins(on)) => self.smart_joins = on,
                 Ok(EngineCommand::SetSmartTransitions(on)) => self.smart_transitions = on,
                 Ok(EngineCommand::SetOutputMode(mode)) => self.mode = mode,
+                Ok(EngineCommand::SetRateHold(hold)) => {
+                    self.rate_hold = hold;
+                    self.hold_decided = None;
+                }
                 Ok(EngineCommand::RetryNow) => self.retry_now = true,
                 Ok(EngineCommand::Realign) => {
                     if let Some((from, keep)) = self.realign_target() {
@@ -929,6 +950,7 @@ impl Worker {
         let finished = self.decode_track(decoder, base_ms, &req);
         self.set_reading(None);
         let decode_errors = finished?;
+        self.hold_decided = None;
         let _ = self.tx.send(EngineEvent::TrackEnd { track: req.token, decode_errors });
         Ok(self.feed.advance())
     }
@@ -988,6 +1010,26 @@ impl Worker {
         }
     }
 
+    /// the rate the device is held at instead of the one this song would switch it to. asked
+    /// once as a song starts, so it never changes mid-song.
+    fn held_rate(&mut self, token: usize, source_rate: u32) -> Option<u32> {
+        if let Some((decided, held)) = self.hold_decided
+            && decided == token
+        {
+            return held.filter(|&r| self.mode.accepts(r));
+        }
+        let wanted = self.mode.rate_for(source_rate);
+        let held = match (&self.mode, &self.rate_hold) {
+            (OutputMode::FixedRate(_), _) | (_, None) => None,
+            (_, Some(hold)) => hold().filter(|&r| r != wanted && self.mode.accepts(r)),
+        };
+        if let Some(rate) = held {
+            tracing::info!(target: "navia_core::output", "another app is recording from this device, staying at {rate} Hz instead of {wanted} Hz");
+        }
+        self.hold_decided = Some((token, held));
+        held
+    }
+
     /// Decode and emit one track from its current position.
     fn body(&mut self, decoder: &mut Decoder, req: &TrackRequest, base_ms: u64) -> std::result::Result<(), Interrupt> {
         let source_rate = decoder.sample_rate;
@@ -997,7 +1039,7 @@ impl Worker {
         let fades_into_tail = self.join_fades && !self.held.is_empty();
         let output_rate = match (fades_into_tail, self.current_rate) {
             (true, Some(current)) if self.mode.accepts(current) => current,
-            _ => self.mode.rate_for(source_rate),
+            _ => self.held_rate(req.token, source_rate).unwrap_or_else(|| self.mode.rate_for(source_rate)),
         };
         let reopen = self.current_rate.is_some_and(|r| r != output_rate);
 

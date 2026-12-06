@@ -125,6 +125,7 @@ impl Library {
     }
 
     /// songs carrying any of these recording MBIDs (`musicBrainzId` on the stored song), most played
+    /// first, each with the MBID it matched in lowercase. one pass over the songs.
     pub fn songs_with_mbid(&self, mbids: &[String]) -> Result<Vec<(u32, Song, String)>> {
         let wanted: Vec<String> = mbids.iter().map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()).collect();
         if wanted.is_empty() {

@@ -17,7 +17,7 @@ use super::sender::{Ctl, SYNC_LATENCY, Sender, SenderState};
 use super::session::{self, PinPairing, Ports, SAMPLE_RATE, Session};
 use super::store::{PairingStore, SecretStore};
 use super::volume::{Reported, VolumeLink};
-use crate::audio::output::{CpalBackend, DeviceCaps, DeviceInfo, OutputBackend, OutputHandle};
+use crate::audio::output::{CpalBackend, DeviceCaps, DeviceInfo, OutputBackend, OutputHandle, RateHold};
 use crate::audio::render::{RenderCore, RenderShared};
 use crate::error::{Error, Result};
 
@@ -601,6 +601,13 @@ impl OutputBackend for OutputRouter {
         match device {
             Some(id) if id.starts_with(ID_PREFIX) => self.airplay.open(id, rate, core),
             _ => self.cpal.open(device, rate, core),
+        }
+    }
+
+    fn rate_hold(&self, device: Option<&str>) -> Option<RateHold> {
+        match device {
+            Some(id) if id.starts_with(ID_PREFIX) => None,
+            _ => self.cpal.rate_hold(device),
         }
     }
 }

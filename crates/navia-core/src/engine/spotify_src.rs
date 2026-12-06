@@ -8,17 +8,21 @@ use tokio::time::Instant;
 use crate::client::Song;
 use crate::deezer::{store, stored};
 use crate::library::Library;
+use crate::playlist_import::SourceTrack;
 use crate::playlist_import::matcher::{Confidence, match_tracks};
 use crate::playlist_import::spotify_library::{RemotePlaylist, SpotifyLibrary};
 
 const SETTING_KEY: &str = "spotify_recommendations";
 const CACHE_PREFIX: &str = "spotify_radio:";
 const ARTIST_PREFIX: &str = "spotify_artist_radio:";
+const ARTIST_ID_PREFIX: &str = "spotify_artist_id:";
 pub const KEEP_MS: i64 = 86_400_000;
 pub const RADIO_GAP: Duration = Duration::from_secs(2);
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 pub const SPREAD_DAYS: i64 = 30;
 const DAY_MS: i64 = 86_400_000;
+const ARTIST_ID_KEEP_MS: i64 = 90 * DAY_MS;
+const ARTIST_MISS_KEEP_MS: i64 = 7 * DAY_MS;
 
 pub fn setting(db: &Library) -> Option<bool> {
     match db.meta(SETTING_KEY).ok().flatten().as_deref() {
@@ -161,7 +165,7 @@ async fn ask(db: &Library, reader: &SpotifyLibrary, seed: &Song) -> Option<Vec<S
 }
 
 async fn ask_artist(db: &Library, reader: &SpotifyLibrary, name: &str) -> Option<Vec<String>> {
-    let Some(artist) = reader.find_artist(name).await.ok()?.into_iter().next() else {
+    let Some(artist) = artist_id(db, reader, name).await? else {
         return Some(Vec::new());
     };
     let Some(radio) = reader.artist_radio(&artist).await.ok()? else {
@@ -170,19 +174,36 @@ async fn ask_artist(db: &Library, reader: &SpotifyLibrary, name: &str) -> Option
     matched(db, radio, None).await
 }
 
+/// The artist's id on Spotify by name, looked up once and kept, a name it doesn't know for a week.
+/// `None` when the lookup failed.
+pub async fn artist_id(db: &Library, reader: &SpotifyLibrary, name: &str) -> Option<Option<String>> {
+    let key = format!("{ARTIST_ID_PREFIX}{}", crate::lanyard::matching::key(name));
+    let now = super::playlog::now_ms();
+    if let Some((at, id)) = stored(db, &key) {
+        let keep = if id.is_empty() { ARTIST_MISS_KEEP_MS } else { ARTIST_ID_KEEP_MS };
+        if now - at < keep {
+            return Some(Some(id).filter(|id| !id.is_empty()));
+        }
+    }
+    let found = reader.find_artist(name).await.ok()?.into_iter().next();
+    store(db, &key, found.as_deref().unwrap_or_default(), now);
+    Some(found)
+}
+
 async fn matched(db: &Library, radio: RemotePlaylist, leave_out: Option<&str>) -> Option<Vec<String>> {
-    let tracks: Vec<_> = radio.items.into_iter().map(|i| i.track).collect();
-    let db = db.clone();
-    let found = tokio::task::spawn_blocking(move || match_tracks(&db, &tracks, |_, _| {})).await.ok()?;
+    let found = library_ids(db, radio.items.into_iter().map(|i| i.track).collect()).await?;
     let mut ids: Vec<String> = Vec::new();
-    for m in found {
-        if matches!(m.confidence(), Some(Confidence::Exact | Confidence::Likely))
-            && let Some(c) = m.found
-            && Some(c.song.id.as_str()) != leave_out
-            && !ids.contains(&c.song.id)
-        {
-            ids.push(c.song.id);
+    for id in found.into_iter().flatten() {
+        if Some(id.as_str()) != leave_out && !ids.contains(&id) {
+            ids.push(id);
         }
     }
     Some(ids)
+}
+
+/// each track's library song id, when the import's matcher is sure enough (exact or likely).
+pub(crate) async fn library_ids(db: &Library, tracks: Vec<SourceTrack>) -> Option<Vec<Option<String>>> {
+    let db = db.clone();
+    let found = tokio::task::spawn_blocking(move || match_tracks(&db, &tracks, |_, _| {})).await.ok()?;
+    Some(found.into_iter().map(|m| m.found.filter(|c| matches!(c.confidence, Confidence::Exact | Confidence::Likely)).map(|c| c.song.id)).collect())
 }

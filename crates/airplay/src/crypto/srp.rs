@@ -73,7 +73,7 @@ pub struct SrpProof {
 }
 
 impl SrpClient {
-    /// for AirPlay, identity is "Pair-Setup" and password is the PIN.
+    /// a new client. for AirPlay, identity is "Pair-Setup" and password is the PIN.
     pub fn new(identity: &[u8], password: &[u8]) -> Self {
         let params = SrpParams::default();
 

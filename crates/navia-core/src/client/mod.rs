@@ -25,6 +25,19 @@ use crate::error::{Error, Result};
 
 const API_VERSION: &str = "1.16.1";
 const READ_ATTEMPTS: usize = 3;
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const H2_PING_EVERY: Duration = Duration::from_secs(5);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// pings HTTP/2 connections to the server, so one that stopped answering is dropped and the next
+/// request opens a new one instead of waiting out its timeout on the dead one.
+pub fn keep_alive(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.http2_keep_alive_interval(H2_PING_EVERY).http2_keep_alive_timeout(H2_PING_TIMEOUT).http2_keep_alive_while_idle(true)
+}
+
+pub fn keep_alive_blocking(builder: reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder {
+    builder.http2_keep_alive_interval(H2_PING_EVERY).http2_keep_alive_timeout(H2_PING_TIMEOUT).http2_keep_alive_while_idle(true)
+}
 
 /// Whether this client may call endpoints that change server state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +71,7 @@ impl OfflineSwitch {
 pub const OFFLINE: &str = "offline";
 
 /// the client name Navia reports to the server (the `c` parameter). older builds sent "navia", so
+/// recognize it case-insensitively ([`is_navia_client`]).
 pub const CLIENT_NAME: &str = "Navia";
 /// The app's name wherever people read it. Only the wordmark is lowercase.
 pub const APP_DISPLAY_NAME: &str = "Navia";
@@ -231,10 +245,7 @@ impl Client {
     }
 
     fn with_native(config: ClientConfig, native: Arc<native::NativeShared>, offline: OfflineSwitch, form: Option<FormPost>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .user_agent(user_agent())
-            .build()?;
+        let http = keep_alive(reqwest::Client::builder()).timeout(config.timeout).user_agent(user_agent()).build()?;
         let mut base = config.base_url.trim_end_matches('/').to_string();
         base.push_str("/rest/");
         let rest_base = Url::parse(&base).map_err(|e| Error::InvalidUrl(e.to_string()))?;
@@ -279,6 +290,11 @@ impl Client {
 
     pub fn login_refused(&self) -> bool {
         self.inner.form.login_refused()
+    }
+
+    /// lets the next request check a refused login again, for a retry someone asked for.
+    pub fn recheck_login(&self) {
+        self.inner.form.recheck_login();
     }
 
     pub(crate) fn error_document(&self, endpoint: &str, content_type: &str, body: &[u8]) -> Option<Error> {
@@ -482,6 +498,19 @@ impl Client {
     pub async fn ping(&self) -> Result<ServerInfo> {
         let value = self.read("ping", &[]).await?;
         Ok(server_info(&value))
+    }
+
+    /// whether the server answers now: one ping that gives up after [`CHECK_TIMEOUT`], for a
+    /// connection check that has to answer soon, not a read that rides out a blip.
+    pub async fn check(&self) -> Result<ServerInfo> {
+        self.inner.offline.check()?;
+        match tokio::time::timeout(CHECK_TIMEOUT, self.request("ping", &[])).await {
+            Ok(value) => Ok(server_info(&value?)),
+            Err(_) => {
+                self.inner.form.settle(login::Verdict::Unknown);
+                Err(Error::Network("the server didn't answer in time".to_string()))
+            }
+        }
     }
 
     /// `getOpenSubsonicExtensions`. Servers without OpenSubsonic may answer with an error, which

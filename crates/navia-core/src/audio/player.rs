@@ -994,6 +994,7 @@ impl Player {
         let mode = mode_for(&config.policy, &caps);
         let mut engine = EngineConfig::new(mode.clone());
         engine.ring_frames = config.ring_frames;
+        engine.rate_hold = backend.rate_hold(config.device.as_deref());
         let parts = spawn_feed(Box::new(QueueFeed(queue.clone())), engine, None, false);
         let render = parts.shared.clone();
         let (tx, rx) = channel();
@@ -2109,6 +2110,7 @@ impl Control {
                     // A different device, so forget the last one's volume.
                     self.set_device_volume(None);
                 }
+                self.engine.set_rate_hold(self.backend.rate_hold(device.as_deref()));
                 self.rebuild_output();
             }
             Command::SetPolicy(policy) => {

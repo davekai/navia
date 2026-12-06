@@ -2,9 +2,10 @@
 use navia_core::deezer::Deezer;
 use navia_core::playlist_import::public::{self, Opened, OpenedRow};
 use navia_core::playlist_import::spotify_library::FoundPlaylist;
-use navia_core::playlist_import::{Service, sync as sources};
+use navia_core::playlist_import::sync as sources;
 
-use crate::spotify_connect_api::{MissingSongRow, SpotifyConnection, SyncFailure, TwoWayRow};
+use crate::import_api::{ImportFailure, ImportService, service_row};
+use crate::spotify_connect_api::{MissingSongRow, SpotifyConnection, TwoWayRow};
 
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FoundPlaylistRow {
@@ -32,6 +33,9 @@ fn found_rows(found: public::Found) -> FoundPlaylistsRow {
 
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct OpenedPlaylistRow {
+    pub service: ImportService,
+    /// the service's own id, `playlist.id` being the page's key.
+    pub source_id: String,
     pub playlist: FoundPlaylistRow,
     pub total: u32,
     pub song_ids: Vec<String>,
@@ -54,7 +58,7 @@ fn opened_rows(rows: &[OpenedRow]) -> Vec<TwoWayRow> {
 }
 
 fn opened_row(o: &Opened) -> OpenedPlaylistRow {
-    OpenedPlaylistRow { playlist: found_row(o.playlist.clone()), total: o.total, song_ids: o.song_ids.clone(), settled: o.settled, rows: opened_rows(&o.rows) }
+    OpenedPlaylistRow { service: service_row(o.service), source_id: public::page_source(&o.playlist.id).1.to_string(), playlist: found_row(o.playlist.clone()), total: o.total, song_ids: o.song_ids.clone(), settled: o.settled, rows: opened_rows(&o.rows) }
 }
 
 #[uniffi::export(callback_interface)]
@@ -80,12 +84,14 @@ impl SpotifyConnection {
         }
     }
 
-    pub async fn open_playlist(&self, id: String, listener: Box<dyn OpenedListener>) -> Result<OpenedPlaylistRow, SyncFailure> {
+    /// a playlist page by its key, read as an import reads it: through the account when signed in.
+    pub async fn open_playlist(&self, key: String, listener: Box<dyn OpenedListener>) -> Result<OpenedPlaylistRow, ImportFailure> {
+        let unavailable = |message: String| ImportFailure::Unavailable { message };
         if self.core.test_run {
-            return Err(SyncFailure::Unavailable { message: "test run".into() });
+            return Err(unavailable("test run".into()));
         }
-        let (library, db) = (self.library.clone(), self.core.db.clone());
-        let opened = self.core.on_runtime(async move { public::open(&db, Deezer::shared(), &library, &id, |o| listener.on_early(opened_row(o))).await }).await??;
+        let (spotify, db) = (self.core.spotify_reader().map_err(|e| unavailable(e.to_string()))?, self.core.db.clone());
+        let opened = self.core.on_runtime(async move { public::open(&db, Deezer::shared(), &spotify, &key, |o| listener.on_early(opened_row(o))).await }).await.map_err(|e| unavailable(e.to_string()))??;
         Ok(opened_row(&opened))
     }
 }
@@ -96,7 +102,19 @@ impl SpotifyConnection {
         public::kept_search(&query, pages as usize).map(found_rows)
     }
 
-    pub fn saved_as(&self, id: String) -> Option<String> {
-        sources::imported_from(&self.core.db, Service::Spotify, &id).map(|i| i.playlist_id)
+    pub fn saved_as(&self, key: String) -> Option<String> {
+        let (service, id) = public::page_source(&key);
+        sources::imported_from(&self.core.db, service, id).map(|i| i.playlist_id)
     }
+}
+
+/// the playlist page's key for text pasted into Search, when it's a Deezer or Spotify playlist link.
+#[uniffi::export]
+pub fn public_playlist_key(text: String) -> Option<String> {
+    public::link_key(&text)
+}
+
+#[uniffi::export]
+pub fn public_playlist_service(key: String) -> ImportService {
+    service_row(public::page_source(&key).0)
 }

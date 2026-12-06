@@ -756,7 +756,11 @@ async fn try_candidate(c: &Candidate, kept: &[AtomicUsize; 2], earlier: &HashMap
     }
 }
 
+/// makes the mixes, [`MIXES_AT_ONCE`] at a time, keeping the first [`ARTIST_MIXES`] and
 /// [`GENRE_MIXES`] that work out in the candidates' order (the same ones as one at a time). each is
+/// stored as it lands, mixes in `build.earlier` (from a build cut short) aren't asked again. the
+/// page keeps `build.shown` until the set is complete, unless `build.filling`. a build that makes
+/// nothing keeps the earlier set.
 async fn make_mixes(client: &Client, library: &Library, taste: &Taste, picked: &[(String, String, Vec<Song>)], build: Build, changed: &(dyn Fn() + Send + Sync)) -> Result<()> {
     use futures_util::StreamExt;
 

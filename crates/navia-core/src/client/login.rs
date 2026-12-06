@@ -58,6 +58,15 @@ impl LoginGate {
         self.lock().state == State::Refused
     }
 
+    /// lets one request check a refused login again, for a retry someone asked for. one check
+    /// can't trip the server's lockout, and a refusal latches again.
+    pub(crate) fn recheck(&self) {
+        let mut gate = self.lock();
+        if gate.state == State::Refused {
+            *gate = Gate { state: State::Unchecked, checking_since: None };
+        }
+    }
+
     pub(crate) fn check(&self, endpoint: &str) -> Result<()> {
         if self.refused() { Err(refused(endpoint)) } else { Ok(()) }
     }
@@ -164,5 +173,21 @@ mod tests {
         gate.turn("getAlbum").await.unwrap();
         gate.settle(Verdict::Refused);
         assert!(gate.refused(), "a refusal after an acceptance (a changed password) still holds");
+    }
+
+    #[tokio::test]
+    async fn a_recheck_sends_one_request_and_a_refusal_latches_again() {
+        let gate = std::sync::Arc::new(LoginGate::default());
+        gate.settle(Verdict::Refused);
+        gate.recheck();
+        gate.turn("ping").await.unwrap();
+        let waiter = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.turn("getAlbum").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "only the recheck goes out");
+        gate.settle(Verdict::Refused);
+        assert!(matches!(waiter.await.unwrap(), Err(Error::LoginRefused { .. })));
     }
 }

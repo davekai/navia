@@ -135,6 +135,8 @@ pub struct Autoplay {
     /// The server's answers, one list per seed, in seed order.
     answers: Vec<Vec<Song>>,
     based: Option<Based>,
+    /// The context the listener picked on purpose, such as a song from Search.
+    picked: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +144,8 @@ struct Based {
     seeds: Vec<String>,
     since: i64,
     refreshed: bool,
+    /// Re-anchored on what was heard when its first ask started.
+    asked: bool,
 }
 
 /// The attached library, wrapped because it has no `Debug`.
@@ -263,7 +267,7 @@ impl Autoplay {
             let lib = self.lib.clone();
             self.navia.set_context(lib.as_ref().map(|a| &a.0), anchors.clone());
         }
-        self.based = Some(Based { seeds: anchors, since: self.db().map_or(0, engine::playlog::last_row), refreshed: false });
+        self.based = Some(Based { seeds: anchors, since: self.db().map_or(0, engine::playlog::last_row), refreshed: false, asked: false });
         self.offer.clear();
         self.chosen = latest;
     }
@@ -285,9 +289,37 @@ impl Autoplay {
             let lib = self.lib.clone();
             self.navia.restart(lib.as_ref().map(|a| &a.0), seeds.clone());
         }
-        self.based = Some(Based { seeds: seeds.clone(), since: self.db().map_or(0, engine::playlog::last_row), refreshed: true });
+        self.based = Some(Based { seeds: seeds.clone(), since: self.db().map_or(0, engine::playlog::last_row), refreshed: true, asked: true });
         self.offer.clear();
+        tracing::info!(context = self.context_id(), ?seeds, "autoplay refresh");
         self.chosen = seeds;
+    }
+
+    /// Before a context's first ask, anchors it like a refresh: the song playing and what was heard.
+    pub fn anchor_on_heard(&mut self, playing: Option<&str>) {
+        let picked = self.picked.is_some() && self.picked == self.context_key;
+        let Some(based) = self.based.as_mut().filter(|b| !b.asked) else { return };
+        based.asked = true;
+        if picked {
+            return;
+        }
+        let seeds = match self.db() {
+            Some(db) => engine::playlog::refresh_seeds(db, engine::playlog::now_ms(), playing, engine::ANCHORS),
+            None => playing.filter(|p| !p.is_empty()).map(str::to_string).into_iter().collect(),
+        };
+        if seeds.is_empty() {
+            return;
+        }
+        self.seeds = seeds.iter().take(SEED_COUNT).cloned().collect();
+        if self.mode() == AutoplayMode::Navia {
+            let lib = self.lib.clone();
+            self.navia.set_context(lib.as_ref().map(|a| &a.0), seeds);
+        }
+    }
+
+    /// Marks the context `key` as picked on purpose. Its first ask is then seeded by its own songs, not by what was heard.
+    pub fn picked(&mut self, key: u64) {
+        self.picked = Some(key);
     }
 
     pub fn stale(&self) -> bool {
@@ -301,8 +333,9 @@ impl Autoplay {
         self.based.as_ref().filter(|b| b.refreshed).and_then(|b| b.seeds.first()).map(String::as_str)
     }
 
-    pub fn fetch_wait(&self) -> std::time::Duration {
-        if self.based.as_ref().is_some_and(|b| b.refreshed) { std::time::Duration::ZERO } else { engine::EXTERNAL_DEBOUNCE }
+    /// `list_left`: the list's songs after the playing one. At its end there's no time to wait.
+    pub fn fetch_wait(&self, list_left: usize) -> std::time::Duration {
+        if list_left <= 1 || self.based.as_ref().is_some_and(|b| b.refreshed) { std::time::Duration::ZERO } else { engine::EXTERNAL_DEBOUNCE }
     }
 
     pub fn ready(&self) -> bool {
@@ -605,7 +638,7 @@ pub async fn fetch_count(client: &Client, seeds: &[String], count: u32) -> Vec<V
 /// How many songs a radio from one song queues in the Navia mode.
 pub const RADIO_LEN: usize = 50;
 
-/// A radio from one song, queued after it by Start Song Radio and by songs played from Search.
+/// A radio from one song, queued after it by Start Song Radio.
 /// Follows the Autoplay mode, and falls back to the same artists' songs when the server has no similar songs.
 pub async fn radio(client: &Client, db: &Library, song_id: &str) -> Vec<Song> {
     radio_with(client, db, Externals::shared(), song_id).await
@@ -1142,7 +1175,8 @@ mod tests {
             fetched(&mut a, plan_answer);
             let plan = a.songs(&taken_of(&q), SHOWN);
             assert_eq!(a.refreshed_from(), None, "{mode:?}");
-            assert_eq!(a.fetch_wait(), engine::EXTERNAL_DEBOUNCE, "{mode:?}");
+            assert_eq!(a.fetch_wait(5), engine::EXTERNAL_DEBOUNCE, "{mode:?}");
+            assert_eq!(a.fetch_wait(1), std::time::Duration::ZERO, "{mode:?}: the list is ending");
             let gone = plan[1].clone();
             a.remove(&gone);
             let t = engine::playlog::now_ms() - 600_000;
@@ -1162,7 +1196,7 @@ mod tests {
             let seeds = a.seeds().to_vec();
             assert_eq!(seeds, [plan[2].id.clone(), "queued".into(), plan[0].id.clone()], "{mode:?}");
             assert_eq!(a.refreshed_from(), Some(plan[2].id.as_str()), "{mode:?}");
-            assert_eq!(a.fetch_wait(), std::time::Duration::ZERO, "{mode:?}");
+            assert_eq!(a.fetch_wait(5), std::time::Duration::ZERO, "{mode:?}");
             assert!(!a.stale(), "{mode:?}");
             assert!(!a.ready(), "{mode:?}: asked anew");
             assert!(!a.offers(&plan[3].id), "{mode:?}: nothing of the old offer");
@@ -1181,6 +1215,48 @@ mod tests {
             context_from(&mut a, &q);
             assert_eq!(a.seeds(), ["other"], "{mode:?}");
             assert_eq!(a.refreshed_from(), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_ask_anchors_on_the_song_playing_and_what_was_heard() {
+        use crate::play_queue::PlayQueue;
+        use engine::playlog::{Ended, Origin, record_end, record_start};
+        for mode in [AutoplayMode::Navia, AutoplayMode::Server] {
+            let (_d, lib, mut a) = attached(Some(mode));
+            let mut q: PlayQueue<String> = PlayQueue::new();
+            q.start(["l1", "l2", "l3", "l4"].map(String::from).to_vec(), 0, false);
+            context_from(&mut a, &q);
+            assert_eq!(a.seeds()[0], "l4", "{mode:?}: the list's end until the ask");
+            let t = engine::playlog::now_ms() - 300_000;
+            let heard = record_start(&lib, "l1", Some(200_000), Origin::User, t).unwrap();
+            record_end(&lib, heard, 200_000, Ended::Finished, false, t + 200_000).unwrap();
+            record_start(&lib, "l2", Some(200_000), Origin::User, t + 200_000).unwrap();
+            a.anchor_on_heard(Some("l2"));
+            assert_eq!(a.seeds(), ["l2", "l1"], "{mode:?}");
+            assert_eq!(a.wanted_fetch(), Some(vec!["l2".to_string(), "l1".to_string()]), "{mode:?}");
+            a.anchor_on_heard(Some("l3"));
+            assert_eq!(a.seeds(), ["l2", "l1"], "{mode:?}: once per context");
+            assert!(!a.stale(), "{mode:?}: still the list's own songs");
+        }
+    }
+
+    #[test]
+    fn a_picked_song_alone_seeds_the_first_ask() {
+        use crate::play_queue::PlayQueue;
+        use engine::playlog::{Ended, Origin, record_end, record_start};
+        for mode in [AutoplayMode::Navia, AutoplayMode::Server] {
+            let (_d, lib, mut a) = attached(Some(mode));
+            let t = engine::playlog::now_ms() - 300_000;
+            let heard = record_start(&lib, "earlier", Some(200_000), Origin::User, t).unwrap();
+            record_end(&lib, heard, 200_000, Ended::Finished, false, t + 200_000).unwrap();
+            let mut q: PlayQueue<String> = PlayQueue::new();
+            q.start(vec!["picked".to_string()], 0, false);
+            a.picked(q.context());
+            context_from(&mut a, &q);
+            record_start(&lib, "picked", Some(200_000), Origin::User, t + 200_000).unwrap();
+            a.anchor_on_heard(Some("picked"));
+            assert_eq!(a.wanted_fetch(), Some(vec!["picked".to_string()]), "{mode:?}");
         }
     }
 

@@ -12,7 +12,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{FakeServer, FakeSong, State, song};
 
-pub struct Kept(Option<String>);
+pub struct Kept(pub Option<String>);
 
 impl SecretStore for Kept {
     fn get(&self, _: &str) -> Result<Option<String>, String> {

@@ -614,6 +614,7 @@ impl Syncer {
         self.outcome(SyncPass::Changes, SyncStatus::Complete, results, started)
     }
 
+    /// one library's change pass. returns `None` if canceled: what was stored stays, and the next
     /// pass still finds the rest changed.
     #[allow(clippy::too_many_arguments)]
     async fn changes_in_library(&self, folder: &MusicFolder, generation: i64, updates: Option<SongUpdates>, marker: Option<&str>, scanning: bool, tally: &mut RunTally, on_progress: &(dyn Fn(SyncProgress) + Send + Sync)) -> Result<Option<LibrarySyncResult>> {

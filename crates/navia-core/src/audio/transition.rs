@@ -53,7 +53,6 @@ const COEF_BLOCK: usize = 64;
 /// what a transition knows about one song.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongTraits {
-    /// for the log of each transition.
     pub song_id: String,
     pub edges: Option<Edges>,
     pub facts: SongFacts,

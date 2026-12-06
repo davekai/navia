@@ -88,3 +88,39 @@ async fn a_refused_login_reaches_the_server_once_and_a_new_login_flows() {
     assert!(!fresh.login_refused());
     assert_eq!(sent.lock().unwrap().iter().filter(|u| *u == "fresh").count(), 3);
 }
+
+/// refuses the first login it sees, as a lockout window or a server error answered with 40 does.
+struct RefusesOnce(Arc<Mutex<Vec<String>>>);
+
+impl Respond for RefusesOnce {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let endpoint = request.url.path().rsplit('/').next().unwrap_or_default().to_string();
+        if !request.url.query_pairs().any(|(k, _)| k == "u") && !String::from_utf8_lossy(&request.body).contains("u=") {
+            return ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "openSubsonic": true, "openSubsonicExtensions": []}}));
+        }
+        let mut sent = self.0.lock().unwrap();
+        sent.push(endpoint);
+        if sent.len() == 1 {
+            return ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "failed", "version": "1.16.1", "error": {"code": 40, "message": "Wrong username or password"}}}));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "ok", "version": "1.16.1", "musicFolders": {"musicFolder": []}}}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_checks_a_refused_login_once_and_recovers() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let server = MockServer::start().await;
+    Mock::given(path_regex(r"^/rest/.*$")).respond_with(RefusesOnce(sent.clone())).mount(&server).await;
+    let client = client(&server, "friend");
+
+    assert!(client.check().await.unwrap_err().is_auth_failure());
+    assert!(matches!(client.check().await, Err(navia_core::Error::LoginRefused { .. })), "a refusal latches until a retry");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    client.recheck_login();
+    client.check().await.unwrap();
+    client.music_folders().await.unwrap();
+    assert!(!client.login_refused());
+    assert_eq!(*sent.lock().unwrap(), ["ping", "ping", "getMusicFolders"]);
+}

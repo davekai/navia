@@ -277,7 +277,9 @@ fn migrations() -> Vec<String> {
         version TEXT NOT NULL DEFAULT '',
         added_at INTEGER NOT NULL,
         PRIMARY KEY (kind, id)
-    ) WITHOUT ROWID;".to_string()]
+    ) WITHOUT ROWID;".to_string(),
+    // which source a kept top songs answer is for, so a changed setting asks again.
+    "ALTER TABLE top_songs ADD COLUMN source TEXT NOT NULL DEFAULT 'server';".to_string()]
 }
 
 /// Apply any migrations that haven't run. Each runs in its own transaction with its version

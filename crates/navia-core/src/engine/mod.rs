@@ -1,8 +1,7 @@
 //! Navia's own Autoplay engine. The "Server" mode lives in `crate::autoplay` instead.
 //!
-//! A context starts when the listener starts a song, list or radio. The server is asked at once
-//! and Deezer only after [`DEEZER_DEBOUNCE`] of play. Until both answer, a provisional plan plays.
-//! Then the plan is sealed and only walked, never reordered or refilled.
+//! A context starts when the listener starts a song, list or radio. Nothing is offered until its
+//! answers are in. Then the plan is sealed and only walked, never reordered or refilled.
 
 pub mod deezer_src;
 pub mod eval;
@@ -288,7 +287,6 @@ pub fn defer_held(songs: &mut [Song], from: usize, held: &HashSet<String>) {
 #[derive(Debug)]
 struct Plan {
     songs: Vec<Song>,
-    sealed: bool,
 }
 
 /// What Autoplay must not offer: songs heard, removed or queued, by id or version, and junk.
@@ -373,9 +371,6 @@ impl Navia {
             self.deezer = Some(answers.deezer);
             self.listenbrainz = answers.listenbrainz;
             self.spotify = answers.spotify;
-            if self.plan.as_ref().is_some_and(|p| !p.sealed) {
-                self.plan = None;
-            }
         }
     }
 
@@ -390,22 +385,21 @@ impl Navia {
 
     /// Whether the plan is sealed.
     pub fn sealed(&self) -> bool {
-        self.plan.as_ref().is_some_and(|p| p.sealed)
+        self.plan.is_some()
     }
 
-    /// Up to `limit` songs to offer after `queue`, skipping what `skip` or the queue holds. Before
-    /// the plan is sealed this walks a provisional one, so a short context still plays on.
+    /// Up to `limit` songs to offer after `queue`, skipping what `skip` or the queue holds. None
+    /// before the answers are in.
     pub fn songs(&mut self, db: Option<&Library>, queue: &[String], skip: &Skip, limit: usize) -> Vec<Song> {
-        if self.anchors.is_empty() {
+        if self.anchors.is_empty() || !self.done() {
             return Vec::new();
         }
         let held = db.map(|db| db.engine_shared().held_artists()).unwrap_or_default();
-        if self.plan.is_none() || (!self.sealed() && self.done()) {
-            let sealed = self.done();
-            let mut songs = self.build(db, queue, skip, sealed);
+        if self.plan.is_none() {
+            let mut songs = self.build(db, queue, skip);
             // Nothing of a new plan was offered, so held-back artists move down all of it.
             defer_held(&mut songs, 0, &held);
-            self.plan = Some(Plan { songs, sealed });
+            self.plan = Some(Plan { songs });
             self.shown_upto = 0;
             self.held = held;
         } else if held != self.held {
@@ -430,17 +424,17 @@ impl Navia {
         out
     }
 
-    fn build(&self, db: Option<&Library>, queue: &[String], skip: &Skip, sealed: bool) -> Vec<Song> {
+    fn build(&self, db: Option<&Library>, queue: &[String], skip: &Skip) -> Vec<Song> {
         let anchors: Vec<Song> = self.anchors.iter().map(|id| db.and_then(|db| db.song(id).ok().flatten()).unwrap_or_else(|| Song { id: id.clone(), ..Default::default() })).collect();
         let similar: Vec<Vec<Song>> = self.anchors.iter().filter_map(|a| self.similar.get(a).cloned()).collect();
         let day = playlog::now_ms().div_euclid(86_400_000);
         let lead = self.anchors[0].as_str();
         let recent = db.map(|db| recent_offers(db, lead, day)).unwrap_or_default();
         let fatigue = db.map(|db| fatigue::multipliers(db, playlog::now_ms())).unwrap_or_default();
-        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: self.deezer.as_ref().and_then(Option::as_ref), listenbrainz: &self.listenbrainz, spotify: &self.spotify, recent: &recent, fatigue: &fatigue, day, provisional: !sealed };
+        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: self.deezer.as_ref().and_then(Option::as_ref), listenbrainz: &self.listenbrainz, spotify: &self.spotify, recent: &recent, fatigue: &fatigue, day };
         let history = history(db, queue);
         let songs: Vec<Song> = plan::build(db, &inputs, &|s, v| skip.skips(s, v) || queue.contains(&s.id), &history).into_iter().map(|p| p.song).collect();
-        if sealed && let Some(db) = db {
+        if let Some(db) = db {
             note_offers(db, lead, day, &songs);
         }
         songs
@@ -462,7 +456,7 @@ pub fn list_from(db: Option<&Library>, anchors: &[Song], answers: crate::autopla
     let day = now.div_euclid(86_400_000);
     let fatigue = db.map(|db| fatigue::multipliers(db, now)).unwrap_or_default();
     let recent = HashSet::new();
-    let inputs = plan::Inputs { anchors, similar: &answers.similar, deezer: answers.deezer.as_ref(), listenbrainz: &answers.listenbrainz, spotify: &answers.spotify, recent: &recent, fatigue: &fatigue, day, provisional: false };
+    let inputs = plan::Inputs { anchors, similar: &answers.similar, deezer: answers.deezer.as_ref(), listenbrainz: &answers.listenbrainz, spotify: &answers.spotify, recent: &recent, fatigue: &fatigue, day };
     let ids: HashSet<&str> = anchors.iter().map(|a| a.id.as_str()).collect();
     let versions: HashSet<String> = anchors.iter().map(crate::autoplay::song_version).collect();
     let junk = junk::Filter::after(anchors);
@@ -528,7 +522,7 @@ pub fn queue_tail(db: &Library, queue: &[String], n: usize) -> Vec<Song> {
 /// What spacing counts before the plan, the end of the queue.
 fn history(db: Option<&Library>, queue: &[String]) -> Vec<sequence::Item> {
     let Some(db) = db else { return Vec::new() };
-    queue_tail(db, queue, sequence::ARTIST_WINDOW).iter().map(sequence::Item::of).collect()
+    queue_tail(db, queue, sequence::SPREAD_WINDOW).iter().map(sequence::Item::of).collect()
 }
 
 #[cfg(test)]

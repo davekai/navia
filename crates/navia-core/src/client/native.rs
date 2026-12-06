@@ -474,7 +474,8 @@ impl Client {
     }
 
     /// Whether `ping` says this is Navidrome, asked once per client. Sends no native request.
-    async fn is_navidrome(&self) -> Result<bool> {
+    /// apps hide what only Navidrome can do, such as saving smart playlists, when this is false.
+    pub async fn is_navidrome(&self) -> Result<bool> {
         if let Some(known) = self.native().navidrome {
             return Ok(known);
         }
@@ -487,6 +488,9 @@ impl Client {
     /// A smart playlist's rules as Navidrome stores them, as JSON text. `None` when the
     /// playlist has none, or the server's native API doesn't provide them.
     pub async fn playlist_rules(&self, id: &str) -> Result<Option<String>> {
+        if !self.is_navidrome().await? {
+            return Ok(None);
+        }
         let url = format!("{}/api/playlist/{id}", self.config().base_url.trim_end_matches('/'));
         let value: Value = self.native_get(&url, "api/playlist").await?.json().await?;
         Ok(value.get("rules").filter(|r| !r.is_null()).map(Value::to_string))
@@ -502,6 +506,9 @@ impl Client {
         }
         if id.is_some_and(|i| !plain_id(i)) {
             return Err(SmartSaveError::NotFound);
+        }
+        if !self.is_navidrome().await.map_err(|e| SmartSaveError::Connection(e.to_string()))? {
+            return Err(SmartSaveError::Unsupported);
         }
         let base = self.config().base_url.trim_end_matches('/').to_string();
         let http = reqwest::Client::builder().timeout(self.config().timeout).build().map_err(|e| SmartSaveError::Connection(e.to_string()))?;
@@ -630,6 +637,9 @@ impl Client {
     }
 
     async fn image_token(&self) -> std::result::Result<String, PlaylistImageError> {
+        if !self.is_navidrome().await.map_err(|e| PlaylistImageError::Connection(e.to_string()))? {
+            return Err(PlaylistImageError::UploadsDisabled);
+        }
         self.write_token().await.map_err(|e| match e {
             Error::HttpStatus { status: 401 | 403, .. } => PlaylistImageError::NotAllowed,
             Error::HttpStatus { status: 429, .. } | Error::Waiting { .. } => PlaylistImageError::Busy,
@@ -643,8 +653,11 @@ impl Client {
     }
 
     /// Whether the server has the scrobble history route (Navidrome 0.64+). Asked without
-    /// credentials, since the route answers 401 when it exists.
+    /// credentials, since the route answers 401 when it exists. other servers aren't asked.
     pub async fn has_scrobble_history(&self) -> Result<bool> {
+        if !self.is_navidrome().await? {
+            return Ok(false);
+        }
         let http = reqwest::Client::builder().timeout(self.config().timeout).build()?;
         let url = format!("{}/api/scrobble?_start=0&_end=1", self.config().base_url.trim_end_matches('/'));
         let response = self.native_send(http.get(url), "api/scrobble").await?;

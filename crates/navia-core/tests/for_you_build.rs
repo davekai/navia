@@ -268,7 +268,7 @@ async fn an_artist_page_asks_again_after_an_empty_answer_and_keeps_a_full_one() 
     let s = setup().await;
     let day = 20_003;
     let client = s.server.client();
-    s.library.store_top_songs("ar-A", day, &[]).unwrap();
+    s.library.store_top_songs("ar-A", essentials::TopSource::Server, day, &[]).unwrap();
     let ids = essentials::top_songs(&client, &s.library, "ar-A", "A", false, day).await.unwrap();
     assert_eq!(ids.len(), 10, "an empty answer kept earlier is asked again");
     essentials::top_songs(&client, &s.library, "ar-A", "A", false, day).await.unwrap();

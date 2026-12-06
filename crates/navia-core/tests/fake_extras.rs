@@ -301,6 +301,7 @@ async fn a_no_store_placeholder_isnt_kept_for_the_cover() {
     assert!(real.tint[0] > 150, "the real cover, tint {:?}", real.tint);
 }
 
+/// a placeholder cached before it was recognized is dropped once the same image comes marked
 /// `no-store`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_cached_placeholder_is_dropped_once_recognized() {

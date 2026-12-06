@@ -18,6 +18,12 @@ fi
 trap 'rmdir "$LOCK"' EXIT
 
 export CARGO_TARGET_DIR="$PWD/target"
+# Keep this machine's paths out of the library: panic messages and C's __FILE__ name the source files.
+# The last matching prefix wins, so the most specific comes last.
+REPO="$(cd ../.. && pwd)"
+for m in "$HOME=/home" "${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo" "${CARGO_HOME:-$HOME/.cargo}/git/checkouts=/cargo-git" "${RUSTUP_HOME:-$HOME/.rustup}=/rustup" "$REPO=/navia"; do
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$m" CFLAGS="${CFLAGS:-} -ffile-prefix-map=$m"
+done
 export MACOSX_DEPLOYMENT_TARGET=14.2
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 OUT=build

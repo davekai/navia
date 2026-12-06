@@ -231,6 +231,8 @@ pub enum UpdateError {
 /// reads the playlist's source again and appends the songs that are new there and in the
 /// library, every new source song is handled from then on, found or not.
 pub async fn update(syncer: &Syncer, db: &Library, deezer: &Deezer, spotify: &Spotify, playlist_id: &str, form: bool, on: impl FnMut(Progress)) -> Result<UpdateReport, UpdateError> {
+    let running = super::progress::Running::start(playlist_id);
+    let on = super::progress::heard_by(running.as_ref(), on);
     let info = source_info(db, playlist_id).ok_or(UpdateError::NotImported)?;
     if super::two_way::pair_state(db, playlist_id).is_some_and(|p| p.two_way) {
         let lib = spotify.account().ok_or(UpdateError::SignedOut)?;

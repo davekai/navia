@@ -258,7 +258,10 @@ impl Library {
             let mut rows = st.query([])?;
             let mut n: HashMap<i32, u32> = HashMap::new();
             while let Some(r) = rows.next()? {
-                *n.entry(date_of(r.get(0)?, offset).0).or_default() += 1;
+                let date = date_of(r.get(0)?, offset);
+                if counted(date, date.0) {
+                    *n.entry(date.0).or_default() += 1;
+                }
             }
             Ok(n)
         })?;
@@ -278,7 +281,7 @@ impl Library {
             let mut rows = st.query(params![from, to])?;
             let mut n = 0u32;
             while let Some(r) = rows.next()? {
-                if date_of(r.get(0)?, offset).0 == year {
+                if counted(date_of(r.get(0)?, offset), year) {
                     n += 1;
                 }
             }
@@ -298,9 +301,9 @@ impl Library {
             let mut rows = st.query(params![from, to])?;
             while let Some(r) = rows.next()? {
                 let at: i64 = r.get(0)?;
-                let (y, m, _) = date_of(at, offset);
-                if y == year {
-                    plays.push(Play { at, month: m, day: (at + offset(at)).div_euclid(DAY), song: r.get(1)?, seconds: r.get::<_, i64>(2)?.max(0), album: r.get(3)?, artist: r.get(4)? });
+                let date = date_of(at, offset);
+                if counted(date, year) {
+                    plays.push(Play { at, month: date.1, day: (at + offset(at)).div_euclid(DAY), song: r.get(1)?, seconds: r.get::<_, i64>(2)?.max(0), album: r.get(3)?, artist: r.get(4)? });
                 }
             }
             if plays.len() < MIN_PLAYS as usize {
@@ -350,7 +353,8 @@ impl Library {
         })?;
         let Some((plays, genres, all_time, since, before)) = facts else { return Ok(None) };
         let new = |artist: u32| !before.contains_key(&artist) && all_time.get(&artist).copied().unwrap_or(0) <= since.get(&artist).copied().unwrap_or(0);
-        Ok(Some(build(year, date_of(now, offset).0 > year, &plays, &genres, new)))
+        let (y, m, _) = date_of(now, offset);
+        Ok(Some(build(year, y > year || (y == year && m > LAST_MONTH), &plays, &genres, new)))
     }
 }
 
@@ -364,9 +368,16 @@ struct Play {
     artist: Option<u32>,
 }
 
+/// a roundup counts january 1 to the end of this month, local time, so it is final on december 1.
+const LAST_MONTH: u32 = 11;
+
+fn counted((y, m, _): (i32, u32, u32), year: i32) -> bool {
+    y == year && m <= LAST_MONTH
+}
+
+/// a day of slack each side for any local offset.
 fn rough_bounds(year: i32) -> (i64, i64) {
-    let start = days_from_civil(year, 1, 1) * DAY;
-    (start - DAY, days_from_civil(year + 1, 1, 1) * DAY + DAY)
+    (days_from_civil(year, 1, 1) * DAY - DAY, days_from_civil(year, LAST_MONTH + 1, 1) * DAY + DAY)
 }
 
 pub(super) fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
@@ -699,13 +710,14 @@ mod tests {
     fn plays_count_on_their_local_day() {
         let dir = tempfile::tempdir().unwrap();
         let lib = library(&dir, &[song("x", "x", 60, None)]);
-        let edge = days_from_civil(2026, 12, 31) * DAY + 23 * 3600;
-        let plays: Vec<(&str, i64)> = (0..60).map(|i| ("x", edge - i * 60)).collect();
+        let edge = days_from_civil(2026, 11, 30) * DAY + 23 * 3600;
+        let mut plays: Vec<(&str, i64)> = (0..60).map(|i| ("x", edge - i * 60)).collect();
+        plays.reverse();
+        plays.push(("x", at(2026, 12, 1)));
         history(&lib, &plays);
-        assert!(lib.roundup_at(2026, edge, &utc).unwrap().is_some());
+        assert_eq!(lib.roundup_at(2026, at(2026, 12, 5), &utc).unwrap().map(|r| r.plays), Some(60), "december's play is left out");
         let east = |_: i64| 2 * 3600;
-        assert!(lib.roundup_at(2026, edge, &east).unwrap().is_none(), "the last 59 minutes fall in 2027");
-        assert_eq!(lib.roundup_at(2027, edge, &east).unwrap().map(|r| r.plays), Some(60));
+        assert!(lib.roundup_at(2026, at(2026, 12, 5), &east).unwrap().is_none(), "the last 59 minutes fall on december 1");
     }
 
     #[test]

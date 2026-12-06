@@ -76,10 +76,11 @@ fn is_local_host(host: &Host<String>) -> bool {
 /// What a server test found. Each variant maps to one message on the sign-in screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// Navidrome answered and accepted this login.
-    Connected { server: String, api: String, username: String },
-    /// Navidrome answered, but no login was given to check.
-    Found { server: String, api: String },
+    /// a Subsonic server answered and accepted this login. `line` names the server and its API.
+    /// `not_navidrome` is the server's name when it isn't Navidrome, for a warning.
+    Connected { line: String, username: String, not_navidrome: Option<String> },
+    /// a Subsonic server answered, but no login was given to check.
+    Found { line: String, not_navidrome: Option<String> },
     /// The address can't be a server address at all.
     BadAddress,
     /// The connection was refused, from a wrong port or nothing listening.
@@ -98,11 +99,8 @@ pub enum Probe {
     WrongLogin,
     /// The server doesn't accept token sign-in (error 41).
     TokenUnsupported,
-    /// A Subsonic-style server that isn't Navidrome.
-    NotNavidrome { name: String },
     /// Something answered, but not the Subsonic API.
     NotSubsonic,
-    /// Navidrome answered with some other error.
     ServerError { code: i64, message: String },
 }
 
@@ -144,7 +142,7 @@ async fn probe_once(address: &str, username: &str, password: &str, limit: Durati
     }
 }
 
-/// Reads the answer, checking the kind of server before the login.
+/// reads the answer. any Subsonic server gets its login checked, and one that isn't Navidrome is named for a warning.
 fn classify_response(status: u16, body: &[u8], username: &str, login_given: bool) -> Probe {
     if (500..600).contains(&status) {
         return Probe::Unreachable { detail: format!("The server answered with HTTP {status}.") };
@@ -154,20 +152,21 @@ fn classify_response(status: u16, body: &[u8], username: &str, login_given: bool
     };
     let text = |key: &str| response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     let kind = text("type");
-    if !kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("navidrome")) {
-        return Probe::NotNavidrome { name: kind.map_or_else(|| "Subsonic".to_string(), |k| capitalized(&k)) };
-    }
-    let server = match text("serverVersion") {
-        Some(version) => format!("Navidrome {version}"),
-        None => "Navidrome".to_string(),
-    };
+    let navidrome = kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("navidrome"));
+    let name = kind.as_deref().map(|k| if navidrome { "Navidrome".to_string() } else { capitalized(k) });
     let api = match (response.get("openSubsonic").and_then(Value::as_bool).unwrap_or(false), text("version")) {
         (true, Some(version)) => format!("OpenSubsonic {version}"),
         (false, Some(version)) => format!("Subsonic {version}"),
         (_, None) => "Subsonic".to_string(),
     };
+    let line = match (&name, text("serverVersion")) {
+        (Some(name), Some(version)) => format!("{name} {version} \u{b7} {api}"),
+        (Some(name), None) => format!("{name} \u{b7} {api}"),
+        (None, _) => api,
+    };
+    let not_navidrome = (!navidrome).then(|| name.unwrap_or_else(|| "Subsonic".to_string()));
     if response.get("status").and_then(Value::as_str) == Some("ok") {
-        return if login_given { Probe::Connected { server, api, username: username.to_string() } } else { Probe::Found { server, api } };
+        return if login_given { Probe::Connected { line, username: username.to_string(), not_navidrome } } else { Probe::Found { line, not_navidrome } };
     }
     let error = response.get("error");
     let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64).unwrap_or(0);
@@ -175,7 +174,7 @@ fn classify_response(status: u16, body: &[u8], username: &str, login_given: bool
     match code {
         40 if login_given => Probe::WrongLogin,
         41 => Probe::TokenUnsupported,
-        10 | 40 if !login_given => Probe::Found { server, api },
+        10 | 40 if !login_given => Probe::Found { line, not_navidrome },
         _ => Probe::ServerError { code, message },
     }
 }
@@ -265,7 +264,7 @@ mod tests {
     #[tokio::test]
     async fn a_good_login_reports_the_server() {
         let s = server(ResponseTemplate::new(200).set_body_string(ok_body("", "ok"))).await;
-        assert_eq!(probe(&s.uri(), "ada", "pw").await, Probe::Connected { server: "Navidrome 0.64.2".into(), api: "OpenSubsonic 1.16.1".into(), username: "ada".into() });
+        assert_eq!(probe(&s.uri(), "ada", "pw").await, Probe::Connected { line: "Navidrome 0.64.2 \u{b7} OpenSubsonic 1.16.1".into(), username: "ada".into(), not_navidrome: None });
     }
 
     #[tokio::test]
@@ -276,11 +275,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_server_type_is_named() {
-        let s = server(ResponseTemplate::new(200).set_body_string(r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"gonic"}}"#)).await;
-        assert_eq!(probe(&s.uri(), "ada", "pw").await, Probe::NotNavidrome { name: "Gonic".into() });
-        let plain = server(ResponseTemplate::new(200).set_body_string(r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"x"}}}"#)).await;
-        assert_eq!(probe(&plain.uri(), "ada", "pw").await, Probe::NotNavidrome { name: "Subsonic".into() });
+    async fn another_subsonic_server_is_found_with_a_warning() {
+        let s = server(ResponseTemplate::new(200).set_body_string(r#"{"subsonic-response":{"status":"ok","version":"1.15.0","type":"quartz","serverVersion":"0.16.4","openSubsonic":true}}"#)).await;
+        let line = "Quartz 0.16.4 \u{b7} OpenSubsonic 1.15.0".to_string();
+        assert_eq!(probe(&s.uri(), "ada", "pw").await, Probe::Connected { line: line.clone(), username: "ada".into(), not_navidrome: Some("Quartz".into()) });
+        assert_eq!(probe(&s.uri(), "", "").await, Probe::Found { line, not_navidrome: Some("Quartz".into()) });
+    }
+
+    #[tokio::test]
+    async fn a_wrong_login_on_another_server_is_still_refused() {
+        let s = server(ResponseTemplate::new(200).set_body_string(r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"x"}}}"#)).await;
+        assert_eq!(probe(&s.uri(), "ada", "pw").await, Probe::WrongLogin);
+        assert_eq!(probe(&s.uri(), "", "").await, Probe::Found { line: "Subsonic 1.16.1".into(), not_navidrome: Some("Subsonic".into()) });
     }
 
     #[tokio::test]

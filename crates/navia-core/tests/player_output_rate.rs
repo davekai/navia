@@ -3,11 +3,12 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::audio::{synth, write_wav};
-use navia_core::audio::output::{CaptureBackend, DeviceCaps, DeviceInfo, OutputBackend, OutputHandle};
+use navia_core::audio::output::{CaptureBackend, DeviceCaps, DeviceInfo, OutputBackend, OutputHandle, RateHold};
 use navia_core::audio::player::{FileResolver, OutputPolicy, Player, PlayerConfig, PlayerEvent, QueueItem};
 use navia_core::audio::render::RenderCore;
 use navia_core::{Error, Result};
@@ -19,6 +20,8 @@ const RECEIVER: &str = "airplay:tv";
 struct TwoDevices {
     capture: CaptureBackend,
     opens: Arc<Mutex<Vec<(Option<String>, u32)>>>,
+    /// another app records from the default's input, which holds it at 48 kHz.
+    recording: Arc<AtomicBool>,
 }
 
 fn rates(device: Option<&str>) -> Vec<(u32, u32)> {
@@ -46,6 +49,10 @@ impl OutputBackend for TwoDevices {
         }
         self.capture.open(device, rate, core)
     }
+    fn rate_hold(&self, device: Option<&str>) -> Option<RateHold> {
+        let recording = self.recording.clone();
+        device.is_none().then(|| Arc::new(move || recording.load(Ordering::SeqCst).then_some(48_000u32)) as RateHold)
+    }
 }
 
 struct Run {
@@ -54,6 +61,7 @@ struct Run {
     events: Arc<Mutex<Vec<PlayerEvent>>>,
     /// Songs heard, in order, and the rate the output ran at for each.
     heard: Arc<Mutex<Vec<String>>>,
+    recording: Arc<AtomicBool>,
 }
 
 fn start(crossfade_ms: u32, policy: OutputPolicy, dir: &std::path::Path) -> Run {
@@ -64,7 +72,8 @@ fn start(crossfade_ms: u32, policy: OutputPolicy, dir: &std::path::Path) -> Run 
     let files = [("a".to_string(), dir.join("a.wav")), ("b".to_string(), dir.join("b.wav")), ("c".to_string(), dir.join("c.wav"))].into();
     let opens = Arc::new(Mutex::new(Vec::new()));
     // Real time, so the songs are still playing while the steps run.
-    let backend = TwoDevices { capture: CaptureBackend { speed: 1.0, rates: (8_000, 384_000), default_rate: 48_000, ..Default::default() }, opens: opens.clone() };
+    let recording = Arc::new(AtomicBool::new(false));
+    let backend = TwoDevices { capture: CaptureBackend { speed: 1.0, rates: (8_000, 384_000), default_rate: 48_000, ..Default::default() }, opens: opens.clone(), recording: recording.clone() };
     let config = PlayerConfig { policy, ..Default::default() };
     let player = Player::with_backend(Arc::new(FileResolver(files)), Box::new(backend), config).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -76,7 +85,7 @@ fn start(crossfade_ms: u32, policy: OutputPolicy, dir: &std::path::Path) -> Run 
         _ => {}
     });
     player.set_crossfade_ms(crossfade_ms);
-    Run { player, opens, events, heard }
+    Run { player, opens, events, heard, recording }
 }
 
 fn wait_for(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
@@ -191,6 +200,47 @@ fn a_click_follows_the_songs_rate_with_a_crossfade() {
 #[test]
 fn a_click_follows_the_songs_rate_without_a_crossfade() {
     a_click_follows_the_songs_rate(0);
+}
+
+/// while another app records from the device, a song that would switch its rate plays resampled
+/// at the device's rate. the check is made as each song starts: a call that starts or ends
+/// mid-song changes nothing until the next song.
+#[test]
+fn a_recording_app_holds_the_rate_until_the_next_song() {
+    let dir = tempdir("hold");
+    let run = start(0, OutputPolicy::FollowTrack, &dir);
+    let play = |id: &str| {
+        run.heard.lock().unwrap().clear();
+        run.player.set_queue(vec![QueueItem::new(id.into(), None)], 0, 0, false);
+        assert!(wait_for(Duration::from_secs(5), || run.heard.lock().unwrap().iter().any(|h| h == id)), "{id} was never heard");
+        assert!(wait_for(Duration::from_secs(2), || run.player.snapshot().position_ms > 300), "{id} didn't play");
+    };
+    let rate = || {
+        run.player.sync();
+        run.player.snapshot().output_rate
+    };
+    let seek_and_check = |ms: u64, want: u32| {
+        run.player.seek_ms(ms);
+        assert!(wait_for(Duration::from_secs(2), || run.player.snapshot().position_ms >= ms + 200), "the seek to {ms} didn't play");
+        assert_eq!(rate(), want, "after a seek to {ms}: {:?}", run.opens.lock().unwrap());
+    };
+
+    run.recording.store(true, Ordering::SeqCst);
+    play("c");
+    assert_eq!(rate(), 48_000, "{:?}", run.opens.lock().unwrap());
+    run.recording.store(false, Ordering::SeqCst);
+    seek_and_check(2_000, 48_000);
+
+    play("c");
+    assert_eq!(rate(), 96_000, "{:?}", run.opens.lock().unwrap());
+    run.recording.store(true, Ordering::SeqCst);
+    seek_and_check(3_000, 96_000);
+
+    let opens: Vec<u32> = run.opens.lock().unwrap().iter().map(|(_, r)| *r).collect();
+    assert_eq!(opens, [48_000, 96_000]);
+    let events = run.events.lock().unwrap().clone();
+    assert!(events.is_empty(), "{events:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 struct MovingDefault {

@@ -1,4 +1,5 @@
-//! The play log from a real player, recording how each play ended and how much was heard.
+//! The play log from a real player, recording how each play ended and how much was heard,
+//! and when now-playing is first reported.
 //! Runs against a local fake of `/stream` and an in-memory capture device.
 
 mod common;
@@ -13,6 +14,9 @@ use navia_core::audio::player::{OutputPolicy, PlayEnd, Player, PlayerConfig, Pla
 use navia_core::client::{Client, ClientConfig, Credentials};
 use navia_core::engine::playlog::{self, Ended, Origin};
 use navia_core::library::{Library, LibraryConfig};
+use navia_core::client::PlaybackState;
+use navia_core::reporting::{PlayReporter, ReportSink};
+use navia_core::session::attach_reporting;
 
 const RATE: u32 = 44_100;
 
@@ -141,4 +145,64 @@ fn songs_heard_while_following_are_logged_as_along() {
     assert_eq!(origins, [("f".to_string(), Origin::Along), ("own".to_string(), Origin::User)]);
     assert_eq!(playlog::song_stat(&db, "f").completions, 0, "not the listener's own");
     assert_eq!(playlog::song_stat(&db, "own").completions, 1);
+}
+
+#[derive(Default)]
+struct Reports(Mutex<Vec<(String, u64)>>);
+
+impl Reports {
+    fn now_playing(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().filter(|(k, _)| k.starts_with("now ")).map(|(k, _)| k.clone()).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl ReportSink for Reports {
+    async fn now_playing(&self, song_id: &str) -> navia_core::Result<()> {
+        self.0.lock().unwrap().push((format!("now {song_id}"), 0));
+        Ok(())
+    }
+    async fn submit(&self, _: &str, _: u64) -> navia_core::Result<()> {
+        Ok(())
+    }
+    async fn playback(&self, _: &str, state: PlaybackState, position_ms: u64) -> navia_core::Result<()> {
+        self.0.lock().unwrap().push((format!("{state:?}"), position_ms));
+        Ok(())
+    }
+}
+
+/// a restored session loads its song paused, which must not tell the server it is playing. once it
+/// plays, the last report has it where it really is, since the scrobble alone restarts at 0.
+#[test]
+fn a_song_restored_paused_reports_now_playing_only_once_it_plays() {
+    let (_server, p, _ends, items) = setup(&[("a", 3.0)]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _inside = runtime.enter();
+    let sink = Arc::new(Reports::default());
+    let reporter = Arc::new(PlayReporter::new(sink.clone()));
+    reporter.set_live_reports(true);
+    attach_reporting(&p, reporter);
+    let loaded = Arc::new(Mutex::new(false));
+    let seen = loaded.clone();
+    p.add_listener(move |e| {
+        if matches!(e, PlayerEvent::TrackChanged { .. }) {
+            *seen.lock().unwrap() = true;
+        }
+    });
+
+    p.set_queue(items, 0, 1000, true);
+    assert!(wait_for(Duration::from_secs(5), || *loaded.lock().unwrap()), "the restored song never loaded");
+    p.seek_ms(1500);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(sink.0.lock().unwrap().is_empty(), "reported while paused: {:?}", sink.0.lock().unwrap());
+
+    p.play();
+    assert!(wait_for(Duration::from_secs(5), || sink.now_playing() == ["now a"]), "{:?}", sink.0.lock().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    p.pause();
+    let reports = sink.0.lock().unwrap().clone();
+    let after = reports.iter().position(|(k, _)| k == "now a").unwrap();
+    let last_playing = reports[after..].iter().rev().find(|(k, _)| k == "Playing");
+    assert!(last_playing.is_some_and(|(_, ms)| *ms >= 1500), "{reports:?}");
+    p.stop();
 }

@@ -141,8 +141,9 @@ pub struct PlaylistImageResult {
 /// What a server test found, from `connect::probe`. Read-only, one ping.
 #[derive(uniffi::Enum)]
 pub enum ServerProbe {
-    Connected { server: String, api: String, username: String },
-    Found { server: String, api: String },
+    /// `not_navidrome` is the server's name when it isn't Navidrome, for a warning.
+    Connected { line: String, username: String, not_navidrome: Option<String> },
+    Found { line: String, not_navidrome: Option<String> },
     BadAddress,
     Refused,
     TimedOut,
@@ -152,7 +153,6 @@ pub enum ServerProbe {
     Unreachable { detail: String },
     WrongLogin,
     TokenUnsupported,
-    NotNavidrome { name: String },
     NotSubsonic,
     ServerError { code: i64, message: String },
 }
@@ -160,8 +160,8 @@ pub enum ServerProbe {
 impl From<Probe> for ServerProbe {
     fn from(p: Probe) -> Self {
         match p {
-            Probe::Connected { server, api, username } => Self::Connected { server, api, username },
-            Probe::Found { server, api } => Self::Found { server, api },
+            Probe::Connected { line, username, not_navidrome } => Self::Connected { line, username, not_navidrome },
+            Probe::Found { line, not_navidrome } => Self::Found { line, not_navidrome },
             Probe::BadAddress => Self::BadAddress,
             Probe::Refused => Self::Refused,
             Probe::TimedOut => Self::TimedOut,
@@ -171,7 +171,6 @@ impl From<Probe> for ServerProbe {
             Probe::Unreachable { detail } => Self::Unreachable { detail },
             Probe::WrongLogin => Self::WrongLogin,
             Probe::TokenUnsupported => Self::TokenUnsupported,
-            Probe::NotNavidrome { name } => Self::NotNavidrome { name },
             Probe::NotSubsonic => Self::NotSubsonic,
             Probe::ServerError { code, message } => Self::ServerError { code, message },
         }
@@ -377,11 +376,12 @@ pub trait DownloadListener: Send + Sync {
     fn on_event(&self, event: DownloadEventRow);
 }
 
-/// A playlist or album that can be kept on the device.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollectionKind {
     Playlist,
     Album,
+    /// Liked Songs, whose id is always "liked".
+    Liked,
 }
 
 impl CollectionKind {
@@ -389,6 +389,7 @@ impl CollectionKind {
         match self {
             CollectionKind::Playlist => CoreCollectionKind::Playlist,
             CollectionKind::Album => CoreCollectionKind::Album,
+            CollectionKind::Liked => CoreCollectionKind::Liked,
         }
     }
 
@@ -396,6 +397,7 @@ impl CollectionKind {
         match kind {
             CoreCollectionKind::Playlist => CollectionKind::Playlist,
             CoreCollectionKind::Album => CollectionKind::Album,
+            CoreCollectionKind::Liked => CollectionKind::Liked,
         }
     }
 }
@@ -1129,7 +1131,7 @@ pub fn open_core(server_url: String, username: String, password: String, options
             }
         }
     }));
-    Ok(Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), sharing: Mutex::new(None), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping }))
+    Ok(Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), navidrome: Mutex::new(None), sharing: Mutex::new(None), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping }))
 }
 
 #[derive(uniffi::Object)]
@@ -1165,6 +1167,8 @@ pub struct NaviaCore {
     admin: Mutex<Option<bool>>,
     /// What the server allows for playlist images. None until connected.
     image_support: Mutex<Option<PlaylistImageSupport>>,
+    /// whether the server is Navidrome, None until connected.
+    navidrome: Mutex<Option<bool>>,
     /// Whether getShares answers, and whether the user may download, since a link can allow downloads.
     sharing: Mutex<Option<SharingRow>>,
     started: AtomicBool,
@@ -1308,6 +1312,7 @@ impl NaviaCore {
             let on = this.client.shares().await.is_ok();
             *this.sharing.lock().unwrap() = Some(SharingRow { on, downloads: user.and_then(|u| u.download_role).unwrap_or(false) });
             *this.image_support.lock().unwrap() = this.client.playlist_image_support().await.ok();
+            *this.navidrome.lock().unwrap() = this.client.is_navidrome().await.ok();
             if let Some(features) = ServerFeatures::detect(&this.client).await {
                 let _ = this.features.set(features);
                 this.reporter.set_live_reports(features.playback_report);
@@ -1397,10 +1402,22 @@ impl NaviaCore {
         }
     }
 
-    /// Whether the server answers now. Read-only.
+    /// whether the server answers now, within the core's check timeout. read-only.
     pub async fn check_server(&self) -> bool {
         let client = self.client.clone();
-        self.on_runtime(async move { client.ping().await.is_ok() }).await.unwrap_or(false)
+        self.on_runtime(async move { client.check().await.is_ok() }).await.unwrap_or(false)
+    }
+
+    /// the server refused this login, so nothing more goes out with it until a retry.
+    pub fn login_refused(&self) -> bool {
+        self.client.login_refused()
+    }
+
+    /// a retry someone asked for: a refused login gets one more check, and is reported again
+    /// (`CoreEvent::LoginRejected`) if it's refused again.
+    pub fn retry_connection(&self) {
+        self.client.recheck_login();
+        self.login_rejected.store(false, Ordering::SeqCst);
     }
 
     /// Restarts background work after [`Self::start_background`] gave up because the server was unreachable at launch.
@@ -2379,6 +2396,12 @@ impl NaviaCore {
         })
     }
 
+    /// whether smart playlists can be made and saved here: only Navidrome saves them. true until the server says
+    /// otherwise.
+    pub fn can_save_smart_playlists(&self) -> bool {
+        *self.navidrome.lock().unwrap() != Some(false)
+    }
+
     /// Whether this server lets the user upload and remove playlist images. False until connected, and on servers
     /// without the feature.
     pub fn can_change_playlist_images(&self) -> bool {
@@ -2818,8 +2841,12 @@ impl NaviaAutoplay {
         self.state.lock().unwrap().set_context(key, anchors.iter().map(String::as_str));
     }
 
-    /// Whether the offer is final (`Autoplay::ready`). Until then the queue shows "finding" and `songs` is only a
-    /// fallback if the context ends early.
+    /// The listener picked the context `key` on purpose, such as a song from Search, so Autoplay is seeded by it only.
+    pub fn picked(&self, key: u64) {
+        self.state.lock().unwrap().picked(key);
+    }
+
+    /// Whether the offer is final (`Autoplay::ready`). Until then the queue shows "finding" and nothing is handed over.
     pub fn ready(&self) -> bool {
         self.state.lock().unwrap().ready()
     }
@@ -2836,12 +2863,16 @@ impl NaviaAutoplay {
         self.state.lock().unwrap().refreshed_from().map(str::to_string)
     }
 
-    pub async fn fetch(&self) -> bool {
+    /// `list_left`: the list's songs after the playing one.
+    pub async fn fetch(&self, playing_id: Option<String>, list_left: u64) -> bool {
         let (seeds, mode, wait) = {
             let mut state = self.state.lock().unwrap();
+            if state.wanted_fetch().is_some() {
+                state.anchor_on_heard(playing_id.as_deref());
+            }
             let Some(seeds) = state.wanted_fetch() else { return false };
             state.begin_fetch(&seeds);
-            (seeds, state.mode(), state.fetch_wait())
+            (seeds, state.mode(), state.fetch_wait(list_left as usize))
         };
         let (client, db) = (self.core.client.clone(), self.core.db.clone());
         let asked = seeds.clone();
@@ -2919,7 +2950,7 @@ impl NaviaCore {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl NaviaCore {
-    /// A radio from one song, for Start Song Radio and songs played from Search. Returns the songs to queue after it
+    /// A radio from one song, for Start Song Radio. Returns the songs to queue after it
     /// (`navia_core::autoplay::radio`). Empty when neither the server nor the library has anything. Read-only, so test
     /// runs may ask too.
     pub async fn radio_songs(&self, song_id: String) -> Vec<SongRow> {
@@ -3167,7 +3198,7 @@ impl NaviaCore {
         self.client.base_url()
     }
 
-    /// for Discord art. older libraries may lack ISRCs; the art thread then asks the server.
+    /// the song's ISRC from the library, for Discord art. older libraries may lack ISRCs, the art thread then asks the server.
     pub(crate) fn song_isrc_local(&self, song_id: &str) -> Option<String> {
         self.db.song(song_id).ok().flatten().and_then(|s| s.isrc.into_iter().next())
     }

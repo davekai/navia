@@ -140,6 +140,8 @@ struct Current {
     /// Never report this track.
     suppressed: bool,
     submitted: bool,
+    /// now-playing went out, once the track's audio was first heard.
+    announced: bool,
 }
 
 /// Durable storage for unsent plays. Implemented by [`crate::library::Library`].
@@ -300,6 +302,15 @@ impl LiveTracker {
         out
     }
 
+    /// the playing state of `song` where it is now, if the server was told it plays.
+    pub fn playing_again(&self, song: &str, now: std::time::Instant) -> Option<(String, PlaybackState, u64)> {
+        if !self.announced || self.status != Some(PlayerStatus::Playing) || self.song.as_deref() != Some(song) {
+            return None;
+        }
+        let moved = self.position_at.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
+        Some((song.to_string(), PlaybackState::Playing, self.position_ms + moved))
+    }
+
     /// Ends the server's session for this song, for quitting, private mode or reporting off.
     pub fn stop(&mut self) -> Option<(String, PlaybackState, u64)> {
         if !self.announced {
@@ -451,29 +462,26 @@ impl PlayReporter {
         }
     }
 
-    /// A new track began. Sends a now-playing report unless private.
+    /// a new track became current. now-playing waits until its audio is heard, so a song
+    /// restored or loaded paused never shows as playing.
     pub async fn track_started(&self, play: TrackPlay) {
-        let (notify, song_id) = {
-            let mut st = self.state.lock().expect("reporter state");
-            let suppressed = st.private;
-            let id = play.song_id.clone();
-            st.current = Some(Current { play, heard: Duration::ZERO, suppressed, submitted: false });
-            (!suppressed, id)
-        };
-        if notify {
-            // A lost now-playing report isn't worth retrying.
-            let _ = self.sink.now_playing(&song_id).await;
-        }
+        let mut st = self.state.lock().expect("reporter state");
+        let suppressed = st.private;
+        st.current = Some(Current { play, heard: Duration::ZERO, suppressed, submitted: false, announced: false });
     }
 
     /// Adds audio heard since the last call, and queues the play once it crosses the threshold.
     pub async fn advance(&self, heard_since_last: Duration) {
-        let submit = {
+        let (announce, submit) = {
             let mut st = self.state.lock().expect("reporter state");
             let threshold = st.threshold;
             let Some(cur) = st.current.as_mut() else { return };
             cur.heard += heard_since_last;
-            if !cur.suppressed && !cur.submitted && play_counts(cur.play.duration, cur.heard, threshold) {
+            let announce = (!cur.suppressed && !cur.announced && !heard_since_last.is_zero()).then(|| {
+                cur.announced = true;
+                cur.play.song_id.clone()
+            });
+            let submit = if !cur.suppressed && !cur.submitted && play_counts(cur.play.duration, cur.heard, threshold) {
                 cur.submitted = true;
                 let song_id = cur.play.song_id.clone();
                 let played_at_ms = cur.play.started_at_ms;
@@ -482,8 +490,21 @@ impl PlayReporter {
                 !st.private
             } else {
                 false
-            }
+            };
+            (announce, submit)
         };
+        if let Some(song_id) = announce {
+            // a lost now-playing report isn't worth retrying
+            let _ = self.sink.now_playing(&song_id).await;
+            // the scrobble restarts the server's clock at 0, so a song resumed mid-way says where it is again
+            let again = self.live.lock().expect("live reports").playing_again(&song_id, std::time::Instant::now());
+            if let Some((id, state, position)) = again
+                && self.live_enabled.load(AtomicOrdering::Acquire)
+                && !self.is_private()
+            {
+                let _ = self.sink.playback(&id, state, position).await;
+            }
+        }
         if submit {
             let _ = self.flush().await;
         }
@@ -742,8 +763,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let r = PlayReporter::new(fake.clone());
         r.track_started(play("a", 200)).await;
-        assert_eq!(*fake.now_playing.lock().unwrap(), ["a"]);
         r.advance(Duration::from_secs(60)).await;
+        assert_eq!(*fake.now_playing.lock().unwrap(), ["a"]);
         r.advance(Duration::from_secs(59)).await;
         assert!(fake.submitted.lock().unwrap().is_empty(), "119 s of 200 is under 60%");
         r.advance(Duration::from_secs(1)).await;

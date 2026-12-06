@@ -43,6 +43,8 @@ pub const ROTATION_POOL: usize = 25;
 pub const ROTATION_MIN_OLD: u32 = 5;
 pub const ROTATION_LIMIT: usize = 12;
 /// Because you've been playing X: seeds come from the top artists, and the row needs this many
+/// similar library artists, showing at most `BECAUSE_LIMIT`. it leaves out the top
+/// `BECAUSE_SKIPS_TOP`, which Home's other rows already show.
 pub const BECAUSE_SEEDS: usize = WORLD_OF_CANDIDATES;
 pub const BECAUSE_SKIPS_TOP: usize = 5;
 pub const BECAUSE_MIN: usize = 4;

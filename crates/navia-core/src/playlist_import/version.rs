@@ -21,6 +21,8 @@ pub enum Tag {
     Karaoke,
     Cover,
     Demo,
+    /// an outtake or a numbered or early take, not the released one.
+    Take,
     Unplugged,
     Acapella,
 }
@@ -115,6 +117,12 @@ fn note(inner: &str) -> Note {
         if words.contains(&word) {
             tags.push(tag);
         }
+    }
+    let take = words.iter().position(|w| *w == "take" || *w == "takes");
+    if words.iter().any(|w| matches!(*w, "outtake" | "outtakes"))
+        || take.is_some_and(|at| words.get(at + 1).is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit())) || (at > 0 && matches!(words[at - 1], "early" | "alternate" | "alt" | "first" | "rough" | "studio")))
+    {
+        tags.push(Tag::Take);
     }
     if has_phrase(&words, &["sped", "up"]) || has_phrase(&words, &["speed", "up"]) || words.contains(&"spedup") {
         tags.push(Tag::SpedUp);
@@ -292,6 +300,10 @@ mod tests {
         assert_eq!(tags("Song (Made Famous by Main)"), [Tag::Karaoke]);
         assert_eq!(tags("Song (Cover)"), [Tag::Cover]);
         assert_eq!(tags("Song - Demo"), [Tag::Demo]);
+        assert_eq!(tags("Dreams (Take 2)"), [Tag::Take]);
+        assert_eq!(tags("Go Your Own Way (Early Take)"), [Tag::Take]);
+        assert_eq!(tags("Song - Outtake"), [Tag::Take]);
+        assert!(tags("Song (Take Me Home)").is_empty(), "a title phrase isn't a take");
         assert_eq!(tags("Song (MTV Unplugged)"), [Tag::Unplugged]);
         let remix = Version::parse("Song - Kygo Remix");
         assert_eq!((remix.tags.into_iter().collect::<Vec<_>>(), remix.remixers), (vec![Tag::Remix], vec!["kygo".to_string()]));

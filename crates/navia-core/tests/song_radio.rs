@@ -1,4 +1,4 @@
-//! Song Radio and Search radio follow the Autoplay mode. The Navia mode runs Autoplay's engine on the song,
+//! Song Radio follows the Autoplay mode. The Navia mode runs Autoplay's engine on the song,
 //! and the Server mode plays the server's similar songs in order.
 
 mod common;
@@ -84,7 +84,7 @@ fn artist_of(id: &str) -> &'static str {
 }
 
 #[tokio::test]
-async fn a_search_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_autoplay() {
+async fn a_song_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_autoplay() {
     let s = setup().await;
     assert_eq!(engine::mode(&s.library), AutoplayMode::Navia, "Navia is the default");
     let client = s.server.read_only_client();

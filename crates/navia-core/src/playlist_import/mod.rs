@@ -12,6 +12,7 @@ pub mod link;
 pub mod live;
 pub mod matcher;
 pub mod merge;
+pub mod progress;
 pub mod public;
 pub mod spotify;
 pub mod spotify_library;
@@ -262,6 +263,8 @@ pub enum Progress<'a> {
     /// a track's match, a later one for the same index replaces it.
     Track(usize, &'a TrackMatch),
     Lookups { done: usize, of: usize },
+    /// tracks whose match is final, of all of them: no lookup is left that could change it.
+    Settled { done: usize, of: usize },
 }
 
 /// matches a playlist's tracks, showing each as soon as it's known: first by what the service
@@ -275,7 +278,17 @@ pub async fn match_playlist(db: &Library, deezer: &Deezer, service: Service, tra
 /// work that runs on its own).
 pub(crate) async fn match_playlist_as(db: &Library, deezer: &Deezer, service: Service, tracks: &mut [SourceTrack], action: Option<UserAction>, mut on: impl FnMut(Progress)) -> (Vec<TrackMatch>, LookupReport) {
     use futures_util::StreamExt;
-    let mut found = match_tracks(db, tracks, |i, m| on(Progress::Track(i, m)));
+    let total = tracks.len();
+    let looks = action.is_some() && service != Service::Deezer;
+    let mut settled = 0;
+    let mut counted = vec![false; total];
+    let mut found = match_tracks(db, tracks, |i, m| {
+        on(Progress::Track(i, m));
+        if (!looks || tracks[i].isrc.is_some() || m.confidence() == Some(Confidence::Exact)) && !std::mem::replace(&mut counted[i], true) {
+            settled += 1;
+            on(Progress::Settled { done: settled, of: total });
+        }
+    });
     let mut report = LookupReport::default();
     let wanting: Vec<usize> = if service == Service::Deezer {
         Vec::new()
@@ -286,11 +299,14 @@ pub(crate) async fn match_playlist_as(db: &Library, deezer: &Deezer, service: Se
     report.not_needed = exact.len();
     let Some(action) = action else {
         report.left_out = wanting.len();
+        on(Progress::Settled { done: total, of: total });
         return (found, report);
     };
     report.left_out = wanting.len().saturating_sub(IMPORT_LOOKUPS);
     let wanting: Vec<usize> = wanting.into_iter().take(IMPORT_LOOKUPS).collect();
     let of = wanting.len();
+    let mut settled = total - of;
+    on(Progress::Settled { done: settled, of: total });
     if of > 0 {
         on(Progress::Lookups { done: 0, of });
         let jobs: Vec<(usize, SourceTrack)> = wanting.iter().map(|&i| (i, tracks[i].clone())).collect();
@@ -321,6 +337,8 @@ pub(crate) async fn match_playlist_as(db: &Library, deezer: &Deezer, service: Se
             }
             report.asked += 1;
             on(Progress::Lookups { done, of });
+            settled += 1;
+            on(Progress::Settled { done: settled, of: total });
         }
     }
     if report.found > 0 {
@@ -332,6 +350,7 @@ pub(crate) async fn match_playlist_as(db: &Library, deezer: &Deezer, service: Se
             }
         }
     }
+    on(Progress::Settled { done: total, of: total });
     (found, report)
 }
 

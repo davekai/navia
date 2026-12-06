@@ -254,6 +254,7 @@ impl PlaylistImport {
                 playlist_import::match_playlist(&db, Deezer::shared(), service, &mut playlist.tracks, UserAction::by_listener(), |p| match p {
                     Progress::Track(i, m) => listener.on_match(match_row(i, m)),
                     Progress::Lookups { done, of } => listener.on_lookup(done as u32, of as u32),
+                    Progress::Settled { .. } => {}
                 })
                 .await
             })
@@ -331,7 +332,7 @@ impl PlaylistImport {
     }
 }
 
-fn service_row(s: Service) -> ImportService {
+pub(crate) fn service_row(s: Service) -> ImportService {
     match s {
         Service::Deezer => ImportService::Deezer,
         Service::Spotify => ImportService::Spotify,

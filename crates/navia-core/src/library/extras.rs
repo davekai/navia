@@ -213,12 +213,17 @@ impl Library {
 
     /// Make the local stars match the server's list exactly.
     pub(crate) fn apply_starred(&self, starred: &Starred) -> Result<AnnotationChanges> {
-        self.write(|tx| {
+        let changes = self.write(|tx| {
             let songs = apply_stars(tx, "song", starred.song.iter().map(|s| (s.id.as_str(), s.starred.as_deref())))?;
             let albums = apply_stars(tx, "album", starred.album.iter().map(|a| (a.id.as_str(), a.starred.as_deref())))?;
             let artists = apply_stars(tx, "artist", starred.artist.iter().map(|a| (a.id.as_str(), a.starred.as_deref())))?;
             Ok(AnnotationChanges { songs, albums, artists })
-        })
+        })?;
+        // a kept Liked Songs follows the favorite songs.
+        if changes.songs > 0 {
+            self.contents_changed();
+        }
+        Ok(changes)
     }
 
     /// True if the server's copy of this album's plays differs from the local one.
@@ -260,6 +265,7 @@ impl Library {
 
     /// Set or clear a local star after the server accepted the change.
     pub fn set_starred(&self, table: StarTable, id: &str, on: bool) -> Result<()> {
+        let song = table == StarTable::Song;
         let table = table.name();
         let stamp = on.then(|| iso8601_ms(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)));
         self.write(|tx| {
@@ -268,8 +274,12 @@ impl Library {
             } else {
                 format!("UPDATE {table} SET starred = NULL, data = json_remove(data, '$.starred') WHERE ?1 IS NULL AND id = ?2")
             };
-            tx.execute(&sql, params![stamp, id])?;
-            Ok(())
+            Ok(tx.execute(&sql, params![stamp, id])?)
+        })
+        .map(|changed| {
+            if song && changed > 0 {
+                self.contents_changed();
+            }
         })
     }
 

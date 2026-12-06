@@ -392,7 +392,7 @@ impl DownloadManager {
                 library.download_forget(&id)?;
             }
         }
-        let http = BlockingClient::builder().user_agent(crate::client::user_agent()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
+        let http = crate::client::keep_alive_blocking(BlockingClient::builder()).user_agent(crate::client::user_agent()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
         let quality = QualityControl::new(library.clone(), client.clone(), song_cache)?;
         let inner = Arc::new(Inner {
             quality,

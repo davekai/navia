@@ -32,10 +32,10 @@ pub const ID_PREFIX: &str = "pulseaudio:";
 /// Navia's threads can stall briefly without a gap. Pause, seek and volume are heard this much later.
 pub const BUFFER_MS: u32 = 100;
 
-/// The smallest request the server makes (`minreq`). A stall just before a refill still has
-/// `BUFFER_MS` minus one request ahead. On PipeWire 1.6, 60 ms stalls caused no underruns, and
-/// half the buffer as `node.latency` never pulls the desktop's quantum below its 1024 default.
-pub const REQUEST_MS: u32 = 25;
+/// How much the server asks for at a time at least (`minreq`). pipewire-pulse sets the stream's
+/// `node.latency` to `BUFFER_MS` minus two requests (26 ms), which keeps the desktop at its 1024
+/// quantum at 48 kHz. Half the buffer raised it to 2048 and made screen-streaming audio choppy.
+pub const REQUEST_MS: u32 = 37;
 
 /// The icon the desktop shows beside the stream, named after the app ID as the Linux packages install it.
 pub const ICON_NAME: &str = crate::client::APP_ID;
@@ -583,11 +583,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_buffer_is_100_ms_asked_for_25_ms_at_a_time() {
+    fn the_buffer_is_100_ms_asked_for_37_ms_at_a_time() {
         let attr = buffer_attr(48_000);
         assert_eq!(attr.target_length, 4_800 * 8);
         assert_eq!(attr.max_length, 4_800 * 8);
-        assert_eq!(attr.minimum_request_length, 1_200 * 8);
+        assert_eq!(attr.minimum_request_length, 1_776 * 8);
         assert_eq!(buffer_attr(44_100).target_length, 4_410 * 8);
     }
 }

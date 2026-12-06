@@ -38,7 +38,7 @@ impl SdpBuilder {
         }
     }
 
-    /// for encrypted RAOP: `rsa_aes_key` is the 256-byte RSA-OAEP ciphertext of the 16-byte AES key,
+    /// adds the keys for encrypted RAOP: `rsa_aes_key` is the 256-byte RSA-OAEP ciphertext of the 16-byte AES key,
     /// `aes_iv` the raw 16-byte IV.
     pub fn with_encryption(mut self, rsa_aes_key: Vec<u8>, aes_iv: [u8; 16]) -> Self {
         self.rsa_aes_key = Some(rsa_aes_key);

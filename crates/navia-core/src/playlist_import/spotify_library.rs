@@ -44,6 +44,7 @@ const HASHES: &[(&str, &str)] = &[
     ("profileAttributes", "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0"),
     ("addToLibrary", "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"),
     ("removeFromLibrary", "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"),
+    ("queryArtistOverview", "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"),
 ];
 
 /// script chunks the web player loads only when a page opens, the only place some queries are.
@@ -544,6 +545,22 @@ impl SpotifyLibrary {
                 let named = d.pointer("/profile/name").and_then(Value::as_str)?;
                 let uri = d.get("uri").and_then(Value::as_str)?;
                 (crate::lanyard::matching::key(named) == want && uri.starts_with("spotify:artist:")).then(|| bare(uri, "artist"))
+            })
+            .collect())
+    }
+
+    /// an artist's popular tracks as the artist page lists them, most played first.
+    pub async fn artist_top_tracks(&self, artist_id: &str) -> Result<Vec<SourceTrack>, LibraryError> {
+        let variables = json!({"uri": format!("spotify:artist:{artist_id}"), "locale": "", "preReleaseV2": false, "includeMusicVideoPreviews": false});
+        let data = self.call("queryArtistOverview", variables, false).await?;
+        let items = data.pointer("/artistUnion/discography/topTracks/items").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(items
+            .into_iter()
+            .filter_map(|mut i| {
+                let t = i.get_mut("track")?.as_object_mut()?;
+                // these tracks come without a type name.
+                t.entry("__typename").or_insert_with(|| json!("Track"));
+                track_data(i.get("track")?)
             })
             .collect())
     }

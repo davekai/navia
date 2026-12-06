@@ -69,6 +69,10 @@ impl FormPost {
         self.0.login.refused()
     }
 
+    pub fn recheck_login(&self) {
+        self.0.login.recheck();
+    }
+
     pub(crate) fn settle(&self, verdict: Verdict) {
         self.0.login.settle(verdict);
     }

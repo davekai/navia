@@ -64,6 +64,10 @@ pub trait OutputHandle {
     fn set_title(&self, _title: &str) {}
 }
 
+/// asked as each song starts: a rate to keep the device at instead of switching to the song's,
+/// or `None` to switch as usual.
+pub type RateHold = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
 /// Opens outputs. Lives on the player's control thread.
 pub trait OutputBackend: Send {
     fn list_devices(&self) -> Result<Vec<DeviceInfo>>;
@@ -78,6 +82,12 @@ pub trait OutputBackend: Send {
             None => list.into_iter().find(|d| d.is_default),
         };
         found.map(|d| d.name).filter(|n| !n.is_empty())
+    }
+
+    /// a [`RateHold`] for `device` (None: the system default), where a rate switch can break
+    /// something else using the device.
+    fn rate_hold(&self, _device: Option<&str>) -> Option<RateHold> {
+        None
     }
 }
 
@@ -318,6 +328,12 @@ impl OutputBackend for CpalBackend {
             }
         }
         Err(last.unwrap_or_else(|| Error::Audio("no output device".to_string())))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rate_hold(&self, device: Option<&str>) -> Option<RateHold> {
+        let uid = device.and_then(|id| id.parse::<DeviceId>().ok()).map(|id| id.id().to_string());
+        Some(Arc::new(move || macos::recorded_device_rate(uid.as_deref())))
     }
 }
 
@@ -597,30 +613,150 @@ impl OutputBackend for CaptureBackend {
     }
 }
 
-/// The default output's stream latency, which cpal leaves out of its timestamps.
+/// what the rate hold reads from the system's devices, by device id.
+#[cfg(any(target_os = "macos", test))]
+trait AudioGraph {
+    /// an aggregate's devices, empty for any other device.
+    fn members(&self, device: u32) -> Vec<u32>;
+    /// other devices on the same hardware, such as the input and output halves of one jack.
+    fn related(&self, device: u32) -> Vec<u32>;
+    fn has_input(&self, device: u32) -> bool;
+    /// the input devices of each other process recording now. `None` when the system can't
+    /// say, which leaves the rate switch as it is.
+    fn recording_inputs(&self) -> Option<Vec<Vec<u32>>>;
+}
+
+/// whether another process is recording from an input on the output device's hardware: the
+/// device itself or one related to it, directly or inside an aggregate on either side (call
+/// apps' voice processing records through a private aggregate).
+#[cfg(any(target_os = "macos", test))]
+fn input_recorded(graph: &impl AudioGraph, output: u32) -> bool {
+    let with_members = |device: u32| std::iter::once(device).chain(graph.members(device)).collect::<Vec<_>>();
+    let shared: Vec<u32> = with_members(output).into_iter().flat_map(|d| std::iter::once(d).chain(graph.related(d))).filter(|&d| graph.has_input(d)).collect();
+    !shared.is_empty() && graph.recording_inputs().is_some_and(|inputs| inputs.into_iter().flatten().flat_map(with_members).any(|d| shared.contains(&d)))
+}
+
+/// The default output's stream latency, which cpal leaves out of its timestamps, and whether
+/// another process records from the output device.
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
     use objc2_core_audio::{
-        AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioStreamPropertyLatency,
+        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioDevicePropertyNominalSampleRate,
+        kAudioDevicePropertyRelatedDevices, kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyElementMain,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioObjectUnknown, kAudioProcessPropertyDevices,
+        kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyPID, kAudioStreamPropertyLatency,
     };
+    use objc2_core_foundation::CFString;
+
+    use super::{AudioGraph, input_recorded};
+
+    const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
+
+    fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain }
+    }
 
     fn get<T: Default>(object: AudioObjectID, selector: u32, scope: u32) -> Option<T> {
-        let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain };
+        let address = address(selector, scope);
         let mut value = T::default();
         let mut size = std::mem::size_of::<T>() as u32;
-        // SAFETY: `value` is a plain value of the property's size, and CoreAudio writes at most `size` bytes.
+        // SAFETY: `value` is a plain value of the property's size, CoreAudio writes at most `size` bytes.
         let status = unsafe { AudioObjectGetPropertyData(object, NonNull::from(&address), 0, std::ptr::null(), NonNull::from(&mut size), NonNull::new(&mut value as *mut T as *mut c_void)?) };
         (status == 0).then_some(value)
     }
 
-    /// The default output device's first stream latency in ms, or 0 when it can't be read.
+    /// a property that is a list of object ids. empty when the object has none, `None` when it
+    /// can't be read.
+    fn list(object: AudioObjectID, selector: u32, scope: u32) -> Option<Vec<AudioObjectID>> {
+        let address = address(selector, scope);
+        let mut size = 0u32;
+        // SAFETY: no qualifier, CoreAudio writes the data size into `size`.
+        if unsafe { AudioObjectGetPropertyDataSize(object, NonNull::from(&address), 0, std::ptr::null(), NonNull::from(&mut size)) } != 0 {
+            return None;
+        }
+        let mut ids = vec![kAudioObjectUnknown; size as usize / std::mem::size_of::<AudioObjectID>()];
+        if ids.is_empty() {
+            return Some(ids);
+        }
+        let mut size = (ids.len() * std::mem::size_of::<AudioObjectID>()) as u32;
+        // SAFETY: `ids` holds `size` bytes, CoreAudio writes at most that and reports what it wrote.
+        let status = unsafe { AudioObjectGetPropertyData(object, NonNull::from(&address), 0, std::ptr::null(), NonNull::from(&mut size), NonNull::new(ids.as_mut_ptr() as *mut c_void)?) };
+        ids.truncate(size as usize / std::mem::size_of::<AudioObjectID>());
+        (status == 0).then_some(ids)
+    }
+
+    fn default_output() -> Option<AudioObjectID> {
+        get::<AudioObjectID>(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal).filter(|&d| d != kAudioObjectUnknown)
+    }
+
+    fn device_by_uid(uid: &str) -> Option<AudioObjectID> {
+        let uid = CFString::from_str(uid);
+        let uid_ref: *const CFString = &*uid;
+        let address = address(kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal);
+        let mut device = kAudioObjectUnknown;
+        let mut size = std::mem::size_of::<AudioObjectID>() as u32;
+        // SAFETY: the qualifier is a CFStringRef, which `uid` keeps alive for the call.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                SYSTEM,
+                NonNull::from(&address),
+                std::mem::size_of::<*const CFString>() as u32,
+                &uid_ref as *const *const CFString as *const c_void,
+                NonNull::from(&mut size),
+                NonNull::from(&mut device).cast(),
+            )
+        };
+        (status == 0 && device != kAudioObjectUnknown).then_some(device)
+    }
+
+    struct CoreAudioGraph;
+
+    impl AudioGraph for CoreAudioGraph {
+        fn members(&self, device: AudioObjectID) -> Vec<AudioObjectID> {
+            list(device, kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioObjectPropertyScopeGlobal).unwrap_or_default()
+        }
+
+        fn related(&self, device: AudioObjectID) -> Vec<AudioObjectID> {
+            list(device, kAudioDevicePropertyRelatedDevices, kAudioObjectPropertyScopeGlobal).unwrap_or_default()
+        }
+
+        fn has_input(&self, device: AudioObjectID) -> bool {
+            list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).is_some_and(|s| !s.is_empty())
+        }
+
+        fn recording_inputs(&self) -> Option<Vec<Vec<AudioObjectID>>> {
+            let own = std::process::id() as i32;
+            let processes = list(SYSTEM, kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal)?;
+            Some(
+                processes
+                    .into_iter()
+                    .filter(|&p| get::<i32>(p, kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal).is_some_and(|pid| pid != own))
+                    .filter(|&p| get::<u32>(p, kAudioProcessPropertyIsRunningInput, kAudioObjectPropertyScopeGlobal).is_some_and(|running| running != 0))
+                    .map(|p| list(p, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput).unwrap_or_default())
+                    .collect(),
+            )
+        }
+    }
+
+    /// the nominal rate of the output device `uid` (None or not found: the default), when the
+    /// device, or another on its hardware, has an input that another process is recording from
+    /// now. a headset runs input and output on one clock, so a rate switch resets its mic and a
+    /// call loses it. `None` otherwise, or when the system can't tell, so the switch happens.
+    pub fn recorded_device_rate(uid: Option<&str>) -> Option<u32> {
+        let device = uid.and_then(device_by_uid).or_else(default_output)?;
+        if !input_recorded(&CoreAudioGraph, device) {
+            return None;
+        }
+        get::<f64>(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal).filter(|r| *r > 0.0).map(|r| r.round() as u32)
+    }
+
+    /// the default output device's first output stream's latency, in ms, 0 when it can't be read.
     pub fn default_stream_latency_ms() -> f64 {
-        let Some(device) = get::<AudioObjectID>(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal) else { return 0.0 };
-        let Some(stream) = get::<[AudioObjectID; 16]>(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput).map(|s| s[0]).filter(|&s| s != 0) else { return 0.0 };
+        let Some(device) = default_output() else { return 0.0 };
+        let Some(stream) = list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput).and_then(|s| s.first().copied()) else { return 0.0 };
         let Some(frames) = get::<u32>(stream, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal) else { return 0.0 };
         let rate = get::<f64>(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal).filter(|r| *r > 0.0).unwrap_or(48_000.0);
         f64::from(frames) * 1000.0 / rate
@@ -630,6 +766,69 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// devices by id: (members, related, has input), and what each recording process uses.
+    struct FakeGraph {
+        devices: Vec<(u32, Vec<u32>, Vec<u32>, bool)>,
+        recording: Option<Vec<Vec<u32>>>,
+    }
+
+    impl FakeGraph {
+        fn device(&self, id: u32) -> Option<&(u32, Vec<u32>, Vec<u32>, bool)> {
+            self.devices.iter().find(|d| d.0 == id)
+        }
+    }
+
+    impl AudioGraph for FakeGraph {
+        fn members(&self, device: u32) -> Vec<u32> {
+            self.device(device).map(|d| d.1.clone()).unwrap_or_default()
+        }
+        fn related(&self, device: u32) -> Vec<u32> {
+            self.device(device).map(|d| d.2.clone()).unwrap_or_default()
+        }
+        fn has_input(&self, device: u32) -> bool {
+            self.device(device).is_some_and(|d| d.3)
+        }
+        fn recording_inputs(&self) -> Option<Vec<Vec<u32>>> {
+            self.recording.clone()
+        }
+    }
+
+    #[test]
+    fn a_combined_headset_is_held_only_while_its_input_records() {
+        let headset = |recording| FakeGraph { devices: vec![(1, vec![], vec![], true), (2, vec![], vec![], true)], recording };
+        assert!(input_recorded(&headset(Some(vec![vec![1]])), 1));
+        assert!(!input_recorded(&headset(Some(vec![])), 1));
+        assert!(!input_recorded(&headset(Some(vec![vec![2]])), 1), "another device's input");
+    }
+
+    #[test]
+    fn split_halves_on_the_same_hardware_count_as_one_device() {
+        let graph = FakeGraph { devices: vec![(1, vec![], vec![1, 2], false), (2, vec![], vec![2, 1], true)], recording: Some(vec![vec![2]]) };
+        assert!(input_recorded(&graph, 1));
+    }
+
+    #[test]
+    fn an_output_with_no_input_on_its_hardware_is_never_held() {
+        let graph = FakeGraph { devices: vec![(1, vec![], vec![1], false), (2, vec![], vec![], true)], recording: Some(vec![vec![2]]) };
+        assert!(!input_recorded(&graph, 1));
+    }
+
+    #[test]
+    fn aggregates_on_either_side_are_looked_into() {
+        // the output is an aggregate holding the headset
+        let output_side = FakeGraph { devices: vec![(10, vec![1, 3], vec![], false), (1, vec![], vec![], true), (3, vec![], vec![], false)], recording: Some(vec![vec![1]]) };
+        assert!(input_recorded(&output_side, 10));
+        // the recorder uses a private aggregate holding the headset
+        let recorder_side = FakeGraph { devices: vec![(1, vec![], vec![], true), (20, vec![1, 3], vec![], true), (3, vec![], vec![], false)], recording: Some(vec![vec![20]]) };
+        assert!(input_recorded(&recorder_side, 1));
+    }
+
+    #[test]
+    fn no_process_list_leaves_the_switch_alone() {
+        let graph = FakeGraph { devices: vec![(1, vec![], vec![], true)], recording: None };
+        assert!(!input_recorded(&graph, 1));
+    }
 
     #[test]
     fn short_latency_is_left_out() {

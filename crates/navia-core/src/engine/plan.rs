@@ -1,5 +1,5 @@
 //! The Navia mode's plan for one context. Candidates come from collaborative sources around the
-//! anchor songs, are scored by relatedness, then interleaved by source with spacing.
+//! anchor songs, are scored by relatedness, then put in a soft play order.
 //!
 //! Relatedness is a noisy-OR over the lists naming a song, `1 − Π(1 − w·e)`. Tags never qualify a
 //! song alone, they only widen the plan when fewer than [`QUALIFY_MIN`] qualify. Genre and era are
@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::deezer_src::DeezerAnswers;
-use super::sequence::{Item, SPREAD_WINDOW, Spacer, Strict};
+use super::sequence::{Entry, Item, soft_order};
 use crate::autoplay::song_version;
 use crate::client::Song;
 use crate::library::Library;
@@ -42,10 +42,6 @@ pub const ERA_SPAN: f32 = 25.0;
 pub const BAND: f32 = 1.1;
 /// The multiplier for a song offered for the same anchor on an earlier day.
 pub const RECENT_PENALTY: f32 = 0.85;
-/// How far down a source's queue the interleave looks for a song that fits the spacing.
-const LOOK: usize = 12;
-/// Songs below this score skip the interleave and follow it in rank order.
-pub const INTERLEAVE_FLOOR: f32 = 0.3;
 /// How many songs on either side of the anchor judge a playlist's coherence.
 const PLAYLIST_NEAR: usize = 20;
 pub const CLOSE_YEARS: i32 = 15;
@@ -71,7 +67,6 @@ pub enum Source {
 }
 
 impl Source {
-    /// How much a list's evidence counts, and the source's share of the interleave.
     pub fn weight(self) -> f32 {
         match self {
             Source::Similar => 0.9,
@@ -89,12 +84,8 @@ impl Source {
     }
 
     /// Fallback tiers come after everything else.
-    fn phase(self) -> u8 {
-        match self {
-            Source::Widened => 1,
-            Source::Tags => 2,
-            _ => 0,
-        }
+    fn fallback(self) -> bool {
+        matches!(self, Source::Widened | Source::Tags)
     }
 }
 
@@ -130,9 +121,6 @@ pub struct Inputs<'a> {
     pub recent: &'a HashSet<String>,
     /// Score multipliers for songs the listener is tired of, by id.
     pub fatigue: &'a HashMap<String, f32>,
-    /// Set before all answers are in. Uses only the server's answers and the anchor artist's
-    /// songs, never the fallback tiers.
-    pub provisional: bool,
     /// The day, for tie-breaks.
     pub day: i64,
 }
@@ -235,9 +223,6 @@ fn lists_with(db: Option<&Library>, inp: &Inputs, per_neighbor: usize) -> Vec<Li
             let songs = artist_songs(db, &artist, popular).into_iter().take(ARTIST_SONGS).enumerate().map(|(i, s)| (s, rank_weight(i))).collect();
             out.push(List { source: Source::Artist, weight: Source::Artist.weight(), songs });
         }
-    }
-    if inp.provisional {
-        return out;
     }
     for (_, songs) in inp.listenbrainz {
         out.push(List { source: Source::ListenBrainz, weight: Source::ListenBrainz.weight(), songs: songs.iter().enumerate().map(|(i, s)| (s.clone(), rank_weight(i))).collect() });
@@ -494,14 +479,12 @@ pub fn candidates(db: Option<&Library>, inp: &Inputs, skip: &dyn Fn(&Song, &str)
     let others = |picks: &[Pick]| picks.iter().filter(|p| !own.contains(&artist_key(&p.song))).count();
     if let Some(db) = db
         && others(&picks) < QUALIFY_MIN
-        && !inp.provisional
     {
         all = lists_with(Some(db), inp, NEIGHBOR_SONGS_SHORT);
         picks = score(&all, inp, skip);
     }
     if let Some(db) = db
         && others(&picks) < QUALIFY_MIN
-        && !inp.provisional
     {
         all.extend(widened(db, inp));
         picks = score(&all, inp, skip);
@@ -515,78 +498,62 @@ pub fn candidates(db: Option<&Library>, inp: &Inputs, skip: &dyn Fn(&Song, &str)
     picks
 }
 
-/// The play order as indexes into `picks`. Sources take turns by weight times best remaining
-/// score, each giving its best song that fits the spacing. Every candidate appears once.
-pub fn sequence(picks: &[Pick], history: &[Item], seed_artists: &[String]) -> Vec<usize> {
-    // Songs above the floor take turns by source. The rest follow in rank order, then the fallback tiers.
-    let mut queues: Vec<(Source, u8, Vec<usize>)> = Vec::new();
-    for (i, p) in picks.iter().enumerate() {
-        let (tier, phase) = if p.tier.phase() > 0 { (p.tier, p.tier.phase() + 1) } else if p.score >= INTERLEAVE_FLOOR { (p.tier, 0) } else { (Source::Similar, 1) };
-        match queues.iter_mut().find(|q| q.0 == tier && q.1 == phase) {
-            Some(q) => q.2.push(i),
-            None => queues.push((tier, phase, vec![i])),
-        }
-    }
-    queues.sort_by_key(|q| (q.1, q.0));
-    let items: Vec<Item> = picks.iter().map(|p| Item::of(&p.song)).collect();
-    let mut spacer = Spacer::new(history, seed_artists, SPREAD_WINDOW);
-    let mut credit: Vec<f32> = vec![0.0; queues.len()];
-    let mut out = Vec::with_capacity(picks.len());
-    while out.len() < picks.len() {
-        let phase = queues.iter().filter(|q| !q.2.is_empty()).map(|q| q.1).min().unwrap_or(0);
-        let active: Vec<usize> = (0..queues.len()).filter(|&t| !queues[t].2.is_empty() && queues[t].1 == phase).collect();
-        // Weight times best remaining score, so a source held back by era and genre plays less.
-        let share = |t: usize| queues[t].0.weight() * picks[queues[t].2[0]].score;
-        let total: f32 = active.iter().map(|&t| share(t)).sum();
-        for &t in &active {
-            credit[t] += share(t);
-        }
-        let mut order = active.clone();
-        order.sort_by(|a, b| credit[*b].total_cmp(&credit[*a]).then(a.cmp(b)));
-        let fitting = |among: &[usize], look: usize, strict: Strict| among.iter().find_map(|&t| queues[t].2.iter().take(look).position(|&i| spacer.fits(&items[i], strict)).map(|k| (t, k)));
-        // the continuation, a fallback tier) comes before a rule gives way
-        let all: Vec<usize> = (0..queues.len()).filter(|&t| !queues[t].2.is_empty()).collect();
-        // once an artist may come more often, the song whose artist the window holds least, so
-        // the loosened run stays spread and doesn't use up the others early
-        let fewest = |strict: Strict| {
-            let mut best: Option<(usize, usize, usize)> = None;
-            for &t in order.iter().chain(all.iter().filter(|t| !order.contains(t))) {
-                for (k, &i) in queues[t].2.iter().enumerate() {
-                    if spacer.fits(&items[i], strict) {
-                        let n = spacer.in_window(&items[i]);
-                        if best.is_none_or(|b| n < b.0) {
-                            best = Some((n, t, k));
-                        }
-                    }
+/// Own-playlist songs and played artists, for the play order.
+#[derive(Default)]
+pub struct Familiar {
+    listed: HashSet<String>,
+    played_artists: HashSet<String>,
+}
+
+impl Familiar {
+    pub fn of(db: Option<&Library>) -> Self {
+        let Some(db) = db else { return Self::default() };
+        let own: Vec<String> = db.playlist_targets().unwrap_or_default().into_iter().map(|p| p.id).collect();
+        db.read(|c| {
+            let mut listed = HashSet::new();
+            let mut st = c.prepare_cached("SELECT song_id FROM playlist_song WHERE playlist_id = ?1")?;
+            for id in &own {
+                for row in st.query_map([id], |r| r.get::<_, String>(0))? {
+                    listed.insert(row?);
                 }
             }
-            best.map(|(_, t, k)| (t, k))
-        };
-        let found = fitting(&order, LOOK, Strict::All)
-            .or_else(|| fitting(&all, usize::MAX, Strict::All))
-            .or_else(|| [Strict::Third, Strict::Gap].into_iter().find_map(fewest))
-            .or_else(|| fitting(&all, usize::MAX, Strict::Seed));
-        let (t, k) = found.unwrap_or((order[0], 0));
-        let i = queues[t].2.remove(k);
-        credit[t] -= total;
-        spacer.place(&items[i]);
-        out.push(i);
+            let mut st = c.prepare_cached("SELECT DISTINCT coalesce(nullif(json_extract(data, '$.artists[0].id'), ''), artist_id, '') FROM song WHERE play_count > 0")?;
+            let played_artists = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            Ok(Self { listed, played_artists })
+        })
+        .unwrap_or_default()
     }
-    out
+
+    fn knows(&self, song: &Song) -> bool {
+        song.play_count.unwrap_or(0) > 0 || song.starred.is_some() || self.listed.contains(&song.id)
+    }
+}
+
+pub fn sequence(picks: &[Pick], history: &[Item], familiar: &Familiar) -> Vec<usize> {
+    let entries: Vec<Entry> = picks
+        .iter()
+        .map(|p| {
+            let known = familiar.knows(&p.song);
+            let artist = artist_key(&p.song);
+            Entry { item: Item::of(&p.song), score: p.score, related: p.related, known, new_artist: !known && !artist.is_empty() && !familiar.played_artists.contains(&artist), last: p.tier.fallback() }
+        })
+        .collect();
+    soft_order(&entries, history)
 }
 
 /// The plan: the candidates in play order.
+/// songs on the listener's "don't recommend" list never take part.
 pub fn build(db: Option<&Library>, inp: &Inputs, skip: &dyn Fn(&Song, &str) -> bool, history: &[Item]) -> Vec<Pick> {
     let no = db.map(|db| db.not_recommended_filter()).unwrap_or_default();
     let picks = candidates(db, inp, &|s, v| no.blocks(s) || skip(s, v));
-    let seed_artists = anchor_artists(inp.anchors);
-    sequence(&picks, history, &seed_artists).into_iter().map(|i| picks[i].clone()).collect()
+    sequence(&picks, history, &Familiar::of(db)).into_iter().map(|i| picks[i].clone()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::ArtistRef;
+    use crate::engine::sequence::{ARTIST_CEILING, SPREAD_WINDOW};
 
     fn song(id: &str, artist: &str, genre: &str, year: i32) -> Song {
         Song {
@@ -604,7 +571,7 @@ mod tests {
     static NO_FATIGUE: std::sync::LazyLock<HashMap<String, f32>> = std::sync::LazyLock::new(HashMap::new);
 
     fn inputs<'a>(anchors: &'a [Song], similar: &'a [Vec<Song>], deezer: Option<&'a DeezerAnswers>, recent: &'a HashSet<String>) -> Inputs<'a> {
-        Inputs { anchors, similar, deezer, listenbrainz: &[], spotify: &[], recent, fatigue: &NO_FATIGUE, day: 1, provisional: false }
+        Inputs { anchors, similar, deezer, listenbrainz: &[], spotify: &[], recent, fatigue: &NO_FATIGUE, day: 1 }
     }
 
     #[test]
@@ -656,18 +623,6 @@ mod tests {
         assert!(three.iter().position(|p| p.song.id == "s0").unwrap() > 0);
     }
 
-    #[test]
-    fn the_seed_artist_fills_at_most_two_of_the_first_ten_even_with_few_candidates() {
-        let pick = |id: String, artist: &str, tier: Source, score: f32| Pick { song: song(&id, artist, "", 0), related: score, score, tier };
-        let mut picks: Vec<Pick> = (0..30).map(|i| pick(format!("own{i}"), "Seed", Source::Artist, 0.8)).collect();
-        picks.extend((0..8).map(|i| pick(format!("n{i}"), &format!("N{i}"), Source::Neighbor, 0.2)));
-        let order = sequence(&picks, &[], &["ar-Seed".to_string()]);
-        let first10: Vec<&str> = order.iter().take(10).map(|&i| picks[i].song.id.as_str()).collect();
-        assert!(first10.iter().filter(|id| id.starts_with("own")).count() <= 2, "{first10:?}");
-        assert!(first10.iter().any(|id| id.starts_with("own")), "allowed, not left out: {first10:?}");
-        assert_eq!(order.len(), picks.len());
-    }
-
     fn spread_pick(id: String, artist: &str, tier: Source, score: f32) -> Pick {
         Pick { song: song(&id, artist, "", 0), related: score, score, tier }
     }
@@ -676,53 +631,30 @@ mod tests {
         order.iter().map(|&i| picks[i].song.artist.as_deref().unwrap_or("")).collect()
     }
 
-    fn most_by_one(artists: &[&str]) -> usize {
-        artists.iter().map(|a| artists.iter().filter(|b| *b == a).count()).max().unwrap_or(0)
-    }
-
     #[test]
-    fn the_shown_songs_have_at_most_two_by_an_artist_and_never_two_in_a_row() {
-        // strong artists with many songs each lead every source, a long tail of others follows
-        let mut picks: Vec<Pick> = Vec::new();
-        for i in 0..8 {
-            picks.extend((0..6).map(|k| spread_pick(format!("s{i}-{k}"), &format!("Strong{i}"), Source::Similar, 0.9 - k as f32 * 0.01)));
-        }
-        picks.extend((0..80).map(|i| spread_pick(format!("n{i}"), &format!("Other{i}"), Source::Neighbor, 0.5)));
-        picks.extend((0..10).map(|i| spread_pick(format!("own{i}"), "Seed", Source::Artist, 0.85)));
-        let order = sequence(&picks, &[], &["ar-Seed".to_string()]);
-        assert_eq!(order.len(), picks.len(), "every candidate stays in the plan");
-        let artists = artists_in_order(&picks, &order);
-        // while the pool lasts, every run of 25 the queue shows as the plan is walked
-        for start in 0..=60 {
-            let shown = &artists[start..start + SPREAD_WINDOW];
-            let others: Vec<&str> = shown.iter().copied().filter(|a| *a != "Seed").collect();
-            assert!(most_by_one(&others) <= 2, "{shown:?}");
-        }
-        assert!(artists.windows(2).all(|w| w[0] != w[1]), "{artists:?}");
-        let first10 = &artists[..10];
-        assert!(first10.iter().filter(|a| **a == "Seed").count() <= 2, "the seed artist's own cap: {first10:?}");
-        assert!(first10.contains(&"Seed"), "the seed artist is allowed: {first10:?}");
-    }
-
-    #[test]
-    fn a_small_pool_loosens_the_spread_instead_of_shortening_the_list() {
-        // ten artists of three songs: a third song each is needed to fill 25, never back to back
-        let picks: Vec<Pick> = (0..10).flat_map(|i| (0..3).map(move |k| spread_pick(format!("a{i}-{k}"), &format!("A{i}"), Source::Similar, 0.9)).collect::<Vec<_>>()).collect();
-        let order = sequence(&picks, &[], &[]);
+    fn the_seed_artist_stays_under_the_ceiling_even_with_few_other_candidates() {
+        let mut picks: Vec<Pick> = (0..30).map(|i| spread_pick(format!("own{i}"), "Seed", Source::Artist, 0.8)).collect();
+        picks.extend((0..20).map(|i| spread_pick(format!("n{i}"), &format!("N{i}"), Source::Neighbor, 0.2)));
+        let order = sequence(&picks, &[], &Familiar::default());
         assert_eq!(order.len(), picks.len());
         let shown = artists_in_order(&picks, &order[..SPREAD_WINDOW]);
-        assert_eq!(most_by_one(&shown), 3, "{shown:?}");
+        assert_eq!(shown[0], "Seed", "its best song leads");
+        assert!(shown.iter().filter(|a| **a == "Seed").count() <= ARTIST_CEILING, "{shown:?}");
         assert!(shown.windows(2).all(|w| w[0] != w[1]), "{shown:?}");
+    }
+
+    #[test]
+    fn a_small_pool_never_shortens_the_list() {
         // three artists only: any number of songs each, still never back to back
         let picks: Vec<Pick> = (0..3).flat_map(|i| (0..10).map(move |k| spread_pick(format!("b{i}-{k}"), &format!("B{i}"), Source::Similar, 0.9)).collect::<Vec<_>>()).collect();
-        let order = sequence(&picks, &[], &[]);
+        let order = sequence(&picks, &[], &Familiar::default());
         assert_eq!(order.len(), picks.len());
         let shown = artists_in_order(&picks, &order[..SPREAD_WINDOW]);
         assert!(shown.windows(2).all(|w| w[0] != w[1]), "{shown:?}");
         // one artist and a few others: back to back only once nothing else is left
         let mut picks: Vec<Pick> = (0..20).map(|k| spread_pick(format!("c{k}"), "C", Source::Similar, 0.9)).collect();
         picks.extend((0..3).map(|i| spread_pick(format!("d{i}"), &format!("D{i}"), Source::Similar, 0.5)));
-        let order = sequence(&picks, &[], &[]);
+        let order = sequence(&picks, &[], &Familiar::default());
         assert_eq!(order.len(), picks.len());
         let artists = artists_in_order(&picks, &order);
         let last_other = artists.iter().rposition(|a| *a != "C").unwrap();
@@ -848,18 +780,5 @@ mod tests {
         let after = evidence(&db);
         assert!(after[0].0 == "h" && after[0].1 < rank_weight(0) && after[0].1 > 0.0, "scored down, still there: {after:?}");
         assert_eq!(after[1], ("f".to_string(), rank_weight(1)), "fits the anchor's genre and era");
-    }
-
-    #[test]
-    fn sources_take_turns() {
-        let anchor = [song("a", "A", "", 0)];
-        let similar = [(0..20).map(|i| song(&format!("s{i}"), &format!("S{i}"), "", 0)).collect::<Vec<_>>()];
-        let mut dz = DeezerAnswers::default();
-        dz.radio.push(("a".into(), (0..20).map(|i| song(&format!("d{i}"), &format!("D{i}"), "", 0)).collect()));
-        let none = HashSet::new();
-        let plan = build(None, &inputs(&anchor, &similar, Some(&dz), &none), &|_, _| false, &[]);
-        let first10: Vec<&str> = plan.iter().take(10).map(|p| p.song.id.as_str()).collect();
-        assert!(first10.iter().filter(|i| i.starts_with('d')).count() >= 3, "{first10:?}");
-        assert!(first10.iter().filter(|i| i.starts_with('s')).count() >= 4, "{first10:?}");
     }
 }

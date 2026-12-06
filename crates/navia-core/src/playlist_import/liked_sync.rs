@@ -9,6 +9,7 @@ use rusqlite::params;
 
 use super::spotify_library::{LibraryError, SpotifyLibrary};
 use super::spotify_sync::find_on_spotify;
+use super::progress::{self, Running};
 use super::{Confidence, Service, SourceTrack, auto_sync, match_playlist, matcher};
 use crate::deezer::{Deezer, UserAction};
 use crate::library::sync::Syncer;
@@ -120,13 +121,22 @@ fn write_base(db: &Library, pairs: &[Pair]) -> crate::Result<()> {
 /// the library song each like is, Exact or Likely only, `lookups` lets new likes ask Deezer for
 /// an ISRC (in a merge on its own only with the switch on), otherwise it's names only and nothing
 /// leaves the app.
-async fn match_likes(db: &Library, deezer: &Deezer, tracks: &mut Vec<SourceTrack>, lookups: bool) -> Vec<Option<String>> {
+async fn match_likes(db: &Library, deezer: &Deezer, tracks: &mut Vec<SourceTrack>, lookups: bool, running: Option<&Running>) -> Vec<Option<String>> {
     let action = if lookups { UserAction::unless_automatic(db) } else { None };
     let matches = if let Some(action) = action {
-        match_playlist(db, deezer, Service::Spotify, tracks, action, |_| {}).await.0
+        match_playlist(db, deezer, Service::Spotify, tracks, action, progress::heard_by(running, |_| {})).await.0
     } else {
-        let (db, list) = (db.clone(), tracks.clone());
-        tokio::task::spawn_blocking(move || matcher::match_tracks(&db, &list, |_, _| {})).await.unwrap_or_default()
+        let (db, list, key) = (db.clone(), tracks.clone(), running.map(|r| r.key().to_string()));
+        tokio::task::spawn_blocking(move || {
+            let of = list.len();
+            matcher::match_tracks(&db, &list, |i, _| {
+                if let Some(key) = &key {
+                    progress::set(key, progress::Count { done: i + 1, of });
+                }
+            })
+        })
+        .await
+        .unwrap_or_default()
     };
     let mut out: Vec<Option<String>> = matches.iter().map(|m| m.found.as_ref().filter(|_| matches!(m.confidence(), Some(Confidence::Exact | Confidence::Likely))).map(|c| c.song.id.clone())).collect();
     out.resize(tracks.len(), None);
@@ -140,10 +150,12 @@ pub async fn merge(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
         (_, LikedMode::Off) => return Err(LikedError::Off),
         (_, m) => m == LikedMode::TwoWay,
     };
-    auto_sync::exclusive(LOCK, merge_now(syncer, db, deezer, lib, pass, two_way)).await
+    // the small merges after a single like or unlike run unseen.
+    let running = if matches!(pass, Pass::Full | Pass::Once) { Running::start(LOCK) } else { None };
+    auto_sync::exclusive(LOCK, merge_now(syncer, db, deezer, lib, pass, two_way, running.as_ref())).await
 }
 
-async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyLibrary, pass: Pass, two_way: bool) -> Result<LikedReport, LikedError> {
+async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyLibrary, pass: Pass, two_way: bool, running: Option<&Running>) -> Result<LikedReport, LikedError> {
     let mut report = LikedReport::default();
     let mut pairs: Vec<Pair> = if pass == Pass::Once { Vec::new() } else { base(db) };
     let known: HashSet<String> = pairs.iter().filter_map(|(r, _)| r.clone()).collect();
@@ -167,8 +179,9 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
             let lacked: HashSet<&str> = pairs.iter().filter(|(_, s)| s.is_none()).filter_map(|(r, _)| r.as_deref()).collect();
             let mut again: Vec<SourceTrack> = all.iter().filter(|t| lacked.contains(t.id.as_str())).cloned().collect();
             if !again.is_empty() {
-                let found = match_likes(db, deezer, &mut again, false).await;
-                for (t, s) in again.iter().zip(found) {
+                let found = match_likes(db, deezer, &mut again, false, None).await;
+                // oldest like first, as below.
+                for (t, s) in again.iter().zip(found).rev() {
                     if let Some(s) = s {
                         pairs.retain(|(r, x)| !(r.as_deref() == Some(t.id.as_str()) && x.is_none()));
                         pairs.push((Some(t.id.clone()), Some(s.clone())));
@@ -190,7 +203,7 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
                 fresh = newest.into_iter().filter(|t| added.contains(t.id.as_str())).collect();
                 if fresh.len() < added.len() {
                     // older than the newest page: read them all.
-                    return Box::pin(merge_now(syncer, db, deezer, lib, Pass::Full, two_way)).await;
+                    return Box::pin(merge_now(syncer, db, deezer, lib, Pass::Full, two_way, running)).await;
                 }
             }
             (fresh, gone)
@@ -198,7 +211,7 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
     };
 
     // new likes become favorites.
-    let songs = match_likes(db, deezer, &mut fresh, true).await;
+    let songs = match_likes(db, deezer, &mut fresh, true, running).await;
     let mut star = Vec::new();
     for (t, s) in fresh.iter().zip(&songs) {
         match s {
@@ -208,6 +221,8 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
         }
         pairs.push((Some(t.id.clone()), s.clone()));
     }
+    // the server dates each star in request order, so the oldest like goes first and the newest ends newest.
+    star.reverse();
     syncer.set_songs_starred(&star, true).await?;
     report.starred += star.len();
 

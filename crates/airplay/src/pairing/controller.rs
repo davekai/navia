@@ -35,7 +35,7 @@ impl ControllerIdentity {
         Self { id, keypair }
     }
 
-    /// with a given identifier, for interoperating with other implementations.
+    /// a controller with a given identifier, for interoperating with other implementations.
     pub fn with_id(keypair: IdentityKeyPair, id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -47,7 +47,6 @@ impl ControllerIdentity {
         &self.id
     }
 
-    /// for TLV encoding.
     pub fn id_bytes(&self) -> Vec<u8> {
         self.id.as_bytes().to_vec()
     }

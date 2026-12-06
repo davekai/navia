@@ -1,4 +1,4 @@
-//! Synced downloads of playlists and albums, against a local fake of Navidrome.
+//! Synced downloads of playlists, albums and Liked Songs, against a local fake of Navidrome.
 
 mod common;
 
@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use common::audio::{synth, wav_bytes};
 use common::{FakeServer, State, song};
 use navia_core::downloads::{CollectionEvent, CollectionPhase, DownloadManager, DownloadRequest, RemovalPlan};
-use navia_core::library::collections::CollectionKind::{Album, Playlist};
+use navia_core::library::collections::CollectionKind::{Album, Liked, Playlist};
+use navia_core::library::collections::LIKED_ID;
 use navia_core::library::sync::{SyncOptions, Syncer};
-use navia_core::library::{Library, LibraryConfig};
+use navia_core::library::{Library, LibraryConfig, StarTable};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -131,6 +132,23 @@ fn a_kept_playlist_downloads_added_songs_and_drops_removed_ones() {
     m.sync_collections().unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(rig.stream_calls(), before);
+}
+
+#[test]
+fn a_kept_liked_songs_follows_likes_newest_first() {
+    let rig = rig();
+    let m = rig.manager();
+    rig.library.set_starred(StarTable::Song, "a", true).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    rig.library.set_starred(StarTable::Song, "b", true).unwrap();
+    m.collection_download_on(Liked, LIKED_ID).unwrap();
+    assert!(wait_for(LIMIT, || on_device(&m, &["a", "b"])));
+    assert_eq!(m.collection_songs_on_device(Liked, LIKED_ID).unwrap(), ["b", "a"]);
+
+    // a like arrives and one leaves: the change alone brings it in step.
+    rig.library.set_starred(StarTable::Song, "c", true).unwrap();
+    rig.library.set_starred(StarTable::Song, "a", false).unwrap();
+    assert!(wait_for(LIMIT, || on_device(&m, &["b", "c"]) && off_device(&m, &["a"])));
 }
 
 #[test]

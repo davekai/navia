@@ -60,6 +60,8 @@ futures-executor = "0.3"
 # The default output's stream latency (an AirPlay route picked in Control Center), which cpal's
 # timestamps leave out. Already in the tree through cpal.
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+# A device's UID as CoreAudio takes it, to find the device a recording process shares.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # AirPlay discovery in pure Rust (no Avahi or Bonjour library); the Mac uses the system's Bonjour.

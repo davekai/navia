@@ -118,8 +118,20 @@ pub(crate) fn with_account(spotify: Spotify) -> Spotify {
     }
 }
 
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct SourceSyncRow {
+    pub done: u32,
+    /// 0 until the source has been read.
+    pub of: u32,
+}
+
 #[uniffi::export]
 impl NaviaCore {
+    /// how far the sync of a playlist, or of Liked Songs (`spotify:liked`), has come while it runs.
+    pub fn source_sync_progress(&self, key: String) -> Option<SourceSyncRow> {
+        navia_core::playlist_import::progress::of(&key).map(|c| SourceSyncRow { done: c.done as u32, of: c.of as u32 })
+    }
+
     pub fn spotify_connection(self: Arc<Self>, secrets: Box<dyn SecretStoreCallback>) -> Arc<SpotifyConnection> {
         let account = Arc::new(SpotifyAccount::new(ACCOUNTS, Some(Arc::new(KeychainSecrets(secrets)))));
         let library = Arc::new(SpotifyLibrary::new(account.clone(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone())));

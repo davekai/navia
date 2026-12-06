@@ -1,4 +1,4 @@
-//! Playlists and albums kept on the device: which are on, since when, and the songs each held at
+//! Playlists, albums and Liked Songs kept on the device: which are on, since when, and the songs each held at
 //! its last sync. [`crate::downloads::DownloadManager`] keeps them in step with the downloads.
 
 use std::collections::{HashMap, HashSet};
@@ -13,13 +13,17 @@ use crate::error::Result;
 pub enum CollectionKind {
     Playlist,
     Album,
+    Liked,
 }
+
+pub const LIKED_ID: &str = "liked";
 
 impl CollectionKind {
     pub fn id(self) -> &'static str {
         match self {
             CollectionKind::Playlist => "playlist",
             CollectionKind::Album => "album",
+            CollectionKind::Liked => "liked",
         }
     }
 
@@ -27,6 +31,7 @@ impl CollectionKind {
         match id {
             "playlist" => Some(CollectionKind::Playlist),
             "album" => Some(CollectionKind::Album),
+            "liked" => Some(CollectionKind::Liked),
             _ => None,
         }
     }
@@ -137,7 +142,6 @@ impl Library {
         })
     }
 
-    /// The songs a playlist or album has in the library now.
     pub fn collection_songs(&self, kind: CollectionKind, id: &str) -> Result<CollectionSongs> {
         self.read(|c| match kind {
             CollectionKind::Album => {
@@ -160,6 +164,11 @@ impl Library {
                     return Ok(CollectionSongs::Unknown { expected: count as u32 });
                 }
                 Ok(CollectionSongs::Known(songs))
+            }
+            CollectionKind::Liked => {
+                let mut st = c.prepare_cached("SELECT id FROM song WHERE starred IS NOT NULL ORDER BY starred DESC, rowid")?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(CollectionSongs::Known(rows.collect::<std::result::Result<Vec<_>, _>>()?))
             }
         })
     }
