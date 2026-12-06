@@ -78,9 +78,13 @@ when they agree with the lead, by similar artists, genre or artist. Radio from a
 
 ## Order
 
-Autoplay keeps 25 songs ahead, spread across artists: at most 2 by one artist in those 25, never two in a row,
-and no album again within 3 songs. The artist you started from may come up at most twice in the first 10. The
-rules loosen only when nothing else fits, so a small library still gets a full list.
+Autoplay keeps 25 songs ahead and picks them one place at a time. Each song by an artist already in those 25
+counts for less than the one before, and more so when that artist just played, so a repeat waits longer each
+time. An album counts less when it's already there. How often an artist comes back follows how well its songs
+fit, so a strong match may return a few times and a loose one once. Songs you know get a little more weight at
+the start and a little less later, without a fixed rhythm. Artists you never played get a small lift. Two
+limits stay: never two in a row, and at most 6 by one artist in 25. They give way only when nothing else is
+left, so a small library still gets a full list.
 
 ## Skips
 

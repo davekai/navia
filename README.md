@@ -39,11 +39,12 @@
 - **Mixes and For You**: daily mixes, Smart Shuffle, new releases and upcoming albums.
 - **Roundup**: a year in review of your listening.
 - **Lyrics**: synced and word-by-word, with duets, backing vocals, translations and right-to-left scripts.
+- **Island** (macOS): the playing song around the camera, with word-by-word lyrics and controls on hover.
 - **Spotify**: connect an account to import playlists and Liked Songs, keep them in sync both ways, and get recommendations from Spotify.
-- **Playlist import**: from a Spotify or Deezer link, matched to the songs on the server. 
+- **Playlist import**: from a Spotify or Deezer link, matched to the songs on the server. Paste a link into Search to open the playlist.
 - **AirPlay**: play to AirPlay 2 TVs and speakers, including from Linux and Windows.
 - **Gapless, crossfade and Mix**: gapless playback, crossfade, and transitions that blend songs on the beat.
-- **Offline**: download songs, albums and playlists, along with song caching.
+- **Offline**: download songs, albums, playlists and Liked Songs, along with song caching.
 - **Mini player**, **sleep timer** and **fuzzy search** with history.
 - **Smart playlists** with a rule editor.
 - **Discord Rich Presence**: show what you're listening to on Discord.
