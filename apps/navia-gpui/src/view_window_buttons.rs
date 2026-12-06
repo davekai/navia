@@ -105,12 +105,15 @@ impl Shell {
                 .occlude()
                 .when_some(rest, |d, bg| d.bg(bg))
                 .hover(move |s| s.bg(hover))
-                .tooltip(crate::ui::tip(&t, tr(match button {
-                    WindowButton::Close => n_("Close"),
-                    WindowButton::Minimize => n_("Minimize"),
-                    WindowButton::Maximize if self.maximized => n_("Restore"),
-                    WindowButton::Maximize => n_("Maximize"),
-                })))
+                // Windows labels its caption buttons itself
+                .when(cfg!(not(target_os = "windows")), |d| {
+                    d.tooltip(crate::ui::tip(&t, tr(match button {
+                        WindowButton::Close => n_("Close"),
+                        WindowButton::Minimize => n_("Minimize"),
+                        WindowButton::Maximize if self.maximized => n_("Restore"),
+                        WindowButton::Maximize => n_("Maximize"),
+                    })))
+                })
                 .child(icon(&t, glyph, l.glyph, glyph_color));
             // On Windows the buttons are reported to the system as caption buttons (HTMINBUTTON, HTMAXBUTTON, HTCLOSE).
             // Windows then handles presses, shows Snap layouts over Maximize, and closes through the same path as

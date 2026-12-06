@@ -148,6 +148,7 @@ pub mod size {
     pub const FILTER_ROW_GAP: f32 = 16.0;
     pub const CHIP_VALUE_MAX_W: f32 = 180.0;
     pub const RECENT_CHIP_GAP: f32 = 8.0;
+    pub const RECENT_CHIP_MAX_W: f32 = 240.0;
     pub const RECENT_QUERIES_SHOWN: usize = 8;
     pub const RECENT_OPENED_SHOWN: usize = 6;
     pub const SEARCH_SCOPE_PAGE: usize = 120;
@@ -383,6 +384,7 @@ pub mod size {
     pub const IMPORT_ROW_GAP: f32 = 12.0;
     pub const IMPORT_MODE_W: f32 = 150.0;
     pub const IMPORT_SPINNER: f32 = 15.0;
+    pub const IMPORT_STATUS_ICON: f32 = 15.0;
     pub const SPINNER_BUTTON: f32 = 16.0;
     pub const PAGE_SPINNER: f32 = 28.0;
     pub const SERVICE_MARK: f32 = 21.0;
@@ -1215,7 +1217,6 @@ pub mod motion {
     /// `--song-fade`: the player's artwork and title cross-fading on a song change.
     pub const SONG_FADE: f32 = 0.25;
     pub const VIEW_FADE: f32 = 0.26;
-    pub const VIEW_ZOOM: f32 = 0.97;
     pub const SWITCH_DIP: f32 = 0.96;
     pub const SWITCH_DIP_IN: f32 = 0.09;
     pub const SWITCH_DIP_BACK: f32 = 0.24;
@@ -1382,7 +1383,7 @@ impl Theme {
         px(token * BASE_SCALE * self.zoom)
     }
 
-    /// for converting widths back to tokens.
+    /// pixels per token unit, for converting widths back to tokens.
     pub fn token_scale(&self) -> f32 {
         BASE_SCALE * self.zoom
     }

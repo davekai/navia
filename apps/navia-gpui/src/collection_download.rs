@@ -1,4 +1,4 @@
-//! Synced downloads of playlists and albums. The core keeps them in step with the server.
+//! Synced downloads of playlists, albums and Liked Songs. The core keeps them in step with the server.
 //! This holds the app's copy of their state, the Download switch, status text, the small
 //! download marks and the turn-off dialog.
 
@@ -101,11 +101,11 @@ impl Shell {
         self.synced.status(kind, id)
     }
 
-    /// Whether the playlist or album on screen is kept downloaded and still missing songs.
     pub fn page_collection_pending(&self) -> bool {
         let status = match &self.route {
             crate::pages::Route::Album(id) => self.collection_status(CollectionKind::Album, id),
             crate::pages::Route::Playlist(id) => self.collection_status(CollectionKind::Playlist, id),
+            crate::pages::Route::Liked => self.collection_status(CollectionKind::Liked, navia_core::library::collections::LIKED_ID),
             _ => None,
         };
         status.is_some_and(|s| s.phase != CollectionPhase::Done)
@@ -155,7 +155,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// The Download switch in a playlist's or album's action pill.
     pub fn download_toggle(&mut self, key: &'static str, kind: CollectionKind, id: SharedString, name: SharedString, has_songs: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let status = self.collection_status(kind, &id).cloned();

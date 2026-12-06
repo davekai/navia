@@ -266,6 +266,7 @@ impl Shell {
         let thumb_px = (f32::from(t.s(WIDE_ROW_THUMB)) * self.window_scale).round() as u32;
         let art = crate::view_rows::row_thumb_sized(&t, self.thumb_faded(&song.album_id, thumb_px), WIDE_ROW_THUMB);
         let play = div().absolute().inset_0().flex().items_center().justify_center().opacity(0.0).group_hover(group.clone(), |s| s.opacity(1.0)).child(icon(&t, "play-fill", 16.0, t.t_on_art()));
+        let artists = self.artist_links(("wide-artist", ix), &song, t.t2().into(), cx);
         div()
             .id(("wide-row", ix))
             .group(group)
@@ -288,7 +289,7 @@ impl Shell {
                     .line_height(relative(1.32))
                     .text_size(t.text(TEXT_MD))
                     .child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::SEMIBOLD).text_color(t.t_em()).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD))
-                    .child(div().id("artist").truncate().text_color(t.t2()).child(song.artist.clone()).full_text_tip(&t, song.artist.clone())),
+                    .child(artists),
             )
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| this.start_song_radio(song_ix, cx)))

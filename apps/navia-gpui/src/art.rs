@@ -451,6 +451,7 @@ fn album_grid_tiles(library: &dyn Library, ids: &str, size: u32) -> Option<Vec<R
 }
 
 /// what a bake starts from: a cover, a photo, or a playlist's or mix's grid filling `width` by `height`, its cells cropped like a sheet's cover.
+/// `size` is the pixels the bake draws from it (longest side).
 fn bake_source(library: &dyn Library, id: &str, width: u32, height: u32, size: u32) -> Option<RgbaImage> {
     let crop = |tile: &RgbaImage, w: u32, h: u32| cover_crop_at(tile, w, h, crate::theme::size::SHEET_COVER_FOCUS_Y);
     if let Some(playlist) = id.strip_prefix("pl:") {

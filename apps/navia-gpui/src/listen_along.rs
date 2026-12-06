@@ -383,7 +383,7 @@ impl Shell {
         }
     }
 
-    /// for last-change-wins with listeners.
+    /// marks a change made here by the host, for last-change-wins with listeners.
     pub fn note_host_change(&mut self) {
         self.listen.host_change_ms = ly::now_ms();
         self.listen.led = None;
@@ -506,7 +506,7 @@ impl Shell {
             }
             return;
         }
-        // so failing checks leave nothing that looks current.
+        // an old listing is dropped, so failing checks leave nothing that looks current.
         if !self.listen.listing.is_empty() && self.listen.listing_at.is_none_or(|at| at.elapsed() > la::LISTING_KEEP) {
             self.listen.listing.clear();
             cx.notify();

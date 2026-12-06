@@ -320,6 +320,8 @@ pub struct Shell {
     pub autoplay_generation: u64,
     /// The queue context the offer belongs to. A new context clears it.
     pub autoplay_context: u64,
+    /// The context of a song picked from Search, which alone seeds Autoplay.
+    pub autoplay_picked: Option<u64>,
     /// Whether the offer is final. Until then the queue says it's finding songs.
     pub autoplay_ready: bool,
     /// Autoplay has new seeds to ask the server about once the queue shows.
@@ -351,7 +353,6 @@ pub struct Shell {
     pub page_data: u64,
     pub shelf_counter: usize,
     pub page_numbers: Rc<Vec<Option<u32>>>,
-    /// for the page tint.
     pub upcoming_cover: Option<SharedString>,
     pub page_countdown: bool,
     pub page_heat: crate::heat::PageHeat,
@@ -375,6 +376,9 @@ pub struct Shell {
     pub artists_view: crate::view_artists::ArtistsView,
     pub playlist_detail: crate::view_playlist::PlaylistDetail,
     pub search_query: String,
+    /// a playlist page opened from a link pasted into Search, until its name is kept in Recent Searches.
+    pub link_page: Option<SharedString>,
+    pub recent_chip_hover: Option<usize>,
     /// Settings' search field.
     pub settings_query: String,
     pub search_view: crate::view_search::SearchView,
@@ -603,8 +607,8 @@ pub struct Shell {
     /// The last update check's outcome.
     pub update_status: crate::updates::UpdateStatus,
     pub update_notice: crate::updates::UpdateNotice,
-    /// The main window's size when it was last closed to the tray, so it comes back the same.
-    pub closed_size: Option<gpui::Size<Pixels>>,
+    /// The main window's bounds when it was last closed, so it comes back the same, maximized included.
+    pub closed_bounds: Option<gpui::WindowBounds>,
     /// Whether a tray host was present when last checked, and when. For Settings' hint.
     pub tray_host: (bool, Option<Instant>),
 }
@@ -815,6 +819,7 @@ impl Shell {
             autoplay_rows: Vec::new(),
             autoplay_generation: 0,
             autoplay_context: 0,
+            autoplay_picked: None,
             autoplay_ready: false,
             autoplay_wants_fetch: false,
             autoplay_stale: false,
@@ -857,6 +862,8 @@ impl Shell {
             artists_view: Default::default(),
             playlist_detail: Default::default(),
             search_query: String::new(),
+            recent_chip_hover: None,
+            link_page: None,
             settings_query: String::new(),
             search_view: Default::default(),
             menu: None,
@@ -1020,7 +1027,7 @@ impl Shell {
             open_at_login: crate::autostart::current(),
             update_status: crate::updates::UpdateStatus::Idle,
             update_notice: Default::default(),
-            closed_size: None,
+            closed_bounds: None,
             tray_host: (true, None),
             #[cfg(target_os = "linux")]
             app_menu,
@@ -1109,6 +1116,7 @@ impl Shell {
         self.autoplay.lock().unwrap().reset();
         self.autoplay_rows.clear();
         self.autoplay_context = 0;
+        self.autoplay_picked = None;
         self.autoplay_ready = false;
         self.autoplay_stale = false;
         self.autoplay_refreshed_from = None;

@@ -1,0 +1,111 @@
+diff -ruN a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1327,6 +1327,9 @@
+     /// frame's hitboxes at that point (not the last mouse position, which can lag the platform's
+     /// hit test).
+     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>);
++    /// The callback answers where the window control areas were in the last frame, for a platform
++    /// that places its own pop-ups (caption tooltips, snap layouts) by them.
++    fn on_window_control_bounds(&self, _callback: Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>) {}
+     fn on_close(&self, callback: Box<dyn FnOnce()>);
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+diff -ruN a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2324,6 +2324,21 @@
+                     .unwrap_or(None)
+             })
+         });
++        platform_window.on_window_control_bounds({
++            let mut cx = cx.to_async();
++            Box::new(move || {
++                handle
++                    .update(&mut cx, |_, window, _cx| {
++                        window
++                            .rendered_frame
++                            .window_control_hitboxes
++                            .iter()
++                            .map(|(area, hitbox)| (*area, hitbox.bounds))
++                            .collect()
++                    })
++                    .unwrap_or_default()
++            })
++        });
+         platform_window.on_move_tab_to_new_window({
+             let mut cx = cx.to_async();
+             Box::new(move || {
+diff -ruN a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -105,6 +105,7 @@
+             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
+             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
+             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
++            WM_GETTITLEBARINFOEX => self.handle_title_bar_info_msg(handle, wparam, lparam),
+             WM_PAINT => self.handle_paint_msg(handle),
+             WM_CLOSE => self.handle_close_msg(),
+             WM_DESTROY => self.handle_destroy_msg(handle),
+@@ -1062,6 +1063,39 @@
+         drag_area
+     }
+ 
++    /// Windows places its caption pop-ups (the buttons' tooltips, Snap layouts over Maximize) by the
++    /// caption button rectangles it reads here. Its own answer assumes a standard title bar, which
++    /// puts them over the app's buttons where they take the clicks, so the drawn buttons' bounds
++    /// replace it.
++    fn handle_title_bar_info_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++        let mut callback = self.state.callbacks.window_control_bounds.take()?;
++        let controls = callback();
++        self.state.callbacks.window_control_bounds.set(Some(callback));
++        let result = unsafe { DefWindowProcW(handle, WM_GETTITLEBARINFOEX, wparam, lparam) };
++        if lparam.0 == 0 {
++            return Some(result.0);
++        }
++        let info = unsafe { &mut *(lparam.0 as *mut TITLEBARINFOEX) };
++        let scale_factor = self.state.scale_factor.get();
++        let device = |x: Pixels, y: Pixels| {
++            let mut point = POINT { x: (x.as_f32() * scale_factor).round() as i32, y: (y.as_f32() * scale_factor).round() as i32 };
++            unsafe { ClientToScreen(handle, &mut point).ok().log_err() };
++            point
++        };
++        for (area, bounds) in controls {
++            // indices of TITLEBARINFOEX: 2 minimize, 3 maximize, 5 close
++            let index = match area {
++                WindowControlArea::Min => 2,
++                WindowControlArea::Max => 3,
++                WindowControlArea::Close => 5,
++                WindowControlArea::Drag => continue,
++            };
++            let (top_left, bottom_right) = (device(bounds.left(), bounds.top()), device(bounds.right(), bounds.bottom()));
++            info.rgrect[index] = RECT { left: top_left.x, top: top_left.y, right: bottom_right.x, bottom: bottom_right.y };
++        }
++        Some(result.0)
++    }
++
+     /// A pointer move with no button held, in client pixels, for hover only.
+     fn dispatch_hover_move(&self, x: f32, y: f32) {
+         let Some(mut func) = self.state.callbacks.input.take() else { return };
+diff -ruN a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -413,6 +413,7 @@
+     pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
+     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
+     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
++    pub(crate) window_control_bounds: Cell<Option<Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>>>,
+     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+ }
+ 
+@@ -1040,6 +1041,10 @@
+             .set(Some(callback));
+     }
+ 
++    fn on_window_control_bounds(&self, callback: Box<dyn FnMut() -> Vec<(WindowControlArea, Bounds<Pixels>)>>) {
++        self.0.state.callbacks.window_control_bounds.set(Some(callback));
++    }
++
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+         self.0
+             .state

@@ -87,7 +87,7 @@ impl Shell {
             return true;
         }
         self.close_roundup(cx);
-        self.closed_size = Some(window.bounds().size);
+        self.closed_bounds = Some(window.window_bounds());
         self.main_window = None;
         self.set_window_shown(false, cx);
         // The window and its GPU atlas go away. Its images are rebuilt when it opens again.
@@ -108,8 +108,8 @@ impl Shell {
             self.main_window = None;
         }
         let shell = cx.entity();
-        let size = self.closed_size;
-        cx.defer(move |cx| crate::open_main_window(shell, size, cx));
+        let was = self.closed_bounds;
+        cx.defer(move |cx| crate::open_main_window(shell, was, cx));
     }
 
     /// Whether a tray host is present, for Settings. It's checked off the UI thread at most every

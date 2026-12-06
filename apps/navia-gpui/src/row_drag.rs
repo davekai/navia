@@ -125,7 +125,6 @@ pub struct RowDrag {
     follow: Option<Slide>,
     /// The first frame after lifting, when visible rows slide from their own places.
     fresh: bool,
-    /// for the floating copy's width.
     pub item: Bounds<Pixels>,
     pub count: usize,
     /// Rows from here on can be lifted but not dropped among, such as the queue's Autoplay section.

@@ -13,7 +13,6 @@ use navia_core::reporting::PlayThreshold;
 use crate::color::{ACCENT_PRESETS, hex_to_hue, hue_to_hex, is_hex, parse_hex};
 use crate::eq_model::OUTPUT_DEFAULT;
 
-/// for Settings > About.
 pub const LICENSE_URL: &str = "https://github.com/davekai/navia/blob/main/LICENSE";
 
 /// refreshed when devices change.
@@ -571,7 +570,7 @@ impl Shell {
         self.settings_field(TextTarget::DiscordAddress, "discord-address", "https://music.example.org", 240.0, enabled, cx)
     }
 
-    /// while empty and not being typed in: a status line and a text button that opens the field. hidden for External sources.
+    /// the Discord address row. while empty and not being typed in, a status line and a text button that opens the field. hidden for External sources.
     fn discord_address_row(&mut self, blocked: Option<&'static str>, cx: &mut Context<Self>) -> Option<SettingRow> {
         use navia_integrations::art::{CoverSource, PublicAddressError, parse_public_address};
         let t = self.theme;
@@ -965,7 +964,6 @@ impl Shell {
         SettingRow::new(&t, tr("Server"), Some(hint), false, Some(actions))
     }
 
-    /// with sharing off on the server, says why.
     fn shares_row(&mut self, cx: &mut Context<Self>) -> SettingRow {
         let t = self.theme;
         if !self.sharing_on() {

@@ -136,7 +136,7 @@ impl Shell {
         let mut row = div().flex().flex_row().flex_wrap().gap(t.s(RECENT_CHIP_GAP)).px(t.s(m.gutter));
         for (ix, query) in queries.iter().enumerate() {
             let (go, gone) = (query.clone(), query.clone());
-            let main = div().id(("recent-search", ix)).child(query.clone()).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+            let main = div().id(("recent-search", ix)).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 let q = go.clone();
                 this.history_changed(|db| db.remember_search(&q), cx);
                 this.set_page_field(q, cx);
@@ -147,7 +147,13 @@ impl Shell {
                 let q = gone.clone();
                 this.history_changed(|db| db.forget_search(&q), cx);
             }));
-            row = row.child(crate::ui::filter_chip_hover_remove(&t, format!("recent-chip-{ix}"), main, remove));
+            let hovered = self.recent_chip_hover == Some(ix);
+            let chip = crate::ui::filter_chip_hover_remove(&t, ("recent-chip", ix), query.clone().into(), hovered, main, remove).on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let next = if *on { Some(ix) } else if this.recent_chip_hover == Some(ix) { None } else { return };
+                this.recent_chip_hover = next;
+                cx.notify();
+            }));
+            row = row.child(chip);
         }
         row.into_any_element()
     }
@@ -225,7 +231,7 @@ impl Shell {
         match &row.item {
             Opened::Artist(_) => self.navigate(Route::Artist(key), cx),
             Opened::Album(_) => self.navigate(Route::Album(key), cx),
-            Opened::Song(i) => self.play_as_radio(*i, false, cx),
+            Opened::Song(i) => self.play_alone(*i, cx),
             Opened::Playlist(_) => self.navigate(Route::Playlist(key), cx),
             Opened::Genre(g) => self.open_genre(g.clone(), cx),
         }

@@ -82,6 +82,7 @@ impl CoreLibrary {
                         }
                     }),
                     import::Progress::Lookups { done, of } => set(&|run| run.phase = ImportPhase::LookingUp(done, of)),
+                    import::Progress::Settled { .. } => return,
                 }
                 this.send(CoreEvent::Refreshed);
             })
@@ -197,7 +198,7 @@ pub struct SourceState {
 }
 
 impl CoreLibrary {
-    fn spotify_reader(&self) -> Option<Spotify> {
+    pub(super) fn spotify_reader(&self) -> Option<Spotify> {
         Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, Some(self.db.clone())).ok().map(|s| self.with_spotify_account(s))
     }
 

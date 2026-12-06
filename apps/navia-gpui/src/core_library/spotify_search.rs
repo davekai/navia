@@ -1,6 +1,6 @@
 //! public playlists in Search through the connected Spotify account
-//! (`navia_core::playlist_import::public`): a search a moment after typing stops, and one
-//! playlist opened with the library's songs. saving one is the import (`import_playlists`).
+//! (`navia_core::playlist_import::public`): a search a moment after typing stops, and a
+//! playlist page opened with the library's songs. saving one is the import (`import_playlists`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use navia_core::deezer::Deezer;
 use navia_core::playlist_import::public::{self, Found, Opened};
-use navia_core::playlist_import::spotify_library::{FoundPlaylist, LibraryError};
+use navia_core::playlist_import::ImportError;
+use navia_core::playlist_import::spotify_library::FoundPlaylist;
 
 use super::spotify_connect::signed_in;
 use super::{CoreLibrary, external_allowed};
@@ -32,7 +33,7 @@ struct State {
     /// `wanted` failed then.
     search_failed: Option<Instant>,
     /// each opened playlist's answer and when it came.
-    opened: HashMap<String, (Result<Opened, LibraryError>, Instant)>,
+    opened: HashMap<String, (Result<Opened, ImportError>, Instant)>,
     /// every playlist a search showed, by id, so an opened one has its head while it's read.
     seen: HashMap<String, FoundPlaylist>,
     opening: Vec<String>,
@@ -161,16 +162,21 @@ impl CoreLibrary {
         }
         let id = id.to_string();
         with(|s| s.opening.push(id.clone()));
-        let (this, library, db) = (self.clone(), self.spotify_library(), self.db.clone());
+        let (this, spotify, db) = (self.clone(), self.spotify_reader(), self.db.clone());
         self.rt.spawn(async move {
             let early_this = this.clone();
             let early_id = id.clone();
-            let opened = public::open(&db, Deezer::shared(), &library, &id, |o| {
-                with(|s| s.opened.insert(early_id.clone(), (Ok(o.clone()), Instant::now())));
-                changed();
-                early_this.send(CoreEvent::Refreshed);
-            })
-            .await;
+            let opened = match spotify {
+                Some(spotify) => {
+                    public::open(&db, Deezer::shared(), &spotify, &id, |o| {
+                        with(|s| s.opened.insert(early_id.clone(), (Ok(o.clone()), Instant::now())));
+                        changed();
+                        early_this.send(CoreEvent::Refreshed);
+                    })
+                    .await
+                }
+                None => Err(ImportError::Connection("couldn't start the Spotify reader".into())),
+            };
             with(|s| {
                 s.opening.retain(|o| *o != id);
                 s.opened.retain(|_, (_, at)| at.elapsed() < KEEP);
@@ -193,7 +199,7 @@ impl CoreLibrary {
     }
 
     /// what's known of an opened public playlist: `None` while its first answer is on its way.
-    pub fn spotify_playlist_opened(&self, id: &str) -> Option<Result<Opened, LibraryError>> {
+    pub fn spotify_playlist_opened(&self, id: &str) -> Option<Result<Opened, ImportError>> {
         with(|s| s.opened.get(id).map(|(answer, _)| answer.clone()))
     }
 }
@@ -205,7 +211,7 @@ mod tests {
     #[test]
     fn a_failed_open_is_not_asked_again_until_the_retry_time() {
         let mut state = State::default();
-        let failed = |ago: Duration| (Err(LibraryError::SignedOut), Instant::now() - ago);
+        let failed = |ago: Duration| (Err(ImportError::NotFound), Instant::now() - ago);
         state.opened.insert("p".into(), failed(Duration::ZERO));
         assert!(state.open_settled("p"), "a page that rebuilds on the failure must not ask again at once");
         state.opened.insert("p".into(), failed(RETRY + Duration::from_secs(1)));

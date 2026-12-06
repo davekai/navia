@@ -55,7 +55,7 @@ pub struct LyricsState {
     moving: Option<LyricMove>,
     rooms: Vec<f32>,
     frame: f32,
-    /// its risen words drop back together (`motion::lyric_fall`).
+    /// the line whose risen words drop back together, and since when (`motion::lyric_fall`).
     fall: Option<(usize, Instant)>,
     /// a gap marker grows in over `LYRIC_MOVE` from then.
     became: Option<Instant>,
@@ -170,7 +170,7 @@ fn blur_level_of(css: f32) -> f32 {
     (BLUR_LEVELS - 1) as f32
 }
 
-/// so the sweep moves every frame instead of in steps.
+/// the song position between player updates, so the sweep moves every frame instead of in steps.
 #[derive(Default)]
 struct LyricClock {
     anchor: f32,
@@ -924,7 +924,7 @@ impl Shell {
         let fill = ((position_ms - start) / (end - start)).clamp(0.0, 1.0);
         let grow = self.lyrics_view.became.map_or(1.0, |at| motion::progress(now.saturating_duration_since(at).as_secs_f32(), motion::LYRIC_MOVE));
         let vis = motion::cubic_bezier(motion::EASE_OUT, grow);
-        // so the next line comes in on an empty row
+        // the gap closes a little before its end, so the next line comes in on an empty row
         let pop_end = end - LYRIC_GAP_POP_LEAD * 1000.0;
         let secs = |ms: f32| ms / 1000.0;
         let swell = ((secs(position_ms) - secs(pop_end) + LYRIC_GAP_POP + LYRIC_GAP_SWELL) / LYRIC_GAP_SWELL).clamp(0.0, 1.0);

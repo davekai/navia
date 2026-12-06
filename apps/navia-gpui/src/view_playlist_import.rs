@@ -111,6 +111,9 @@ pub struct ImportDialog {
     account_asked: bool,
 }
 
+/// how often a running sync's count is read again.
+const SYNC_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct SourceWatch {
     pub updates: HashMap<String, Option<String>>,
@@ -118,6 +121,9 @@ pub struct SourceWatch {
     pub syncs: HashMap<String, Option<String>>,
     pub said: HashMap<String, String>,
     pub marks: HashMap<SharedString, ImportMode>,
+    /// playlists (and `LIKED_KEY`) whose last sync the listener started failed, until the next one.
+    pub failed: HashSet<String>,
+    pub ticking: bool,
 }
 
 pub fn link_service(text: &str) -> Option<Service> {
@@ -148,6 +154,18 @@ pub fn import_error_text(e: &ImportError) -> String {
         ImportError::Unreadable(why) => trf("Couldn’t read this playlist: {reason}", &[("reason", why)]),
         other => other.to_string(),
     }
+}
+
+/// [`import_error_text`] for a playlist page, where a service that can't be reached is said in words.
+pub fn page_error_text(e: &ImportError, service: Service) -> String {
+    match e {
+        ImportError::Connection(_) | ImportError::Deezer(_) => read_failed_text(service),
+        e => import_error_text(e),
+    }
+}
+
+pub fn read_failed_text(service: Service) -> String {
+    trf("Couldn’t read this playlist on {service}. Try again later.", &[("service", service.name())])
 }
 
 pub fn found_text(found: usize, total: usize) -> String {
@@ -387,8 +405,12 @@ impl Shell {
         }
         let (updating, results): (HashSet<String>, HashMap<String, String>) = lib.with_sources(|s| (s.updating.clone(), s.updates.iter().map(|(id, r)| (id.clone(), update_text(r))).collect()));
         let done: Vec<(String, Option<String>)> = self.source_watch.updates.iter().filter(|(id, _)| !updating.contains(*id) && results.contains_key(*id)).map(|(id, key)| (id.clone(), key.clone())).collect();
+        let failed: HashSet<String> = lib.with_sources(|s| s.updates.iter().filter(|(_, r)| r.is_err()).map(|(id, _)| id.clone()).collect());
         for (id, key) in done {
             self.source_watch.updates.remove(&id);
+            if failed.contains(&id) {
+                self.source_watch.failed.insert(id.clone());
+            }
             if self.source_watch.update_all.is_some() {
                 continue;
             }
@@ -420,15 +442,70 @@ impl Shell {
 
     pub fn update_source(&mut self, playlist_id: String, key: Option<String>, cx: &mut Context<Self>) {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
+        self.source_watch.failed.remove(&playlist_id);
         self.source_watch.updates.insert(playlist_id.clone(), key);
         lib.update_from_source(playlist_id);
+        self.tick_sync_lines(cx);
         cx.notify();
+    }
+
+    pub fn sync_running(&self, key: &str) -> bool {
+        let Some(lib) = self.core.as_ref().map(|c| &c.lib) else { return false };
+        self.source_watch.syncs.contains_key(key) || self.source_watch.updates.contains_key(key) || lib.two_way_busy(key)
+    }
+
+    /// why a sync's menu rows are off while it runs.
+    pub fn sync_held(&self, key: &str, service: &str) -> Option<SharedString> {
+        self.sync_running(key).then(|| trf("Syncing with {service}…", &[("service", service)]).into())
+    }
+
+    pub fn sync_count_line(&self, key: &str, service: &str, text: String) -> AnyElement {
+        let t = self.theme;
+        if self.sync_running(key) {
+            let words = match navia_core::playlist_import::progress::of(key).filter(|c| c.of > 0) {
+                Some(c) => trf("Syncing with {service}… {progress}", &[("service", service), ("progress", &trf("{have} of {total}", &[("have", &fmt_int(c.done as i64)), ("total", &fmt_int(c.of as i64))]))]),
+                None => trf("Syncing with {service}…", &[("service", service)]),
+            };
+            return div().flex().flex_row().items_center().gap(t.s(IMPORT_STATUS_GAP)).child(crate::ui::spinner(&t, "sync-count-spin", IMPORT_SPINNER, t.t1())).child(words).into_any_element();
+        }
+        if self.source_watch.failed.contains(key) {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s(IMPORT_STATUS_GAP))
+                .child(icon(&t, "warning-circle-fill", IMPORT_STATUS_ICON, crate::theme::danger_ink()))
+                .child(trf("Couldn’t sync with {service}. Try again.", &[("service", service)]))
+                .into_any_element();
+        }
+        div().child(text).into_any_element()
+    }
+
+    pub fn tick_sync_lines(&mut self, cx: &mut Context<Self>) {
+        if self.source_watch.ticking {
+            return;
+        }
+        self.source_watch.ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(SYNC_POLL).await;
+            let going = this.update(cx, |shell, cx| {
+                let going = !shell.source_watch.syncs.is_empty() || !shell.source_watch.updates.is_empty() || shell.sync_running(crate::core_library::spotify_connect::LIKED_KEY);
+                shell.source_watch.ticking = going;
+                cx.notify();
+                going
+            });
+            if !matches!(going, Ok(true)) {
+                return;
+            }
+        })
+        .detach();
     }
 
     fn update_all_sources(&mut self, cx: &mut Context<Self>) {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
         let ids: Vec<String> = lib.synced_playlists().into_iter().map(|i| i.playlist_id).collect();
         for id in &ids {
+            self.source_watch.failed.remove(id);
             self.source_watch.updates.insert(id.clone(), Some(String::new()));
         }
         self.source_watch.update_all = Some(ids);
@@ -440,7 +517,10 @@ impl Shell {
     pub fn set_import_mode(&mut self, playlist_id: String, name: String, service: Service, mode: ImportMode, cx: &mut Context<Self>) {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
         match mode {
-            ImportMode::Once => lib.set_syncing(&playlist_id, false),
+            ImportMode::Once => {
+                self.source_watch.failed.remove(&playlist_id);
+                lib.set_syncing(&playlist_id, false);
+            }
             ImportMode::Sync => {
                 if lib.two_way(&playlist_id) {
                     let _ = lib.set_two_way(&playlist_id, false);
@@ -474,14 +554,16 @@ impl Shell {
         let two_way = spotify && lib.two_way(playlist_id);
         let mode = if two_way { ImportMode::TwoWay } else if source.sync { ImportMode::Sync } else { ImportMode::Once };
         let service = source.service;
+        let held = self.sync_held(playlist_id, service.name());
         let mut rows = Vec::new();
         let (id, name) = (playlist_id.to_string(), name.to_string());
         if two_way {
             rows.push(self.spotify_sync_row(&id, key.clone()));
         } else if source.sync {
-            let busy = self.source_watch.updates.contains_key(&id) || lib.with_sources(|s| s.updating.contains(&id));
             let label = trf("Update from {service}", &[("service", service.name())]);
-            if busy {
+            if let Some(why) = held.clone() {
+                rows.push(MenuRow::held(label, Some(ImportMode::Sync.glyph(false)), None, why));
+            } else if lib.with_sources(|s| s.updating.contains(&id)) {
                 rows.push(MenuRow::plain_off(label));
             } else {
                 let (id, key) = (id.clone(), key.clone());
@@ -492,6 +574,9 @@ impl Shell {
         let choices = modes
             .into_iter()
             .map(|next| {
+                if let Some(why) = held.clone() {
+                    return MenuRow::held(next.label(), None, Some(next == mode), why);
+                }
                 let (id, name) = (id.clone(), name.clone());
                 MenuRow::check(next.label(), next == mode, move |this, cx| {
                     if next != mode {
@@ -503,7 +588,10 @@ impl Shell {
         rows.push(MenuRow::submenu(trf("Sync with {service}", &[("service", service.name())]), mode.glyph(false), Submenu { lead: Vec::new(), items: choices, find: None, empty: None }));
         if source.sync {
             let (id, name) = (id.clone(), name.clone());
-            rows.push(MenuRow::plain(tr("Stop Syncing"), move |this, cx| this.set_import_mode(id.clone(), name.clone(), service, ImportMode::Once, cx)));
+            rows.push(match held {
+                Some(why) => MenuRow::held(tr("Stop Syncing"), None, None, why),
+                None => MenuRow::plain(tr("Stop Syncing"), move |this, cx| this.set_import_mode(id.clone(), name.clone(), service, ImportMode::Once, cx)),
+            });
         }
         if spotify {
             rows.push(self.spotify_open_row(&source.source_id));

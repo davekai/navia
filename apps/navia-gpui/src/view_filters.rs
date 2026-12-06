@@ -351,7 +351,7 @@ impl Shell {
         if f.end_in_more && f.is_filtering() {
             rows.push(MenuRow::Divider);
             rows.push(MenuRow::plain(tr("Clear All"), move |this, cx| this.clear_page_filters(page, cx)));
-            if page == FilterPage::Songs {
+            if page == FilterPage::Songs && self.saves_smart_playlists() {
                 rows.push(if can_save { MenuRow::plain(tr("Save as Smart Playlist"), |this, cx| this.save_filters_as_smart(cx)) } else { MenuRow::plain_off(tr("Save as Smart Playlist")) });
             }
         }
@@ -381,7 +381,7 @@ impl Shell {
         let any = f.is_filtering();
         let can_save = any && !f.state.unfinished();
         let open_id = f.open;
-        let saves = page == FilterPage::Songs;
+        let saves = page == FilterPage::Songs && self.saves_smart_playlists();
 
         // Measure each chip up front so the line can fold what doesn't fit.
         let mut widths = Vec::with_capacity(candidates.len());

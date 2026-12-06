@@ -627,7 +627,6 @@ impl SearchSize {
         t.s(2.0 * pad + gap + glyph) + text_width_app(cx, placeholder, t.text(text), FontWeight::NORMAL).ceil()
     }
 
-    /// its clear button's size (`SEARCH_CLEAR*`).
     pub fn clear(self) -> f32 {
         match self {
             SearchSize::Toolbar => SEARCH_CLEAR,
@@ -1233,9 +1232,9 @@ pub fn swap_on<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current
     (Swapping { shown, leaving }, ticker)
 }
 
-pub fn swap_layer(content: impl IntoElement, shown: f32, zoom: f32, incoming: bool) -> Div {
-    let (opacity, scale) = if incoming { (shown, zoom + (1.0 - zoom) * shown) } else { (1.0 - shown, 1.0) };
-    div().absolute().inset_0().when(scale != 1.0, |d| d.paint_scale(scale)).when(opacity < 1.0, |d| d.opacity(opacity.clamp(0.0, 1.0))).child(content)
+pub fn swap_layer(content: impl IntoElement, shown: f32, incoming: bool) -> Div {
+    let opacity = if incoming { shown } else { 1.0 - shown };
+    div().absolute().inset_0().when(opacity < 1.0, |d| d.opacity(opacity.clamp(0.0, 1.0))).child(content)
 }
 
 pub fn view_swap<K: Clone + PartialEq + 'static>(id: impl Into<ElementId>, current: &K) -> (Swapping<K>, AnyElement) {
@@ -1982,18 +1981,25 @@ pub fn filter_chip_pair(t: &Theme, main: Stateful<Div>, remove: Stateful<Div>) -
     div().flex().flex_row().items_center().flex_none().h(t.s(CHIP_H)).rounded_full().bg(t.chip_on()).text_color(t.on_chip()).child(main.pr(t.s(CHIP_GAP))).child(remove)
 }
 
-pub fn filter_chip_hover_remove(t: &Theme, group: impl Into<SharedString>, main: Stateful<Div>, remove: Stateful<Div>) -> Div {
-    let group = group.into();
-    let (gap, pad) = (t.s(CHIP_GAP), t.s(CHIP_PAD));
+/// a chip whose X shows only while `hovered`, over the end of its label, which then ends sooner in
+/// "…": hover never changes the width and nothing is kept empty at rest. the caller tracks the
+/// hover, since a hover style can't move layout. `main` is the chip's own button, the label is
+/// laid in it, and a long label ends in "…" at `RECENT_CHIP_MAX_W`.
+pub fn filter_chip_hover_remove(t: &Theme, id: impl Into<ElementId>, label: SharedString, hovered: bool, main: Stateful<Div>, remove: Stateful<Div>) -> Stateful<Div> {
+    let pad = t.s(CHIP_PAD);
     let x_w = t.s(CHIP_PAD + CHIP_GLYPH);
+    // the hidden copy sizes the chip, the shown one is laid over it and makes room for the X on hover.
+    let sizer = div().invisible().min_w(px(0.0)).truncate().child(label.clone());
+    let shown = div().absolute().top_0().bottom_0().left(pad).right(if hovered { x_w } else { pad }).flex().items_center().child(div().w_full().truncate().child(label));
     div()
-        .group(group.clone())
+        .id(id)
         .relative()
         .flex()
         .flex_row()
         .items_center()
         .flex_none()
         .h(t.s(CHIP_H))
+        .max_w(t.s(RECENT_CHIP_MAX_W))
         .rounded_full()
         .text_size(t.text(TEXT_SM))
         .font_weight(FontWeight::MEDIUM)
@@ -2002,8 +2008,8 @@ pub fn filter_chip_hover_remove(t: &Theme, group: impl Into<SharedString>, main:
         .shadow(glass_edge())
         .text_color(t.t1())
         .child(hover_fill(HoverShape::Pill, t.glass_hover(), t.glass_press()))
-        .child(main.h_full().flex().items_center().pl(pad).pr(gap))
-        .child(div().flex_none().h_full().w(x_w).opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(remove))
+        .child(main.relative().h_full().min_w(px(0.0)).flex().items_center().px(pad).child(sizer).child(shown))
+        .child(div().absolute().top_0().bottom_0().right_0().w(x_w).opacity(if hovered { 1.0 } else { 0.0 }).child(remove))
 }
 
 pub fn filter_chip_hover_x(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -2233,7 +2239,6 @@ pub fn cover_label(t: &Theme, label: impl Into<SharedString>, at: LabelAt, style
     }
 }
 
-/// so counting numbers don't shift.
 pub fn tabular_figures() -> gpui::FontFeatures {
     gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

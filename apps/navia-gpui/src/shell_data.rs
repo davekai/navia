@@ -137,7 +137,7 @@ impl Shell {
     /// the server has nothing.
     pub fn start_song_radio(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         if self.core.is_some() {
-            self.play_as_radio(song_ix, true, cx);
+            self.play_as_radio(song_ix, cx);
             return;
         }
         let artist = self.song_peek(song_ix).and_then(|s| self.artist_named(&s.artist).map(|a| a.id.clone()));
@@ -152,7 +152,17 @@ impl Shell {
         }
     }
 
-    pub fn play_as_radio(&mut self, song_ix: u32, announce: bool, cx: &mut Context<Self>) {
+    pub fn play_alone(&mut self, song_ix: u32, cx: &mut Context<Self>) {
+        self.play_source = None;
+        let before = self.core.as_ref().map(|c| c.pq.context());
+        self.play_songs(vec![song_ix], 0, false, cx);
+        let after = self.core.as_ref().map(|c| c.pq.context());
+        if after != before {
+            self.autoplay_picked = after;
+        }
+    }
+
+    fn play_as_radio(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         if self.player.shuffle {
             self.toggle_shuffle(cx);
         }
@@ -171,7 +181,7 @@ impl Shell {
             return;
         }
         self.radio_pending = Some(self.plays);
-        self.core_start_radio(crate::core_player::RadioSeed::Song { id: song.id.to_string(), play: self.plays, announce }, cx);
+        self.core_start_radio(crate::core_player::RadioSeed::Song { id: song.id.to_string(), play: self.plays }, cx);
     }
 
     pub fn open_genre(&mut self, genre: SharedString, cx: &mut Context<Self>) {
@@ -520,6 +530,22 @@ impl Shell {
             cx.notify();
             return;
         }
+        if matches!(route, Route::Browse | Route::Search)
+            && let Some(key) = navia_core::playlist_import::public::link_key(field)
+        {
+            field.clear();
+            let key = SharedString::from(key);
+            self.link_page = Some(key.clone());
+            if route == Route::Browse {
+                self.navigate(Route::SpotifyPlaylist(key), cx);
+            } else {
+                self.replace_search_route(Route::SpotifyPlaylist(key));
+                self.reset_page_state();
+            }
+            self.invalidate_page();
+            cx.notify();
+            return;
+        }
         match (route, now_empty) {
             // The first letter is a real history step. Emptying the field goes back to Browse.
             (Route::Browse, false) => self.replace_search_route(Route::Search),
@@ -638,7 +664,6 @@ impl Shell {
                 } else if let Some(id) = other.strip_prefix("cover-remove:") {
                     self.remove_playlist_image(id.to_string(), cx);
                 } else if let Some(y) = other.strip_prefix("pagescroll+").and_then(|v| v.parse::<f32>().ok()) {
-                    // for screenshots of rows further down.
                     self.page.state.scroll_by(px(y));
                 } else if let Some(q) = other.strip_prefix("search:") {
                     self.search_query = q.replace('_', " ");
@@ -778,7 +803,7 @@ struct PlaylistTintEntry {
     tint: Option<Srgb>,
     /// Whether a worker has answered at least once, so `tint: None` means no art rather than unknown.
     answered: bool,
-    /// so a read from before an upload can't land after it.
+    /// counts uploads, so a read from before an upload can't land after it.
     generation: u64,
     retry_at: Instant,
     failures: u32,

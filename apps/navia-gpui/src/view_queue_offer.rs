@@ -10,7 +10,7 @@ use crate::shell::Shell;
 use crate::theme::size::*;
 use crate::ui::{hover_track, icon, ink, ink_button};
 
-/// its end control, and what the label does when clicked.
+/// a chip's end control, and what the label does when clicked.
 enum ChipEnd {
     /// A text button, like Stop.
     Text(SharedString),

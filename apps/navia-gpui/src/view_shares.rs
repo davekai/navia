@@ -238,7 +238,6 @@ impl Shell {
         }
     }
 
-    /// or Save while editing.
     pub fn share_submit(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let Some(dialog) = self.shares.dialog.as_mut() else { return };

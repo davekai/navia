@@ -2,7 +2,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString, div};
 use navia_core::playlist_import::Service;
-use navia_core::playlist_import::public::{Opened, OpenedRow};
+use navia_core::playlist_import::public::{Opened, OpenedRow, page_source};
 use navia_core::playlist_import::spotify_library::FoundPlaylist;
 
 use crate::focus::FocusStop;
@@ -29,14 +29,15 @@ impl Shell {
         lib.open_spotify_playlist(id);
         let opened = match lib.spotify_playlist_opened(id) {
             Some(Ok(opened)) => opened,
-            Some(Err(_)) => {
-                return vec![Shell::plain_block(|this, _, _, _| this.empty_state("warning-circle-regular", tr("Couldn’t read this playlist on Spotify. Try again later."), "", false).into_any_element())];
+            Some(Err(e)) => {
+                let said = crate::view_playlist_import::page_error_text(&e, page_source(id).0);
+                return vec![Shell::plain_block(move |this, _, _, _| this.empty_state("warning-circle-regular", said.clone(), "", false).into_any_element())];
             }
             None => {
                 let found = lib.spotify_playlist_seen(id);
                 let mut blocks = Vec::new();
                 if let Some(found) = found {
-                    let pending = Opened { playlist: found, total: 0, song_ids: Vec::new(), settled: false, rows: Vec::new() };
+                    let pending = Opened { service: page_source(id).0, playlist: found, total: 0, song_ids: Vec::new(), settled: false, rows: Vec::new() };
                     blocks.push(Shell::plain_block(move |this, layout, _, cx| this.render_spotify_playlist_head(&pending, 0, layout, cx)));
                     blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
                 }
@@ -44,6 +45,13 @@ impl Shell {
                 return blocks;
             }
         };
+        if self.link_page.as_ref() == Some(id) {
+            // a pasted link is kept in Recent Searches as the playlist's name.
+            self.link_page = None;
+            if let Err(e) = lib.db.remember_search(&opened.playlist.name) {
+                eprintln!("navia: search history: {e}");
+            }
+        }
         let rowids: Vec<(String, u32)> = opened.song_ids.iter().filter_map(|id| lib.db.song_rowids(std::slice::from_ref(id)).ok()?.first().map(|r| (id.clone(), *r))).collect();
         let songs: Vec<u32> = rowids.iter().map(|(_, r)| *r).collect();
         self.core_preload_rows(&songs);
@@ -92,8 +100,13 @@ impl Shell {
             let meta = if length > 0 { format!("{available} • {}", long_duration(length)) } else { available };
             info = info.child(div().mt(t.s(HEAD_META_GAP)).child(meta));
         }
-        let link = crate::view_spotify_account::spotify_link(&p.id);
-        let line = self.source_line(Service::Spotify, false, &p.owner_name, p.owner_picture.as_deref(), None, layout).id("spotify-source-line").cursor_pointer().on_click(move |_, _, cx| cx.open_url(&link));
+        let line = self.source_line(opened.service, false, &p.owner_name, p.owner_picture.as_deref(), None, layout).id("spotify-source-line");
+        let line = if opened.service == Service::Spotify {
+            let link = crate::view_spotify_account::spotify_link(&p.id);
+            line.cursor_pointer().on_click(move |_, _, cx| cx.open_url(&link))
+        } else {
+            line
+        };
         info = info.child(div().mt(t.s(crate::theme::size::SHEET_LABEL_GAP)).child(line));
         let mut info = info.into_any_element();
         if !p.description.is_empty() {
@@ -110,7 +123,8 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let songs = self.page.lists.get(list).cloned().unwrap_or_default();
         let has_songs = !songs.is_empty();
-        let saved = self.core.as_ref().and_then(|c| navia_core::playlist_import::sync::imported_from(&c.lib.db, Service::Spotify, &p.id)).map(|s| s.playlist_id);
+        let (service, source_id) = page_source(&p.id);
+        let saved = self.core.as_ref().and_then(|c| navia_core::playlist_import::sync::imported_from(&c.lib.db, service, source_id)).map(|s| s.playlist_id);
         let saving = self.spotify_saving.as_ref().is_some_and(|(id, _)| *id == p.id);
         let save = match saved {
             Some(playlist_id) => text_button(&t, "spotify-go", "playlist-regular", tr("Go to Playlist"), true).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Playlist(playlist_id.clone().into()), cx))),
@@ -118,12 +132,12 @@ impl Shell {
                 let (id, name) = (p.id.clone(), p.name.clone());
                 text_button(&t, "spotify-save", "plus-fill", tr("Save"), has_songs && !saving).when(has_songs && !saving, |d| {
                     d.stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        let rows = [(ImportMode::Once, tr("Makes a copy")), (ImportMode::Sync, tr("Adds what’s new on Spotify"))]
+                        let rows = [(ImportMode::Once, Some(tr("Makes a copy"))), (ImportMode::Sync, (service == Service::Spotify).then(|| tr("Adds what’s new on Spotify")))]
                             .into_iter()
                             .map(|(mode, detail)| {
                                 let (id, name) = (id.clone(), name.clone());
                                 let action: crate::view_menu::MenuAction = std::rc::Rc::new(move |this: &mut Shell, cx: &mut Context<Shell>| this.save_spotify_playlist(id.clone(), name.clone(), mode, cx));
-                                MenuRow::detailed(mode.label(), Some(detail.into()), false, false, Some(action))
+                                MenuRow::detailed(mode.label(), detail.map(Into::into), false, false, Some(action))
                             })
                             .collect();
                         this.open_toolbar_menu(rows, event, cx);
@@ -131,9 +145,10 @@ impl Shell {
                 })
             }
         };
-        let (menu_songs, name, source_id) = (songs.as_ref().clone(), SharedString::from(p.name.clone()), p.id.clone());
+        let (menu_songs, name, spotify_id) = (songs.as_ref().clone(), SharedString::from(p.name.clone()), (service == Service::Spotify).then(|| p.id.clone()));
         let more = icon_button(&t, "spotify-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-            let rows = vec![this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone()), this.spotify_open_row(&source_id)];
+            let mut rows = vec![this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone())];
+            rows.extend(spotify_id.as_deref().map(|id| this.spotify_open_row(id)));
             this.open_toolbar_menu(rows, event, cx);
         }));
         div()
@@ -152,16 +167,17 @@ impl Shell {
     pub fn public_playlist_menu_rows(&mut self, p: &FoundPlaylist) -> Vec<MenuRow> {
         let fetch_id = p.id.clone();
         let fetch: crate::view_menu::PickedSongs = std::rc::Rc::new(move |this, act, cx| this.with_public_songs(fetch_id.clone(), act, cx));
-        let saved = self.core.as_ref().and_then(|c| navia_core::playlist_import::sync::imported_from(&c.lib.db, Service::Spotify, &p.id)).map(|s| s.playlist_id);
+        let (service, source_id) = page_source(&p.id);
+        let saved = self.core.as_ref().and_then(|c| navia_core::playlist_import::sync::imported_from(&c.lib.db, service, source_id)).map(|s| s.playlist_id);
         let save = match saved {
             Some(playlist_id) => MenuRow::item(tr("Go to Playlist"), "playlist-regular", move |this, cx| this.navigate(Route::Playlist(playlist_id.clone().into()), cx)),
             None => {
-                let items = [(ImportMode::Once, tr("Makes a copy")), (ImportMode::Sync, tr("Adds what’s new on Spotify"))]
+                let items = [(ImportMode::Once, Some(tr("Makes a copy"))), (ImportMode::Sync, (service == Service::Spotify).then(|| tr("Adds what’s new on Spotify")))]
                     .into_iter()
                     .map(|(mode, detail)| {
                         let (id, name) = (p.id.clone(), p.name.clone());
                         let action: crate::view_menu::MenuAction = std::rc::Rc::new(move |this: &mut Shell, cx: &mut Context<Shell>| this.save_spotify_playlist(id.clone(), name.clone(), mode, cx));
-                        MenuRow::detailed(mode.label(), Some(detail.into()), false, false, Some(action))
+                        MenuRow::detailed(mode.label(), detail.map(Into::into), false, false, Some(action))
                     })
                     .collect();
                 MenuRow::submenu(tr("Save"), "plus-fill", crate::view_menu::Submenu { lead: Vec::new(), items, find: None, empty: None })
@@ -174,7 +190,7 @@ impl Shell {
                 fetch: Some(fetch),
                 playable: Some(true),
                 downloads: false,
-                tail: vec![MenuRow::Divider, save, self.spotify_open_row(&p.id)],
+                tail: [MenuRow::Divider, save].into_iter().chain((service == Service::Spotify).then(|| self.spotify_open_row(&p.id))).collect(),
                 ..crate::view_menu::SongList::new(source)
             },
         )
@@ -207,7 +223,8 @@ impl Shell {
                         act(this, songs, cx);
                     }
                 }
-                _ => this.show_toast(tr("Couldn’t read this playlist on Spotify. Try again later."), cx),
+                Some(Err(e)) => this.show_toast(crate::view_playlist_import::page_error_text(&e, page_source(&id).0), cx),
+                None => this.show_toast(crate::view_playlist_import::read_failed_text(page_source(&id).0), cx),
             });
         })
         .detach();
@@ -219,7 +236,8 @@ impl Shell {
             return;
         }
         self.spotify_saving = Some((id.clone(), name));
-        lib.import_playlists(vec![(Service::Spotify, id, mode.keep())], None);
+        let (service, source_id) = page_source(&id);
+        lib.import_playlists(vec![(service, source_id.to_string(), mode.keep())], None);
         self.invalidate_page();
         cx.notify();
     }

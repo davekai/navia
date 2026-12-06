@@ -283,6 +283,8 @@ impl Shell {
             format!("{} • {} • {}", songs_and_length(p.song_count, p.duration_s), if p.public { tr("Public") } else { tr("Private") }, trf("By {owner}", &[("owner", &p.owner)]))
         };
         let meta = format!("{meta}{}", self.download_status_line(CollectionKind::Playlist, &p.id).unwrap_or_default());
+        let service = self.core.as_ref().and_then(|c| c.lib.playlist_source(&p.id)).map_or("", |s| s.service.name());
+        let meta = self.sync_count_line(&p.id, service, meta);
         let mut info = div().mt(t.s(HEAD_META_GAP)).flex().flex_row().flex_wrap().items_center().gap_x(t.s(12.0)).gap_y(t.s(6.0)).child(meta).when(p.smart, |d| d.child(self.smart_rules_pill(p, cx))).into_any_element();
         if let Some(source) = self.render_import_source_line(&p.id, layout) {
             info = div().child(info).child(div().mt(t.s(SHEET_LABEL_GAP)).child(source)).into_any_element();
@@ -474,7 +476,7 @@ impl Shell {
                     })))
                     .child(divider(&t))
                     .child(icon_button(&t, "playlist-filter", tr("Filter"), "funnel-simple-regular", filter != SongFilter::All).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        let rows = this.song_filter_rows(filter, |this, f| this.playlist_detail.filter = f);
+                        let rows = this.song_filter_rows(filter, &SongFilter::EVERY, |this, f| this.playlist_detail.filter = f);
                         this.open_toolbar_menu(rows, event, cx);
                     }))),
             )

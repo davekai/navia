@@ -479,8 +479,8 @@ impl Shell {
         if self.window_shown || self.mini.is_open() || self.main_window != Some(main) {
             return;
         }
-        if let Ok(size) = main.update(cx, |_, window, _| window.bounds().size) {
-            self.closed_size = Some(size);
+        if let Ok(was) = main.update(cx, |_, window, _| window.window_bounds()) {
+            self.closed_bounds = Some(was);
         }
         main.update(cx, |_, window, _| window.remove_window()).ok();
         self.main_window = None;

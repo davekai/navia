@@ -32,7 +32,7 @@ impl Shell {
         self.up_next_len() + unfed
     }
 
-    /// Whether a song from Search is waiting for its radio, which comes before Autoplay.
+    /// Whether a Song Radio is still loading. Autoplay waits for it.
     pub fn radio_waiting(&self) -> bool {
         self.radio_pending == Some(self.plays)
     }
@@ -115,7 +115,10 @@ impl Shell {
             self.autoplay_rows.clear();
             self.autoplay_ready = false;
         }
+        let picked = self.autoplay_picked == Some(context);
         let queue = self.player.queue.clone();
+        let playing = self.player.queue.get(self.player.queue_pos).copied();
+        let list_left = self.list_songs_left();
         let may_fetch = self.prefs.autoplay && self.player.station.is_none() && !self.radio_waiting() && (self.queue_view_showing() || self.own_songs_left() <= 2);
         let (lib, tx, state) = (core.lib.clone(), core.events.clone(), self.autoplay.clone());
         cx.background_executor()
@@ -125,18 +128,25 @@ impl Shell {
                 {
                     state.lock().unwrap().heard_taken(taken);
                 }
+                let playing = playing.and_then(|r| lib.autoplay_taken(&[r]).into_iter().next()).map(|(_, t)| t.id);
                 let found = lib.autoplay_taken(&chosen);
                 let ids: Vec<&str> = chosen.iter().filter_map(|r| found.iter().find(|(f, _)| f == r).map(|(_, t)| t.id.as_str())).collect();
                 let (fetch, wants, mode, wait) = {
                     let mut s = state.lock().unwrap();
                     // the Navia mode's setting, play log and song details.
                     s.attach(lib.db.clone());
+                    if picked {
+                        s.picked(context);
+                    }
                     s.set_context(context, ids.into_iter());
+                    if may_fetch && s.wanted_fetch().is_some() {
+                        s.anchor_on_heard(playing.as_deref());
+                    }
                     let wanted = s.wanted_fetch();
                     if let Some(seeds) = wanted.as_ref().filter(|_| may_fetch) {
                         s.begin_fetch(seeds);
                     }
-                    (wanted.clone().filter(|_| may_fetch), wanted.is_some() && !may_fetch, s.mode(), s.fetch_wait())
+                    (wanted.clone().filter(|_| may_fetch), wanted.is_some() && !may_fetch, s.mode(), s.fetch_wait(list_left))
                 };
                 if let Some(seeds) = fetch {
                     let answers = lib.autoplay_answers(&seeds, mode, wait);
@@ -217,9 +227,8 @@ impl Shell {
         }
         let Some(row) = self.autoplay_rows.first().copied() else { return };
         let ended = self.player.status == navia_core::audio::player::PlayerStatus::Stopped && self.player.queue_pos + 1 == self.player.queue.len();
-        // Before the plan is final its songs are a stand-in from the anchor artist. One plays if the
-        // context already ended, but none is lined up ahead of the plan.
-        if !self.autoplay_ready && !ended {
+        // Only a sealed plan's song plays, even when the list has ended.
+        if !self.autoplay_ready {
             return;
         }
         let Some(core) = self.core.as_mut() else { return };

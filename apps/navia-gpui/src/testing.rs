@@ -35,7 +35,6 @@ pub enum ScriptAction {
     /// in tokens, through the same clamp as a drag.
     DockWidth(f32),
     DockReset,
-    /// without a pointer.
     DockDrag(bool),
     Report,
     /// Minimizes (`hidden=1`) or shows (`hidden=0`) the window through the platform's visibility path.

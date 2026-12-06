@@ -36,10 +36,9 @@ pub struct NewPlaylist {
 
 /// slots: the cover as it is (Edit Details only), the user's own picture, then the styles.
 pub struct CoverRow {
-    /// comes first and starts chosen.
     current: Option<SharedString>,
     pub slot: usize,
-    /// and a count that restarts the slide.
+    /// the slot the slide starts from, and a count that restarts the slide.
     from: usize,
     moves: usize,
     /// the user's own picture and its preview.
@@ -51,7 +50,6 @@ pub struct CoverRow {
 }
 
 impl CoverRow {
-    /// with `current`, it starts on the cover as it is; otherwise on the first style.
     pub fn new(current: Option<SharedString>) -> Self {
         let slot = if current.is_some() { 0 } else { 1 };
         Self { current, slot, from: slot, moves: 0, image: None, art: Vec::new(), title: String::new(), px: 0 }
@@ -110,12 +108,13 @@ impl Shell {
     }
 
     pub fn new_playlist_rows(&self) -> Vec<MenuRow> {
-        vec![
-            MenuRow::item(tr("New Playlist"), "playlist-regular", |this, cx| this.open_new_playlist(cx)),
-            MenuRow::item(tr("New Smart Playlist"), "lightning-fill", |this, cx| this.navigate(Route::SmartEditor(None), cx)),
-            MenuRow::Divider,
-            self.import_playlists_row(),
-        ]
+        let mut rows = vec![MenuRow::item(tr("New Playlist"), "playlist-regular", |this, cx| this.open_new_playlist(cx))];
+        if self.saves_smart_playlists() {
+            rows.push(MenuRow::item(tr("New Smart Playlist"), "lightning-fill", |this, cx| this.navigate(Route::SmartEditor(None), cx)));
+        }
+        rows.push(MenuRow::Divider);
+        rows.push(self.import_playlists_row());
+        rows
     }
 
     pub fn open_new_playlist(&mut self, cx: &mut Context<Self>) {
@@ -163,7 +162,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// its pictures are freed with the next frame's garbage.
+    /// closes the new playlist sheet. its pictures are freed with the next frame's garbage.
     pub fn close_new_playlist(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(dialog) = self.new_playlist.take() else { return false };
         if let Some(row) = dialog.covers {
@@ -289,7 +288,6 @@ impl Shell {
         if self.cover_row().is_some_and(|row| slot == row.upload_slot()) { self.pick_cover_row_image(cx) } else { self.set_cover_slot(slot, cx) }
     }
 
-    /// while no field has the keyboard.
     pub fn cover_row_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let Some((slot, slots)) = self.cover_row().map(|row| (row.slot, row.slots())) else { return false };
         let to = match key {
@@ -381,7 +379,6 @@ impl Shell {
         self.lyrics_view.garbage.extend(old);
     }
 
-    /// with its arrow buttons and the pager under it.
     pub fn render_cover_row(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.refresh_cover_art();
         let t = self.theme;

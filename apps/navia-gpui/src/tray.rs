@@ -45,7 +45,7 @@ mod imp {
     struct Item {
         state: TrayState,
         tx: UnboundedSender<TrayCommand>,
-        /// for hosts that look the name up there.
+        /// the folder holding the icon, for hosts that look the name up there.
         theme_path: String,
         /// Picks the pixmap fallback. The white mark on a dark panel, the black one on a light panel.
         dark_panel: bool,
@@ -58,7 +58,7 @@ mod imp {
     /// dropped, which would load the app icon instead.
     const ICON_NAME: &str = "com.davekai.Navia.tray-symbolic";
     const SYMBOLIC: &[u8] = include_bytes!("../assets/tray/com.davekai.Navia.tray-symbolic.svg");
-    /// so KDE's icon loader accepts the folder as a theme.
+    /// the folder's index, so KDE's icon loader accepts the folder as a theme.
     const INDEX_THEME: &[u8] = b"[Icon Theme]\nName=hicolor\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=64\nMinSize=8\nMaxSize=512\nType=Scalable\n";
 
     /// Writes the symbolic icon loose in a folder for GTK and in a hicolor layout for KDE.

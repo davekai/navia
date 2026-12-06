@@ -90,32 +90,44 @@ fn change_text(c: &Counts) -> String {
     if parts.is_empty() { tr("no changes").to_string() } else { parts.join(", ") }
 }
 
-fn done_text(r: &UpdateReport, two_way: bool) -> String {
+fn done_text(r: &UpdateReport, name: &str, two_way: bool) -> String {
     let here = if r.received.is_empty() { Counts { added: r.added, ..Default::default() } } else { r.received };
     if here.is_empty() && r.sent.is_empty() {
         return tr("Already in sync with Spotify").to_string();
     }
-    if !two_way {
-        return trf("Updated from Spotify: {here}", &[("here", &change_text(&here))]);
+    let mut parts = Vec::new();
+    if !here.is_empty() {
+        parts.push(if two_way && !r.sent.is_empty() { trf("{changes} here", &[("changes", &change_text(&here))]) } else { change_text(&here) });
     }
-    trf("Synced with Spotify: {here} here, {there} on Spotify", &[("here", &change_text(&here)), ("there", &change_text(&r.sent))])
+    if !r.sent.is_empty() {
+        parts.push(trf("{changes} on Spotify", &[("changes", &change_text(&r.sent))]));
+    }
+    synced_text(name, &parts)
+}
+
+/// "Liked Songs synced: 412 added, 197 not in the library."
+fn synced_text(name: &str, parts: &[String]) -> String {
+    trf("{name} synced: {changes}.", &[("name", name), ("changes", &parts.join(", "))])
 }
 
 fn liked_text(r: &LikedReport) -> String {
     let mut parts = Vec::new();
     if r.starred > 0 {
-        parts.push(trn("{count} song added to your favorites", "{count} songs added to your favorites", r.starred));
+        parts.push(trn("{count} added", "{count} added", r.starred));
     }
     if r.unstarred > 0 {
-        parts.push(trn("{count} song removed from your favorites", "{count} songs removed from your favorites", r.unstarred));
+        parts.push(trn("{count} removed", "{count} removed", r.unstarred));
     }
     if r.liked > 0 {
-        parts.push(trn("{count} song liked on Spotify", "{count} songs liked on Spotify", r.liked));
+        parts.push(trn("{count} liked on Spotify", "{count} liked on Spotify", r.liked));
     }
     if r.unliked > 0 {
-        parts.push(trn("{count} song unliked on Spotify", "{count} songs unliked on Spotify", r.unliked));
+        parts.push(trn("{count} unliked on Spotify", "{count} unliked on Spotify", r.unliked));
     }
-    if parts.is_empty() { tr("Liked Songs and your favorites already match").to_string() } else { parts.join(", ") }
+    if r.not_in_library > 0 {
+        parts.push(trn("{count} not in the library", "{count} not in the library", r.not_in_library));
+    }
+    if parts.is_empty() { tr("Liked Songs and your favorites already match").to_string() } else { synced_text(tr("Liked Songs"), &parts) }
 }
 
 fn busy_text(until_ms: i64) -> String {
@@ -292,13 +304,15 @@ impl Shell {
     }
 
     pub fn spotify_sync_row(&mut self, playlist_id: &str, key: Option<String>) -> MenuRow {
-        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return MenuRow::plain_off(tr("Sync Now")) };
+        if self.core.is_none() {
+            return MenuRow::plain_off(tr("Sync Now"));
+        }
         let label = tr("Sync Now");
         if !self.spotify_connected() {
             return MenuRow::disabled(label, ImportMode::TwoWay.glyph(false), tr("Connect Spotify in Settings first."));
         }
-        if lib.two_way_busy(playlist_id) || self.source_watch.syncs.contains_key(playlist_id) {
-            return MenuRow::plain_off(label);
+        if let Some(why) = self.sync_held(playlist_id, "Spotify") {
+            return MenuRow::held(label, Some(ImportMode::TwoWay.glyph(false)), None, why);
         }
         let id = playlist_id.to_string();
         MenuRow::item(label, ImportMode::TwoWay.glyph(false), move |this, cx| this.spotify_sync_now(id.clone(), key.clone(), cx))
@@ -312,7 +326,7 @@ impl Shell {
     pub fn spotify_liked_rows(&mut self, key: Option<String>) -> Vec<MenuRow> {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return Vec::new() };
         let on = self.spotify_connected();
-        let busy = lib.two_way_busy(crate::core_library::spotify_connect::LIKED_KEY);
+        let held = self.sync_held(crate::core_library::spotify_connect::LIKED_KEY, "Spotify");
         let mode = lib.liked_mode();
         let current = match mode {
             LikedMode::Off => None,
@@ -323,8 +337,8 @@ impl Shell {
         if let Some(current) = current {
             rows.push(if !on {
                 MenuRow::disabled(tr("Sync Now"), current.glyph(false), tr("Connect Spotify in Settings first."))
-            } else if busy {
-                MenuRow::plain_off(tr("Sync Now"))
+            } else if let Some(why) = held.clone() {
+                MenuRow::held(tr("Sync Now"), Some(current.glyph(false)), None, why)
             } else {
                 let key = key.clone();
                 MenuRow::item(tr("Sync Now"), current.glyph(false), move |this, cx| this.spotify_merge_liked(None, false, key.clone(), cx))
@@ -335,7 +349,10 @@ impl Shell {
             .map(|next| {
                 let (next, key) = (*next, key.clone());
                 let label = next.liked_label();
-                if !on || busy {
+                if let Some(why) = held.clone().filter(|_| on) {
+                    return MenuRow::held(label, None, Some(Some(next) == current), why);
+                }
+                if !on {
                     return MenuRow::plain_off(label);
                 }
                 MenuRow::check(label, Some(next) == current, move |this, cx| {
@@ -353,7 +370,10 @@ impl Shell {
         rows.push(MenuRow::submenu(trf("Sync with {service}", &[("service", "Spotify")]), current.unwrap_or(ImportMode::Once).glyph(false), Submenu { lead: Vec::new(), items: choices, find: None, empty: None }));
         if current.is_some() {
             let key = key.clone();
-            rows.push(MenuRow::plain(tr("Stop Syncing"), move |this, cx| this.spotify_merge_liked(Some(LikedMode::Off), false, key.clone(), cx)));
+            rows.push(match held {
+                Some(why) => MenuRow::held(tr("Stop Syncing"), None, None, why),
+                None => MenuRow::plain(tr("Stop Syncing"), move |this, cx| this.spotify_merge_liked(Some(LikedMode::Off), false, key.clone(), cx)),
+            });
         }
         rows.push(self.spotify_open_row(navia_core::playlist_import::spotify::LIKED_SONGS));
         rows
@@ -365,6 +385,7 @@ impl Shell {
             (_, true) => lib.set_liked_mode(LikedMode::Off, true),
             (Some(LikedMode::Off), _) => {
                 lib.set_liked_mode(LikedMode::Off, false);
+                self.source_watch.failed.remove(crate::core_library::spotify_connect::LIKED_KEY);
                 self.tell(key, tr("Liked Songs won’t sync with Spotify anymore").to_string(), cx);
                 cx.notify();
                 return;
@@ -373,13 +394,17 @@ impl Shell {
             (None, _) => lib.merge_liked_now(),
         }
         self.spotify_ui.liked_key = Some(key);
+        self.source_watch.failed.remove(crate::core_library::spotify_connect::LIKED_KEY);
+        self.tick_sync_lines(cx);
         cx.notify();
     }
 
     pub fn spotify_sync_now(&mut self, playlist_id: String, key: Option<String>, cx: &mut Context<Self>) {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
+        self.source_watch.failed.remove(&playlist_id);
         self.source_watch.syncs.insert(playlist_id.clone(), key);
         lib.sync_two_way(playlist_id);
+        self.tick_sync_lines(cx);
         cx.notify();
     }
 
@@ -389,9 +414,13 @@ impl Shell {
         for (id, key) in pending {
             if let Some(outcome) = lib.take_two_way_outcome(&id) {
                 self.source_watch.syncs.remove(&id);
+                let name = self.playlists_full.iter().find(|p| p.id.as_ref() == id).map_or_else(|| lib.playlist_source(&id).map(|s| s.name).unwrap_or_default(), |p| p.name.to_string());
                 let text = match outcome {
-                    Ok(r) => done_text(&r, lib.two_way(&id)),
-                    Err(e) => update_error_text(&e),
+                    Ok(r) => done_text(&r, &name, lib.two_way(&id)),
+                    Err(e) => {
+                        self.source_watch.failed.insert(id.clone());
+                        update_error_text(&e)
+                    }
                 };
                 self.tell(key, text, cx);
             }
@@ -402,7 +431,10 @@ impl Shell {
             let key = self.spotify_ui.liked_key.take().flatten();
             let text = match outcome {
                 Ok(r) => liked_text(&r),
-                Err(e) => liked_error_text(&e),
+                Err(e) => {
+                    self.source_watch.failed.insert(crate::core_library::spotify_connect::LIKED_KEY.to_string());
+                    liked_error_text(&e)
+                }
             };
             self.tell(key, text, cx);
         }

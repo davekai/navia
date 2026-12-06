@@ -150,6 +150,11 @@ impl MenuRow {
         Self::new_item(label.into(), Some(icon), None, Some(reason.into()), None, false)
     }
 
+    /// a row off for now, saying why, with its icon or check kept.
+    pub fn held(label: impl Into<SharedString>, icon: Option<&'static str>, checked: Option<bool>, reason: SharedString) -> Self {
+        Self::new_item(label.into(), icon, checked, Some(reason), None, false)
+    }
+
     /// A row with an optional `detail` line, a check, and a spinner while `busy`. Without `action` the row is disabled
     /// and the detail says why.
     pub fn detailed(label: impl Into<SharedString>, detail: Option<SharedString>, checked: bool, busy: bool, action: Option<MenuAction>) -> Self {
@@ -218,8 +223,9 @@ pub struct MenuState {
     pub sub: Option<SubmenuState>,
     /// The output device menu. Its rows are rebuilt in place when the device list changes.
     pub outputs: bool,
+    /// opened from the sidebar's Playlists heading, which keeps its "+" shown meanwhile.
     pub from_heading: bool,
-    /// so only the latest close timer acts.
+    /// counts submenu close timers, so only the latest acts.
     sub_close: u64,
     /// Where the menu and each row were last drawn, for placing submenus.
     bounds: Rc<RefCell<Bounds<Pixels>>>,
@@ -480,7 +486,7 @@ impl Shell {
         MenuRow::item(tr("Play"), "play-regular", play)
     }
 
-    /// for songs with no list around them: they become the queue.
+    /// the Play row for songs with no list around them: they become the queue.
     pub fn play_songs_row(songs: &[u32]) -> MenuRow {
         let songs = songs.to_vec();
         Self::play_row_item(move |this, cx| this.play_songs(songs.clone(), 0, false, cx))
@@ -633,7 +639,7 @@ impl Shell {
         rows
     }
 
-    /// for several songs each acts on all of them; `name` starts a new playlist's name.
+    /// the quick rows for songs. for several songs each acts on all of them, `name` starts a new playlist's name.
     fn song_quick_rows(&self, songs: &[u32], name: SharedString, with_favorite: bool) -> Vec<MenuRow> {
         let one = songs.len() == 1;
         let n = crate::i18n::fmt_int(songs.len() as i64);

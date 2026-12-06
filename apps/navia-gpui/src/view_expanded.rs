@@ -108,9 +108,9 @@ impl Shell {
             };
             let mut panel = div().relative().size_full().child(swap_ticker);
             if let Some(old) = leaving {
-                panel = panel.child(crate::ui::swap_layer(panel_of(self, old), shown, crate::theme::motion::VIEW_ZOOM, false));
+                panel = panel.child(crate::ui::swap_layer(panel_of(self, old), shown, false));
             }
-            let panel = panel.child(crate::ui::swap_layer(panel_of(self, view), shown, crate::theme::motion::VIEW_ZOOM, true));
+            let panel = panel.child(crate::ui::swap_layer(panel_of(self, view), shown, true));
             let area = if stacked {
                 let switcher = self.render_view_switcher(SWITCHER_CELL_W, fg, cx);
                 let switcher = self.with_lyric_layer_button(switcher, cx);

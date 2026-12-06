@@ -254,6 +254,12 @@ impl Shell {
         cx.notify();
     }
 
+    /// false once the server is known not to be Navidrome, the only server that saves smart playlists.
+    /// sample data has no server, so it offers them.
+    pub fn saves_smart_playlists(&self) -> bool {
+        self.core.as_ref().is_none_or(|core| core.lib.saves_smart_playlists())
+    }
+
     /// The editor's Cancel, Save As and Save in the top bar. For someone else's playlist, Save As is the main action.
     pub fn render_smart_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -266,11 +272,12 @@ impl Shell {
         let others = self.smart_is_others();
         let cancel = glass_action(&t, "smart-cancel").occlude().child(tr("Cancel")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.smart_leave(cx)));
         let save_as_enabled = self.smart_rules_blocked().is_none();
-        let save_as = existing.then(|| {
+        let saves = self.saves_smart_playlists();
+        let save_as = (existing && saves).then(|| {
             let button = if others { primary_action(&t, "smart-save-as", save_as_enabled) } else { glass_action(&t, "smart-save-as").when(!save_as_enabled, |d| d.opacity(DISABLED_OPACITY)) };
             button.occlude().child(tr("Save As\u{2026}")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.smart_save_as(cx)))
         });
-        let save = (!others).then(|| {
+        let save = (!others && saves).then(|| {
             let enabled = self.smart_blocked().is_none();
             let label = if self.smart.saving { tr("Saving\u{2026}") } else { tr("Save") };
             primary_action(&t, "smart-save", enabled).occlude().child(label).stop(&t).on_click(cx.listener(|this, _, _, cx| this.smart_save(cx)))
@@ -379,7 +386,6 @@ impl Shell {
         div().w(layout.main_width).px(t.s(m.gutter)).child(content).into_any_element()
     }
 
-    /// for someone else's playlist, a note that saving makes a copy.
     fn render_smart_name(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         self.smart_run_if_dirty(cx);
@@ -760,7 +766,6 @@ impl Shell {
         div().w(layout.main_width).px(t.s(gutter)).text_color(t.t2()).child(text).into_any_element()
     }
 
-    /// for script steps that add inside it.
     fn smart_last_group(&self) -> Option<u64> {
         self.smart.state.rows.iter().rev().find_map(|r| matches!(r, Row::Group { .. }).then(|| r.key()))
     }

@@ -78,6 +78,7 @@ pub struct WordGlow {
     pub width: f32,
 }
 
+/// the rolling word's even and odd letters in two images each, so a letter reaching over its neighbor (a kerned
 /// pair) is drawn whole: sharp ones and their halos, both over the sprite's columns `x0..x0 + width` at its full
 /// height (device pixels).
 #[derive(Clone)]
@@ -234,7 +235,7 @@ impl RowFill {
     }
 }
 
-/// so a long fade can't cost hundreds of strips.
+/// the most steps a sweep's fade is drawn in, so a long fade can't cost hundreds of strips.
 pub const LYRIC_SWEEP_STEPS_MAX: usize = 40;
 
 pub fn lit_share(timed: Option<f32>) -> f32 {

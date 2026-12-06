@@ -612,6 +612,7 @@ impl Shell {
     }
 
     /// the lifted row of a table drag, without its pill, rule, links or buttons (they'd share ids with the source row).
+    /// `compact`: the Songs page's one-line rows.
     pub fn lifted_row_copy(&mut self, song_ix: u32, compact: bool, layout: &Layout) -> AnyElement {
         let t = self.theme;
         let Some(song) = self.song_at(song_ix) else { return div().into_any_element() };
@@ -828,7 +829,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Replaces the queue with a page's list and plays from one position. On Search a song starts a radio instead.
+    /// Replaces the queue with a page's list and plays from one position. On Search a song plays alone.
     pub fn play_page_list(&mut self, list: usize, pos: usize, shuffle: bool, cx: &mut Context<Self>) {
         let Some(songs) = self.page.lists.get(list).cloned() else { return };
         if self.route == crate::pages::Route::Search
@@ -837,7 +838,7 @@ impl Shell {
             if let Some(song) = self.song_at(song_ix) {
                 self.opened_from_search(navia_core::library::search_history::OpenedKind::Song, &song.id, cx);
             }
-            self.play_as_radio(song_ix, false, cx);
+            self.play_alone(song_ix, cx);
             return;
         }
         if let Some(source) = self.page.list_sources.get(list).cloned().flatten() {

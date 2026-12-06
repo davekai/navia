@@ -54,7 +54,6 @@ pub fn start(lib: &Arc<CoreLibrary>, events: UnboundedSender<CoreEvent>) -> Opti
 }
 
 impl Shell {
-    /// for the Output menu.
     pub fn airplay_outputs(&self) -> Vec<AirPlayOutput> {
         self.core.as_ref().and_then(|c| c.airplay.as_ref()).map(|a| a.outputs()).unwrap_or_default()
     }

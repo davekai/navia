@@ -43,7 +43,6 @@ impl TimeLeft {
         if self.days > 0 { trf("{days}d {clock}", &[("days", &self.days.to_string()), ("clock", &clock)]) } else { clock }
     }
 
-    /// for lists shared with library albums.
     pub fn tag(&self) -> String {
         (if self.out { tr("Out now") } else { tr("Upcoming") }).to_string()
     }

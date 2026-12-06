@@ -107,7 +107,7 @@ pub enum CoreEvent {
 #[derive(Clone, Debug)]
 pub enum RadioSeed {
     Artist(String),
-    Song { id: String, play: u64, announce: bool },
+    Song { id: String, play: u64 },
 }
 
 struct RowEntry {
@@ -1083,7 +1083,7 @@ impl Shell {
                 self.refresh_synced(cx);
                 self.refresh_downloads(cx);
             }
-            CoreEvent::RadioReady { seed: RadioSeed::Song { id, play, announce }, rows } => self.core_radio_after(id, play, announce, rows, cx),
+            CoreEvent::RadioReady { seed: RadioSeed::Song { id, play }, rows } => self.core_radio_after(id, play, rows, cx),
             CoreEvent::RadioReady { seed: RadioSeed::Artist(id), rows } => {
                 self.clear_toast();
                 if rows.is_empty() {
@@ -1126,6 +1126,8 @@ impl Shell {
             CoreEvent::RemoteReady => {
                 self.top_song_cache.clear();
                 self.similar_cache.clear();
+                // a Liked Songs merge may have changed the favorites.
+                self.core_refresh_starred(cx);
                 if let Some(library) = self.library.clone() {
                     self.playlists_full = library.playlist_details();
                 }
@@ -1669,9 +1671,7 @@ impl Shell {
     pub fn core_start_radio(&mut self, seed: RadioSeed, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let (lib, tx) = (core.lib.clone(), core.events.clone());
-        if !matches!(seed, RadioSeed::Song { announce: false, .. }) {
-            self.show_toast_for(tr("Finding similar songs"), Duration::from_secs(20), cx);
-        }
+        self.show_toast_for(tr("Finding similar songs"), Duration::from_secs(20), cx);
         cx.background_executor()
             .spawn(async move {
                 let rows = match &seed {
@@ -1683,19 +1683,15 @@ impl Shell {
             .detach();
     }
 
-    fn core_radio_after(&mut self, id: String, play: u64, announce: bool, rows: Vec<u32>, cx: &mut Context<Self>) {
+    fn core_radio_after(&mut self, id: String, play: u64, rows: Vec<u32>, cx: &mut Context<Self>) {
         let live = self.radio_pending == Some(play) && self.plays == play;
         if self.radio_pending == Some(play) {
             self.radio_pending = None;
         }
-        if announce {
-            self.dismiss_toast(tr("Finding similar songs"));
-        }
+        self.dismiss_toast(tr("Finding similar songs"));
         if live && rows.is_empty() {
             self.no_song_radio.insert(id.into());
-            if announce {
-                self.show_toast(tr("The server has no similar songs for that one"), cx);
-            }
+            self.show_toast(tr("The server has no similar songs for that one"), cx);
         }
         let ended = self.player.status == PlayerStatus::Stopped && self.player.queue_pos + 1 == self.player.queue.len();
         let Some(core) = self.core.as_mut().filter(|_| live && !rows.is_empty() && self.player.station.is_none()) else {
@@ -2172,6 +2168,7 @@ impl Shell {
                 let on = !self.private_mode;
                 self.set_private_mode(on, cx);
             }
+            "retry" => self.core_retry_connection(cx),
             "offline" => {
                 let on = !self.offline_switch;
                 self.set_offline_switch(on, cx);

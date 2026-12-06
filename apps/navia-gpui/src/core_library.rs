@@ -164,6 +164,8 @@ pub struct CoreLibrary {
     share_downloads: AtomicBool,
     /// What the server allows for playlist images. `None` until connected.
     image_support: Mutex<Option<PlaylistImageSupport>>,
+    /// whether the server is Navidrome, `None` until connected.
+    navidrome: Mutex<Option<bool>>,
     /// Server answers such as top songs, similar songs and artist info, by artist id.
     remote: Arc<Mutex<Remote>>,
     /// Playlists whose songs were fetched this run, so each is fetched only once.
@@ -175,7 +177,8 @@ pub struct CoreLibrary {
     /// The play queue saved on the server.
     pub queue_sync: QueueSync,
     first_sync_done: AtomicBool,
-    retry: AtomicBool,
+    /// a retry asked for. kept until a check takes it, so one asked mid-check isn't lost.
+    retry: tokio::sync::Notify,
     /// a page's refresh is under way.
     refreshing: AtomicBool,
     /// each change sends `CoreEvent::SyncProgress`.
@@ -244,6 +247,7 @@ impl CoreLibrary {
             can_share: AtomicBool::new(false),
             share_downloads: AtomicBool::new(false),
             image_support: Mutex::new(None),
+            navidrome: Mutex::new(None),
             remote: Arc::default(),
             opened_playlists: Mutex::new(HashSet::new()),
             placeholder_covers: Mutex::default(),
@@ -252,7 +256,7 @@ impl CoreLibrary {
             features: OnceLock::new(),
             queue_sync,
             first_sync_done: AtomicBool::new(false),
-            retry: AtomicBool::new(false),
+            retry: tokio::sync::Notify::new(),
             refreshing: AtomicBool::new(false),
             sync_watch,
             import: Arc::default(),
@@ -294,6 +298,7 @@ impl CoreLibrary {
             this.share_downloads.store(user.and_then(|u| u.download_role).unwrap_or(false), Ordering::Relaxed);
             this.can_share.store(this.client.shares().await.is_ok(), Ordering::Relaxed);
             *this.image_support.lock().unwrap() = this.client.playlist_image_support().await.ok();
+            *this.navidrome.lock().unwrap() = this.client.is_navidrome().await.ok();
             this.load_server_lists().await;
             if let Some(features) = ServerFeatures::detect(&this.client).await {
                 let _ = this.features.set(features);
@@ -461,7 +466,7 @@ impl CoreLibrary {
                 navia_core::Error::WritesDisabled { .. } => tr("Test and read-only runs can't change playlists.").to_string(),
                 e => trf("The server didn't delete the playlist: {error}", &[("error", &e.to_string())]),
             });
-            // its download stops and its songs leave the device unless another download holds them.
+            // a deleted playlist's download stops, and its songs leave the device unless another download holds them.
             if result.is_ok() && let Err(e) = this.downloads.collection_download_off(navia_core::library::collections::CollectionKind::Playlist, &id, false) {
                 eprintln!("navia: couldn't turn off a deleted playlist's download: {e}");
             }
@@ -645,6 +650,11 @@ impl CoreLibrary {
         }
     }
 
+    /// only Navidrome saves smart playlists. offered until the server says otherwise.
+    pub fn saves_smart_playlists(&self) -> bool {
+        *self.navidrome.lock().unwrap() != Some(false)
+    }
+
     pub fn can_change_playlist_images(&self) -> bool {
         let admin = *self.admin.lock().unwrap();
         self.image_support.lock().unwrap().as_ref().is_some_and(|s| s.allowed_for(admin))
@@ -795,41 +805,54 @@ impl CoreLibrary {
     async fn wait_for_server(&self, events: &UnboundedSender<CoreEvent>) {
         let mut delay = Duration::from_secs(2);
         loop {
-            match self.client.ping().await {
-                Ok(_) => {
-                    self.downloads.set_online(true);
-                    let _ = events.unbounded_send(CoreEvent::Connected(true));
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("navia: can't reach the server: {e}");
-                    // Only once, so Cancel on the sign-in screen stays canceled.
-                    if e.is_auth_failure() && !self.login_rejected.swap(true, Ordering::Relaxed) {
-                        let _ = events.unbounded_send(CoreEvent::LoginRejected);
-                    }
-                    self.downloads.set_online(false);
-                    let _ = events.unbounded_send(CoreEvent::Connected(false));
-                }
+            if self.check(events).await {
+                self.downloads.set_online(true);
+                let _ = events.unbounded_send(CoreEvent::Connected(true));
+                return;
             }
+            self.downloads.set_online(false);
+            let _ = events.unbounded_send(CoreEvent::Connected(false));
             self.retry_wait(delay).await;
             delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
 
+    /// one connection check. a retry asked for meanwhile starts it over. a refused login asks to
+    /// sign in again, once until the next retry, so Cancel on the sign-in screen stays canceled.
+    async fn check(&self, events: &UnboundedSender<CoreEvent>) -> bool {
+        let result = loop {
+            tokio::select! {
+                result = self.client.check() => break result,
+                () = self.retry.notified() => {}
+            }
+        };
+        match result {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("navia: can't reach the server: {e}");
+                if e.is_auth_failure() && !self.login_rejected.swap(true, Ordering::Relaxed) {
+                    let _ = events.unbounded_send(CoreEvent::LoginRejected);
+                }
+                false
+            }
+        }
+    }
+
     /// Sleeps for `delay`, or until the user asks to retry now.
     async fn retry_wait(&self, delay: Duration) {
-        self.retry.store(false, Ordering::Relaxed);
-        let until = Instant::now() + delay;
-        while Instant::now() < until && !self.retry.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let _ = tokio::time::timeout(delay, self.retry.notified()).await;
     }
 
     async fn watch_connection(self: Arc<Self>, events: UnboundedSender<CoreEvent>) {
         let mut up = true;
         loop {
             self.retry_wait(if up { Duration::from_secs(30) } else { Duration::from_secs(10) }).await;
-            let reachable = self.client.ping().await.is_ok();
+            let mut reachable = self.check(&events).await;
+            if up && !reachable && !self.client.login_refused() {
+                // one failed check can be a blip, or a dead connection the next check replaces
+                self.retry_wait(Duration::from_secs(2)).await;
+                reachable = self.check(&events).await;
+            }
             if reachable != up {
                 up = reachable;
                 // Automatic downloads wait while the server is away. Coming back syncs and retries.
@@ -839,9 +862,12 @@ impl CoreLibrary {
         }
     }
 
-    /// Asks the launch wait and the monitor to try the server now.
+    /// Asks the launch wait and the monitor to try the server now. a refused login gets one more
+    /// check, and asks to sign in again if it's refused again.
     pub fn retry_connection(&self) {
-        self.retry.store(true, Ordering::Relaxed);
+        self.client.recheck_login();
+        self.login_rejected.store(false, Ordering::Relaxed);
+        self.retry.notify_one();
     }
 
     /// the offline switch. on, every server request fails at once as if it couldn't be reached,
@@ -861,14 +887,11 @@ impl CoreLibrary {
         self.db.filtered_song_order(song_order_of(sort), filter, filters, now).unwrap_or_default()
     }
 
-    /// What "Play" on an artist plays. The server's top songs, or their albums when there are none,
-    /// as is usual without Last.fm. Duplicates are removed.
+    /// the artist page's top songs, or the artist's albums when there are none.
     pub fn artist_play_rowids(&self, artist_id: &str, artist_name: &str) -> Vec<u32> {
-        // The count applies before matching against the library, so ask for plenty.
-        let top = self.rt.block_on(self.client.artist_top_songs(artist_id, artist_name, self.top_by_id(), 50)).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        let ids: Vec<String> = top.into_iter().map(|s| s.id).filter(|id| seen.insert(id.clone())).collect();
-        let rowids = self.db.song_rowids(&ids).unwrap_or_default();
+        let day = taste::local_day(taste::now_unix());
+        let ids = if external_allowed() { self.rt.block_on(navia_core::library::essentials::top_songs(&self.client, &self.db, artist_id, artist_name, self.top_by_id(), day)).unwrap_or_default() } else { Vec::new() };
+        let rowids = self.db.top_song_rows(&ids).unwrap_or_default();
         if rowids.is_empty() { self.db.artist_album_rowids(artist_id).unwrap_or_default() } else { rowids }
     }
 
@@ -1274,7 +1297,7 @@ impl CoreLibrary {
         self.db.starred_song_rowids().unwrap_or_default()
     }
 
-    /// for Discord art; skips the lookup when not needed.
+    /// the album's MusicBrainz id, for Discord art. skips the lookup when not needed.
     pub fn album_mbid(&self, album_id: &str) -> Option<String> {
         self.db.album(album_id).ok().flatten().and_then(|a| a.music_brainz_id)
     }
@@ -1387,7 +1410,7 @@ fn image_message(problem: &PlaylistImageError, removed: bool) -> String {
 /// unless `NAVIA_TEST_EXTERNAL=1`.
 /// never stored (Deezer's terms).
 pub const UPCOMING_COVER: &str = "dz:";
-/// for the page's tint, which asks without a size.
+/// the size asked for an upcoming album's cover when no size is given, as the page's tint does.
 const UPCOMING_COVER_MAX: u32 = 500;
 
 fn upcoming(album: navia_core::upcoming::UpcomingAlbum) -> Upcoming {

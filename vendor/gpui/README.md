@@ -33,6 +33,7 @@ Zed at the local wgpu, and applies the patches in `patches/`. The revisions are 
 | `28-wayland-resize-commits.patch` | No stretched frames while resizing on Wayland |
 | `29-resize-no-device-wait.patch` | Resizing without waiting for the GPU to go idle |
 | `30-shader-field.patch` | Full-surface shader fields drawn behind content |
+| `31-windows-caption-rects.patch` | Telling Windows where the drawn caption buttons are, so its tooltips and Snap layouts open below them |
 | `14-windows-set-appearance.patch` | Forcing a window's light or dark appearance on Windows |
 | `wgpu/swapchain-handover.patch` | Applied to wgpu: hands the old swapchain to the new one on resize |
 

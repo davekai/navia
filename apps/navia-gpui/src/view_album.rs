@@ -22,6 +22,20 @@ pub enum SongFilter {
     Downloaded,
 }
 
+impl SongFilter {
+    pub const EVERY: [SongFilter; 3] = [SongFilter::All, SongFilter::Favorites, SongFilter::Downloaded];
+    /// every Liked song is a favorite.
+    pub const LIKED: [SongFilter; 2] = [SongFilter::All, SongFilter::Downloaded];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SongFilter::All => tr("All Songs"),
+            SongFilter::Favorites => tr("Favorites"),
+            SongFilter::Downloaded => tr("Downloaded"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AlbumDetail {
     pub filter: SongFilter,
@@ -105,7 +119,6 @@ impl Shell {
         blocks
     }
 
-    /// its own name, or "Disc 2".
     fn render_disc_header(&mut self, disc: u32, title: Option<SharedString>, layout: &Layout) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
@@ -319,20 +332,20 @@ impl Shell {
                 this.open_toolbar_menu(rows, event, cx);
             }))))
             .child(glass_pill(&t).child(icon_button(&t, "album-filter", tr("Filter"), "funnel-simple-regular", filter != SongFilter::All).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                let rows = this.song_filter_rows(filter, |this, f| this.album_detail.filter = f);
+                let rows = this.song_filter_rows(filter, &SongFilter::EVERY, |this, f| this.album_detail.filter = f);
                 this.open_toolbar_menu(rows, event, cx);
             }))))
             .child(self.search_pill(tr("Search Album"), self.album_detail.query.clone(), cx));
         row.into_any_element()
     }
 
-    pub fn song_filter_rows(&mut self, current: SongFilter, set: impl Fn(&mut Shell, SongFilter) + 'static) -> Vec<MenuRow> {
+    pub fn song_filter_rows(&mut self, current: SongFilter, options: &[SongFilter], set: impl Fn(&mut Shell, SongFilter) + 'static) -> Vec<MenuRow> {
         let set = std::rc::Rc::new(set);
-        [(SongFilter::All, tr("All Songs")), (SongFilter::Favorites, tr("Favorites")), (SongFilter::Downloaded, tr("Downloaded"))]
-            .into_iter()
-            .map(|(f, label)| {
+        options
+            .iter()
+            .map(|&f| {
                 let set = set.clone();
-                MenuRow::check(label, current == f, move |this, cx| {
+                MenuRow::check(f.label(), current == f, move |this, cx| {
                     set(this, f);
                     this.invalidate_page();
                     cx.notify();

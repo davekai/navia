@@ -126,7 +126,7 @@ mod desktop;
 mod single_instance;
 mod global_shortcuts;
 
-use gpui::{App, AppContext, Bounds, Entity, Pixels, QuitMode, Size, TitlebarOptions, WindowAppearance, WindowBounds, WindowDecorations, WindowOptions, point, px, size};
+use gpui::{App, AppContext, Bounds, Entity, QuitMode, TitlebarOptions, WindowAppearance, WindowBounds, WindowDecorations, WindowOptions, point, px, size};
 
 fn window_size() -> (f32, f32) {
     std::env::var("NAVIA_WINDOW")
@@ -196,7 +196,7 @@ fn listen_for_activations(shell: Entity<shell::Shell>, instance: single_instance
     .detach();
 }
 
-/// while its window is closed to the tray.
+/// keeps the shell alive while its window is closed to the tray.
 struct KeepShell(#[allow(dead_code)] Entity<shell::Shell>);
 impl gpui::Global for KeepShell {}
 
@@ -219,24 +219,30 @@ fn show_unless_tray(shell: Entity<shell::Shell>, cx: &mut App) {
     .detach();
 }
 
-/// Opens the main window, at launch or from the tray. `size_was` is its size when closed,
+/// Opens the main window, at launch or from the tray. `was` is its bounds when closed,
 /// including Navia's frame margin.
-pub fn open_main_window(shell: Entity<shell::Shell>, size_was: Option<Size<Pixels>>, cx: &mut App) {
+pub fn open_main_window(shell: Entity<shell::Shell>, was: Option<WindowBounds>, cx: &mut App) {
     let (support, prefs) = {
         let s = shell.read(cx);
         (chrome::Support { blur: s.blur_detected, system_frame: s.system_frame_available, layer_shell: s.layer_shell_available }, s.prefs.clone())
     };
     let decorations = chrome::decorations(support, prefs.system_title_bar);
-    let surface = size_was.unwrap_or_else(|| {
-        let (w, h) = window_size();
-        // With client decorations the surface includes the shadow margin, so the visible window
-        // stays the requested size.
-        let margin = if decorations == WindowDecorations::Client { chrome::shadow_margin() } else { 0.0 };
-        size(px(w + margin * 2.0), px(h + margin * 2.0))
-    });
+    // A maximized window comes back maximized over its own restore size, or restoring it
+    // would keep the screen's size.
+    let (surface, maximized) = match was {
+        Some(WindowBounds::Windowed(b)) | Some(WindowBounds::Fullscreen(b)) => (b.size, false),
+        Some(WindowBounds::Maximized(b)) => (b.size, true),
+        None => {
+            let (w, h) = window_size();
+            // With client decorations the surface includes the shadow margin, so the visible window
+            // stays the requested size.
+            let margin = if decorations == WindowDecorations::Client { chrome::shadow_margin() } else { 0.0 };
+            (size(px(w + margin * 2.0), px(h + margin * 2.0)), false)
+        }
+    };
     let bounds = Bounds::centered(None, surface, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
         titlebar: Some(TitlebarOptions { title: Some(navia_core::client::APP_DISPLAY_NAME.into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
         window_decorations: Some(decorations),
         // the visible window: Wayland measures it without Navia's shadow margin, Windows without its frame.

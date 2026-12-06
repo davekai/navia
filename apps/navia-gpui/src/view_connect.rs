@@ -31,10 +31,9 @@ pub enum Field {
 pub enum Outcome {
     /// `test` is true for Test, false for Sign In.
     Checking { test: bool },
-    /// The server answered and the login worked. `line` is "<server> · <API>".
-    Connected { line: SharedString },
-    /// with no login to check.
-    Found { line: SharedString },
+    /// the server answered and the login worked. `line` is "<server> · <API>", `not_navidrome` the name of any other server.
+    Connected { line: SharedString, not_navidrome: Option<SharedString> },
+    Found { line: SharedString, not_navidrome: Option<SharedString> },
     Problem { field: Field, title: SharedString, detail: SharedString },
     /// Why this screen is up, when that isn't an error.
     Note { title: SharedString, detail: SharedString },
@@ -59,6 +58,8 @@ pub struct ConnectState {
     pub sign_in_shown: Option<crate::core_library::spotify_connect::SpotifySignIn>,
     /// until the address changes.
     pub server_line: Option<SharedString>,
+    /// the server's name when it isn't Navidrome, warned about until the address changes.
+    pub not_navidrome: Option<SharedString>,
     generation: u64,
     busy: bool,
 }
@@ -106,8 +107,8 @@ fn describe(result: Probe) -> Outcome {
     let account = |title: &str, detail: String| Outcome::Problem { field: Field::Account, title: title.to_string().into(), detail: detail.into() };
     let problem = address;
     match result {
-        Probe::Connected { server, api, .. } => Outcome::Connected { line: format!("{server} \u{b7} {api}").into() },
-        Probe::Found { server, api } => Outcome::Found { line: format!("{server} \u{b7} {api}").into() },
+        Probe::Connected { line, not_navidrome, .. } => Outcome::Connected { line: line.into(), not_navidrome: not_navidrome.map(Into::into) },
+        Probe::Found { line, not_navidrome } => Outcome::Found { line: line.into(), not_navidrome: not_navidrome.map(Into::into) },
         Probe::BadAddress => problem(tr("That isn't a web address"), tr("Use the full address, like https://music.example.org or http://192.168.1.20:4533.").to_string()),
         Probe::Refused => problem(tr("Can't reach this server"), tr("The connection was refused. Check the address and port, and that the server is running.").to_string()),
         Probe::TimedOut => problem(tr("Can't reach this server"), tr("It did not answer within 10 seconds. It may be down, or a firewall may be in the way.").to_string()),
@@ -117,7 +118,6 @@ fn describe(result: Probe) -> Outcome {
         Probe::Unreachable { detail } => problem(tr("Can't reach this server"), unreachable_detail(detail)),
         Probe::WrongLogin => account(tr("Wrong username or password"), tr("The server rejected this login (error 40).").to_string()),
         Probe::TokenUnsupported => account(tr("This server refused the sign-in method"), tr("It doesn't accept token sign-in (error 41), which is the only way Navia signs in.").to_string()),
-        Probe::NotNavidrome { name } => problem(tr("This is not a Navidrome server"), trf("It answered as {name}. Navia only works with Navidrome.", &[("name", &name)])),
         Probe::NotSubsonic => problem(tr("This address didn't answer like a server"), tr("A web page came back, not the Subsonic API. If it sits behind a proxy or login page, point to Navidrome itself.").to_string()),
         Probe::ServerError { code, message } => Outcome::Problem { field: Field::Form, title: tr("The server reported a problem").into(), detail: trf("Error {code}: {message}", &[("code", &code.to_string()), ("message", &message)]).into() },
     }
@@ -146,7 +146,7 @@ impl Shell {
         let outcome = prompt.note.map(|(title, detail)| Outcome::Note { title: title.into(), detail: detail.into() });
         let focus = if address.is_empty() { TextTarget::ConnectAddress } else { TextTarget::ConnectPassword };
         self.library_state = crate::shell::LibraryState::NoServer;
-        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: false, rejected: false, step: None, sign_in_shown: None, server_line: None, generation: 0, busy: false });
+        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: false, rejected: false, step: None, sign_in_shown: None, server_line: None, not_navidrome: None, generation: 0, busy: false });
         self.focus_field(focus, cx);
         cx.notify();
     }
@@ -154,7 +154,7 @@ impl Shell {
     /// Opens Change Server, from Settings or after the server refused the saved login.
     pub fn open_change_server(&mut self, outcome: Option<Outcome>, cx: &mut Context<Self>) {
         let (address, user) = self.core.as_ref().map_or((String::new(), String::new()), |c| (c.lib.server_url().to_string(), c.lib.username().to_string()));
-        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: true, rejected: false, step: None, sign_in_shown: None, server_line: None, generation: 0, busy: false });
+        self.connect = Some(ConnectState { address, user, password: String::new(), reveal: false, outcome, from_settings: true, rejected: false, step: None, sign_in_shown: None, server_line: None, not_navidrome: None, generation: 0, busy: false });
         self.clear_toast();
         self.focus_field(TextTarget::ConnectPassword, cx);
         cx.notify();
@@ -188,6 +188,7 @@ impl Shell {
             TextTarget::ConnectAddress => {
                 c.address = value;
                 c.server_line = None;
+                c.not_navidrome = None;
             }
             TextTarget::ConnectUser => c.user = value,
             TextTarget::ConnectPassword => c.password = value,
@@ -247,11 +248,15 @@ impl Shell {
         }
         let connected = result.is_connected();
         let outcome = describe(result);
-        if let Outcome::Found { line } | Outcome::Connected { line } = &outcome {
+        // another server signs in only once its warning has been seen
+        let mut warned = true;
+        if let Outcome::Found { line, not_navidrome } | Outcome::Connected { line, not_navidrome } = &outcome {
             c.server_line = Some(line.clone());
+            warned = not_navidrome.is_none() || c.not_navidrome.is_some();
+            c.not_navidrome = not_navidrome.clone();
         }
         c.outcome = Some(outcome);
-        if connected && then_connect {
+        if connected && then_connect && warned {
             self.finish_connect(address, user, password, cx);
         }
         cx.notify();
@@ -359,6 +364,7 @@ impl Shell {
         let (name, color): (&str, gpui::Hsla) = match kind {
             StatusKind::Bad => ("warning-circle-fill", crate::theme::danger_ink()),
             StatusKind::Warn => ("lock-key-open-fill", t.t2().into()),
+            StatusKind::Caution => ("warning-fill", t.t2().into()),
             StatusKind::Note => ("warning-circle-fill", t.t2().into()),
         };
         div()
@@ -478,6 +484,7 @@ impl Shell {
         let reveal_on = state.reveal;
         let outcome = state.outcome.clone();
         let server_line = state.server_line.clone();
+        let not_navidrome = state.not_navidrome.clone();
         let testing = matches!(outcome, Some(Outcome::Checking { test: true }));
         let signing_in = state.busy || matches!(outcome, Some(Outcome::Checking { test: false }));
         let problem = |want: Field| match &outcome {
@@ -540,7 +547,8 @@ impl Shell {
             let user = self.connect_field_view(tr("Username"), TextTarget::ConnectUser, "", "connect-user", account_problem.is_some(), None, None, cx);
             let password = self.connect_field_view(tr("Password"), TextTarget::ConnectPassword, "", "connect-password", account_problem.is_some(), Some(reveal), account_message, cx);
             let submit_enabled = complete && !checking;
-            let label = if signing_in { tr("Signing In\u{2026}") } else if from_settings { tr("Save and Reconnect") } else { tr("Sign In") };
+            let server_warning = not_navidrome.as_ref().map(|name| self.connect_status(StatusKind::Caution, trf("This is a {name} server", &[("name", name)]).into(), Some(tr("Navia is built for Navidrome, so some features may not work.").into())));
+            let label = if signing_in { tr("Signing In\u{2026}") } else if not_navidrome.is_some() { tr("Connect Anyway") } else if from_settings { tr("Save and Reconnect") } else { tr("Sign In") };
             let submit = primary_action(&t, "connect-submit", submit_enabled || signing_in)
                 .flex_1()
                 .gap(t.s(CONNECT_HEADING_GAP))
@@ -564,6 +572,7 @@ impl Shell {
                 .child(user)
                 .child(password)
                 .children(form_note)
+                .children(server_warning)
                 .child(div().flex().flex_row().gap(t.s(DIALOG_ACTIONS_GAP)).mt(t.s(DIALOG_ACTIONS_TOP)).children(cancel).child(submit))
         };
         let card = crate::ui::glass_card(&t).p(t.s(CONNECT_CARD_PAD)).child(card_body);
@@ -730,5 +739,6 @@ impl Shell {
 pub(crate) enum StatusKind {
     Bad,
     Warn,
+    Caution,
     Note,
 }

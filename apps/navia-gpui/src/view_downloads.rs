@@ -163,7 +163,6 @@ impl Shell {
         self.download_frame(layout, head)
     }
 
-    /// A kept playlist or album: cover, kind, size, progress and its switch. The X asks first.
     fn render_collection_row(&mut self, ix: usize, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let main_tokens = f32::from(layout.main_width) / t.token_scale();
@@ -178,6 +177,10 @@ impl Shell {
             CollectionKind::Album => {
                 let Some(a) = self.albums.iter().find(|a| a.id == row.id).cloned() else { return div().into_any_element() };
                 (a.name.clone(), format!("{} • {} • {}", tr("Album"), a.artist, songs_on_device(a.song_count as usize)), self.artwork(Some(&a.id), "music-notes-fill", 42.0, ArtShape::Rounded(R_SM), layout), Route::Album(a.id.clone()))
+            }
+            CollectionKind::Liked => {
+                let cover = self.artwork(Some(&crate::art::LIKED_COVER.into()), "heart-regular", 42.0, ArtShape::Rounded(R_SM), layout);
+                (tr("Liked Songs").into(), songs_on_device(row.status.total as usize), cover, Route::Liked)
             }
         };
         let status = &row.status;

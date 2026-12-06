@@ -53,7 +53,7 @@ const APCA_LO_OFFSET: f32 = 0.027;
 const APCA_LO_CLIP: f32 = 0.1;
 const APCA_DELTA_Y_MIN: f32 = 0.0005;
 
-/// with its soft clamp near black.
+/// APCA's screen luminance of `c`, with its soft clamp near black.
 fn apca_y(c: Srgb) -> f32 {
     let [r, g, b] = APCA_COEFFS;
     let y = r * c.r.powf(APCA_TRC) + g * c.g.powf(APCA_TRC) + b * c.b.powf(APCA_TRC);

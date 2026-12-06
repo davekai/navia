@@ -31,7 +31,6 @@ const DOCK_HEAD_GLYPH: f32 = 22.0;
 const SWITCHER_GLIDE: &str = "switcher-glide";
 
 impl Shell {
-    /// for internet radio.
     fn render_live_scrub(&mut self, variant: ScrubVariant, rest: gpui::Rgba, color: gpui::Hsla, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let sleep = self.sleep_badge("sleep-badge-live", color, cx);
@@ -734,9 +733,9 @@ impl Shell {
         let (swap, swap_ticker) = crate::ui::view_swap("dock-view", &view);
         let mut body = div().relative().flex_1().min_h(px(0.0)).child(swap_ticker);
         if let Some(old) = swap.leaving {
-            body = body.child(crate::ui::swap_layer(body_of(self, old), swap.shown, motion::VIEW_ZOOM, false));
+            body = body.child(crate::ui::swap_layer(body_of(self, old), swap.shown, false));
         }
-        body = body.child(crate::ui::swap_layer(body_of(self, view), swap.shown, motion::VIEW_ZOOM, true));
+        body = body.child(crate::ui::swap_layer(body_of(self, view), swap.shown, true));
 
         let foot = div()
             .relative()

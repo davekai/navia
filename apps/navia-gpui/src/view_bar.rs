@@ -57,6 +57,7 @@ pub fn bar_width_tokens(t: &crate::theme::Theme, area: gpui::Pixels) -> f32 {
 }
 
 impl Shell {
+    /// the bar and the side player, each while it's in or sliding. the bar keeps the center and width it has without
     /// the dock's room, so it only moves down.
     pub fn render_player_forms(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
