@@ -74,6 +74,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     /// Names the next list played, when its starter knows better than the page.
     @ObservationIgnored var nextSource: PlaySource?
     @ObservationIgnored var sourceProvider: (() -> PlaySource?)?
+    @ObservationIgnored private var pickNext = false
     @ObservationIgnored private var lastEqPlan: EqPlan??
 
     var current: SongRow? {
@@ -1179,6 +1180,11 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         startList(.rows(songs), at: at, first: songs[at], shuffle: shuffle)
     }
 
+    func playAlone(_ song: SongRow) {
+        pickNext = true
+        play([song], at: 0, shuffle: nil)
+    }
+
     /// The songs a queue starts from, as library ids or rows at hand.
     private enum StartList: Sendable {
         case rowids([UInt32])
@@ -1190,6 +1196,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private func startList(_ list: StartList, at start: Int, first: SongRow?, shuffle wantShuffle: Bool) {
         let named = nextSource
         nextSource = nil
+        let picked = pickNext ? autoplayCore : nil
+        pickNext = false
         guard queue != nil, !refusedOffline(first) else { return }
         // When following a host that allows listener control, the chosen song plays for both.
         if let first, alongPlay(first) { return }
@@ -1214,6 +1222,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             }
             if smart { queue.setSmart(on: true) }
             if wantShuffle { _ = queue.mix(style: style) }
+            picked?.picked(key: queue.context())
         }
     }
 
@@ -1746,8 +1755,9 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         refreshAutoplaySongs()
         if (queueVisible || leftAfterCurrent <= 2), !autoplayAsking, !radioWaiting {
             autoplayAsking = true
+            let (playing, listLeft) = (currentSong?.id, UInt64(max(0, leftAfterCurrent - queuedCount)))
             Task { [weak self] in
-                let changed = await autoplay.fetch()
+                let changed = await autoplay.fetch(playingId: playing, listLeft: listLeft)
                 guard let self else { return }
                 self.autoplayAsking = false
                 if changed { self.updateAutoplay() }
@@ -1774,9 +1784,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         guard pendingAutoCount == 0, !radioWaiting, entries.indices.contains(queueIndex), let first = autoplaySongs.first,
               autoplayStartsNow(enabled: autoplayEnabled, repeat: repeatMode == .off ? .off : repeatMode == .all ? .all : .one,
                                 station: station != nil, leftAfterCurrent: UInt64(leftAfterCurrent)) else { return }
-        // Before the plan is final its songs are only a stand-in. One plays if the context has already ended, but none
-        // is lined up early.
-        guard autoplayReady || queueEnded else { return }
+        // Only a sealed plan's song plays, even when the list has ended.
+        guard autoplayReady else { return }
         let play = queueEnded
         queueEnded = false
         remember([first])

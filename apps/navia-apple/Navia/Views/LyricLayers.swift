@@ -244,6 +244,7 @@ final class LyricFillView: LyricLayerView {
         // pixels as the text they replace.
         let shift = CGPoint(x: c.origin.x - aligned.x, y: c.origin.y - aligned.y)
         // A rolling last word's letters come from two images of their own, even and odd letters, so a letter reaching over
+        // its neighbor (a kerned pair) is never cut, the line's image leaves them out.
         let count = c.text.count
         let letters = c.lift > 0 && c.wave != nil ? LyricWave.letters(in: c.text) : 0
         let rolling = count - c.trailing - letters..<count - c.trailing

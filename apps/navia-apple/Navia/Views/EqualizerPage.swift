@@ -108,8 +108,7 @@ struct EqualizerPage: View {
 
     private func fillLook(origin: Double?) -> PlainSlider.Look { .fill(origin: origin, accent: theme.accent) }
 
-    // so a profile's first change creates it with its own filter ids.
-
+    // makes sure a profile exists first, so a profile's first change creates it with its own filter ids.
     private func edit(_ change: (inout EqProfile) -> Void) {
         store.update { s in
             s.ensureProfile()

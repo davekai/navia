@@ -10,7 +10,6 @@ struct LyricsView: View {
     @State private var didJump = false
     /// interpolates between the player's reports, so the sweep moves at the display's rate.
     @State private var clock = LyricClock()
-    /// for the staggered move to the next line.
     @State private var tops = LyricTops()
     /// held while the window is resized, so the lines don't re-shape on every frame of the drag.
     @State private var heldFont: CGFloat?
@@ -109,7 +108,7 @@ struct LyricsView: View {
                         let active = lines.focusIndex(shown: shown, atMs: ms)
                         let coLit = lines.coLit(focus: active, shown: shown, atMs: ms)
                         let activeStart = lines[active].start ?? 0
-                        let end = active + 1 < lines.count ? (lines[active + 1].start ?? activeStart + 4000) : activeStart + 4000
+                        let end = lines.endMs(active)
                         let gapMs = active + 1 < lines.count ? (lines[active + 1].start ?? activeStart) - activeStart : 0
                         let inGap = lines[active].text.trimmingCharacters(in: .whitespaces).isEmpty && Double(gapMs) >= T.lyricGapMin * 1000
                         let markerMs = max(1, gapMs - Int(T.lyricMoveLead * 1000))
@@ -665,6 +664,8 @@ struct LyricSweepRenderer: TextRenderer, Animatable {
     }
 
     /// the context puts glyphs on whole device pixels, so a word between two pixels is drawn on both, weighted, in a
+    /// layer where the two add up: it moves smoothly and rests sharp. `box` says which character each glyph is, `total`
+    /// is the text's characters before its trailing spaces, where the rolling letters end.
     private func draw(_ line: Text.Layout.Line, box: LyricFillLine, total: Int, in context: GraphicsContext) {
         guard lift > 0 && !lifts.isEmpty || !wave.isEmpty || drawn != nil else { context.draw(line); return }
         var glyph = 0
@@ -704,7 +705,7 @@ struct LyricSweepRenderer: TextRenderer, Animatable {
         Text(verbatim: text).font(.navia(size, .bold)).tracking(-0.01 * size).foregroundStyle(T.tOnArt.color)
     }
 
-    /// so rounding error can't leave a glyph one pixel short.
+    /// a hair added to pixel edges, so rounding error can't leave a glyph one pixel short.
     private static let pixelNudge: CGFloat = 0.01
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
@@ -866,7 +867,7 @@ struct LyricFillRun: Equatable {
 nonisolated struct LyricParts: Equatable, Sendable {
     var main: LyricLine
     var backing: LyricLine?
-    /// so it's sung first.
+    /// true when the backing line starts before the main one, so it's sung first.
     var backingFirst = false
 }
 
@@ -967,11 +968,36 @@ extension LyricLine {
 extension [LyricLine] {
     func sweeps(_ index: Int, on: Bool) -> Bool { on && indices.contains(index) && !self[index].words.isEmpty }
 
+    /// Where line `index` gives way: the next line's start, or a few seconds on for the last.
+    func endMs(_ index: Int) -> Int {
+        let start = self[index].start ?? 0
+        return index + 1 < count ? (self[index + 1].start ?? start + Self.lastLineMs) : start + Self.lastLineMs
+    }
+
+    private static var lastLineMs: Int { 4000 }
+
+    /// The line the lyrics light at `ms` and its fill as the player times it: by word, paced, or lit whole. One line
+    /// shown alone (the island) takes it whole, backing words included.
+    func lit(atMs ms: Int, sweep: Bool, pace: Bool, clock: LyricClock, playing: Bool) -> (index: Int, timing: LyricTiming)? {
+        guard !isEmpty else { return nil }
+        let index = focusIndex(shown: shownIndex(atMs: ms, paced: pace), atMs: ms)
+        let line = self[index], start = line.start ?? 0
+        let paced = paced(index, on: pace)
+        let timed = sweeps(index, on: sweep) ? line : nil
+        let span = paced ? Swift.max(1, line.fillMs(until: endMs(index), paced: true)) : 1
+        let whole = timed == nil && !paced
+        if playing { return (index, LyricTiming(clock: clock, start: start, span: span, playing: true, line: timed, whole: whole)) }
+        var still = LyricTiming(start: start, span: span, line: timed, fixedMs: ms, whole: whole)
+        still.fixedProgress = still.progress(at: Double(ms))
+        return (index, still)
+    }
+
     func paced(_ index: Int, on: Bool) -> Bool {
         on && indices.contains(index) && self[index].words.isEmpty && !self[index].text.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     /// the next line takes over `lyricMoveLead` before it starts, so the move lands as its fill begins, but never before
+    /// the line before it has finished filling. `paced`: line-only lyrics fill at a pace.
     func shownIndex(atMs ms: Int, paced: Bool) -> Int {
         let now = activeIndex(atMs: ms)
         guard let leave = leaveMs(now, paced: paced) else { return now }
@@ -1088,7 +1114,6 @@ private struct LyricLineView: View, Equatable {
     /// shows once its line has been reached.
     var showsBacking = false
     var gap = false
-    /// its height while its gap is on; nil for a lyric line.
     var gapRow: CGFloat? = nil
     /// nil on the other lines.
     let timing: LyricTiming?
@@ -1114,7 +1139,7 @@ private struct LyricLineView: View, Equatable {
     /// A share of the lift: 1 while current, then down past 0 to a dip of `lyricLiftBounce` and back to rest.
     @State private var risen: CGFloat = 0
     @State private var fall = 0
-    /// so it can open from nothing without a jump.
+    /// the backing line's measured height, so it can open from nothing without a jump.
     @State private var backingHeight: CGFloat = 0
     /// once settled, Core Animation layers take over its fill (`LyricFill`, `LyricGapBars`), so nothing redraws per frame.
     @State private var layered = false
@@ -1183,7 +1208,6 @@ private struct LyricLineView: View, Equatable {
 
     private func lift(_ size: CGFloat) -> CGFloat { Motion.isReduced || !effects || !sweep ? 0 : (size * T.lyricWordLift * displayScale).rounded() / displayScale }
     private var opacity: Double { isActive ? 1 : hovering ? T.lyricHover : max(T.lyricDimMin, T.lyricDimNear - Double(distance) * T.lyricDimStep) }
-    /// then it's the bracketed part alone, at the smaller size.
     private var alone: Bool { line.main.text.isEmpty && line.backing != nil }
     private var mainText: String { alone ? line.backing?.text ?? "" : line.main.text }
     private var right: Bool { (line.main.voice > 0) != rtl }

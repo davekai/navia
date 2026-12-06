@@ -408,7 +408,7 @@ struct AccountImportSheet: View {
             if done.sync, let sources = shell.library.sources {
                 TextPillButton(symbol: nil, title: twoWay ? L("Sync Now") : L("Update"), disabled: sources.updating.contains(done.playlistID) || spotify.syncing.contains(done.playlistID)) {
                     Task { @MainActor in
-                        updates[p.id] = twoWay ? await spotify.syncNow(done.playlistID) : await sources.update(done.playlistID).text
+                        updates[p.id] = twoWay ? await spotify.syncNow(done.playlistID) : await sources.update(done.playlistID)
                     }
                 }
             }

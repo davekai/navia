@@ -118,7 +118,7 @@ enum MiniSize {
         // The system's window shadow follows the rounded shape. A SwiftUI shadow would be cut at the panel's edge.
         panel.hasShadow = true
         panel.animationBehavior = .utilityWindow
-        let host = MiniHostingView(rootView: MiniPlayerView(shell: shell, mini: self))
+        let host = PanelHostingView(rootView: MiniPlayerView(shell: shell, mini: self))
         host.sizingOptions = []
         host.onHover = { [weak self] in self?.hovering = $0 }
         // Blurs what's behind the panel, cut to the card's corners. SwiftUI's glass would distort the card's edges.
@@ -274,7 +274,7 @@ final class MiniPanel: NSPanel {
 }
 
 /// Takes the first click while Navia isn't active, and tracks the pointer either way.
-final class MiniHostingView<Content: View>: NSHostingView<Content> {
+final class PanelHostingView<Content: View>: NSHostingView<Content> {
     var onHover: (Bool) -> Void = { _ in }
     private var area: NSTrackingArea?
 
@@ -402,7 +402,7 @@ private struct MiniCard: View {
 
     @ViewBuilder private var seek: some View {
         if player.station != nil {
-            Capsule().fill(.foreground).opacity(0.3).frame(height: T.scrubThin).frame(height: T.px(14))
+            Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.scrubThin).frame(height: T.px(14))
         } else {
             let total = Double(player.current?.duration ?? 0)
             TrackSlider(playhead: player.playhead, total: total, rest: T.playerTrack, thin: true,

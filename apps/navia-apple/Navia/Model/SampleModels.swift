@@ -494,6 +494,7 @@ import NaviaCoreFFI
     func setDownloaded(songs: [SongRow], _ downloaded: Bool) { collection.setDownloaded(songs.map(\.id), downloaded) }
     func createPlaylist(name: String, songs: [SongRow]) async throws -> String? { throw CoreCreateError.noServer }
     var canChangePlaylistImages: Bool { false }
+    var canSaveSmartPlaylists: Bool { true }
     func setPlaylistImage(id: String, path: String) async -> String? { "Changing a cover needs the server." }
     func removePlaylistImage(id: String) async -> String? { "Changing a cover needs the server." }
     func updatePlaylistDetails(id: String, name: String?, comment: String?, isPublic: Bool?) async -> String? { L("Editing a playlist needs the server.") }

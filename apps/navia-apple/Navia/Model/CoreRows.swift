@@ -173,6 +173,7 @@ import NaviaCoreFFI
     private let animated = NSMapTable<NSString, AnimatedFrames>.strongToWeakObjects()
 
     /// ask only where art is large.
+    /// `screen`: frames made for the display, as `ArtworkLoader.load(screen:)` makes still covers.
     func animatedFrames(for url: URL, pixels: Int, screen: Bool) async -> AnimatedFrames? {
         guard let core, url.scheme == Self.scheme else { return nil }
         let key = Self.key(of: url)

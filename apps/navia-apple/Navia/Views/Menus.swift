@@ -424,6 +424,7 @@ final class MenuQuickButton: NSView {
     }
 }
 
+/// takes the keyboard when the submenu opens, Return picks the first match. system label colors, so it reads in a
 /// light menu and a dark one.
 final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
     /// the field editor paints an opaque background while typing unless it's told not to once it's in place.
@@ -578,7 +579,6 @@ enum SongMenu {
         return MenuEntry(title: title, submenu: rows, find: L("Find a playlist"), empty: L("No playlists match"), symbol: "text.badge.plus")
     }
 
-    /// for rows of a playlist the user can edit.
     static func remove(count: Int, action: @escaping () -> Void) -> MenuEntry {
         MenuEntry(title: count > 1 ? L("Remove {n} from Playlist", ["n": fmtInt(count)]) : L("Remove from Playlist"), symbol: "minus.circle", action: action)
     }
@@ -806,10 +806,9 @@ enum AlbumMenu {
 /// editing and deleting only on playlists the user owns (admins count).
 enum PlaylistMenu {
     static func newItems(shell: ShellModel) -> [MenuEntry] {
-        [MenuEntry(title: L("New Playlist")) { shell.openNewPlaylist() },
-         MenuEntry(title: L("New Smart Playlist")) { shell.go(.smartEditor(nil)) },
-         .divider,
-         MenuEntry(title: L("Import Playlists…")) { shell.openImport() }]
+        var items = [MenuEntry(title: L("New Playlist")) { shell.openNewPlaylist() }]
+        if shell.library.canSaveSmartPlaylists { items.append(MenuEntry(title: L("New Smart Playlist")) { shell.go(.smartEditor(nil)) }) }
+        return items + [.divider, MenuEntry(title: L("Import Playlists…")) { shell.openImport() }]
     }
 
     static func entries(_ playlist: PlaylistRow, shell: ShellModel) -> [MenuEntry] {
@@ -863,7 +862,6 @@ enum RoundupMenu {
 
 /// sits over any label so sort, filter and "more" buttons keep their look.
 struct MenuHitArea: NSViewRepresentable {
-    /// for buttons at the window's right.
     var trailing = false
     /// the open menu follows changes to what `entries` reads.
     var live = false
@@ -993,7 +991,7 @@ final class MenuOpeningView: NSView {
         follower?.close()
     }
 
-    /// its top-left corner in this view's coordinates, and whether that's above the button.
+    /// where the menu opens: its top-left corner in this view's coordinates, and whether that's above the button.
     func placement(for size: NSSize) -> (point: NSPoint, above: Bool) {
         let gap: CGFloat = 4
         var left = trailing ? bounds.maxX - size.width : 0
@@ -1009,7 +1007,6 @@ final class MenuOpeningView: NSView {
         return (NSPoint(x: left, y: top), above)
     }
 
-    /// for checks.
     nonisolated(unsafe) static weak var lastOpened: NSMenu?
 }
 

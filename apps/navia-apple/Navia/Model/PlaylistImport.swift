@@ -7,6 +7,7 @@ nonisolated enum ImportServiceKind: String, Sendable {
     var name: String { self == .deezer ? "Deezer" : "Spotify" }
     init(_ s: ImportService) { self = s == .deezer ? .deezer : .spotify }
     var core: ImportService { self == .deezer ? .deezer : .spotify }
+    init(pageKey: String) { self.init(publicPlaylistService(key: pageKey)) }
 }
 
 nonisolated enum ImportLinkGuess: Equatable {
@@ -166,7 +167,7 @@ final class CoreImportSession: PlaylistImporting {
         ImportCandidate(song: SongRow(core: c.song), level: c.confidence == .exact ? .exact : c.confidence == .likely ? .likely : .unsure)
     }
 
-    private static func problem(_ e: ImportFailure) -> ImportProblem {
+    static func problem(_ e: ImportFailure) -> ImportProblem {
         switch e {
         case .BadLink: .badLink
         case .NotFound: .notFound

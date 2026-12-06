@@ -122,12 +122,12 @@ struct PlaylistPage: View {
         if let playlist = shell.library.playlist(id: id) {
             let songs = holder.get("songs", in: memory) {
                 let model = shell.library.songs(forPlaylist: id)
-                PlaylistSortMemory.restore(model, playlist: id)
+                ListSortMemory.restore(model, list: id)
                 return model
             }
             detail(playlist, songs: songs)
-                .onChange(of: songs.sort) { PlaylistSortMemory.save(songs, playlist: id) }
-                .onChange(of: songs.descending) { PlaylistSortMemory.save(songs, playlist: id) }
+                .onChange(of: songs.sort) { ListSortMemory.save(songs, list: id) }
+                .onChange(of: songs.descending) { ListSortMemory.save(songs, list: id) }
                 .task(id: id) { await shell.library.spotify?.opened(id) }
                 .onChange(of: shell.library.spotify?.rowsRevision) {
                     guard let local = songs as? LocalSongsModel else { return }
@@ -274,7 +274,8 @@ private struct PlaylistHeader: View {
                 PlaylistCover(playlist: playlist, animates: true)
             } meta: {
                 FlowChips(spacing: T.px(12), lineSpacing: T.px(6)) {
-                    Text("\(songsAndLength(playlist.songCount, seconds: playlist.duration)) • \(playlist.isPublic ? L("Public") : L("Private"))\(playlist.isMine || playlist.ownerName.isEmpty ? "" : " • " + L("By {name}", ["name": playlist.ownerName]))\(shell.library.synced?.status(.playlist, playlist.id).map { " • " + SyncedDownloads.statusText($0) } ?? "")")
+                    SyncCountLine(watch: shell.library.sources?.watch, key: playlist.id, service: shell.library.sources?.source(of: playlist.id)?.service.name ?? "",
+                                  text: "\(songsAndLength(playlist.songCount, seconds: playlist.duration)) • \(playlist.isPublic ? L("Public") : L("Private"))\(playlist.isMine || playlist.ownerName.isEmpty ? "" : " • " + L("By {name}", ["name": playlist.ownerName]))\(shell.library.synced?.status(.playlist, playlist.id).map { " • " + SyncedDownloads.statusText($0) } ?? "")")
                         .font(.navia(T.textMD))
                     if playlist.isSmart { SmartRulesPill(shell: shell, playlist: playlist) }
                 }
@@ -325,11 +326,12 @@ private struct PlaylistHeader: View {
     }
 }
 
-/// remembered per playlist for this account.
-@MainActor enum PlaylistSortMemory {
+/// a song list's sort, remembered per playlist (and for Liked Songs) for this account.
+@MainActor enum ListSortMemory {
     private static var key: String { AccountPrefs.key("playlistSorts") }
+    static let liked = "liked"
 
-    static func restore(_ songs: any SongsViewModel, playlist id: String) {
+    static func restore(_ songs: any SongsViewModel, list id: String) {
         guard let saved = (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[id] else { return }
         let parts = saved.split(separator: ":")
         guard let sort = parts.first.flatMap({ SongSort(rawValue: String($0)) }), sort == songs.ownSort || songs.canSort(sort) else { return }
@@ -337,9 +339,9 @@ private struct PlaylistHeader: View {
         if parts.count > 1 { songs.descending = parts[1] == "desc" }
     }
 
-    static func save(_ songs: any SongsViewModel, playlist id: String) {
+    static func save(_ songs: any SongsViewModel, list id: String) {
         var all = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
-        if songs.sort == songs.ownSort { all[id] = nil } else { all[id] = songs.sort.rawValue + (songs.descending ? ":desc" : ":asc") }
+        if songs.sort == songs.ownSort && songs.descending == songs.sort.startsDescending { all[id] = nil } else { all[id] = songs.sort.rawValue + (songs.descending ? ":desc" : ":asc") }
         UserDefaults.standard.set(all, forKey: key)
     }
 }
@@ -468,7 +470,6 @@ struct ListNote: View {
 #if DEBUG
 @MainActor enum PlaylistOrderDebug {
     static var results: [String] = []
-    /// for CoreCheck's `playlistSort` and `playlistQuery`.
     static weak var songs: LocalSongsModel?
 }
 #endif

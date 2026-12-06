@@ -70,8 +70,46 @@ private nonisolated final class SourceEvents: SourceListener, @unchecked Sendabl
     func onUpdated(row: SourceUpdateRow) {}
 }
 
+/// the syncs the listener started that run now, how far each has come, and the ones whose last try failed.
+@Observable final class SyncWatch {
+    struct Count: Equatable {
+        let done: Int
+        /// 0 until the source has been read.
+        let of: Int
+    }
+
+    @ObservationIgnored private let core: NaviaCore
+    private(set) var running: [String: Count] = [:]
+    private(set) var failed: Set<String> = []
+    /// seconds between reads of the core's count.
+    private static let poll = 0.25
+
+    init(core: NaviaCore) { self.core = core }
+
+    /// runs `work` for `key` (a playlist id, or `SpotifyAccountModel.likedKey`), which says what to tell and whether it worked.
+    func run(_ key: String, _ work: () async -> (text: String, ok: Bool)) async -> String {
+        failed.remove(key)
+        running[key] = Count(done: 0, of: 0)
+        let reading = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.poll))
+                guard let self, self.running[key] != nil, let now = self.core.sourceSyncProgress(key: key) else { continue }
+                self.running[key] = Count(done: Int(now.done), of: Int(now.of))
+            }
+        }
+        let done = await work()
+        reading.cancel()
+        running[key] = nil
+        if !done.ok { failed.insert(key) }
+        return done.text
+    }
+
+    func forget(_ key: String) { failed.remove(key) }
+}
+
 @Observable final class PlaylistSources {
     @ObservationIgnored private let core: NaviaCore
+    let watch: SyncWatch
     private(set) var sources: [String: PlaylistSourceInfo] = [:]
     private(set) var updating: Set<String> = []
     private(set) var importing = false
@@ -79,6 +117,7 @@ private nonisolated final class SourceEvents: SourceListener, @unchecked Sendabl
 
     init(core: NaviaCore) {
         self.core = core
+        watch = SyncWatch(core: core)
         reload()
     }
 
@@ -98,20 +137,24 @@ private nonisolated final class SourceEvents: SourceListener, @unchecked Sendabl
         reload()
     }
 
-    func update(_ playlistID: String) async -> SourceUpdateInfo {
+    func update(_ playlistID: String) async -> String {
         updating.insert(playlistID)
         defer { updating.remove(playlistID) }
-        let done: SourceUpdateInfo
-        do { done = SourceUpdateInfo(core: try await core.updateFromSource(playlistId: playlistID)) } catch {
-            done = SourceUpdateInfo(playlistID: playlistID, added: 0, notInLibrary: 0, problem: error.localizedDescription)
+        let text = await watch.run(playlistID) {
+            let done: SourceUpdateInfo
+            do { done = SourceUpdateInfo(core: try await core.updateFromSource(playlistId: playlistID)) } catch {
+                done = SourceUpdateInfo(playlistID: playlistID, added: 0, notInLibrary: 0, problem: error.localizedDescription)
+            }
+            return (done.text, done.problem == nil)
         }
         changed()
-        return done
+        return text
     }
 
     func updateAll() async -> [SourceUpdateInfo] {
         let ids = Set(synced.map(\.playlistID))
         updating.formUnion(ids)
+        ids.forEach(watch.forget)
         defer { updating.subtract(ids) }
         let done: [SourceUpdateInfo]
         do { done = try await core.updateAllFromSources(listener: SourceEvents()).map(SourceUpdateInfo.init(core:)) } catch {
@@ -123,6 +166,7 @@ private nonisolated final class SourceEvents: SourceListener, @unchecked Sendabl
 
     func setSyncing(_ playlistID: String, _ on: Bool) {
         try? core.setSyncing(playlistId: playlistID, on: on)
+        if !on { watch.forget(playlistID) }
         reload()
     }
 

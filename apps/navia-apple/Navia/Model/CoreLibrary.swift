@@ -257,6 +257,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// The server refused the saved login, once per launch, so the shell asks to sign in again.
     @ObservationIgnored var onLoginRejected: (() -> Void)?
     @ObservationIgnored private var probing = false
+    /// a refused login found by a check already asked to sign in again, so later checks don't reopen it.
+    @ObservationIgnored private var refusalShown = false
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var activeWatch: NSObjectProtocol?
     @ObservationIgnored private var backgroundNeedsRestart = false
@@ -264,7 +266,11 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     /// Checks the server after a failure that could mean it's gone, and goes offline if so.
     func noteNetworkTrouble() { Task { await probe() } }
 
-    func retryConnection() async -> Bool { await probe() }
+    /// a refused login gets one more check, and asks to sign in again if it's refused again.
+    func retryConnection() async -> Bool {
+        core?.retryConnection()
+        return await probe(asked: true)
+    }
 
     private var refreshing = false
     /// any library sync runs, shown on the meter or not.
@@ -299,11 +305,18 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }
     }
 
-    @discardableResult private func probe() async -> Bool {
-        guard let core, !probing else { return connected != false }
+    /// `asked`: a retry someone asked for runs even while a check is under way, since that one may hang.
+    @discardableResult private func probe(asked: Bool = false) async -> Bool {
+        guard let core, asked || !probing else { return connected != false }
         probing = true
         let ok = await core.checkServer()
         probing = false
+        if ok {
+            refusalShown = false
+        } else if core.loginRefused(), asked || !refusalShown {
+            refusalShown = true
+            onLoginRejected?()
+        }
         let wasOffline = connected == false
         connected = ok
         if !ok && !wasOffline { refreshCachedSongs() }
@@ -317,7 +330,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return ok
     }
 
-    /// so the row clears by itself when the server returns.
+    /// while offline, probes the server every 15 s, so the row clears by itself when the server returns.
     private func scheduleRetry() {
         guard retryTask == nil, !offlineSwitch else { return }
         retryTask = Task { [weak self] in
@@ -357,6 +370,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         case .syncFailed:
             syncFailed = true
         case .loginRejected:
+            refusalShown = true
             onLoginRejected?()
         case .forYouChanged:
             refreshMemo("forYou:\(Self.localDay())")
@@ -412,7 +426,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }
     }
 
-    /// with reporting on, the server holds it.
+    /// keeps a favorite on this device when plays aren't reported. with reporting on, the server holds it.
     private func noteLocalStar(_ key: String, _ on: Bool) {
         guard core?.reportsPlays() == false else { return }
         localStars[key] = on
@@ -1479,6 +1493,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
 
     var canChangePlaylistImages: Bool { core?.canChangePlaylistImages() ?? false }
+    var canSaveSmartPlaylists: Bool { core?.canSaveSmartPlaylists() ?? true }
 
     func setPlaylistImage(id: String, path: String) async -> String? {
         guard let core else { return L("Changing a cover needs the server.") }

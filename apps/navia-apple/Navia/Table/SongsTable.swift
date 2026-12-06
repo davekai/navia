@@ -192,7 +192,7 @@ struct SongsTable: NSViewRepresentable {
     var discs: [Int: String]? = nil
     var trailing: TrailingSongs? = nil
     var insert: (([SongRow], Int) -> Void)? = nil
-    /// so what follows the list is asked for only when it nears view.
+    /// called as the end of the list nears view, so what follows is asked for only then.
     var nearEnd: (() -> Void)? = nil
     /// an album's Heat column: its songs' Deezer ranks and the cover's tint.
     var heat: AlbumHeat? = nil
@@ -298,7 +298,7 @@ struct TrailingSongs {
 }
 
 extension NSPasteboard.PasteboardType {
-    /// its song index, for a move within one table.
+    /// a dragged row's song index, for a move within one table.
     static let naviaSongRow = NSPasteboard.PasteboardType("com.davekai.Navia.song-row")
 }
 
@@ -843,7 +843,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         if table.numberOfRows > 0 { table.noteHeightOfRows(withIndexesChanged: IndexSet(0..<table.numberOfRows)) }
     }
 
-    /// so Select All and Shift-click across the headers take songs only.
+    /// leaves header rows out of a selection, so Select All and Shift-click across the headers take songs only.
     func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
         proposed.filteredIndexSet { songIndex($0).map { !isUnavailable($0) } ?? false }
     }
@@ -1019,7 +1019,6 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         restoring = false
     }
 
-    /// for ⌘I's Get Info.
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let shell, let songs else { return }
         shell.selectedSong = table.selectedRowIndexes.compactMap { songIndex($0) }.first.flatMap { songs.song(at: $0) }
@@ -1179,7 +1178,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     #if DEBUG
-    /// for CoreCheck's `tableGapDrag`, which has no real dragging session.
+    /// starts a row drag without the mouse, for CoreCheck's `tableGapDrag`, which has no real dragging session.
     func debugBeginDrag(songs: [Int]) {
         draggedSongs = songs
         table.setHoverSuppressed(true)
@@ -1417,7 +1416,6 @@ final class SongsNSTableView: NSTableView {
         T.appKitMotion { super.draggingUpdated(sender) }
     }
 
-    /// so the empty slot goes too.
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
         T.appKitMotion { super.draggingExited(sender) }
         controller?.hideSlot()
@@ -1438,7 +1436,6 @@ final class SongsNSTableView: NSTableView {
     }
 
     #if DEBUG
-    /// for CoreCheck's `rowProbe`.
     static var debugMouseDowns = 0
     #endif
 
@@ -1448,9 +1445,6 @@ final class SongsNSTableView: NSTableView {
         Self.debugMouseDowns += 1
         #endif
         window?.makeFirstResponder(self)
-        // A double-click on rows scrolled under the top bar belongs to the title bar.
-        if TitlebarDoubleClick.handleInTopBar(event) { return }
-        if TitlebarDoubleClick.movesWindow(event) { return }
         // A plain click on a link's text goes there and leaves the selection alone.
         if event.modifierFlags.intersection([.command, .shift, .control]).isEmpty, event.clickCount == 1,
            let route = link(at: convert(event.locationInWindow, from: nil)) {
@@ -1653,7 +1647,6 @@ final class SongHeaderView: NSView {
         controller?.headerClicked(column)
     }
 
-    /// for checks.
     func labelFrame(_ column: Int) -> NSRect { labels.indices.contains(column) ? labels[column].frame : .zero }
 
     /// each label's column runs to the next label.
@@ -1875,7 +1868,7 @@ final class SongCell: NSTableCellView {
         needsLayout = true
     }
 
-    /// so a reused cell doesn't show another song.
+    /// empties the cell for `row`, so a reused cell doesn't show another song.
     func clear(row: Int) {
         self.row = row
         [name, artist, album, genre, added, plays, time, number].forEach { $0.stringValue = "" }
@@ -1944,7 +1937,7 @@ final class SongCell: NSTableCellView {
     }
 
     #if DEBUG
-    /// for CoreCheck, in window points from the top left.
+    /// the cell's link spans for CoreCheck, in window points from the top left.
     func debugLinkSpans() -> [[String: Any]] {
         guard let window else { return [] }
         let height = window.contentView?.bounds.height ?? 0
@@ -2206,7 +2199,7 @@ final class DiscHeaderView: NSView {
         needsDisplay = true
     }
 
-    /// so a click on it doesn't select a row.
+    /// lets clicks through, so a click on it doesn't select a row.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {

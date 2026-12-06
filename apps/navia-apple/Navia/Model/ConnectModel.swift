@@ -17,13 +17,14 @@ import Observation
     }
 
     let mode: Mode
-    var address: String { didSet { if address != oldValue { outcome = nil; serverLine = nil } } }
+    var address: String { didSet { if address != oldValue { outcome = nil; serverLine = nil; notNavidrome = nil } } }
     var user: String { didSet { if user != oldValue { outcome = nil } } }
     var password = "" { didSet { if password != oldValue { outcome = nil } } }
     var reveal = false
     private(set) var outcome: Outcome?
     /// "<server> · <API>" once a check found the server, until the address changes.
     private(set) var serverLine: String?
+    private(set) var notNavidrome: String? // non navidrome servers
     enum Step { case deezer, spotifyAccount }
     var step: Step?
     private(set) var rejected = false
@@ -34,7 +35,6 @@ import Observation
         self.user = user
     }
 
-    /// Notes under the account fields that the server refused the saved login.
     func noteRejected() {
         rejected = true
         outcome = .bad(field: .account, title: L("Wrong username or password"), detail: L("Error 40. Sign in again to reconnect. Downloaded music still plays until then."))
@@ -52,7 +52,7 @@ import Observation
     var isInsecure: Bool { parseServerAddress(raw: address)?.unencrypted ?? false }
     var canSubmit: Bool { isComplete && !isChecking }
     var title: String { mode == .change ? L("Change Server") : L("Sign in to a server") }
-    var submitTitle: String { isSigningIn ? L("Signing In…") : mode == .change ? L("Save and Reconnect") : L("Sign In") }
+    var submitTitle: String { isSigningIn ? L("Signing In…") : notNavidrome != nil ? L("Connect Anyway") : mode == .change ? L("Save and Reconnect") : L("Sign In") }
 
     /// true when the server accepted this login.
     @discardableResult func test() async -> Bool { await check(test: true) != nil }
@@ -75,12 +75,15 @@ import Observation
         // The form may have been edited while the check ran, which makes this result stale.
         guard parseServerAddress(raw: address)?.url == parsed.url else { outcome = nil; return nil }
         switch result {
-        case let .connected(server, api, _):
-            serverLine = "\(server) · \(api)"
+        case let .connected(line, _, other):
+            let warned = other == nil || notNavidrome != nil
+            serverLine = line
+            notNavidrome = other
             outcome = .connected
-            return parsed.url
-        case let .found(server, api):
-            serverLine = "\(server) · \(api)"
+            if warned || test { return parsed.url }
+        case let .found(line, other):
+            serverLine = line
+            notNavidrome = other
             outcome = .found
         case .badAddress:
             bad(.address, L("That isn't a web address"), L("Use the full address, like https://music.example.org or http://192.168.1.20:4533."))
@@ -100,8 +103,6 @@ import Observation
             bad(.account, L("Wrong username or password"), L("The server rejected this login (error 40)."))
         case .tokenUnsupported:
             bad(.account, L("This server won't accept this kind of sign-in"), L("Navia signs in with Subsonic tokens, and this server refused them (error 41)."))
-        case let .notNavidrome(name):
-            bad(.address, L("This is not a Navidrome server"), L("It answered as {name}. Navia only works with Navidrome.", ["name": name]))
         case .notSubsonic:
             bad(.address, L("This address didn't answer like a server"), L("A web page came back, not the Subsonic API. If it sits behind a proxy or login page, point to Navidrome itself."))
         case let .serverError(code, message):

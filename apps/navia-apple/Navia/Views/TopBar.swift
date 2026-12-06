@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 enum PageNav: Equatable {
@@ -69,6 +70,7 @@ struct TopBar: View {
     private var narrow: Bool { ctx[atMost: 620] }
     private var tight: Bool { ctx[atMost: 900] }
     private var nav: PageNav { bar.nav == .icons && !shell.topPillShown ? .none : bar.nav }
+    /// with something in the middle, both sides take half so it stays centered, without, the right side's controls come first
     /// and the left (and its title) takes what's left.
     private var centered: Bool { nav != .none }
     private var shifted: Bool { nav == .icons && ctx[atMost: 780] }
@@ -360,6 +362,10 @@ struct SearchField: View {
 
     private func typed(_ value: String) {
         guard value != query else { return }
+        if let key = publicPlaylistKey(text: value) {
+            shell.openPastedPlaylist(key)
+            return
+        }
         if value.isEmpty {
             shell.replace(.browse())
         } else if case .search = shell.route {

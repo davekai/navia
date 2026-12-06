@@ -22,7 +22,7 @@ struct SongsPage: View {
             return model
         }
         let narrowed = !songs.query.isEmpty || filters.isFiltering
-        let row = filters.available.isEmpty ? nil : FilterRow(shell: shell, filters: filters, offersSave: true, save: save(songs, filters))
+        let row = filters.available.isEmpty ? nil : FilterRow(shell: shell, filters: filters, offersSave: shell.library.canSaveSmartPlaylists, save: save(songs, filters))
             .padding(.leading, T.gutter)
             .padding(.trailing, T.gutter + dockUnder)
             .padding(.top, PagePadding.rowTop)

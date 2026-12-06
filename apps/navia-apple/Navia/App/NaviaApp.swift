@@ -85,29 +85,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nextResponder?.mouseDown(with: event)
     }
 
-    /// Whether the view under the click lets the window move, which is where the monitor acts.
-    /// The window's own SwiftUI view answers yes for every pill in the top bar, so it's excluded and its clicks
-    /// reach the responder only when nothing took them. Song rows scrolled under the bar count as empty space.
+    /// where the view under the click lets the window move (`TopBand`, the sidebar's scroll view). not the window's own
+    /// SwiftUI view, which answers yes for every pill drawn in it.
     private static func appKitZooms(_ event: NSEvent, _ window: NSWindow) -> Bool {
         guard let content = window.contentView, let root = content.superview,
               let hit = root.hitTest(root.convert(event.locationInWindow, from: nil)), hit !== content else { return false }
-        if hit is SongsNSTableView || hit is SongCell || (hit.superview is SongCell && !(hit is NSButton)) { return true }
         return hit.mouseDownCanMoveWindow
-    }
-
-    /// A double-click a top bar view took but that belongs to the title bar, such as on a song row scrolled under it.
-    /// True when it was handled here.
-    static func handleInTopBar(_ event: NSEvent) -> Bool {
-        guard event.clickCount == 2, let window = event.window, inTopBar(event, window) else { return false }
-        perform(on: window)
-        return true
-    }
-
-    /// A row scrolled under the top bar: pressing there moves the window instead of picking up the row.
-    static func movesWindow(_ event: NSEvent) -> Bool {
-        guard event.clickCount == 1, let window = event.window, inTopBar(event, window) else { return false }
-        window.performDrag(with: event)
-        return true
     }
 
     /// also holds the sidebar header.
@@ -174,6 +157,7 @@ struct WindowConfigurator: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let window else { return }
             MiniPlayer.shared.mainWindow = window
+            if let shell { IslandPanels.shared.start(shell: shell) }
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)

@@ -119,6 +119,45 @@ enum BetweenSongs: String { case gapless, crossfade, smart, mix }
 
 enum PlayerMode: String { case dock, bar }
 enum MiniLine: String { case lyrics, album }
+enum IslandFullScreen: String { case hide, hover }
+
+/// The display with the camera, all displays, the one with the menu bar, or one display by its id, remembered with
+/// its name for while it's away.
+enum IslandDisplay: Equatable {
+    case automatic, all, main
+    case one(id: String, name: String)
+
+    init(key: String?) {
+        switch key {
+        case "all": self = .all
+        case "main": self = .main
+        case let key? where key.hasPrefix("one:"):
+            let rest = key.dropFirst(4)
+            let parts = rest.split(separator: "|", maxSplits: 1).map(String.init)
+            self = parts.count == 2 ? .one(id: parts[0], name: parts[1]) : .automatic
+        default: self = .automatic
+        }
+    }
+
+    /// The choice without the remembered name.
+    var id: String {
+        switch self {
+        case .automatic: "automatic"
+        case .all: "all"
+        case .main: "main"
+        case let .one(id, _): "one:\(id)"
+        }
+    }
+
+    var key: String {
+        switch self {
+        case .automatic: "automatic"
+        case .all: "all"
+        case .main: "main"
+        case let .one(id, name): "one:\(id)|\(name)"
+        }
+    }
+}
 enum LyricSweep: String { case off, words, all }
 enum TopNav: String { case always, auto, off }
 enum PlayerView: String { case lyrics, artwork, queue }
@@ -146,7 +185,6 @@ enum PlayerView: String { case lyrics, artwork, queue }
     private(set) var duplicates: DuplicatesRequest?
     let songDrag = SongDragModel()
     let duetLight = DuetLight()
-    /// for ⌘I.
     @ObservationIgnored var selectedSong: SongRow?
     /// From Add to Playlist. The new playlist gets these songs and this name, and the page stays put.
     private(set) var newPlaylistSeed: (songs: [SongRow], name: String)?
@@ -552,7 +590,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
     /// False while the window can't be seen, such as when minimized, covered, on another Space or hidden.
     /// Nothing redraws for position or animates then. Set through `setWindowShown`.
     private(set) var windowShown = true
-    /// so the lyrics land on the current line instead of gliding to it.
+    /// when the window was last shown, so the lyrics land on the current line instead of gliding to it.
     @ObservationIgnored private(set) var shownAt: CFTimeInterval = 0
 
     @ObservationIgnored private var releasedWhileHidden = false
@@ -569,7 +607,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 windowShown = shown
-                player.setViewsLive(shown || miniPlayerShown)
+                player.setViewsLive(viewsLive)
             }
         }
         if !shown, putAway, !releasedWhileHidden {
@@ -596,8 +634,24 @@ enum PlayerView: String { case lyrics, artwork, queue }
         guard shown != miniPlayerShown else { return }
         miniPlayerShown = shown
         if shown { HiddenMemory.shared.set(false) }
-        player.setViewsLive(windowShown || shown)
+        player.setViewsLive(viewsLive)
     }
+
+    var islandShown: Bool { didSet { UserDefaults.standard.set(islandShown, forKey: "islandShown") } }
+    var islandGlow: Bool { didSet { UserDefaults.standard.set(islandGlow, forKey: "islandGlow") } }
+    var islandFullScreen: IslandFullScreen { didSet { UserDefaults.standard.set(islandFullScreen.rawValue, forKey: "islandFullScreen") } }
+    var islandDisplay: IslandDisplay { didSet { UserDefaults.standard.set(islandDisplay.key, forKey: "islandDisplay") } }
+
+    /// While the island is open the player's views stay live for its lyric and progress.
+    private(set) var islandOpen = false
+
+    func setIslandOpen(_ open: Bool) {
+        guard open != islandOpen else { return }
+        islandOpen = open
+        player.setViewsLive(viewsLive)
+    }
+
+    private var viewsLive: Bool { windowShown || miniPlayerShown || islandOpen }
 
     /// in full screen there is no desktop behind the window.
     var translucencyActive: Bool { windowTranslucency && !systemReduceTransparency && !inFullScreen }
@@ -717,6 +771,10 @@ enum PlayerView: String { case lyrics, artwork, queue }
         lyricLayerLast = defaults.string(forKey: "lyricLayerLast").flatMap(LyricLayer.init(key:))
         miniOnMinimize = defaults.bool(forKey: "miniOnMinimize")
         miniLine = defaults.string(forKey: "miniLine").flatMap(MiniLine.init(rawValue:)) ?? .lyrics
+        islandShown = defaults.object(forKey: "islandShown") as? Bool ?? true
+        islandGlow = defaults.object(forKey: "islandGlow") as? Bool ?? false
+        islandDisplay = IslandDisplay(key: defaults.string(forKey: "islandDisplay"))
+        islandFullScreen = defaults.string(forKey: "islandFullScreen").flatMap(IslandFullScreen.init(rawValue:)) ?? .hide
         betweenSongs = defaults.string(forKey: "betweenSongs").flatMap(BetweenSongs.init(rawValue:)) ?? .gapless
         crossfadeSeconds = min(12, max(1, defaults.object(forKey: "crossfadeSeconds") as? Int ?? 6))
         outputDevice = defaults.string(forKey: "outputDevice")
@@ -835,7 +893,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         player.setDiscordPublicAddress(discordPublicAddress)
         player.setDiscordCoversFrom(discordCoversFrom)
         player.setDiscordStatus(discordStatus)
-        player.setViewsLive(windowShown || miniPlayerShown)
+        player.setViewsLive(viewsLive)
         (library as? CoreLibraryModel)?.onNotice = { [weak self] in self?.showToast($0) }
         (library as? CoreLibraryModel)?.onLoginRejected = { [weak self] in self?.loginRejected() }
         (player as? CorePlayerModel)?.sourceProvider = { [weak self] in self?.routeSource() }
@@ -1192,6 +1250,8 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     /// bumped each time Search is opened, so the field takes focus even when it's already showing.
     private(set) var searchFocus = 0
+    /// a playlist page opened from a link pasted into Search (`openPastedPlaylist`).
+    var linkPage: String?
 
     /// sidebar pins by account, read from the device the first time each is asked for.
     private var pinsByAccount: [String: SidebarPins] = [:]
@@ -1233,7 +1293,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         syncHistory()
     }
 
-    /// without a history step, for search typing.
+    /// goes to `next` in place of the current page, without a history step, for search typing.
     func replace(_ next: Route) {
         guard next != route else { return }
         route = next
@@ -1321,7 +1381,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         }
     }
 
-    func startSongRadio(_ song: SongRow) { playAsRadio(song, announce: true) }
+    func playAlone(_ song: SongRow) { player.playAlone(song) }
 
     func saveAsPlaylist(_ songs: [SongRow], name: String) async {
         do {
@@ -1334,19 +1394,19 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     @ObservationIgnored private var radioRunning = false
 
-    func playAsRadio(_ song: SongRow, announce: Bool = false) {
+    func startSongRadio(_ song: SongRow) {
         let library = library
         player.nextSource = PlaySource(name: song.title, radio: true)
-        let token = announce ? holdToast(L("Finding similar songs")) : nil
+        let token = holdToast(L("Finding similar songs"))
         let asked = player.playAsRadio(song) { [weak self] in
             let songs = await library.radioSongs(after: song)
-            if let self, let token {
+            if let self {
                 self.dismissToast(token)
                 if songs.isEmpty, self.player.current?.id == song.id { self.showToast(L("The server has no similar songs for that one")) }
             }
             return songs
         }
-        if !asked, let token { dismissToast(token) }
+        if !asked { dismissToast(token) }
     }
 
     func goToAlbum(of song: SongRow) { go(.album(song.albumID)) }

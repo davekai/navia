@@ -26,7 +26,6 @@ nonisolated struct TimeLeft {
         return days > 0 ? L("{days}d {clock}", ["days": String(days), "clock": clock]) : clock
     }
 
-    /// for lists shared with library albums.
     var tag: String { out ? L("Out now") : L("Upcoming") }
 }
 

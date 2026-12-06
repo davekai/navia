@@ -120,6 +120,7 @@ struct PlayerDock: View {
     private var header: some View {
         ZStack {
             HeadShade(base: T.dockHeadShade, extra: headExtra)
+            TopBand().frame(height: T.topbarH).frame(maxHeight: .infinity, alignment: .top)
             ZStack {
                 HStack {
                     FullScreenButton(shell: shell, size: T.px(18))
@@ -430,7 +431,7 @@ private struct ScrubberStacked: View {
         #endif
         VStack(spacing: T.px(4)) {
             if player.station != nil {
-                Capsule().fill(.foreground).opacity(0.3).frame(height: 4).padding(.vertical, T.px(5))
+                Capsule().fill(.foreground).opacity(T.liveLine).frame(height: 4).padding(.vertical, T.px(5))
                 HStack {
                     Text(L("Live")).fontWeight(.semibold)
                     PrivateBadge(player: player)
@@ -551,14 +552,14 @@ private func volumeSymbol(_ player: any PlayerViewModel) -> String {
 /// the waves light up one by one as the volume rises.
 private func volumeLevel(_ player: any PlayerViewModel) -> Double { player.isMuted ? 0 : player.volume / 100 }
 
-private struct FavoriteButton: View {
+struct FavoriteButton: View {
     let player: any PlayerViewModel
     var body: some View {
         IconButton(symbol: "heart", label: L("Favorite"), active: player.current?.isFavorite ?? false, disabled: player.station != nil, pop: true) { player.toggleFavorite() }
     }
 }
 
-private struct TrackMenuButton: View {
+struct TrackMenuButton: View {
     let shell: ShellModel
     var body: some View {
         MenuIconButton(symbol: "ellipsis", label: L("More")) { playerMenu(shell) }
@@ -1096,7 +1097,7 @@ struct PlayerBar: View {
                 if player.station != nil {
                     HStack(spacing: T.px(12)) {
                         Text(L("Live")).fontWeight(.semibold).lineLimit(1).fixedSize()
-                        Capsule().fill(.foreground).opacity(0.3).frame(height: T.barScrubRest)
+                        Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.barScrubRest)
                     }
                     .font(.navia(T.textSM))
                     .foregroundStyle(dim)
@@ -1192,7 +1193,7 @@ struct BarFit {
     }
 }
 
-private struct CenteredRow: Layout {
+struct CenteredRow: Layout {
     let gap: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

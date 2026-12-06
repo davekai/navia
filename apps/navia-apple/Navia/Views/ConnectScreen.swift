@@ -75,6 +75,10 @@ struct ConnectScreen: View {
         if let problem = model.problem(.form) {
             ConnectStatus(kind: .bad, symbol: "exclamationmark.circle.fill", title: problem.title, detail: problem.detail, theme: theme)
         }
+        if let name = model.notNavidrome {
+            ConnectStatus(kind: .warn, symbol: "exclamationmark.triangle.fill", title: L("This is a {name} server", ["name": name]),
+                          detail: L("Navia is built for Navidrome, so some features may not work."), theme: theme)
+        }
         HStack(spacing: T.dialogActionsGap) {
             if model.mode == .change {
                 ActionButton(title: model.rejected ? L("Browse Offline") : L("Cancel"), fill: true) { shell.cancelConnect() }

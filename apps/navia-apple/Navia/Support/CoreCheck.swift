@@ -192,6 +192,25 @@ import NaviaCoreFFI
                 case "switch": MiniPlayer.shared.switchSize()
                 default: MiniPlayer.shared.resize(to: MiniSize.compact)
                 }
+            // `island=open|peek|rest|free|glow|black|show|hide|automatic|all|main|squash|fsHide|fsHover|effectsOn|effectsOff|sweepOff|sweepWords|sweepAll|report`: hold a
+            // mode without the pointer, let go, set the island's or the lyrics' settings, or report the panels.
+            case "island":
+                switch value {
+                case "open": IslandPanels.shared.pinned = .open
+                case "peek": IslandPanels.shared.pinned = .peek
+                case "rest": IslandPanels.shared.pinned = .rest
+                case "free": IslandPanels.shared.pinned = nil
+                case "glow", "black": shell.islandGlow = value == "glow"
+                case "show", "hide": shell.islandShown = value == "show"
+                case "all", "main", "automatic": shell.islandDisplay = value == "all" ? .all : value == "main" ? .main : .automatic
+                case "squash": IslandPanels.shared.squash()
+                case "fsHide", "fsHover": shell.islandFullScreen = value == "fsHide" ? .hide : .hover
+                case "effectsOn", "effectsOff": shell.lyricEffects = value == "effectsOn"
+                case "sweepOff": shell.lyricSweep = .off
+                case "sweepWords": shell.lyricSweep = .words
+                case "sweepAll": shell.lyricSweep = .all
+                default: results.append(["island": IslandPanels.shared.report()])
+                }
             case "miniSize":
                 let v = value.split(separator: ":").compactMap { Double($0) }
                 if v.count == 2 { MiniPlayer.shared.resize(to: NSSize(width: v[0], height: v[1])) }
@@ -513,7 +532,7 @@ import NaviaCoreFFI
                 let n = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
                 if found.songs.indices.contains(n) {
                     results.append(["searchPlay": ["song": found.songs[n].title, "artist": found.songs[n].artist, "results": found.songs.map(\.title)]])
-                    shell.playAsRadio(found.songs[n])
+                    shell.playAlone(found.songs[n])
                 }
             case "addSong":
                 if let row = library.core?.songById(id: value) { player.addToQueue(SongRow(core: row)) }
@@ -670,8 +689,8 @@ import NaviaCoreFFI
             case "toggleDownload":
                 let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
                 if parts.count == 2 {
-                    let kind: CollectionKind = parts[0] == "album" ? .album : .playlist
-                    let name = kind == .album ? library.album(id: parts[1])?.name : library.playlist(id: parts[1])?.name
+                    let kind: CollectionKind = parts[0] == "album" ? .album : parts[0] == "liked" ? .liked : .playlist
+                    let name = kind == .album ? library.album(id: parts[1])?.name : kind == .liked ? L("Liked Songs") : library.playlist(id: parts[1])?.name
                     shell.toggleCollectionDownload(kind, id: parts[1], name: name ?? "")
                 }
             case "stopDownload": if let request = shell.stopDownload { shell.stopCollectionDownload(request, keepSongs: value == "keep") }

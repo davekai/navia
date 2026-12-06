@@ -221,7 +221,10 @@ private struct PageTopBar: View {
     let shell: ShellModel
 
     var body: some View {
-        if let bar = shell.pageBar { TopBar(shell: shell, bar: bar) }
+        ZStack(alignment: .top) {
+            TopBand().frame(height: T.topbarH)
+            if let bar = shell.pageBar { TopBar(shell: shell, bar: bar) }
+        }
     }
 }
 
@@ -423,7 +426,8 @@ struct PageGlow: View {
     }
 }
 
-/// pages take their width from the environment.
+/// the page and its top bar, both at the width offered (`ColumnPin`). its body doesn't depend on the width, so a resize
+/// lays the page out again without building it again.
 struct PageHost: View {
     let shell: ShellModel
 

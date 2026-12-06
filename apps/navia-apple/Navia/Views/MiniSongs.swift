@@ -103,7 +103,6 @@ final class ClickCatchingView: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
-        if TitlebarDoubleClick.handleInTopBar(event) || TitlebarDoubleClick.movesWindow(event) { return }
         window?.makeFirstResponder(self)
         let plain = event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty
         guard let hold, plain, event.clickCount == 1 else { onClick(event); return }
@@ -267,8 +266,7 @@ struct SongColumnsView: View {
     var showAlbum = true
     var one = false
     var gutter: CGFloat = T.gutter
-    /// Play a song as a radio from itself instead of the list (Search).
-    var playsAsRadio = false
+    var playsAlone = false
     /// What the rows play from when it isn't the page itself (a shelf's name).
     var source: PlaySource? = nil
     var played: ((SongRow) -> Void)? = nil
@@ -309,7 +307,7 @@ struct SongColumnsView: View {
     }
 
     private func play(_ index: Int) {
-        playsAsRadio ? shell.playAsRadio(songs[index]) : shell.play(songs, at: index, from: source)
+        playsAlone ? shell.playAlone(songs[index]) : shell.play(songs, at: index, from: source)
         played?(songs[index])
     }
 
@@ -476,7 +474,7 @@ struct WideSongRow: View {
                 VStack(alignment: .leading, spacing: T.px(1)) {
                     TitledText(title: song.title, explicit: song.isExplicit, size: T.textMD, weight: .semibold)
                         .foregroundStyle(T.tEm.color)
-                    Text(song.artist).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(1)
+                    LinkedText(pieces: LinkPiece.artist(song), shell: shell).font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }

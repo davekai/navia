@@ -8,15 +8,18 @@ private nonisolated final class CollectionEvents: CollectionListener, @unchecked
     func onCollectionChanged(kind: CollectionKind, id: String) { handler() }
 }
 
-/// Playlists and albums kept on this device and in sync with the server. The core keeps them, and this is the app's
+/// Playlists, albums and Liked Songs kept on this device and in sync with the server. The core keeps them, and this is the app's
 /// copy of their status, refreshed when the core reports a change.
 @Observable final class SyncedDownloads {
     struct Row: Identifiable {
         let kind: CollectionKind
         let collectionID: String
         let status: CollectionStatusRow
-        var id: String { "\(kind == .playlist ? "playlist" : "album"):\(collectionID)" }
+        var id: String { "\(kind):\(collectionID)" }
     }
+
+    /// Liked Songs' collection id, the core's `LIKED_ID`.
+    static let likedID = "liked"
 
     private(set) var rows: [Row] = []
     private(set) var revision = 0

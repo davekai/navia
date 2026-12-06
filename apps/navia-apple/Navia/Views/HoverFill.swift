@@ -186,7 +186,6 @@ private struct HoverBrightenBody<Label: View>: View {
 
 struct HoverGrowStyle: ButtonStyle {
     var key: String? = nil
-    /// for the `--active-fill` behind it while held in the bar.
     var glyph: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {

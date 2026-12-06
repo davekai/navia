@@ -151,11 +151,11 @@ struct SmartEditorPage: View {
         return PageFrame(shell: shell, nav: .none, title: title) {
             HStack(spacing: T.px(10)) {
                 ActionButton(title: L("Cancel")) { leave() }
-                if let existing {
+                if let existing, shell.library.canSaveSmartPlaylists {
                     ActionButton(title: L("Save As…"), kind: others ? .prominent(tint: shell.theme.accent) : .secondary, enabled: asBlocked == nil) { saveAs(existing) }
                         .help(asBlocked ?? "")
                 }
-                if !others {
+                if !others, shell.library.canSaveSmartPlaylists {
                     ActionButton(title: saving ? L("Saving…") : L("Save"), kind: .prominent(tint: shell.theme.accent), enabled: blocked == nil) { save(existing) }
                         .help(blocked ?? "")
                 }

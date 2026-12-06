@@ -153,6 +153,7 @@ private struct NativeGlass<S: Shape>: ViewModifier {
     var tint: RGBA? = nil
     var interactive = false
     var flat: RGBA? = nil
+    /// `toned` pills take a toned page's glass tint when they have none of their own.
     var toned = false
     @Environment(\.isSnapshot) private var isSnapshot
     @Environment(\.pageTone) private var tone
@@ -178,6 +179,7 @@ struct GlassGroup<Content: View>: View {
 }
 
 /// what a page's refresh does: `library` runs the library sync now and turns with any sync; `rows` reloads the rows of
+/// Home, New and Radio.
 enum PageRefresh { case library, rows }
 
 struct RefreshButton: View {
@@ -706,7 +708,9 @@ struct ChipValue: View {
 }
 
 /// A filter chip, `T.chipH` tall, glass at rest and `T.chipOn` when on. `menu` adds a caret for a popover, and
-/// `remove` adds an X button that shares the chip's shape.
+/// `remove` adds an X button that shares the chip's shape. With `removeOnHover` the X shows only on hover, over the
+/// end of the label, which then ends sooner in "…": hover never changes the width and nothing is kept empty at rest.
+/// Such a chip's label ends in "…" at `T.recentChipMaxW`.
 struct FilterChip<Label: View>: View {
     var on = false
     var menu = false
@@ -719,33 +723,41 @@ struct FilterChip<Label: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        let hidesRemove = removeOnHover && !hovering
-        HStack(spacing: 0) {
-            Button(action: action) {
-                HStack(spacing: T.chipGap) {
-                    label
-                    if menu && remove == nil { Image(systemName: "chevron.down").font(.system(size: T.chipGlyph * 0.8, weight: .bold)).opacity(0.7) }
-                }
-                .padding(.leading, T.chipPad)
-                .padding(.trailing, remove == nil ? T.chipPad : T.chipGap)
-                .frame(height: T.chipH)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(PressStyle())
-            .overlay { if let entries { MenuHitArea(entries: entries) } }
-            if let remove {
-                Button(action: remove) {
-                    Image(systemName: "xmark").font(.system(size: T.chipGlyph * 0.8, weight: .bold))
-                        .padding(.leading, T.chipGap)
-                        .padding(.trailing, T.chipPad - T.chipGap)
+        Group {
+            if removeOnHover, let remove {
+                Button(action: action) {
+                    // the hidden copy sizes the chip, the shown one is laid over it and makes room for the X on hover.
+                    label.truncationMode(.tail).frame(maxWidth: T.recentChipMaxW - 2 * T.chipPad, alignment: .leading)
+                        .hidden()
+                        .overlay(alignment: .leading) {
+                            label.truncationMode(.tail).padding(.trailing, hovering ? T.chipGlyph : 0).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, T.chipPad)
                         .frame(height: T.chipH)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(ChipRemoveStyle())
-                .help(removeLabel)
-                .accessibilityLabel(removeLabel)
-                .opacity(hidesRemove ? 0 : 1)
-                .allowsHitTesting(!hidesRemove)
+                .buttonStyle(PressStyle())
+                .overlay(alignment: .trailing) {
+                    removeButton(remove)
+                        .opacity(hovering ? 1 : 0)
+                        .allowsHitTesting(hovering)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    Button(action: action) {
+                        HStack(spacing: T.chipGap) {
+                            label
+                            if menu && remove == nil { Image(systemName: "chevron.down").font(.system(size: T.chipGlyph * 0.8, weight: .bold)).opacity(0.7) }
+                        }
+                        .padding(.leading, T.chipPad)
+                        .padding(.trailing, remove == nil ? T.chipPad : T.chipGap)
+                        .frame(height: T.chipH)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                    .overlay { if let entries { MenuHitArea(entries: entries) } }
+                    if let remove { removeButton(remove) }
+                }
             }
         }
         .font(.navia(T.textSM, .medium))
@@ -762,6 +774,19 @@ struct FilterChip<Label: View>: View {
             }
         }
         .onHover { hovering = $0 }
+    }
+
+    private func removeButton(_ remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            Image(systemName: "xmark").font(.system(size: T.chipGlyph * 0.8, weight: .bold))
+                .padding(.leading, T.chipGap)
+                .padding(.trailing, T.chipPad - T.chipGap)
+                .frame(height: T.chipH)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(ChipRemoveStyle())
+        .help(removeLabel)
+        .accessibilityLabel(removeLabel)
     }
 }
 
@@ -1157,6 +1182,29 @@ private struct TitlebarDragBlock: NSViewRepresentable {
         override var mouseDownCanMoveWindow: Bool { false }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
+}
+
+/// a top bar's band, under its controls: what scrolls under it takes no clicks, hover or drags, and a press moves the
+/// window as a title bar does. double-clicks are `TitlebarDoubleClick`'s.
+struct TopBand: NSViewRepresentable {
+    func makeNSView(context: Context) -> TopBandView { TopBandView() }
+    func updateNSView(_ nsView: TopBandView, context: Context) {}
+}
+
+final class TopBandView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // the wheel still scrolls what is under the band.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        NSApp.currentEvent?.type == .scrollWheel ? nil : super.hitTest(point)
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func mouseDown(with event: NSEvent) {
+        guard event.clickCount == 1, let window, TitlebarDoubleClick.inTopBar(event, window) else { return }
+        window.performDrag(with: event)
+    }
+    override func rightMouseDown(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
 }
 
 struct RowPlaceholder: View {

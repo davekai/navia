@@ -10,7 +10,11 @@ struct LikedSongsPage: View {
     @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
-        let songs = holder.get("songs", in: memory) { shell.library.likedSongs() }
+        let songs = holder.get("songs", in: memory) {
+            let model = shell.library.likedSongs()
+            ListSortMemory.restore(model, list: ListSortMemory.liked)
+            return model
+        }
         let all = songs.entireList()
         let header = LikedHeader(shell: shell, songs: songs, tracks: all)
             .padding(.leading, T.gutter)
@@ -38,11 +42,13 @@ struct LikedSongsPage: View {
             }
         }
         .pageTone(id: "liked", cover: .bundled(.likedSongs))
+        .onChange(of: songs.sort) { ListSortMemory.save(songs, list: ListSortMemory.liked) }
+        .onChange(of: songs.descending) { ListSortMemory.save(songs, list: ListSortMemory.liked) }
     }
 
     @ViewBuilder private func empty(_ songs: any SongsViewModel) -> some View {
-        if !songs.query.isEmpty {
-            EmptyStateView(symbol: "magnifyingglass", title: L("No songs match"), hint: L("Nothing in Liked Songs matches “{query}”.", ["query": songs.query]), compact: true, actionTitle: L("Clear")) { songs.query = "" }
+        if !songs.query.isEmpty || (songs.filter != .all && songs.totalCount > 0) {
+            EmptyStateView(symbol: "magnifyingglass", title: L("No songs match"), hint: songs.query.isEmpty ? L("No liked songs are in this filter.") : L("Nothing in Liked Songs matches “{query}”.", ["query": songs.query]), compact: true, actionTitle: L("Clear")) { songs.query = ""; songs.filter = .all }
         } else if songs.isLoading {
             PageLoadingView()
         } else {
@@ -61,11 +67,14 @@ private struct LikedHeader: View {
             CoverHead(title: L("Liked Songs")) {
                 PlaylistCover.likedSongs
             } meta: {
-                Text(songsAndLength(tracks.count, seconds: tracks.reduce(0) { $0 + $1.duration })).font(.navia(T.textMD))
+                SyncCountLine(watch: shell.library.sources?.watch, key: SpotifyAccountModel.likedKey, service: "Spotify",
+                              text: songsAndLength(tracks.count, seconds: tracks.reduce(0) { $0 + $1.duration }) + (shell.library.synced?.status(.liked, SyncedDownloads.likedID).map { " • " + SyncedDownloads.statusText($0) } ?? ""))
+                    .font(.navia(T.textMD))
                 HeaderDescription(about: AboutText(title: L("Liked Songs"), art: .cover(.likedSongs), text: L("Every song you've liked, newest first.")), shell: shell)
             }
             HStack(spacing: T.actionRowGap) {
                 PlayActions(songs: tracks, shell: shell, smartPage: .liked) {
+                    DownloadToggle(kind: .liked, id: SyncedDownloads.likedID, name: L("Liked Songs"), hasSongs: !tracks.isEmpty, shell: shell)
                     MenuIconButton(symbol: "ellipsis", label: L("More")) {
                         PlaylistMenu.likedSourceItems(shell: shell) + [SongMenu.addToPlaylist(tracks, name: L("Liked Songs"), shell: shell)]
                     }
@@ -73,6 +82,8 @@ private struct LikedHeader: View {
                 Spacer(minLength: 0)
                 GlassGroup {
                     SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: SongSort.likedSorts, title: \.label, current: songs.sort, descending: sortDirection(songs.sort.hasDirection, get: { songs.descending }, set: { songs.descending = $0 })) { songs.sort = $0 }
+                    GlassDivider()
+                    SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), options: SongFilter.likedFilters, title: \.label, current: songs.filter) { songs.filter = $0 }
                 }
                 SearchPill(placeholder: L("Search Songs"), text: Binding(get: { songs.query }, set: { songs.query = $0 }), accent: shell.theme.accent)
             }

@@ -57,6 +57,7 @@ struct SpotifyPublicPage: View {
     private(set) var savedAs: String?
     @ObservationIgnored private let shell: ShellModel
     @ObservationIgnored private var opening = false
+    var service: ImportServiceKind { ImportServiceKind(pageKey: id) }
 
     init(id: String, shell: ShellModel) {
         self.id = id
@@ -83,6 +84,10 @@ struct SpotifyPublicPage: View {
 
     private func show(_ next: OpenedPlaylistInfo) async {
         guard opened?.settled != true else { return }
+        if shell.linkPage == id {
+            shell.linkPage = nil
+            shell.library.rememberSearch(next.playlist.name)
+        }
         let found = await shell.library.songRows(ids: next.songIDs)
         guard opened?.settled != true else { return }
         let byID = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -100,7 +105,8 @@ struct SpotifyPublicPage: View {
         guard !saving, let spotify = shell.library.spotify, !spotify.sources.importing else { return }
         saving = true
         Task { @MainActor in
-            let made = await shell.savePublicPlaylist(id, name: opened?.playlist.name ?? "", mode: mode)
+            guard let opened else { saving = false; return }
+            let made = await shell.savePublicPlaylist(opened.sourceID, service: opened.service, name: opened.playlist.name, mode: mode)
             saving = false
             if let made { savedAs = made }
         }
@@ -126,8 +132,12 @@ private struct PublicPlaylistHeader: View {
                         .font(.navia(T.textMD))
                 }
                 if let found {
-                    SourceLine(service: ImportServiceKind.spotify.name, owner: found.owner, ownerPicture: found.ownerPicture)
-                        .opensSpotifySource(found.id)
+                    if spotify {
+                        SourceLine(service: ImportServiceKind.spotify.name, owner: found.owner, ownerPicture: found.ownerPicture)
+                            .opensSpotifySource(found.id)
+                    } else {
+                        SourceLine(service: ImportServiceKind.deezer.name, owner: found.owner, ownerPicture: found.ownerPicture)
+                    }
                     if !found.description.isEmpty {
                         HeaderDescription(about: AboutText(title: name, subtitle: found.owner.isEmpty ? nil : L("By {name}", ["name": found.owner]),
                                                            art: .cover(PlaylistCover(playlist: found.row)), text: found.description), shell: shell)
@@ -138,14 +148,16 @@ private struct PublicPlaylistHeader: View {
                 PlayActions(songs: tracks, shell: shell) {
                     saveButton(tracks)
                     MenuIconButton(symbol: "ellipsis", label: L("More")) {
-                        [SongMenu.addToPlaylist(tracks, name: name, shell: shell),
-                         MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(model.id) }]
+                        [SongMenu.addToPlaylist(tracks, name: name, shell: shell)]
+                            + (spotify ? [MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(model.id) }] : [])
                     }
                 }
                 Spacer(minLength: 0)
             }
         }
     }
+
+    private var spotify: Bool { model.service == .spotify }
 
     private var emptyRow: PlaylistRow {
         PlaylistRow(id: model.id, name: "", songCount: 0, duration: 0, summary: "", isSmart: false, isPublic: true, rules: nil)
@@ -159,7 +171,7 @@ private struct PublicPlaylistHeader: View {
         } else {
             MenuPillButton(symbol: "plus", title: L("Save"), disabled: tracks.isEmpty || shell.library.spotify?.sources.importing == true) {
                 [MenuEntry(title: ImportMode.once.label, symbol: ImportMode.once.symbol, subtitle: L("Makes a copy")) { model.save(.once) },
-                 MenuEntry(title: ImportMode.sync.label, symbol: ImportMode.sync.symbol, subtitle: L("Adds what’s new on Spotify")) { model.save(.sync) }]
+                 MenuEntry(title: ImportMode.sync.label, symbol: ImportMode.sync.symbol, subtitle: spotify ? L("Adds what’s new on Spotify") : nil) { model.save(.sync) }]
             }
         }
     }

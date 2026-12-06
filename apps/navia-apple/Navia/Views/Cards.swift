@@ -495,7 +495,6 @@ struct PlaylistCover: View {
 
     private init() {}
 
-    /// its albums' grid with the "Mix" chip.
     init(mix: MixInfo) {
         collage = mix.covers
         label = L("Mix")

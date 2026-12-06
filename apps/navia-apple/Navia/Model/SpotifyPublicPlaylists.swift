@@ -25,6 +25,9 @@ nonisolated struct FoundPlaylistInfo: Identifiable, Equatable, Sendable {
 }
 
 nonisolated struct OpenedPlaylistInfo: Sendable {
+    let service: ImportServiceKind
+    /// the service's own id, `playlist.id` being the page's key.
+    let sourceID: String
     let playlist: FoundPlaylistInfo
     let total: Int
     let songIDs: [String]
@@ -32,6 +35,8 @@ nonisolated struct OpenedPlaylistInfo: Sendable {
     let rows: [TwoWayRow]
 
     init(core o: OpenedPlaylistRow) {
+        service = ImportServiceKind(o.service)
+        sourceID = o.sourceId
         playlist = FoundPlaylistInfo(core: o.playlist)
         total = Int(o.total)
         songIDs = o.songIds
@@ -73,25 +78,21 @@ extension SpotifyAccountModel {
     func openPublic(_ id: String, early: @escaping @MainActor (OpenedPlaylistInfo) -> Void) async -> Result<OpenedPlaylistInfo, SpotifyProblem> {
         let events = OpenedEvents { row in Task { @MainActor in early(OpenedPlaylistInfo(core: row)) } }
         do {
-            let opened = OpenedPlaylistInfo(core: try await connection.openPlaylist(id: id, listener: events))
+            let opened = OpenedPlaylistInfo(core: try await connection.openPlaylist(key: id, listener: events))
             foundPlaylists[id] = opened.playlist
             return .success(opened)
-        } catch let e as SyncFailure {
-            let said = noteFailure(e)
-            switch e {
-            case .SignedOut, .Busy: return .failure(SpotifyProblem(text: said))
-            default: return .failure(SpotifyProblem(text: L("Couldn’t read this playlist on Spotify. Try again later.")))
-            }
+        } catch let e as ImportFailure {
+            return .failure(SpotifyProblem(text: PlaylistImportFlow.text(CoreImportSession.problem(e))))
         } catch {
-            return .failure(SpotifyProblem(text: L("Couldn’t read this playlist on Spotify. Try again later.")))
+            return .failure(SpotifyProblem(text: L("Couldn’t read this playlist on {service}. Try again later.", ["service": ImportServiceKind(pageKey: id).name])))
         }
     }
 
-    func savedAs(_ id: String) -> String? { connection.savedAs(id: id) }
+    func savedAs(_ id: String) -> String? { connection.savedAs(key: id) }
 
-    func savePublic(_ id: String, mode: ImportMode) async -> BatchOutcome? {
+    func savePublic(_ sourceID: String, service: ImportServiceKind, mode: ImportMode) async -> BatchOutcome? {
         guard !sources.importing else { return nil }
-        return await sources.importBatch([BatchPick(service: .spotify, sourceID: id, sync: mode == .sync, twoWay: false)], profile: nil,
+        return await sources.importBatch([BatchPick(service: service, sourceID: sourceID, sync: mode == .sync, twoWay: false)], profile: nil,
                                          progress: { _, _, _ in }, imported: { _ in }).first
     }
 }
@@ -104,7 +105,12 @@ enum PublicPlaylistMenu {
             fetch: { await shell.publicPlaylistSongs(found.id) },
             playable: true,
             shares: false,
-            tail: [.divider, save(found, shell: shell), MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(found.id) }]))
+            tail: [.divider, save(found, shell: shell)]
+                + (spotify(found) ? [MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(found.id) }] : [])))
+    }
+
+    private static func spotify(_ found: FoundPlaylistInfo) -> Bool {
+        ImportServiceKind(pageKey: found.id) == .spotify
     }
 
     private static func save(_ found: FoundPlaylistInfo, shell: ShellModel) -> MenuEntry {
@@ -112,7 +118,7 @@ enum PublicPlaylistMenu {
             return MenuEntry(title: L("Go to Playlist"), symbol: "music.note.list") { shell.go(.playlist(saved)) }
         }
         let busy = shell.library.spotify?.sources.importing != false
-        let pick = { (mode: ImportMode) in MenuEntry(title: mode.label, symbol: mode.symbol, subtitle: mode == .once ? L("Makes a copy") : L("Adds what’s new on Spotify")) {
+        let pick = { (mode: ImportMode) in MenuEntry(title: mode.label, symbol: mode.symbol, subtitle: mode == .once ? L("Makes a copy") : spotify(found) ? L("Adds what’s new on Spotify") : nil) {
             Task { @MainActor in await shell.savePublicPlaylist(found.id, name: found.name, mode: mode) }
         } }
         return MenuEntry(title: L("Save"), enabled: !busy, submenu: [pick(.once), pick(.sync)], symbol: "plus")
@@ -128,12 +134,18 @@ extension ShellModel {
         }
     }
 
+    /// a playlist page opened from a link pasted into Search, until its name is kept in Recent Searches.
+    func openPastedPlaylist(_ key: String) {
+        linkPage = key
+        if case .search = route { replace(.publicPlaylist(key)) } else { go(.publicPlaylist(key)) }
+    }
+
     @discardableResult
-    func savePublicPlaylist(_ id: String, name: String, mode: ImportMode) async -> String? {
+    func savePublicPlaylist(_ sourceID: String, service: ImportServiceKind = .spotify, name: String, mode: ImportMode) async -> String? {
         guard let spotify = library.spotify, !spotify.sources.importing else { return nil }
-        let outcome = await spotify.savePublic(id, mode: mode)
+        let outcome = await spotify.savePublic(sourceID, service: service, mode: mode)
         guard let outcome, let made = outcome.playlistID else {
-            showToast(outcome?.problem ?? L("Couldn’t read this playlist on Spotify. Try again later."))
+            showToast(outcome?.problem ?? L("Couldn’t read this playlist on {service}. Try again later.", ["service": service.name]))
             return nil
         }
         showToast(outcome.coverProblem.map { L("Created {name}, but couldn’t set its cover: {reason}", ["name": name, "reason": $0]) }

@@ -374,15 +374,17 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         guard !syncing.contains(playlistID) else { return L("Syncing…") }
         syncing.insert(playlistID)
         defer { syncing.remove(playlistID) }
-        do {
-            let done = try await connection.syncNow(playlistId: playlistID)
-            problems[playlistID] = nil
-            changed()
-            return Self.doneText(SyncDoneInfo(core: done), twoWay: isTwoWay(playlistID))
-        } catch let e as SyncFailure {
-            return noteFailure(e)
-        } catch {
-            return error.localizedDescription
+        return await sources.watch.run(playlistID) {
+            do {
+                let done = try await connection.syncNow(playlistId: playlistID)
+                problems[playlistID] = nil
+                changed()
+                return (Self.doneText(SyncDoneInfo(core: done), name: sources.source(of: playlistID)?.name ?? "", twoWay: isTwoWay(playlistID)), true)
+            } catch let e as SyncFailure {
+                return (noteFailure(e), false)
+            } catch {
+                return (error.localizedDescription, false)
+            }
         }
     }
 
@@ -404,13 +406,19 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         rowsRevision += 1
     }
 
-    static func doneText(_ info: SyncDoneInfo, twoWay: Bool) -> String {
+    static func doneText(_ info: SyncDoneInfo, name: String, twoWay: Bool) -> String {
         let up = info.toSpotify.added + info.toSpotify.removed + info.toSpotify.moved
         let down = info.toNavia.added + info.toNavia.removed + info.toNavia.moved
         if up == 0 && down == 0 { return L("Already in sync with Spotify") }
-        if !twoWay { return L("Updated from Spotify: {here}", ["here": changeText(info.toNavia)]) }
-        return L("Synced with Spotify: {here} here, {there} on Spotify",
-                 ["here": changeText(info.toNavia), "there": changeText(info.toSpotify)])
+        var parts: [String] = []
+        if down > 0 { parts.append(twoWay && up > 0 ? L("{changes} here", ["changes": changeText(info.toNavia)]) : changeText(info.toNavia)) }
+        if up > 0 { parts.append(L("{changes} on Spotify", ["changes": changeText(info.toSpotify)])) }
+        return syncedText(name, parts)
+    }
+
+    /// "Liked Songs synced: 412 added, 197 not in the library."
+    static func syncedText(_ name: String, _ parts: [String]) -> String {
+        L("{name} synced: {changes}.", ["name": name, "changes": parts.joined(separator: ", ")])
     }
 
     static func changeText(_ side: SyncDoneInfo.Side) -> String {
@@ -446,44 +454,54 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         case .sync?: .sync
         case .twoWay?: .twoWay
         }
-        do {
-            let done = try await connection.setLikedMode(mode: row, once: mode == .once)
-            readLikedMode()
-            problems[Self.likedKey] = nil
-            if done.starred + done.unstarred > 0 { onFavorites() }
-            if mode == nil { return L("Liked Songs won’t sync with Spotify anymore") }
-            return Self.likedText(done)
-        } catch let e as SyncFailure {
-            readLikedMode()
-            return noteFailure(e)
-        } catch {
-            return error.localizedDescription
+        let change: () async -> (text: String, ok: Bool) = {
+            do {
+                let done = try await self.connection.setLikedMode(mode: row, once: mode == .once)
+                self.readLikedMode()
+                self.problems[Self.likedKey] = nil
+                if done.starred + done.unstarred > 0 { self.onFavorites() }
+                if mode == nil { return (L("Liked Songs won’t sync with Spotify anymore"), true) }
+                return (Self.likedText(done), true)
+            } catch let e as SyncFailure {
+                self.readLikedMode()
+                return (self.noteFailure(e), false)
+            } catch {
+                return (error.localizedDescription, false)
+            }
         }
+        guard mode != nil else {
+            sources.watch.forget(Self.likedKey)
+            return await change().text
+        }
+        return await sources.watch.run(Self.likedKey, change)
     }
 
     func mergeLikedNow() async -> String {
         guard !syncing.contains(Self.likedKey) else { return L("Syncing…") }
         syncing.insert(Self.likedKey)
         defer { syncing.remove(Self.likedKey) }
-        do {
-            let done = try await connection.mergeLikedNow()
-            problems[Self.likedKey] = nil
-            if done.starred + done.unstarred > 0 { onFavorites() }
-            return Self.likedText(done)
-        } catch let e as SyncFailure {
-            return noteFailure(e)
-        } catch {
-            return error.localizedDescription
+        return await sources.watch.run(Self.likedKey) {
+            do {
+                let done = try await connection.mergeLikedNow()
+                problems[Self.likedKey] = nil
+                if done.starred + done.unstarred > 0 { onFavorites() }
+                return (Self.likedText(done), true)
+            } catch let e as SyncFailure {
+                return (noteFailure(e), false)
+            } catch {
+                return (error.localizedDescription, false)
+            }
         }
     }
 
     static func likedText(_ d: LikedMergeRow) -> String {
         var parts: [String] = []
-        if d.starred > 0 { parts.append(Ln("{count} song added to your favorites", "{count} songs added to your favorites", Int(d.starred))) }
-        if d.unstarred > 0 { parts.append(Ln("{count} song removed from your favorites", "{count} songs removed from your favorites", Int(d.unstarred))) }
-        if d.liked > 0 { parts.append(Ln("{count} song liked on Spotify", "{count} songs liked on Spotify", Int(d.liked))) }
-        if d.unliked > 0 { parts.append(Ln("{count} song unliked on Spotify", "{count} songs unliked on Spotify", Int(d.unliked))) }
+        if d.starred > 0 { parts.append(Ln("{count} added", "{count} added", Int(d.starred))) }
+        if d.unstarred > 0 { parts.append(Ln("{count} removed", "{count} removed", Int(d.unstarred))) }
+        if d.liked > 0 { parts.append(Ln("{count} liked on Spotify", "{count} liked on Spotify", Int(d.liked))) }
+        if d.unliked > 0 { parts.append(Ln("{count} unliked on Spotify", "{count} unliked on Spotify", Int(d.unliked))) }
+        if d.notInLibrary > 0 { parts.append(Ln("{count} not in the library", "{count} not in the library", Int(d.notInLibrary))) }
         if parts.isEmpty { return L("Liked Songs and your favorites already match") }
-        return parts.joined(separator: ", ")
+        return syncedText(L("Liked Songs"), parts)
     }
 }

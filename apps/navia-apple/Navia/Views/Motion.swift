@@ -137,7 +137,6 @@ enum SwapKind {
         guard !Motion.isReduced else { return nil }
         return self == .song ? T.ease(T.songFade) : .smooth(duration: T.viewFade)
     }
-    var insertion: AnyTransition { self == .song ? .opacity : .opacity.combined(with: .scale(scale: T.viewZoom)) }
 }
 
 struct LiveSeconds: TimelineSchedule {
@@ -170,7 +169,7 @@ struct Swap<Key: Hashable, Content: View>: View {
         ZStack(alignment: alignment) {
             content()
                 .id(key)
-                .transition(.asymmetric(insertion: kind.insertion, removal: .opacity))
+                .transition(.opacity)
         }
         .animation(live ? kind.animation : nil, value: key)
     }

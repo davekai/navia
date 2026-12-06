@@ -21,6 +21,31 @@ struct ImportSourceLine: View {
     }
 }
 
+struct SyncCountLine: View {
+    let watch: SyncWatch?
+    let key: String
+    let service: String
+    let text: String
+
+    var body: some View {
+        if let count = watch?.running[key] {
+            HStack(spacing: T.importStatusGap) {
+                Spinner(color: nil, side: T.importSpinner)
+                Text(count.of > 0 ? L("Syncing with {service}… {progress}", ["service": service, "progress": L("{have} of {total}", ["have": fmtInt(count.done), "total": fmtInt(count.of)])])
+                                  : L("Syncing with {service}…", ["service": service]))
+                    .monospacedDigit()
+            }
+        } else if watch?.failed.contains(key) == true {
+            HStack(spacing: T.importStatusGap) {
+                Image(systemName: "exclamationmark.circle.fill").font(.system(size: T.importStatusIcon)).foregroundStyle(T.dangerInk.color)
+                Text(L("Couldn’t sync with {service}. Try again.", ["service": service]))
+            }
+        } else {
+            Text(text)
+        }
+    }
+}
+
 struct SourceLine: View {
     let service: String
     var twoWay = false
@@ -94,20 +119,22 @@ extension PlaylistMenu {
         let twoWay = spotify?.isTwoWay(playlistID) ?? false
         let mode: ImportMode = twoWay ? .twoWay : source.sync ? .sync : .once
         let service = source.service.name
+        let busy = sources.watch.running[playlistID] != nil
+        let held = busy ? L("Syncing with {service}…", ["service": service]) : nil
         var items: [MenuEntry] = []
         if twoWay, let spotify {
-            items.append(MenuEntry(title: L("Sync Now"), enabled: spotify.isOn && !spotify.syncing.contains(playlistID),
-                                   reason: spotify.isOn ? nil : L("Connect Spotify in Settings first."), symbol: ImportMode.twoWay.symbol) {
+            items.append(MenuEntry(title: L("Sync Now"), enabled: spotify.isOn && !busy,
+                                   reason: spotify.isOn ? held : L("Connect Spotify in Settings first."), symbol: ImportMode.twoWay.symbol) {
                 Task { @MainActor in shell.showToast(await spotify.syncNow(playlistID)) }
             })
         } else if source.sync {
-            items.append(MenuEntry(title: L("Update from {service}", ["service": service]), enabled: !sources.updating.contains(playlistID), symbol: ImportMode.sync.symbol) {
-                Task { @MainActor in shell.showToast(await sources.update(playlistID).text) }
+            items.append(MenuEntry(title: L("Update from {service}", ["service": service]), enabled: !busy, reason: held, symbol: ImportMode.sync.symbol) {
+                Task { @MainActor in shell.showToast(await sources.update(playlistID)) }
             })
         }
         let modes = twoWay || (spotify.map { $0.canTwoWay(source) } ?? false) ? ImportMode.allCases : [.once, .sync]
         let choices = modes.map { next in
-            MenuEntry(title: next.label, checked: next == mode) {
+            MenuEntry(title: next.label, checked: next == mode, enabled: !busy, reason: held) {
                 guard next != mode else { return }
                 Task { @MainActor in
                     if let spotify {
@@ -121,7 +148,7 @@ extension PlaylistMenu {
         }
         items.append(MenuEntry(title: L("Sync with {service}", ["service": service]), submenu: choices, symbol: mode.symbol))
         if source.sync {
-            items.append(MenuEntry(title: L("Stop Syncing")) {
+            items.append(MenuEntry(title: L("Stop Syncing"), enabled: !busy, reason: held) {
                 if let spotify { spotify.stopTwoWay(playlistID) } else { sources.setSyncing(playlistID, false) }
                 shell.showToast(modeText(.once, name: name, service: service))
             })
@@ -137,8 +164,8 @@ extension PlaylistMenu {
 
     static func likedItems(shell: ShellModel) -> [MenuEntry] {
         guard let spotify = shell.library.spotify else { return [] }
-        let blocked = spotify.isOn ? nil : L("Connect Spotify in Settings first.")
         let busy = spotify.syncing.contains(SpotifyAccountModel.likedKey)
+        let blocked = spotify.isOn ? busy ? L("Syncing with {service}…", ["service": "Spotify"]) : nil : L("Connect Spotify in Settings first.")
         var items: [MenuEntry] = []
         if spotify.likedMode != nil {
             items.append(MenuEntry(title: L("Sync Now"), enabled: spotify.isOn && !busy, reason: blocked, symbol: (spotify.likedMode ?? .sync).symbol) {
@@ -153,7 +180,7 @@ extension PlaylistMenu {
         }
         items.append(MenuEntry(title: L("Sync with {service}", ["service": "Spotify"]), submenu: choices, symbol: (spotify.likedMode ?? .once).symbol))
         if spotify.likedMode != nil {
-            items.append(MenuEntry(title: L("Stop Syncing"), enabled: !busy) {
+            items.append(MenuEntry(title: L("Stop Syncing"), enabled: !busy, reason: blocked) {
                 Task { @MainActor in shell.showToast(await spotify.setLikedMode(nil)) }
             })
         }
@@ -200,7 +227,7 @@ struct ImportedPlaylistsSection: View {
                                                               : L("From {service} · {name}", ["service": source.service.name, "name": source.owner])),
                             lead: AnyView(lead(source))) {
                     TextPillButton(symbol: nil, title: L("Update"), disabled: sources.updating.contains(source.playlistID)) {
-                        Task { @MainActor in said[source.playlistID] = await sources.update(source.playlistID).text }
+                        Task { @MainActor in said[source.playlistID] = await sources.update(source.playlistID) }
                     }
                     more(source)
                 }

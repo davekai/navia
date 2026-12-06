@@ -108,7 +108,6 @@ private struct DownloadRow: View {
     }
 }
 
-/// A kept playlist or album: its cover, kind, size, progress and switch. The X asks first.
 private struct CollectionRow: View {
     let shell: ShellModel
     let row: SyncedDownloads.Row
@@ -120,14 +119,19 @@ private struct CollectionRow: View {
     var body: some View {
         let playlist = row.kind == .playlist ? shell.library.playlist(id: row.collectionID) : nil
         let album = row.kind == .album ? shell.library.album(id: row.collectionID) : nil
-        let name = playlist?.name ?? album?.name ?? ""
-        let kind = playlist.map { $0.isSmart ? L("Smart Playlist") : L("Playlist") } ?? L("Album")
-        let count = playlist?.songCount ?? album?.songCount ?? 0
-        let sub = ([kind] + (album.map { [$0.artist] } ?? []) + [Ln("{count} song", "{count} songs", count)]).joined(separator: " • ")
-        let route: Route = row.kind == .playlist ? .playlist(row.collectionID) : .album(row.collectionID)
+        let liked = row.kind == .liked
+        let name = liked ? L("Liked Songs") : playlist?.name ?? album?.name ?? ""
+        let kind = liked ? nil : playlist.map { $0.isSmart ? L("Smart Playlist") : L("Playlist") } ?? L("Album")
+        let count = liked ? Int(row.status.total) : playlist?.songCount ?? album?.songCount ?? 0
+        let sub = ([kind].compactMap { $0 } + (album.map { [$0.artist] } ?? []) + [Ln("{count} song", "{count} songs", count)]).joined(separator: " • ")
+        let route: Route = switch row.kind {
+        case .playlist: .playlist(row.collectionID)
+        case .album: .album(row.collectionID)
+        case .liked: .liked
+        }
         HStack(spacing: T.px(14)) {
             Group {
-                if let playlist { PlaylistCover(playlist: playlist, small: true) } else { ArtworkView(url: album?.artworkURL) }
+                if liked { PlaylistCover.likedSongs } else if let playlist { PlaylistCover(playlist: playlist, small: true) } else { ArtworkView(url: album?.artworkURL) }
             }
             .frame(width: T.px(42), height: T.px(42))
             .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))

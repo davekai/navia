@@ -346,6 +346,8 @@ nonisolated enum SongFilter: String, CaseIterable, Identifiable, Sendable {
     case all, favorites, downloaded
     var id: String { rawValue }
     var label: String { switch self { case .all: L("All Songs"); case .favorites: L("Favorites"); case .downloaded: L("Downloaded") } }
+    /// every Liked song is a favorite.
+    static let likedFilters: [SongFilter] = [.all, .downloaded]
 }
 
 protocol SongsViewModel: AnyObject, Observable {
@@ -745,6 +747,7 @@ protocol LibraryViewModel: AnyObject, Observable {
     func recommender(forPlaylist id: String) -> (() async -> [SongRow])?
 
     /// Searches off the main thread.
+    /// `limit` per kind, nil for All Results' short shelves.
     func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool, limit: Int?) async -> SearchResults
 
     /// A smart playlist's rules as Navidrome's JSON. Nil when they aren't known here yet.
@@ -789,6 +792,8 @@ protocol LibraryViewModel: AnyObject, Observable {
     func removeFromPlaylist(id: String, expected: [String], places: [Int]) async -> PlaylistEdit
     /// Whether the server lets this user upload and remove playlist images.
     var canChangePlaylistImages: Bool { get }
+    /// false once the server is known not to be Navidrome, the only server that saves smart playlists.
+    var canSaveSmartPlaylists: Bool { get }
     /// Uploads this image file as the playlist's cover. Returns an error message, or nil.
     func setPlaylistImage(id: String, path: String) async -> String?
     /// Removes the playlist's uploaded image. Returns an error message, or nil.
@@ -885,6 +890,8 @@ protocol PlayerViewModel: AnyObject, Observable {
     func play(songAt index: Int, in songs: any SongsViewModel)
     /// Replaces the queue. `shuffle` overrides the shuffle state, and nil keeps it.
     func play(_ songs: [SongRow], at index: Int, shuffle: Bool?)
+    /// Plays a song picked from Search alone, and Autoplay follows from it only.
+    func playAlone(_ song: SongRow)
     func play(genre: String, shuffle: Bool)
     func playNext(_ song: SongRow)
     func addToQueue(_ song: SongRow)
@@ -1046,6 +1053,8 @@ extension LibraryViewModel {
 }
 
 extension PlayerViewModel {
+    func playAlone(_ song: SongRow) { play([song], at: 0, shuffle: nil) }
+
     @discardableResult func playAsRadio(_ song: SongRow, radio: @escaping @MainActor () async -> [SongRow]) -> Bool {
         Task { @MainActor [weak self] in
             let songs = await radio()

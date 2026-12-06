@@ -47,6 +47,7 @@ struct SettingsPage: View {
         playback
         appearance
         player
+        if !IslandPanels.builtInHoleCamera { island }
         startup
         library
         SpotifySection(shell: shell)
@@ -166,6 +167,54 @@ struct SettingsPage: View {
                 ToggleSwitch(isOn: Binding(get: { shell.lyricBlur }, set: { shell.lyricBlur = $0 }), accent: theme.accent, label: L("Blur lyrics"))
             }
         }
+    }
+
+    // MARK: Island
+
+    private var island: some View {
+        SettingsSection(title: L("Island")) {
+            SettingsRow(label: L("Show the island"), hint: L("Shows the song around the camera at the top of the screen. Hover it for controls and lyrics.")) {
+                ToggleSwitch(isOn: Binding(get: { shell.islandShown }, set: { shell.islandShown = $0 }), accent: theme.accent, label: L("Show the island"))
+            }
+            let needsIsland = settingsNeeds(shell.islandShown, L("Needs the island on."))
+            GatedSettingsRow(label: L("Glow"), hint: L("A glow in the cover's color around the island."), blocked: needsIsland) { _ in
+                ToggleSwitch(isOn: Binding(get: { shell.islandGlow }, set: { shell.islandGlow = $0 }), accent: theme.accent, label: L("Glow"))
+            }
+            GatedSettingsRow(label: L("In full screen"), hint: L("Hidden until hover shows it when the pointer reaches the top edge."), blocked: needsIsland) { _ in
+                SegmentedChoice(look: .settings, value: shell.islandFullScreen,
+                                options: [.init(value: .hide, label: L("Hide")), .init(value: .hover, label: L("Hidden until hover"))],
+                                accent: theme.accent, label: L("In full screen")) { shell.islandFullScreen = $0 }
+            }
+            GatedSettingsRow(label: L("Display"), hint: islandDisplayHint, blocked: needsIsland) { _ in
+                GlassSelect(shell: shell, label: L("Display"), value: shell.islandDisplay.id, options: islandDisplayOptions, width: T.settingsChoiceW,
+                            disabledReason: needsIsland) { key in
+                    shell.islandDisplay = islandDisplayChoices.first { $0.id == key } ?? .automatic
+                }
+            }
+        }
+    }
+
+    private var islandDisplayChoices: [IslandDisplay] {
+        var choices: [IslandDisplay] = [.automatic, .all, .main] + NSScreen.screens.map { .one(id: IslandPanels.key($0), name: $0.localizedName) }
+        if !choices.contains(where: { $0.id == shell.islandDisplay.id }) { choices.append(shell.islandDisplay) }
+        return choices
+    }
+
+    private var islandDisplayOptions: [SelectOption] {
+        islandDisplayChoices.map { choice in
+            switch choice {
+            case .automatic: SelectOption(value: choice.id, label: L("Automatic"))
+            case .all: SelectOption(value: choice.id, label: L("All Displays"))
+            case .main: SelectOption(value: choice.id, label: L("Main Display"))
+            case let .one(_, name): SelectOption(value: choice.id, label: name)
+            }
+        }
+    }
+
+    private var islandDisplayHint: String? {
+        if shell.islandDisplay == .automatic { return L("Automatic picks the screen with the camera, or the main display.") }
+        guard case let .one(id, name) = shell.islandDisplay, !NSScreen.screens.contains(where: { IslandPanels.key($0) == id }) else { return nil }
+        return L("{name} isn't connected, so the island is on the main display until it is.", ["name": name])
     }
 
     // MARK: Startup

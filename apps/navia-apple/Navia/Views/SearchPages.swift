@@ -201,7 +201,7 @@ struct SearchPage: View {
         switch item {
         case .artist(let a): shell.go(.artist(a.id))
         case .album(let a): shell.go(.album(a.id))
-        case .song(let s): shell.playAsRadio(s)
+        case .song(let s): shell.playAlone(s)
         case .playlist(let p): shell.go(.playlist(p.id))
         case .genre(let g): shell.go(.songs(genre: g.name))
         }
@@ -256,7 +256,7 @@ struct SearchPage: View {
                 if showSongs {
                     VStack(alignment: .leading, spacing: T.shelfHeadGap) {
                         if showTop { ShelfHead(title: L("Songs"), action: { scope = L("Songs") }) }
-                        SongColumnsView(songs: songs, shell: shell, playsAsRadio: true, played: { opened(.song($0)) })
+                        SongColumnsView(songs: songs, shell: shell, playsAlone: true, played: { opened(.song($0)) })
                     }
                 }
                 if showArtists {
@@ -287,7 +287,7 @@ struct SearchPage: View {
                 }
             } else {
                 if showSongs {
-                    SongColumnsView(songs: songs, shell: shell, playsAsRadio: true, played: { opened(.song($0)) }, nearEnd: { reachedEnd(.songs, in: results) })
+                    SongColumnsView(songs: songs, shell: shell, playsAlone: true, played: { opened(.song($0)) }, nearEnd: { reachedEnd(.songs, in: results) })
                 }
                 if showArtists {
                     let artists = results.artists
@@ -401,7 +401,7 @@ struct SearchPage: View {
             .padding(.trailing, T.px(24))
             .padding(.bottom, T.px(12))
             if !songs.isEmpty {
-                SongColumnsView(songs: Array(songs.prefix(6)), shell: shell, gutter: T.px(12), playsAsRadio: true, played: { opened(.song($0)) })
+                SongColumnsView(songs: Array(songs.prefix(6)), shell: shell, gutter: T.px(12), playsAlone: true, played: { opened(.song($0)) })
             }
         }
         .padding(.top, T.px(16))

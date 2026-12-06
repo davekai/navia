@@ -191,6 +191,7 @@ enum T {
     static let glassDivider = RGBA.css(255, 255, 255, 0.22)
     /// Behind a dialog and the sidebar drawer.
     static let scrim = RGBA(0, 0, 0, 0.45)
+    /// the sign-in and prompt cards' tint, for the surfaces on the system's glass (menus, popovers, the bar),
     /// only offscreen check images draw it.
     static let floatGlass = RGBA.css(38, 38, 42, 0.82)
     static let dialogFill = panel
@@ -255,6 +256,7 @@ enum T {
     nonisolated static let pageSpinnerDelay = 0.3
     static var refreshGlyph: CGFloat { px(17) }
     static var importSpinner: CGFloat { px(15) }
+    static var importStatusIcon: CGFloat { px(15) }
     static var importLinkGlyph: CGFloat { px(18) }
     static var serviceMark: CGFloat { px(21) }
     static var serviceMarkGap: CGFloat { px(8) }
@@ -357,6 +359,7 @@ enum T {
     static var filterRowGap: CGFloat { px(16) }
     static var chipValueMaxW: CGFloat { px(180) }
     static var recentChipGap: CGFloat { px(8) }
+    static var recentChipMaxW: CGFloat { px(240) }
     static let recentQueriesShown = 8
     static let recentOpenedShown = 6
     static let searchScopePage = 120
@@ -810,7 +813,6 @@ enum T {
     /// `--song-fade`: the player's artwork and title cross-fading on a song change.
     nonisolated static let songFade = 0.25
     nonisolated static let viewFade = 0.26
-    nonisolated static let viewZoom: CGFloat = 0.97
     nonisolated static let switchDip: CGFloat = 0.96
     nonisolated static let switchDipIn = 0.09
     nonisolated static let switchDipBack = 0.24
@@ -1048,6 +1050,85 @@ enum T {
     static let miniStackRatio: CGFloat = 0.6
     /// The band along each edge that resizes it. Corners take squares twice as big.
     static var miniGrip: CGFloat { px(8) }
+    /// The island around the camera (`--island-*`). It is system chrome beside the camera, so its frame is in plain
+    /// points, not the interface size. A camera gap narrower than `islandNotchMinW` is a hole in the menu bar, not a notch.
+    static let islandNotchMinW: CGFloat = 100
+    /// Concave corners where a hanging island meets the top edge, as the notch's.
+    static let islandShoulder: CGFloat = 6
+    static let islandRestCorner: CGFloat = 10
+    static let islandOpenCorner: CGFloat = 26
+    /// Each side of the camera at rest: the cover on the left, the level wave on the right.
+    static let islandWing: CGFloat = 38
+    static let islandRestArt: CGFloat = 22
+    static let islandRestArtR: CGFloat = 6
+    static let islandCapsuleH: CGFloat = 24
+    static let islandCapsuleArt: CGFloat = 18
+    static let islandCapsuleArtR: CGFloat = 5
+    /// Used when the screen doesn't say how tall its menu bar is.
+    static let islandMenuBarFallback: CGFloat = 30
+    static let islandCapsuleMid: CGFloat = 10
+    static let islandPeekW: CGFloat = 330
+    static let islandPeekLineH: CGFloat = 30
+    static let islandPeekSeconds = 3.2
+    static let islandOpenW: CGFloat = 430
+    static let islandOpenPad: CGFloat = 18
+    static let islandOpenArt: CGFloat = 58
+    static let islandOpenArtR: CGFloat = 10
+    static let islandOpenGap: CGFloat = 12
+    static let islandOpenTopGap: CGFloat = 12
+    static let islandLyricH: CGFloat = 20
+    static let islandTitleGap: CGFloat = 2
+    static let islandPeekGap: CGFloat = 6
+    static let islandProgressH: CGFloat = 18
+    static let islandProgressGap: CGFloat = 8
+    static let islandTimeW: CGFloat = 38
+    static let islandLyricInk = 0.92
+    static let islandLyricRise: CGFloat = 6
+    static let islandGlowFade = 0.25
+    static let islandWashFrom = 0.35
+    static let islandMode: CGFloat = 18
+    static let islandSkip: CGFloat = 20
+    static let islandPlay: CGFloat = 28
+    static let islandButton: CGFloat = 38
+    static let islandTransportGap: CGFloat = 10
+    static let islandWaveBars = 4
+    static let islandWaveBarW: CGFloat = 2.5
+    static let islandWaveGap: CGFloat = 2
+    static let islandWaveH: CGFloat = 13
+    static let islandWaveOpenH: CGFloat = 18
+    static let islandWavePaused: CGFloat = 0.18
+    /// Each wave's speed, its change and offset per bar, and its weight. Two per bar, so the bars never move in step.
+    static let islandWaves: [(rate: Double, step: Double, phase: Double, weight: Double)] = [(5.1, 1.3, 1.7, 0.6), (8.3, -0.9, 0.6, 0.4)]
+    static let islandWaveFloor = 0.28
+    static let islandOpenDelay = 0.12
+    static let islandCloseGrace = 0.45
+    /// The pointer is read this often (seconds) while it is within `islandNearRoom` of the island, else at `islandPollFar`.
+    static let islandPollNear = 1.0 / 60
+    static let islandPollFar = 0.1
+    static let islandNearRoom: CGFloat = 80
+    /// How often (seconds) the windows are read for an app's own full screen, and the share of that the timer may drift.
+    static let islandFullScreenEvery = 1.0
+    static let islandFullScreenTolerance = 0.3
+    static let islandFullScreenFade = 0.25
+    /// Seconds after a display change before the screens are read again.
+    static let islandScreensSettle = 0.3
+    /// Mission Control: how often (seconds) the windows are read for an overview, faster while one is up or the island is
+    /// faded, how often the frame probe may run, how many calm probes bring it back, and its fade.
+    static let islandOverviewEvery = 0.25
+    static let islandOverviewFast = 0.08
+    static let islandOverviewProbe = 0.5
+    static let islandOverviewDesktopReadings = 3
+    static let islandOverviewFade = 0.14
+    static let islandProbeSmall: CGFloat = 2
+    static let islandProbeLarge: CGFloat = 40
+    static var islandSpring: Animation? { Motion.isReduced ? nil : .spring(response: 0.42, dampingFraction: 0.82) }
+    static let islandFill = RGBA(0, 0, 0)
+    static let islandGlowBlur: CGFloat = 16
+    static let islandGlowRest = 0.45
+    static let islandGlowOpen = 0.7
+    static let islandGlowSpread: CGFloat = 3
+    static let islandWashOpen = 0.55
+    static let islandGlowRoom: CGFloat = 40
     /// The mini player's hairline seek bar, and a sync's progress bar and meter width. The sync track is the download
     /// ring's track.
     static var syncBarH: CGFloat { px(3) }
@@ -1058,6 +1139,8 @@ enum T {
     static let syncSweep: Double = 1.4
     static let syncSweepSpan: Double = 0.3
     static let syncShowAfter: Double = 10
+    /// A station's line where a song's progress would be.
+    static let liveLine = 0.3
     static var scrubThin: CGFloat { px(3) }
     static var scrubThinHover: CGFloat { px(5) }
     /// `--scrub-line`, `--scrub-line-hover`: the dock's and full screen's seek line, and how thick it gets under the pointer.
@@ -1227,6 +1310,7 @@ let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d",
     }
 
     /// the system accent with its hue and chroma kept and its lightness held to the presets' range, so it reads on
+    /// Navia's surfaces like they do, chroma drops only as far as sRGB needs. graphite and other grays give the default.
     static func systemAccent() -> RGBA {
         guard let system = NSColor.controlAccentColor.usingColorSpace(.sRGB) else { return defaultAccent }
         let color = RGBA(system.redComponent, system.greenComponent, system.blueComponent)
