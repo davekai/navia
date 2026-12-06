@@ -18,7 +18,7 @@ contents:
   - src: ./@APP_ID@.desktop
     dst: /usr/share/applications/@APP_ID@.desktop
     file_info: { mode: 0644 }
-  # Icons from tools/brand_icons.py. build-release.sh stops if a staged one is missing here.
+  # build-release.sh stops if a staged icon is missing here.
   - src: ./icons/hicolor/scalable/apps/@APP_ID@.svg
     dst: /usr/share/icons/hicolor/scalable/apps/@APP_ID@.svg
     file_info: { mode: 0644 }

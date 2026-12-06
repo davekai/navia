@@ -90,7 +90,7 @@ SwiftUI, with AppKit for very large song lists (`NSTableView`) and menus. It lin
   `Tokens.swift`.
 - **Translations:** `locales/`, keyed by the English text, with CLDR plurals. `tools/i18n.py` manages them and
   copies them into the Mac app.
-- **Brand:** `assets/brand/`. `tools/brand_icons.py` generates every icon from it.
+- **Brand:** `assets/brand/`, the source of every icon.
 - **Version:** set once in the root `Cargo.toml` and read by `tools/version.sh`.
 
 ## Where data is stored

@@ -2,7 +2,6 @@
 
 - Rust isn't formatted with `cargo fmt`. Match the surrounding code and don't reformat files you touch.
 - Don't edit generated files. Regenerate them:
-  - icons, the installer splash and `nv-brand-*.svg`: `python3 -I tools/brand_icons.py`
   - `apps/navia-apple/Navia/Resources/Locales/`: `python3 -I tools/i18n.py sync`
   - the Swift bindings: `apps/navia-apple/scripts/build-core.sh`
 - Change GPUI only through a patch in `vendor/gpui/patches/`. `vendor/gpui/zed` and `wgpu` are downloaded.

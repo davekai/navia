@@ -345,8 +345,7 @@ pub mod size {
     /// A prompt card's padding, and the gap between its title, fact and answers.
     pub const PROMPT_CARD_PAD: f32 = 16.0;
     pub const PROMPT_CARD_GAP: f32 = 10.0;
-    /// The lockup's wordmark size and gap from the mark, as fractions of the mark's size. Art is
-    /// `assets/icons/nv-brand-*.svg`, from tools/brand_icons.py.
+    /// The lockup's wordmark size and gap from the mark, as fractions of the mark's size.
     pub const BRAND_WORD_RATIO: f32 = 1.1;
     pub const BRAND_GAP_RATIO: f32 = 0.3;
     /// The sign-in screen. The form's width, the gaps between fields and under the heading, the

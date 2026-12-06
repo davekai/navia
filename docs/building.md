@@ -124,11 +124,6 @@ python3 -I tools/i18n.py extract   # rebuild locales/en.json from the code
 python3 -I tools/i18n.py sync      # copy the translations into the Mac app
 ```
 
-## Icons
-
-`python3 -I tools/brand_icons.py` regenerates all icons from `assets/brand/`. It needs `rsvg-convert`, Pillow,
-NumPy and fontTools. Add `check` to list icons that are out of date.
-
 ## Linux packages
 
 `packaging/build-release.sh` builds the `.rpm`, Arch package, `.deb` and tarball in a Docker container, for x86_64

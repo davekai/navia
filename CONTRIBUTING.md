@@ -90,5 +90,4 @@ categories (`one`, `other`, and `many` where a language has it). Keep `{placehol
 For a visible change, open an issue with a sketch or screenshots first. Build it on both platforms from the shared
 tokens and components. A new value goes in both `theme.rs` and `Tokens.swift`.
 
-Icons are generated from `assets/brand/` by `tools/brand_icons.py`. Edit the sources and run it, not the generated
-files.
+Icons are generated from `assets/brand/`. Don't edit the generated files by hand.

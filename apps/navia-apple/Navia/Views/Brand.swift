@@ -3,7 +3,7 @@ import CoreText
 import SwiftUI
 
 /// The brand lockup: the H5 mark and the "navia" wordmark in the bundled Mona Sans. Matches GPUI's
-/// `ui::brand_lockup` and tools/brand_icons.py.
+/// `ui::brand_lockup`.
 enum Brand {
     /// The bundled Mona Sans at the wordmark's weight and width.
     static func wordFont(size: CGFloat) -> NSFont {
@@ -22,7 +22,7 @@ enum Brand {
 }
 
 /// The H5 mark: x = 50 + R·sin(FX·t + PHASE), y = 50 + R·sin(FY·t) in a 100-unit box, drawn as cubic Béziers whose
-/// handles follow the derivative, as `mark_path` in tools/brand_icons.py does. The rect is the ink: the curve's
+/// handles follow the derivative. The rect is the ink: the curve's
 /// reach plus the stroke.
 nonisolated struct NaviaMarkShape: Shape {
     static let radius: CGFloat = 38, fx: CGFloat = 3, fy: CGFloat = 4, phase: CGFloat = .pi / 4, steps = 96
