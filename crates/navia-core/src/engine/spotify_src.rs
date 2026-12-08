@@ -42,8 +42,28 @@ pub fn enabled(db: &Library) -> bool {
 
 static READER: Mutex<Option<Arc<SpotifyLibrary>>> = Mutex::new(None);
 
+/// the open server account's reader, or none. answers kept for another account's reader go.
 pub fn set_reader(reader: Option<Arc<SpotifyLibrary>>) {
-    *READER.lock().expect("spotify reader") = reader;
+    let mut held = READER.lock().expect("spotify reader");
+    let same = match (held.as_ref(), reader.as_ref()) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    *held = reader;
+    drop(held);
+    if !same {
+        crate::playlist_import::public::forget();
+    }
+}
+
+/// the account `reader` belongs to is closing: the engine stops asking with it, a newer account's reader stays.
+pub fn release(reader: &Arc<SpotifyLibrary>) {
+    let mut held = READER.lock().expect("spotify reader");
+    if held.as_ref().is_some_and(|r| Arc::ptr_eq(r, reader)) {
+        *held = None;
+        drop(held);
+        crate::playlist_import::public::forget();
+    }
 }
 
 pub fn reader() -> Option<Arc<SpotifyLibrary>> {
@@ -51,7 +71,7 @@ pub fn reader() -> Option<Arc<SpotifyLibrary>> {
 }
 
 pub fn usable(db: &Library, reader: Option<&SpotifyLibrary>) -> bool {
-    reader.is_some_and(SpotifyLibrary::signed_in) && enabled(db)
+    reader.is_some_and(|r| !r.offline() && r.signed_in()) && enabled(db)
 }
 
 pub fn open(db: &Library, reader: Option<&SpotifyLibrary>) -> bool {

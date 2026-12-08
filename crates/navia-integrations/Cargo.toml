@@ -8,7 +8,7 @@ description = "Desktop integrations for Navia: Discord status and OS media contr
 
 [dependencies]
 log = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "gzip"] }
 serde_json = "1"
 
 # Windows' media controls (SMTC). Linux has its own MPRIS server on zbus (src/mpris.rs), and

@@ -22,7 +22,8 @@ pub enum Tier {
     Lossy,
 }
 
-const LOSSLESS: [&str; 7] = ["flac", "alac", "wav", "aiff", "aif", "ape", "wv"];
+/// the server's default lossless list, plus AIFF and DSD's other container.
+pub(crate) const LOSSLESS: [&str; 13] = ["flac", "alac", "ape", "shn", "dsf", "dff", "wv", "wvp", "tak", "wav", "aif", "aiff", "aifc"];
 
 fn positive(v: Option<i32>) -> Option<u32> {
     v.filter(|&v| v > 0).map(|v| v as u32)

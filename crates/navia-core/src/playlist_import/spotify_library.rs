@@ -27,6 +27,14 @@ const LIBRARY_PAGE: usize = 50;
 const PLAYLIST_PAGE: usize = 100;
 /// pages read at most for one list (10,000 playlist songs).
 const PAGES: usize = 100;
+#[derive(Clone, Debug, Default)]
+pub struct LikedRead {
+    pub tracks: Vec<SourceTrack>,
+    /// as the service reports it, else how many were read.
+    pub total: u32,
+    /// every like the service counted was read.
+    pub whole: bool,
+}
 const LIMIT_KEY: &str = "spotify:route:account";
 const LIMIT_MAX_MS: i64 = 86_400_000;
 const HASH_PREFIX: &str = "spotify:query:";
@@ -375,23 +383,23 @@ impl SpotifyLibrary {
         Ok(out)
     }
 
-    /// Liked Songs, newest first, and how many the service says there are.
-    pub async fn liked_songs(&self) -> Result<(Vec<SourceTrack>, u32), LibraryError> {
+    /// Liked Songs, newest first.
+    pub async fn liked_songs(&self) -> Result<LikedRead, LibraryError> {
         self.liked_pages(PAGES).await
     }
 
     /// the newest likes: one page, for a like just pushed.
     pub async fn newest_likes(&self) -> Result<Vec<SourceTrack>, LibraryError> {
-        self.liked_pages(1).await.map(|(t, _)| t)
+        self.liked_pages(1).await.map(|r| r.tracks)
     }
 
-    async fn liked_pages(&self, pages: usize) -> Result<(Vec<SourceTrack>, u32), LibraryError> {
-        let (mut out, mut total, mut seen) = (Vec::new(), 0u32, 0usize);
+    async fn liked_pages(&self, pages: usize) -> Result<LikedRead, LibraryError> {
+        let (mut out, mut total, mut seen) = (Vec::new(), None, 0usize);
         for _ in 0..pages {
             let data = self.call("fetchLibraryTracks", json!({"offset": seen, "limit": LIBRARY_PAGE}), false).await?;
             let tracks = data.pointer("/me/library/tracks").ok_or_else(|| LibraryError::Shape("no tracks".into()))?;
             let items = tracks.get("items").and_then(Value::as_array).ok_or_else(|| LibraryError::Shape("no items".into()))?;
-            total = tracks.get("totalCount").and_then(Value::as_u64).unwrap_or(0) as u32;
+            total = tracks.get("totalCount").and_then(Value::as_u64).map(|t| t as u32);
             seen += items.len();
             out.extend(items.iter().filter_map(|i| track_data(i.pointer("/track/data")?).map(|mut t| {
                 if t.id.is_empty() {
@@ -399,11 +407,11 @@ impl SpotifyLibrary {
                 }
                 t
             })));
-            if items.is_empty() || seen >= total as usize {
+            if items.is_empty() || total.is_none_or(|t| seen >= t as usize) {
                 break;
             }
         }
-        Ok((out, total))
+        Ok(LikedRead { tracks: out, total: total.unwrap_or(seen as u32), whole: total.is_some_and(|t| seen >= t as usize) })
     }
 
     /// a playlist with each item's uid, read whole (up to 10,000 items).
@@ -496,6 +504,10 @@ impl SpotifyLibrary {
     }
 
     /// whether an account is signed in on this device.
+    pub fn offline(&self) -> bool {
+        self.account.offline()
+    }
+
     pub fn signed_in(&self) -> bool {
         self.account.signed_in()
     }
@@ -721,7 +733,7 @@ mod tests {
     }
 
     fn library(server: &MockServer, db: Option<Library>) -> SpotifyLibrary {
-        let account = Arc::new(SpotifyAccount::new(&server.uri(), Some(Arc::new(OneSecret))));
+        let account = Arc::new(SpotifyAccount::new(&server.uri(), Some(Arc::new(OneSecret)), "a"));
         SpotifyLibrary::new(account, &server.uri(), &server.uri(), db)
     }
 

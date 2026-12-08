@@ -29,6 +29,7 @@ pub(crate) fn album_genres(a: &Album) -> Vec<String> {
 pub struct AlbumFilterIndex {
     albums: Vec<(String, Vec<u32>)>,
     names: Vec<String>,
+    pub favorites_off: bool,
 }
 
 impl AlbumFilterIndex {
@@ -51,7 +52,7 @@ impl AlbumFilterIndex {
             .map(|f| f.id)
             .filter(|&id| match id {
                 FilterId::Genre => self.albums.iter().any(|(_, g)| !g.is_empty()),
-                FilterId::Favorite => !self.albums.is_empty(),
+                FilterId::Favorite => !self.favorites_off && !self.albums.is_empty(),
                 _ => false,
             })
             .collect()

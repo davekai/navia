@@ -19,6 +19,7 @@ use crate::audio::output::{CpalBackend, DeviceInfo, OutputBackend, OutputHandle}
 use crate::audio::render::{NO_TRACK, RenderCore, RenderShared};
 use crate::audio::sleep::{Armed, SleepState, SleepTimer, fade_gain};
 use crate::audio::stream::{CompleteSink, HttpFetcher, HttpStream, NetworkStatus, StreamConfig};
+use crate::capabilities::ServerSettings;
 use crate::client::{Client, ReplayGain, StreamOptions};
 use crate::error::{Error, Result};
 use crate::quality::{Codec, Delivered, Leveling, Plan, Quality, QualityControl, Route, plan};
@@ -33,6 +34,8 @@ const RECOVERY_HOLD: Duration = Duration::from_millis(500);
 /// Past this far into a track, Previous restarts it instead of going back.
 const PREVIOUS_RESTART_MS: u64 = 3_000;
 const RING_FRAMES: usize = 240_000;
+/// at most one underrun line in the log this often.
+const GLITCH_LOG_EVERY: Duration = Duration::from_secs(10);
 const DIED: &str = "Playback stopped unexpectedly";
 /// The volume assumed for a device that won't report its own. Quiet (-24 dB on AirPlay), so
 /// the first change can't jump it loud.
@@ -267,7 +270,7 @@ pub struct ServerResolver {
 
 impl ServerResolver {
     pub fn new(client: Client) -> Result<Self> {
-        let probe = reqwest::blocking::Client::builder().user_agent(crate::client::user_agent()).connect_timeout(Duration::from_millis(1500)).timeout(Duration::from_secs(3)).build()?;
+        let probe = reqwest::blocking::Client::builder().no_gzip().user_agent(crate::client::user_agent()).connect_timeout(Duration::from_millis(1500)).timeout(Duration::from_secs(3)).build()?;
         let fetcher = HttpFetcher::new()?.with_offline(client.offline_switch()).with_form_post(client.form_post());
         Ok(Self { client, fetcher, config: StreamConfig::default(), fallback_formats: vec!["mp3".to_string(), "opus".to_string()], downloads: None, quality: None, probe })
     }
@@ -355,6 +358,13 @@ enum Probe {
     Gone,
     /// No useful answer, such as no connection, a timeout or a server error.
     Unknown,
+}
+
+/// formats this build has no reader or decoder for, so their originals aren't fetched.
+fn undecodable(suffix: &str) -> bool {
+    const NO_READER: [&str; 12] = ["ape", "wv", "wvp", "dsf", "dff", "tak", "shn", "wma", "mpc", "aif", "aiff", "aifc"];
+    let suffix = suffix.trim().to_ascii_lowercase();
+    NO_READER.contains(&suffix.as_str()) || (suffix == "opus" && !Codec::Opus.decodable())
 }
 
 /// Ask for one byte of the original file, for its `Last-Modified` and length.
@@ -572,6 +582,16 @@ impl ServerOpener {
         }
     }
 
+    /// a lossless original goes to FLAC first, so nothing is lost.
+    fn fallback_order(&self, suffix: Option<&str>) -> Vec<String> {
+        let mut formats = self.formats.clone();
+        if suffix.is_some_and(|s| ServerSettings::is_lossless(ServerSettings::known(&self.client).as_ref(), s)) {
+            formats.retain(|f| f != "flac");
+            formats.insert(0, "flac".to_string());
+        }
+        formats
+    }
+
     fn open_transcode(&self, format: &str, start_ms: u64) -> Result<(Decoder, u64)> {
         let secs = start_ms / 1000;
         let opts = StreamOptions { format: Some(format.to_string()), time_offset: (secs > 0).then_some(secs as u32), ..Default::default() };
@@ -676,24 +696,30 @@ impl ServerOpener {
         if let Some(format) = self.transcode.lock().expect("transcode").clone() {
             return self.open_transcode(&format, start_ms);
         }
-        // The original always streams from its first byte, so any play of it can be cached.
-        let original = self.open_url_keeping(self.raw_url()?, start_ms, true, self.cache_sink(Quality::Original));
-        let err = match original {
-            Ok(opened) => {
-                let mut delivered = self.delivered.lock().expect("delivered");
-                if !matches!(*delivered, Some(Delivered::Fallback { .. })) {
-                    *delivered = Some(Delivered::Original);
+        let suffix = self.quality.as_ref().and_then(|q| q.source(&self.id)).and_then(|s| s.suffix);
+        let err = match suffix.as_deref().filter(|s| undecodable(s)) {
+            Some(suffix) => Error::Audio(format!("{suffix} can't be decoded here")),
+            None => {
+                // the original always streams from its first byte, so any play of it can be cached.
+                let original = self.open_url_keeping(self.raw_url()?, start_ms, true, self.cache_sink(Quality::Original));
+                match original {
+                    Ok(opened) => {
+                        let mut delivered = self.delivered.lock().expect("delivered");
+                        if !matches!(*delivered, Some(Delivered::Fallback { .. })) {
+                            *delivered = Some(Delivered::Original);
+                        }
+                        return Ok(opened);
+                    }
+                    Err(e) => e,
                 }
-                return Ok(opened);
             }
-            Err(e) => e,
         };
         // Network and auth failures won't be fixed by a transcode.
         if matches!(err, Error::Network(_) | Error::HttpStatus { .. } | Error::Subsonic { .. } | Error::LoginRefused { .. }) {
             return Err(err);
         }
         tracing::info!("falling back to a server transcode: {err}");
-        for format in &self.formats {
+        for format in &self.fallback_order(suffix.as_deref()) {
             if let Ok(opened) = self.open_transcode(format, start_ms) {
                 *self.transcode.lock().expect("transcode") = Some(format.clone());
                 return Ok(opened);
@@ -1053,6 +1079,7 @@ impl Player {
                     sleep_end: None,
                     sleep_hold: None,
                     mode,
+                    glitches: GlitchLog::default(),
                 };
                 // Nothing else notices if this thread dies, so catch and report it.
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| control.run(rx))) {
@@ -1315,7 +1342,14 @@ impl Player {
         let _ = rx.recv_timeout(Duration::from_secs(5));
     }
 
+    /// safe to call from any thread, a system pool thread included.
     pub fn list_devices() -> Result<Vec<DeviceInfo>> {
+        // cpal leaves the calling thread in a single-threaded COM apartment until the thread ends.
+        // on a pool thread that breaks WASAPI's own pooled work (RPC_E_CHANGED_MODE), and the next
+        // output open fails, so on Windows the listing runs on a thread that ends with it
+        if cfg!(windows) {
+            return thread::scope(|s| s.spawn(|| CpalBackend::default().list_devices()).join()).unwrap_or_else(|_| Err(Error::Audio("device list failed".to_string())));
+        }
         CpalBackend::default().list_devices()
     }
 
@@ -1411,6 +1445,37 @@ fn mode_for(policy: &OutputPolicy, caps: &crate::audio::output::DeviceCaps) -> O
     }
 }
 
+/// gathers output underruns and audio not ready in time into one log line every [`GLITCH_LOG_EVERY`].
+#[derive(Default)]
+struct GlitchLog {
+    xruns_seen: u64,
+    dry_seen: u64,
+    xruns: u64,
+    dry_frames: u64,
+    logged_at: Option<Instant>,
+}
+
+impl GlitchLog {
+    /// `xruns` is the open output's own count, which starts again at each open.
+    fn observe(&mut self, xruns: u64, dry_frames: u64, rate: u32, now: Instant) {
+        if xruns < self.xruns_seen {
+            self.xruns_seen = 0;
+        }
+        self.xruns += xruns - self.xruns_seen;
+        self.xruns_seen = xruns;
+        self.dry_frames += dry_frames.saturating_sub(self.dry_seen);
+        self.dry_seen = dry_frames;
+        if (self.xruns == 0 && self.dry_frames == 0) || self.logged_at.is_some_and(|at| now.duration_since(at) < GLITCH_LOG_EVERY) {
+            return;
+        }
+        let dry_ms = self.dry_frames * 1000 / u64::from(rate.max(1));
+        tracing::warn!(target: crate::audio::HEALTH_LOG, "audio: {} output underruns, {dry_ms} ms of audio not ready in time", self.xruns);
+        self.xruns = 0;
+        self.dry_frames = 0;
+        self.logged_at = Some(now);
+    }
+}
+
 struct Control {
     queue: Arc<Mutex<Queue>>,
     engine: EngineControl,
@@ -1460,6 +1525,7 @@ struct Control {
     sleep_end: Option<(usize, u64)>,
     sleep_hold: Option<usize>,
     mode: OutputMode,
+    glitches: GlitchLog,
 }
 
 impl Control {
@@ -1733,7 +1799,12 @@ impl Control {
                 self.state.lock().expect("state").output_rate = rate;
                 self.emit(PlayerEvent::OutputChanged { rate, device_rate, device });
             }
-            Err(e) => self.output_failed(device.as_deref(), &e),
+            Err(e) => {
+                // nothing can be heard, so it shows paused, and Play opens the output again at this rate
+                self.state.lock().expect("state").output_rate = rate;
+                self.handle(Command::Pause);
+                self.output_failed(device.as_deref(), &e);
+            }
         }
     }
 
@@ -2398,7 +2469,12 @@ impl Control {
         }
         if let Some(handle) = self.handle.as_ref() {
             let xruns = handle.xruns();
-            self.state.lock().expect("state").xruns = xruns;
+            let rate = {
+                let mut state = self.state.lock().expect("state");
+                state.xruns = xruns;
+                state.output_rate
+            };
+            self.glitches.observe(xruns, self.shared.underrun_frames.load(Ordering::Acquire), rate, Instant::now());
             if handle.failed() {
                 // Reopen at once. A device that won't start reports `OutputError` then.
                 tracing::warn!("the audio device was lost; opening the output again");

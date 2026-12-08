@@ -66,7 +66,7 @@ pub async fn setup(signed_in: bool) -> Setup {
     }
     let spotify = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "a", "expires_in": 3600}))).mount(&spotify).await;
-    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(signed_in.then(|| "r".to_string()))))));
+    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(signed_in.then(|| "r".to_string())))), "a"));
     let reader = Arc::new(SpotifyLibrary::new(account, &spotify.uri(), &spotify.uri(), Some(library.clone())).with_spclient(&spotify.uri()));
     Setup { server, spotify, library, reader, _dir: dir }
 }

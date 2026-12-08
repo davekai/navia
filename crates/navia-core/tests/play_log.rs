@@ -172,7 +172,7 @@ impl ReportSink for Reports {
 }
 
 /// a restored session loads its song paused, which must not tell the server it is playing. once it
-/// plays, the last report has it where it really is, since the scrobble alone restarts at 0.
+/// plays, the live state says where it really is, with no now-playing scrobble beside it.
 #[test]
 fn a_song_restored_paused_reports_now_playing_only_once_it_plays() {
     let (_server, p, _ends, items) = setup(&[("a", 3.0)]);
@@ -197,12 +197,13 @@ fn a_song_restored_paused_reports_now_playing_only_once_it_plays() {
     assert!(sink.0.lock().unwrap().is_empty(), "reported while paused: {:?}", sink.0.lock().unwrap());
 
     p.play();
-    assert!(wait_for(Duration::from_secs(5), || sink.now_playing() == ["now a"]), "{:?}", sink.0.lock().unwrap());
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(wait_for(Duration::from_secs(5), || sink.0.lock().unwrap().iter().any(|(k, _)| k == "Playing")), "{:?}", sink.0.lock().unwrap());
+    // past the first heard audio, where the scrobble would have gone out
+    std::thread::sleep(Duration::from_millis(300));
     p.pause();
     let reports = sink.0.lock().unwrap().clone();
-    let after = reports.iter().position(|(k, _)| k == "now a").unwrap();
-    let last_playing = reports[after..].iter().rev().find(|(k, _)| k == "Playing");
+    assert!(sink.now_playing().is_empty(), "{reports:?}");
+    let last_playing = reports.iter().rev().find(|(k, _)| k == "Playing");
     assert!(last_playing.is_some_and(|(_, ms)| *ms >= 1500), "{reports:?}");
     p.stop();
 }

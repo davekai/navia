@@ -164,18 +164,18 @@ impl Spotify {
             e => ImportError::Connection(e.to_string()),
         };
         if id == LIKED_SONGS {
-            return Some(account.liked_songs().await.map_err(shortfall).map(|(tracks, total)| SourcePlaylist {
+            return Some(account.liked_songs().await.map_err(shortfall).map(|read| SourcePlaylist {
                 service: Service::Spotify,
                 id: id.to_string(),
                 title: "Liked Songs".into(),
                 creator: String::new(),
                 description: String::new(),
-                total,
+                total: read.total,
                 picture: None,
                 owner_picture: None,
-                truncated: (tracks.len() as u32) < total,
-                shortfall: ((tracks.len() as u32) < total).then_some(Shortfall::Unavailable),
-                tracks,
+                truncated: (read.tracks.len() as u32) < read.total,
+                shortfall: ((read.tracks.len() as u32) < read.total).then_some(Shortfall::Unavailable),
+                tracks: read.tracks,
             }));
         }
         match account.playlist(id).await {

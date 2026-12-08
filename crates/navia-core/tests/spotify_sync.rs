@@ -58,6 +58,9 @@ struct Held {
     next: usize,
     revision: u32,
     likes: Vec<String>,
+    /// likes served before the read comes back empty.
+    likes_served: Option<usize>,
+    likes_total_missing: bool,
 }
 
 type Remote = Arc<Mutex<Held>>;
@@ -65,7 +68,7 @@ type Remote = Arc<Mutex<Held>>;
 fn held(list: &[&str]) -> Remote {
     let list: Vec<(String, String)> = list.iter().enumerate().map(|(i, t)| (format!("u{}", i + 1), t.to_string())).collect();
     let next = list.len();
-    Arc::new(Mutex::new(Held { list, next, revision: 1, likes: Vec::new() }))
+    Arc::new(Mutex::new(Held { list, next, revision: 1, ..Default::default() }))
 }
 
 fn revision_text(n: u32) -> String {
@@ -113,10 +116,17 @@ async fn spotify(remote: Remote) -> MockServer {
                     ResponseTemplate::new(200).set_body_json(json!({"data": {"searchV2": {"tracksV2": {"items": items}}}}))
                 }
                 "fetchLibraryTracks" => {
-                    let likes = read.lock().unwrap().likes.clone();
+                    let (likes, served, missing) = {
+                        let h = read.lock().unwrap();
+                        (h.likes.clone(), h.likes_served.unwrap_or(usize::MAX), h.likes_total_missing)
+                    };
                     let from = vars["offset"].as_u64().unwrap() as usize;
-                    let items: Vec<Value> = likes.iter().skip(from).take(50).map(|id| json!({"track": {"_uri": format!("spotify:track:{id}"), "data": track(id)}})).collect();
-                    ResponseTemplate::new(200).set_body_json(json!({"data": {"me": {"library": {"tracks": {"totalCount": likes.len(), "items": items}}}}}))
+                    let items: Vec<Value> = likes.iter().take(served).skip(from).take(50).map(|id| json!({"track": {"_uri": format!("spotify:track:{id}"), "data": track(id)}})).collect();
+                    let mut tracks = json!({"totalCount": likes.len(), "items": items});
+                    if missing {
+                        tracks.as_object_mut().unwrap().remove("totalCount");
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({"data": {"me": {"library": {"tracks": tracks}}}}))
                 }
                 other => panic!("unexpected query {other}"),
             }
@@ -127,7 +137,7 @@ async fn spotify(remote: Remote) -> MockServer {
             let body: Value = serde_json::from_slice(&r.body).unwrap();
             let v = &body["variables"];
             let mut held = remote.lock().unwrap();
-            let Held { list, next, revision, likes } = &mut *held;
+            let Held { list, next, revision, likes, .. } = &mut *held;
             let uris: Vec<String> = v["libraryItemUris"].as_array().into_iter().flatten().map(|u| u.as_str().unwrap().trim_start_matches("spotify:track:").to_string()).collect();
             match body["operationName"].as_str().unwrap() {
                 "addToLibrary" => {
@@ -202,7 +212,7 @@ fn no_deezer() -> Deezer {
 }
 
 fn account(sp: &MockServer, db: &Library) -> SpotifyLibrary {
-    let account = Arc::new(SpotifyAccount::new(&sp.uri(), Some(Arc::new(OneSecret))));
+    let account = Arc::new(SpotifyAccount::new(&sp.uri(), Some(Arc::new(OneSecret)), "a"));
     SpotifyLibrary::new(account, &sp.uri(), &sp.uri(), Some(db.clone())).with_spclient(&sp.uri())
 }
 
@@ -498,4 +508,106 @@ async fn liked_songs_merge_with_the_favorites() {
     let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
     assert_eq!((r.unstarred, r.unliked, r.liked), (0, 0, 0), "{r:?}");
     assert_eq!(stars(), ["fm3"]);
+}
+
+/// four favorites paired with four likes, merged two-way.
+async fn two_way_likes() -> (FakeServer, tempfile::TempDir, Library, Syncer, Remote, MockServer, SpotifyLibrary) {
+    let (server, dir, db, syncer) = library().await;
+    server.state.lock().unwrap().starred_songs = Some(vec!["fm1".into(), "fm3".into(), "t1".into(), "ah1".into()]);
+    let remote = held(&[]);
+    remote.lock().unwrap().likes = vec!["sDreams".into(), "sChain".into(), "sAfrica".into(), "sTake".into()];
+    let sp = spotify(remote.clone()).await;
+    let lib = account(&sp, &db);
+    liked_sync::set_mode(&db, LikedMode::TwoWay).unwrap();
+    let r = liked_sync::merge(&syncer, &db, &no_deezer(), &lib, Pass::Full).await.unwrap();
+    assert_eq!((r.starred, r.liked, r.unliked), (0, 0, 0), "{r:?}");
+    assert_eq!(liked_sync::agreed(&db).iter().filter(|(r, s)| r.is_some() && s.is_some()).count(), 4);
+    (server, dir, db, syncer, remote, sp, lib)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn favorites_missing_here_never_unlike_on_spotify() {
+    let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+    let deezer = no_deezer();
+    let likes = || remote.lock().unwrap().likes.clone();
+    let all = ["sDreams", "sChain", "sAfrica", "sTake"];
+
+    // the server answers with no favorites at all (another account, a bad answer).
+    let kept = server.state.lock().unwrap().starred_songs.replace(Vec::new()).unwrap();
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Local).await.unwrap();
+    assert_eq!(r.unliked, 0, "{r:?}");
+    assert_eq!(likes(), all);
+    server.state.lock().unwrap().starred_songs = Some(kept);
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
+    assert_eq!(r.unliked, 0, "favorites back, nothing to send: {r:?}");
+    assert_eq!(likes(), all);
+
+    // two favorites leave the library, as after a resync that hasn't refilled them yet.
+    server.state.lock().unwrap().songs.retain(|s| s.id != "fm1" && s.id != "fm3");
+    server.state.lock().unwrap().last_scan = Some("2026-02-01T00:00:00Z".into());
+    syncer.full_sync(&|_| {}).await.unwrap();
+    assert!(db.song("fm1").unwrap().is_none());
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
+    assert_eq!(r.unliked, 0, "{r:?}");
+    assert_eq!(likes(), all);
+
+    // a real unstar here unlikes that one song.
+    syncer.set_songs_starred(&["t1".to_string()], false).await.unwrap();
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Local).await.unwrap();
+    assert_eq!(r.unliked, 1, "{r:?}");
+    assert_eq!(likes(), ["sDreams", "sChain", "sTake"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_short_likes_read_unstars_nothing() {
+    let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+    let deezer = no_deezer();
+    let stars = || server.state.lock().unwrap().starred_songs.clone().unwrap().len();
+
+    // an empty page before the total is reached.
+    remote.lock().unwrap().likes_served = Some(2);
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
+    assert_eq!(r.unstarred, 0, "{r:?}");
+    // no total reported.
+    remote.lock().unwrap().likes_total_missing = true;
+    let r = liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
+    assert_eq!(r.unstarred, 0, "{r:?}");
+    assert_eq!(stars(), 4);
+    assert_eq!(liked_sync::agreed(&db).iter().filter(|(r, s)| r.is_some() && s.is_some()).count(), 4);
+}
+
+struct Refusing;
+impl wiremock::Respond for Refusing {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "failed", "version": "1.16.1", "error": {"code": 40, "message": "Wrong username or password"}}}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsure_library_sends_nothing_and_the_unlike_waits() {
+    let (server, dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+    let deezer = no_deezer();
+    let likes = || remote.lock().unwrap().likes.clone();
+    let all = ["sDreams", "sChain", "sAfrica", "sTake"];
+    syncer.set_songs_starred(&["t1".to_string()], false).await.unwrap();
+
+    let refusing = MockServer::start().await;
+    Mock::given(path_regex(r"^/rest/.*$")).respond_with(Refusing).mount(&refusing).await;
+    let stale = navia_core::client::Client::new(navia_core::client::ClientConfig::new(refusing.uri(), navia_core::client::Credentials::new("u", "old"))).unwrap();
+    let refused = Syncer::new(stale.clone(), db.clone(), SyncOptions::default());
+    assert!(liked_sync::merge(&refused, &db, &deezer, &lib, Pass::Local).await.is_err());
+    assert!(stale.login_refused());
+    assert_eq!(likes(), all);
+
+    // reopened, the library hasn't matched the server yet.
+    let reopened = Library::open(&LibraryConfig { path: dir.path().join("l.sqlite") }).unwrap();
+    let fresh = Syncer::new(server.client(), reopened.clone(), SyncOptions::default());
+    let r = liked_sync::merge(&fresh, &reopened, &deezer, &lib, Pass::Local).await.unwrap();
+    assert_eq!(r.unliked, 0, "{r:?}");
+    assert_eq!(likes(), all);
+
+    fresh.refresh(false, &|_| {}).await.unwrap();
+    let r = liked_sync::merge(&fresh, &reopened, &deezer, &lib, Pass::Local).await.unwrap();
+    assert_eq!(r.unliked, 1, "{r:?}");
+    assert_eq!(likes(), ["sDreams", "sChain", "sTake"]);
 }

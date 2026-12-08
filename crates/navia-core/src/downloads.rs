@@ -392,7 +392,7 @@ impl DownloadManager {
                 library.download_forget(&id)?;
             }
         }
-        let http = crate::client::keep_alive_blocking(BlockingClient::builder()).user_agent(crate::client::user_agent()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
+        let http = crate::client::keep_alive_blocking(BlockingClient::builder()).no_gzip().user_agent(crate::client::user_agent()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
         let quality = QualityControl::new(library.clone(), client.clone(), song_cache)?;
         let inner = Arc::new(Inner {
             quality,
@@ -537,15 +537,42 @@ impl DownloadManager {
 
     /// Turns every download off, turning off kept collections and deleting everything.
     pub fn clear_all(&self) -> Result<()> {
+        self.clear_all_but(None)
+    }
+
+    /// [`Self::clear_all`], except kept collections of `keep`, which stay on with their songs.
+    pub fn clear_all_but(&self, keep: Option<CollectionKind>) -> Result<()> {
         let _pass = self.inner.reconcile_lock.lock().expect("reconcile");
-        let collections = self.inner.library.synced_collections()?;
-        self.inner.library.clear_synced_collections()?;
+        let (kept, gone): (Vec<SyncedCollection>, Vec<SyncedCollection>) = self.inner.library.synced_collections()?.into_iter().partition(|c| Some(c.kind) == keep);
+        let mut held = HashSet::new();
+        if kept.is_empty() {
+            self.inner.library.clear_synced_collections()?;
+        } else {
+            for c in &gone {
+                self.inner.library.remove_synced_collection(c.kind, &c.id)?;
+            }
+            for c in &kept {
+                held.extend(self.inner.library.collection_members(c.kind, &c.id)?);
+            }
+        }
         self.cancel_all();
-        self.inner.delete_files(&self.downloaded_ids()?)?;
-        for c in collections {
+        let (stay, delete): (Vec<String>, Vec<String>) = self.downloaded_ids()?.into_iter().partition(|id| held.contains(id));
+        self.inner.library.download_set_single(&stay, false)?;
+        self.inner.delete_files(&delete)?;
+        for c in gone {
             self.inner.emit_collection(c.kind, &c.id);
         }
         Ok(())
+    }
+
+    /// songs on the device that kept collections of `kind` hold.
+    pub fn held_by(&self, kind: CollectionKind) -> Result<HashSet<String>> {
+        let mut held = HashSet::new();
+        for c in self.inner.library.synced_collections()?.into_iter().filter(|c| c.kind == kind) {
+            held.extend(self.inner.library.collection_members(c.kind, &c.id)?);
+        }
+        let on_device = self.inner.library.downloaded_among(&held.iter().cloned().collect::<Vec<_>>())?;
+        Ok(held.into_iter().filter(|s| on_device.contains_key(s)).collect())
     }
 
     /// Ids of every downloaded song.

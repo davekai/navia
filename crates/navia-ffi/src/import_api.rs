@@ -235,7 +235,7 @@ impl PlaylistImport {
             return Err(ImportFailure::Unavailable { message: "Test runs don't reach Deezer or Spotify.".into() });
         }
         let db = self.core.db.clone();
-        let spotify = Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, Some(db.clone())).map(crate::spotify_connect_api::with_account)?;
+        let spotify = Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, Some(db.clone())).map(|s| self.core.with_account(s))?;
         let playlist = self.run(async move { playlist_import::fetch_with(&link, Deezer::shared(), &spotify, UserAction::by_listener()).await }).await??;
         let row = playlist_row(&playlist);
         let mut held = self.held.lock().unwrap();
@@ -474,7 +474,7 @@ fn keep(item: &BatchItem) -> sync::Keep {
 
 impl NaviaCore {
     pub(crate) fn spotify_reader(&self) -> Result<Spotify, NaviaError> {
-        Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, Some(self.db.clone())).map(crate::spotify_connect_api::with_account).map_err(|e| NaviaError::Failed { message: e.to_string() })
+        Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, Some(self.db.clone())).map(|s| self.with_account(s)).map_err(|e| NaviaError::Failed { message: e.to_string() })
     }
 
     fn external_or_refuse(&self) -> Result<(), NaviaError> {
@@ -525,7 +525,7 @@ impl NaviaCore {
 
     pub async fn update_from_source(&self, playlist_id: String) -> Result<SourceUpdateRow, NaviaError> {
         self.external_or_refuse()?;
-        if let Some(cx) = crate::spotify_connect_api::live_context() {
+        if let Some(cx) = self.live_context() {
             return self.on_runtime(async move { update_row(&playlist_id, &live::sync_playlist(&cx, &playlist_id).await) }).await;
         }
         let (client, db, form, spotify) = (self.writer.clone(), self.db.clone(), self.form_post(), self.spotify_reader()?);
@@ -540,14 +540,14 @@ impl NaviaCore {
         if !self.external_allowed() {
             return;
         }
-        if let Some(cx) = crate::spotify_connect_api::live_context() {
+        if let Some(cx) = self.live_context() {
             let _ = self.on_runtime(async move { live::refresh_linked(&cx).await }).await;
         }
     }
 
     pub async fn update_all_from_sources(&self, listener: Box<dyn SourceListener>) -> Result<Vec<SourceUpdateRow>, NaviaError> {
         self.external_or_refuse()?;
-        if let Some(cx) = crate::spotify_connect_api::live_context() {
+        if let Some(cx) = self.live_context() {
             return self
                 .on_runtime(async move {
                     let mut out = Vec::new();

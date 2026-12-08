@@ -308,6 +308,8 @@ pub struct FilterIndex {
     songs: Vec<Facts>,
     names: Vec<String>,
     ids: HashMap<String, Name>,
+    pub ratings_off: bool,
+    pub favorites_off: bool,
 }
 
 /// Device state a match reads beside the index, which songs are downloaded and the clock.
@@ -368,7 +370,7 @@ impl FilterIndex {
     }
 
     /// Whether the library has the data a filter reads, so filters that match nothing stay hidden.
-    /// No API says whether ratings are on, so Rating shows once any song has one.
+    /// rating shows once any song has one, unless the server has star ratings off.
     pub fn has_data(&self, id: FilterId) -> bool {
         let any = |f: &dyn Fn(&Facts) -> bool| self.songs.iter().any(f);
         match id {
@@ -380,8 +382,9 @@ impl FilterIndex {
             FilterId::Bitrate => any(&|s| s.bitrate > 0),
             FilterId::Explicit => any(&|s| s.explicit),
             FilterId::Bpm => any(&|s| s.bpm > 0),
-            FilterId::Rating => any(&|s| s.rating > 0),
-            FilterId::Artist | FilterId::Favorite | FilterId::Plays | FilterId::Quality | FilterId::Downloaded | FilterId::Format | FilterId::Length => true,
+            FilterId::Rating => !self.ratings_off && any(&|s| s.rating > 0),
+            FilterId::Favorite => !self.favorites_off,
+            FilterId::Artist | FilterId::Plays | FilterId::Quality | FilterId::Downloaded | FilterId::Format | FilterId::Length => true,
             FilterId::Albums | FilterId::Role => false,
         }
     }
@@ -666,6 +669,16 @@ mod tests {
 
     fn ctx(downloaded: &HashSet<u32>) -> MatchContext<'_> {
         MatchContext { downloaded, now_ms: 0 }
+    }
+
+    /// ratings set before the server turned them off don't bring the filter back.
+    #[test]
+    fn rating_hides_when_the_server_has_star_ratings_off() {
+        let rated = Song { user_rating: Some(4), ..song("a", &[], 2000, "flac") };
+        let mut index = FilterIndex::from_songs([(0, &rated)]);
+        assert!(index.available().contains(&FilterId::Rating));
+        index.ratings_off = true;
+        assert!(!index.available().contains(&FilterId::Rating));
     }
 
     #[test]

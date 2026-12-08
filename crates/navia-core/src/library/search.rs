@@ -498,6 +498,10 @@ impl SearchState {
 pub(crate) struct Hit {
     pub rowid: i64,
     key: RankKey,
+    /// the listener's own plays and favorite, on `plays_bucket`'s scale.
+    listened: u32,
+    /// every query word matched a whole word.
+    whole_words: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -521,11 +525,14 @@ const TIER_INFIX: u8 = 4;
 
 impl Hit {
     /// How this hit compares with the best of other kinds. A match on a song's artist or album
-    /// field counts as a word match, so the artist or album itself leads.
-    fn cross_kind(&self, kind: SearchKind) -> (u8, u8, u8, usize) {
+    /// field counts as a word match, so the artist or album itself leads. a name that starts
+    /// with the query's whole words is as close as an exact one, and the listener's own plays
+    /// and favorites decide between them before the exact name does.
+    fn cross_kind(&self, kind: SearchKind) -> (u8, u8, u8, std::cmp::Reverse<u32>, u8, usize) {
         let k = self.key;
         let tier = if k.tier <= TIER_PREFIX && k.field.0 < kind.weights()[0] { TIER_WORDS } else { k.tier };
-        (k.missed, tier, k.edits, kind.index())
+        let close = if tier == TIER_PREFIX && self.whole_words { TIER_EXACT } else { tier };
+        (k.missed, close, k.edits, std::cmp::Reverse(self.listened), tier, kind.index())
     }
 }
 
@@ -567,7 +574,7 @@ impl SearchState {
                 SearchKind::Playlist => true,
                 _ => wanted_libraries.as_ref().is_none_or(|set| set.contains(&d.library)),
             };
-            hits[kind.index()] = rank(k, scratch, kind, &q, limit, allowed, |d| popularity(kind, d, artist_plays));
+            hits[kind.index()] = rank(k, scratch, kind, &q, limit, allowed, |d| popularity(kind, d, artist_plays), |d| listened(kind, d, artist_plays));
         }
         // Words missing from some results are only worth showing when nothing has them all.
         if hits.iter().any(|h| h.first().is_some_and(|h| h.key.missed == 0)) {
@@ -641,12 +648,25 @@ fn plays_bucket(plays: i64) -> u32 {
     64 - (plays.max(0) as u64).leading_zeros()
 }
 
-fn popularity(kind: SearchKind, d: &Doc, artist_plays: &HashMap<Box<str>, i64>) -> u32 {
-    let plays = match kind {
-        SearchKind::Artist => artist_plays.get(&d.owner).copied().unwrap_or(0) + d.albums,
+/// a favorite counts as this many doublings of plays.
+const STARRED_DOUBLINGS: u32 = 4;
+
+/// plays of the row, or of an artist's albums.
+fn plays_of(kind: SearchKind, d: &Doc, artist_plays: &HashMap<Box<str>, i64>) -> i64 {
+    match kind {
+        SearchKind::Artist => artist_plays.get(&d.owner).copied().unwrap_or(0),
         _ => d.plays,
-    };
-    plays_bucket(plays) + if d.starred { 4 } else { 0 }
+    }
+}
+
+fn popularity(kind: SearchKind, d: &Doc, artist_plays: &HashMap<Box<str>, i64>) -> u32 {
+    let albums = if kind == SearchKind::Artist { d.albums } else { 0 };
+    plays_bucket(plays_of(kind, d, artist_plays) + albums) + if d.starred { STARRED_DOUBLINGS } else { 0 }
+}
+
+/// only the listener's own plays and favorite, comparable across kinds.
+fn listened(kind: SearchKind, d: &Doc, artist_plays: &HashMap<Box<str>, i64>) -> u32 {
+    plays_bucket(plays_of(kind, d, artist_plays)) + if d.starred { STARRED_DOUBLINGS } else { 0 }
 }
 
 // ---- queries ------------------------------------------------------------------------------
@@ -817,7 +837,7 @@ struct Scratch {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rank(k: &KindIndex, scratch: &mut Scratch, kind: SearchKind, q: &Query, limit: usize, allowed: impl Fn(&Doc) -> bool, popularity: impl Fn(&Doc) -> u32) -> Vec<Hit> {
+fn rank(k: &KindIndex, scratch: &mut Scratch, kind: SearchKind, q: &Query, limit: usize, allowed: impl Fn(&Doc) -> bool, popularity: impl Fn(&Doc) -> u32, listened: impl Fn(&Doc) -> u32) -> Vec<Hit> {
     let slots = q.words.len();
     let weights = kind.weights();
     // Per document: the best hit for each query word.
@@ -941,7 +961,7 @@ fn rank(k: &KindIndex, scratch: &mut Scratch, kind: SearchKind, q: &Query, limit
             recency: std::cmp::Reverse(d.recency),
             rowid: d.rowid,
         };
-        ranked.push(Hit { rowid: d.rowid, key });
+        ranked.push(Hit { rowid: d.rowid, key, listened: listened(d), whole_words: exact_words as usize == slots });
     }
     if ranked.len() > limit {
         ranked.select_nth_unstable_by_key(limit, |h| h.key);
@@ -1204,6 +1224,22 @@ mod library_tests {
         lib.set_starred(StarTable::Song, "b", true).unwrap();
         let ids: Vec<String> = lib.search("intro", 10, None).unwrap().songs.into_iter().map(|s| s.id).collect();
         assert_eq!(ids, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_played_artist_leads_over_an_unplayed_song_named_after_its_first_word() {
+        let (_d, lib, cur) = library();
+        lib.apply_artists("1", &cur, 0, &[artist("ts", "Taylor Swift", 1), artist("ashe", "Ashe", 1)]).unwrap();
+        lib.apply_albums("1", &cur, 0, &[Album { artist_id: Some("ts".into()), ..album("al-1989", "1989", "Taylor Swift") }, album("al-ep", "Ashe EP", "Ashe")]).unwrap();
+        lib.apply_songs("1", &cur, 0, &[song("blank", "Blank Space", "Taylor Swift", "1989"), song("taylor", "Taylor", "Ashe", "EP")]).unwrap();
+        let best = |q: &str| lib.search(q, 20, None).unwrap().best;
+        assert_eq!(best("taylor"), Some(SearchKind::Song), "nothing played: the exact name leads");
+        for _ in 0..20 {
+            lib.record_play("blank", 1).unwrap();
+        }
+        assert_eq!(best("taylor"), Some(SearchKind::Artist), "the played artist leads over the unplayed exact title");
+        assert_eq!(best("taylo"), Some(SearchKind::Artist));
+        assert_eq!(best("blank space"), Some(SearchKind::Song), "a clearly better match still wins");
     }
 
     #[test]

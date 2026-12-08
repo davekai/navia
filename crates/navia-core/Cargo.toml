@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Navia's shared core: Navidrome client, local library, audio engine and play reporting."
 
 [dependencies]
-reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "http2", "charset", "system-proxy", "blocking"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "http2", "charset", "system-proxy", "blocking", "gzip"] }
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,6 +55,15 @@ if-addrs = "0.15"
 # its buffer. cpal's own pulse host is not used; cpal stays for ALSA when there is no server.
 pulseaudio = "=0.3.2"
 futures-executor = "0.3"
+# rtkit or the Realtime portal for the output thread's priority. The zbus GPUI already builds, with the same features.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[target.'cfg(windows)'.dependencies]
+# MMCSS "Audio" on the WASAPI output thread.
+cpal = { version = "=0.18.2", features = ["realtime"] }
+# the output device watch (`IMMNotificationClient`). The versions cpal already builds.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com"] }
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The default output's stream latency (an AirPlay route picked in Control Center), which cpal's

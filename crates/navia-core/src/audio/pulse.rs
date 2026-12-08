@@ -230,7 +230,7 @@ impl State {
         }
         self.last_xrun_us.store(now.max(1), Ordering::Release);
         self.xruns.fetch_add(1, Ordering::AcqRel);
-        tracing::warn!("audio: output underrun ({why})");
+        tracing::debug!("audio: output underrun ({why})");
     }
 
     fn wake(&self) {
@@ -357,6 +357,7 @@ impl PulseHandle {
         let mut payload = Vec::new();
         let mut last_request: Option<Instant> = None;
         let budget = Duration::from_millis(u64::from(BUFFER_MS));
+        crate::audio::priority::raise_current_thread();
         loop {
             let desc = match protocol::read_descriptor(&mut reader) {
                 Ok(d) => d,

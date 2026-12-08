@@ -21,6 +21,7 @@ pub struct Req {
     /// the parameter names in the URL and in a form body.
     pub query_keys: Vec<String>,
     pub body_keys: Vec<String>,
+    pub accept_encoding: Option<String>,
 }
 
 #[derive(Default)]
@@ -128,6 +129,7 @@ fn handle(mut conn: TcpStream, st: Arc<ServerState>) -> std::io::Result<()> {
         let method = line.split_whitespace().next().unwrap_or("GET").to_string();
         let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
         let mut range = None;
+        let mut accept_encoding = None;
         let mut content_length = 0usize;
         let mut head = String::new();
         loop {
@@ -137,6 +139,9 @@ fn handle(mut conn: TcpStream, st: Arc<ServerState>) -> std::io::Result<()> {
             }
             if let Some(v) = head.to_ascii_lowercase().strip_prefix("range: ") {
                 range = Some(v.trim().to_string());
+            }
+            if let Some(v) = head.to_ascii_lowercase().strip_prefix("accept-encoding: ") {
+                accept_encoding = Some(v.trim().to_string());
             }
             if let Some(v) = head.to_ascii_lowercase().strip_prefix("content-length: ") {
                 content_length = v.trim().parse().unwrap_or(0);
@@ -189,7 +194,7 @@ fn handle(mut conn: TcpStream, st: Arc<ServerState>) -> std::io::Result<()> {
         let format = param(query, "format").or_else(|| param(query, "transcodeParams"));
         let time_offset = param(query, "timeOffset").or_else(|| param(query, "offset")).and_then(|v| v.parse().ok());
         let max_bit_rate = param(query, "maxBitRate").and_then(|v| v.parse().ok());
-        st.requests.lock().unwrap().push(Req { id: id.clone(), format: format.clone(), time_offset, max_bit_rate, range: range.clone(), endpoint, method, query_keys, body_keys });
+        st.requests.lock().unwrap().push(Req { id: id.clone(), format: format.clone(), time_offset, max_bit_rate, range: range.clone(), endpoint, method, query_keys, body_keys, accept_encoding });
         let faults = *st.faults.lock().unwrap();
 
         let transcode = format.as_deref().filter(|f| *f != "raw").map(|f| f.to_string());

@@ -224,7 +224,7 @@ impl Client {
     }
 
     /// sends one native request, after any wait, and records how the server answered.
-    async fn native_send(&self, request: reqwest::RequestBuilder, endpoint: &str) -> Result<reqwest::Response> {
+    pub(super) async fn native_send(&self, request: reqwest::RequestBuilder, endpoint: &str) -> Result<reqwest::Response> {
         self.native_hold(endpoint)?;
         let reply = request.send().await;
         self.note_native_reply(reply.as_ref());
@@ -233,7 +233,7 @@ impl Client {
 
     /// The kept native token, or a new one from one login. Navidrome hands out a refreshed token
     /// in each reply's `x-nd-authorization` header, which [`Self::keep_refreshed_token`] stores.
-    async fn session_token(&self) -> Result<String> {
+    pub(super) async fn session_token(&self) -> Result<String> {
         if let Some(token) = self.native().token.clone() {
             return Ok(token);
         }
@@ -270,10 +270,18 @@ impl Client {
         self.log_in().await
     }
 
-    fn keep_refreshed_token(&self, response: &reqwest::Response) {
+    pub(super) fn keep_refreshed_token(&self, response: &reqwest::Response) {
         let refreshed = response.headers().get("x-nd-authorization").and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("Bearer ").trim().to_string());
         if let Some(token) = refreshed.filter(|t| !t.is_empty()) {
             self.native().token = Some(token);
+        }
+    }
+
+    /// drops a token the server refused, unless another request already replaced it.
+    pub(super) fn forget_token(&self, token: &str) {
+        let mut session = self.native();
+        if session.token.as_deref() == Some(token) {
+            session.token = None;
         }
     }
 
@@ -285,10 +293,7 @@ impl Client {
             let response = self.native_send(request, endpoint).await?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                let mut session = self.native();
-                if session.token.as_deref() == Some(token.as_str()) {
-                    session.token = None;
-                }
+                self.forget_token(&token);
                 continue;
             }
             if !status.is_success() {
@@ -562,6 +567,12 @@ impl Client {
         if let Some(known) = self.public_config_slot().lock().unwrap().clone() {
             return known;
         }
+        self.reread_public_config().await
+    }
+
+    /// reads the page again, since its settings change when the server restarts. keeps what was
+    /// read before when the page can't be reached.
+    pub async fn reread_public_config(&self) -> Option<Arc<Value>> {
         if self.is_offline() {
             return None;
         }
@@ -574,7 +585,11 @@ impl Client {
             return None;
         }
         let config = if status.is_success() { parse_app_config(&response.text().await.ok()?).map(Arc::new) } else { None };
-        *self.public_config_slot().lock().unwrap() = Some(config.clone());
+        // a page read once and lost on a later try (a proxy, a hiccup) keeps what it said.
+        let mut slot = self.public_config_slot().lock().unwrap();
+        if config.is_some() || !matches!(*slot, Some(Some(_))) {
+            *slot = Some(config.clone());
+        }
         config
     }
 

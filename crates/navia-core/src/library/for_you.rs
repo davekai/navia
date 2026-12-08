@@ -453,6 +453,9 @@ impl Library {
     }
 
     fn forgotten_favorites(&self, now: i64, no: &super::not_recommended::NotRecommended) -> Result<Vec<u32>> {
+        if self.favorites_off() {
+            return Ok(Vec::new());
+        }
         let rows: Vec<(u32, String)> = self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT rowid, data FROM song WHERE starred IS NOT NULL AND played IS NOT NULL AND unixepoch(played) < ?1

@@ -113,7 +113,7 @@ async fn stars_and_play_counts_refresh_without_a_catalog_sync() {
     assert_eq!((second.albums_refetched, second.stars_changed), (0, 0));
     assert_eq!(server.calls("getAlbum"), album_calls);
 
-    // An unstar on the server clears the local star.
+    // an unstar on the server clears the local star.
     set(&server, "getStarred2", json!({"starred2": {}}));
     let third = sync.refresh_annotations().await.unwrap();
     assert_eq!(third.stars_changed, 2);

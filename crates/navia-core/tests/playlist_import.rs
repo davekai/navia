@@ -490,7 +490,7 @@ async fn private_spotify(images: Value) -> MockServer {
 fn signed_in(sp: &MockServer, db: &Library) -> Spotify {
     use navia_core::playlist_import::spotify_library::SpotifyLibrary;
     use navia_core::spotify_connect::SpotifyAccount;
-    let account = std::sync::Arc::new(SpotifyAccount::new(&sp.uri(), Some(std::sync::Arc::new(OneSecret))));
+    let account = std::sync::Arc::new(SpotifyAccount::new(&sp.uri(), Some(std::sync::Arc::new(OneSecret)), "a"));
     let lib = std::sync::Arc::new(SpotifyLibrary::new(account, &sp.uri(), &sp.uri(), Some(db.clone())));
     Spotify::new(&sp.uri(), &sp.uri(), &sp.uri(), None).unwrap().with_account(lib)
 }

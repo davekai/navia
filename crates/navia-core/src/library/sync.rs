@@ -19,7 +19,7 @@
 //! first sync, after a held removal, and once [`FULL_SYNC_EVERY`] has passed
 //! ([`FULL_SYNC_EVERY_WITH_UPDATES`] while song updates are being read).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -364,6 +364,10 @@ impl Syncer {
         Self { client, library, options }
     }
 
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.options.cancel.clone()
     }
@@ -381,7 +385,12 @@ impl Syncer {
         };
         let status = match self.client.scan_status().await {
             Ok(s) => Some(s),
-            Err(e) if e.is_transient() || e.is_auth_failure() => return Err(e),
+            Err(e) if e.is_transient() || e.is_auth_failure() => {
+                if e.is_auth_failure() {
+                    self.library.set_matched(false);
+                }
+                return Err(e);
+            }
             Err(_) => None,
         };
         if status.as_ref().is_some_and(|s| s.scanning) {
@@ -389,6 +398,7 @@ impl Syncer {
         }
         let marker = status.as_ref().and_then(|s| s.last_scan.as_deref());
         if !force && self.is_current(marker)? {
+            self.library.set_matched(true);
             return Ok(RefreshOutcome::Unchanged);
         }
         let pass = if self.changes_suffice(marker)? { SyncPass::Changes } else { SyncPass::Full };
@@ -550,6 +560,7 @@ impl Syncer {
                     l.set_meta(META_NEEDS_RECONCILE, None)?;
                     l.set_meta(META_LAST_MARKER, marker.as_deref())?;
                 }
+                l.set_matched(true);
                 Ok(())
             })
             .await
@@ -921,12 +932,58 @@ pub struct Changes {
     pub stars: bool,
     /// play counts changed.
     pub plays: bool,
+    /// an artist's picture changed.
+    pub art: bool,
+    /// the server's public settings changed, such as favorites turned off.
+    pub settings: bool,
 }
 
 impl Changes {
     /// whether anything stored changed, so pages built from the library should reload.
     pub fn any(&self) -> bool {
-        self.library || self.playlists || self.stars || self.plays
+        self.library || self.playlists || self.stars || self.plays || self.art || self.settings
+    }
+}
+
+/// which parts of [`Syncer::check_for_changes`] to run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Parts {
+    pub library: bool,
+    pub playlists: bool,
+    /// every star and play count.
+    pub annotations: bool,
+    /// only these items' stars and plays, and the artists' art.
+    pub named: Named,
+}
+
+/// items a live event named, by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub songs: BTreeSet<String>,
+    pub albums: BTreeSet<String>,
+    pub artists: BTreeSet<String>,
+}
+
+impl Named {
+    fn is_empty(&self) -> bool {
+        self.songs.is_empty() && self.albums.is_empty() && self.artists.is_empty()
+    }
+}
+
+impl Parts {
+    pub const ALL: Parts = Parts { library: true, playlists: true, annotations: true, named: Named { songs: BTreeSet::new(), albums: BTreeSet::new(), artists: BTreeSet::new() } };
+
+    pub fn any(&self) -> bool {
+        self.library || self.playlists || self.annotations || !self.named.is_empty()
+    }
+
+    pub fn add(&mut self, other: Parts) {
+        self.library |= other.library;
+        self.playlists |= other.playlists;
+        self.annotations |= other.annotations;
+        self.named.songs.extend(other.named.songs);
+        self.named.albums.extend(other.named.albums);
+        self.named.artists.extend(other.named.artists);
     }
 }
 
@@ -941,11 +998,18 @@ pub struct AnnotationRefresh {
     pub history: bool,
     /// the dated play history failed while the server asked to wait; worth asking again after this.
     pub history_retry: Option<Duration>,
+    /// artists whose picture changed.
+    pub art_changed: u64,
 }
 
 const META_ANNOTATION_MARK: &str = "annotation_played_mark";
 /// Recently played albums to walk in one pass. The walk stops sooner at the last checkpoint.
 const MAX_ANNOTATION_SCAN: usize = 1000;
+/// the first page of recently played albums: usually enough to reach the last checkpoint.
+const RECENT_FIRST_PAGE: usize = 20;
+const RECENT_PAGE: usize = 200;
+/// items a live event may name and still be fetched one by one, more refresh everything.
+const NAMED_MAX: usize = 25;
 /// Pause between per-item fetches, to keep load modest on shared servers.
 const FETCH_PAUSE: Duration = Duration::from_millis(20);
 /// How long to watch for a playlist's new cover id after an image change, in steps. Navidrome
@@ -1350,27 +1414,69 @@ impl Syncer {
     /// is three small calls. for the refresh button; the background refresh does the same on a
     /// schedule. a second check while one runs waits for it.
     pub async fn check_for_changes(&self, on_progress: &(dyn Fn(SyncProgress) + Send + Sync)) -> Result<Changes> {
+        self.check_parts(&Parts::ALL, on_progress).await
+    }
+
+    /// [`Self::check_for_changes`] for only the parts named.
+    pub(crate) async fn check_parts(&self, parts: &Parts, on_progress: &(dyn Fn(SyncProgress) + Send + Sync)) -> Result<Changes> {
         let _gate = self.library.check_gate().await;
+        let library = async { if parts.library { Some(self.refresh(false, on_progress).await) } else { None } };
         // playlists stay off the sync meter, which belongs to a library sync running alongside.
         let playlists = async {
-            let list = self.client.playlists().await?;
-            let listed = list.len();
-            self.sync_playlist_list(list, listed, &|_| {}).await
+            if !parts.playlists {
+                return None;
+            }
+            Some(async {
+                let list = self.client.playlists().await?;
+                let listed = list.len();
+                self.sync_playlist_list(list, listed, &|_| {}).await
+            }
+            .await)
         };
-        let (library, playlists, annotations) = tokio::join!(self.refresh(false, on_progress), playlists, self.refresh_annotations());
-        let mut out = Changes::default();
-        match library? {
-            RefreshOutcome::Unchanged => {}
-            RefreshOutcome::ServerScanning => out.server_scanning = true,
-            RefreshOutcome::AlreadyRunning => out.sync_running = true,
-            RefreshOutcome::Synced(_) => out.library = true,
+        let annotations = async {
+            if parts.annotations {
+                Some(self.refresh_annotations().await)
+            } else if !parts.named.is_empty() {
+                Some(self.refresh_named(&parts.named).await)
+            } else {
+                None
+            }
+        };
+        // the server's settings only change with a restart, which a full check follows.
+        let settings = async { parts.library && crate::capabilities::ServerSettings::reread(&self.client, &self.library).await };
+        let (library, playlists, annotations, settings) = tokio::join!(library, playlists, annotations, settings);
+        let mut out = Changes { settings, ..Changes::default() };
+        let mut failed = None;
+        match library.transpose() {
+            Ok(None | Some(RefreshOutcome::Unchanged)) => {}
+            Ok(Some(RefreshOutcome::ServerScanning)) => out.server_scanning = true,
+            Ok(Some(RefreshOutcome::AlreadyRunning)) => out.sync_running = true,
+            Ok(Some(RefreshOutcome::Synced(_))) => out.library = true,
+            Err(e) => failed = Some(e),
         }
-        let p = playlists?;
-        out.playlists = p.refetched + p.updated > 0 || p.removed > 0;
-        let a = annotations?;
-        out.stars = a.stars_changed > 0;
-        out.plays = a.songs_changed > 0 || a.albums_refetched > 0 || a.history;
-        Ok(out)
+        match playlists.transpose() {
+            Ok(Some(p)) => out.playlists = p.refetched + p.updated > 0 || p.removed > 0,
+            Ok(None) => {}
+            Err(e) => failed = failed.or(Some(e)),
+        }
+        match annotations.transpose() {
+            Ok(Some(a)) => {
+                out.stars = a.stars_changed > 0;
+                out.plays = a.songs_changed > 0 || a.albums_refetched > 0 || a.history;
+                out.art = a.art_changed > 0;
+            }
+            Ok(None) => {}
+            Err(e) => failed = failed.or(Some(e)),
+        }
+        // what the other parts already wrote still has to show. the failed part waits for the next check.
+        match failed {
+            Some(e) if !out.any() => Err(e),
+            Some(e) => {
+                tracing::warn!("change check: one part failed ({e}), showing the rest");
+                Ok(out)
+            }
+            None => Ok(out),
+        }
     }
 
     pub async fn refresh_stars(&self) -> Result<()> {
@@ -1400,7 +1506,8 @@ impl Syncer {
         let mut offset = 0u32;
         let mut reached_mark = false;
         'pages: while out.albums_scanned < MAX_ANNOTATION_SCAN {
-            let page = self.client.album_list2(&AlbumListOptions::new("recent", 200, offset)).await?;
+            let size = if offset == 0 { RECENT_FIRST_PAGE } else { RECENT_PAGE };
+            let page = self.client.album_list2(&AlbumListOptions::new("recent", size as u32, offset)).await?;
             if page.is_empty() {
                 reached_mark = true;
                 break;
@@ -1443,6 +1550,41 @@ impl Syncer {
         Ok(out)
     }
 
+    /// the stars and plays of the items a live event named, and their artists' pictures: each album,
+    /// each artist, and each song outside those albums. a longer list refreshes everything.
+    async fn refresh_named(&self, named: &Named) -> Result<AnnotationRefresh> {
+        if named.albums.len() + named.artists.len() + named.songs.len() > NAMED_MAX {
+            return self.refresh_annotations().await;
+        }
+        let mut albums = Vec::new();
+        for id in &named.albums {
+            match self.client.album(id).await {
+                Ok(album) => albums.push(album),
+                Err(Error::Subsonic { code: crate::error::codes::NOT_FOUND, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut songs = Vec::new();
+        for id in named.songs.iter().filter(|id| !albums.iter().any(|a| a.song.iter().any(|s| &s.id == *id))) {
+            match self.client.song(id).await {
+                Ok(song) => songs.push(song),
+                Err(Error::Subsonic { code: crate::error::codes::NOT_FOUND, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut artists = Vec::new();
+        for id in &named.artists {
+            match self.client.artist(id).await {
+                Ok(artist) => artists.push(artist),
+                Err(Error::Subsonic { code: crate::error::codes::NOT_FOUND, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let fetched = albums.len();
+        let applied = self.library.blocking(move |l| l.apply_named(&albums, &songs, &artists)).await?;
+        Ok(AnnotationRefresh { stars_changed: applied.stars, songs_changed: applied.plays, albums_scanned: fetched, art_changed: applied.art, ..Default::default() })
+    }
+
     /// whether the dated play history was fetched again, and when to ask again if the server asked to wait.
     async fn refresh_play_history(&self) -> (bool, Option<Duration>) {
         match super::recent::refresh_play_history(&self.client, &self.library).await {
@@ -1455,10 +1597,22 @@ impl Syncer {
     }
 }
 
+/// told what a background refresh changed, so pages built from the library can reload.
+pub type OnChange = Arc<dyn Fn(Changes) + Send + Sync>;
+
+/// what a [`BackgroundRefresh`] does besides the periodic refresh.
+#[derive(Clone, Default)]
+pub struct RefreshHooks {
+    pub on_change: Option<OnChange>,
+    /// also follow the server's live events (Navidrome), so changes made elsewhere show within seconds.
+    pub live: bool,
+}
+
 /// Periodic refresh in the background. Dropping the handle stops it.
 pub struct BackgroundRefresh {
     stop: Arc<Notify>,
     task: JoinHandle<()>,
+    live: Option<JoinHandle<()>>,
     pub results: mpsc::UnboundedReceiver<Result<RefreshOutcome>>,
 }
 
@@ -1469,12 +1623,20 @@ impl BackgroundRefresh {
     }
 
     /// Like [`Self::spawn`], also refreshing playlists and annotations, and retrying plays on
-    /// `reporter`. failures in those extras are logged and retried on the next tick, except the
-    /// play history after the server asked to wait: that alone is asked again once the wait is over.
+    /// `reporter`.
     pub fn spawn_with(syncer: Syncer, interval: Duration, reporter: Option<Arc<PlayReporter>>) -> Self {
+        Self::spawn_hooked(syncer, interval, reporter, RefreshHooks::default())
+    }
+
+    /// [`Self::spawn_with`] with `hooks`. failures in the extras are logged and retried on the next
+    /// tick, except the play history after the server asked to wait: that alone is asked again once
+    /// the wait is over.
+    pub fn spawn_hooked(syncer: Syncer, interval: Duration, reporter: Option<Arc<PlayReporter>>, hooks: RefreshHooks) -> Self {
         let stop = Arc::new(Notify::new());
         let stopped = stop.clone();
         let (tx, results) = mpsc::unbounded_channel();
+        let live = hooks.live.then(|| tokio::spawn(super::server_events::follow(syncer.clone(), hooks.on_change.clone())));
+        let on_change = hooks.on_change;
         let task = tokio::spawn(async move {
             let mut next_tick = tokio::time::Instant::now() + interval;
             let mut history_at: Option<tokio::time::Instant> = None;
@@ -1495,27 +1657,42 @@ impl BackgroundRefresh {
                     continue;
                 }
                 next_tick = tokio::time::Instant::now() + interval;
+                let mut changes = Changes { settings: crate::capabilities::ServerSettings::reread(&syncer.client, &syncer.library).await, ..Changes::default() };
                 let outcome = syncer.refresh(false, &|_| {}).await;
+                changes.library = matches!(outcome, Ok(RefreshOutcome::Synced(_)));
                 let done = tx.send(outcome).is_err();
-                if let Err(e) = syncer.sync_playlists().await {
-                    tracing::warn!("playlist refresh failed: {e}");
+                match syncer.sync_playlists().await {
+                    Ok(p) => changes.playlists = p.refetched + p.updated > 0 || p.removed > 0,
+                    Err(e) => tracing::warn!("playlist refresh failed: {e}"),
                 }
                 match syncer.refresh_annotations().await {
-                    Ok(a) => history_at = a.history_retry.map(|r| tokio::time::Instant::now() + r),
+                    Ok(a) => {
+                        history_at = a.history_retry.map(|r| tokio::time::Instant::now() + r);
+                        changes.stars = a.stars_changed > 0;
+                        changes.plays = a.songs_changed > 0 || a.albums_refetched > 0 || a.history;
+                    }
                     Err(e) => tracing::warn!("annotation refresh failed: {e}"),
                 }
                 if let Some(reporter) = &reporter {
                     let _ = reporter.flush().await;
+                }
+                if changes.any()
+                    && let Some(on_change) = &on_change
+                {
+                    on_change(changes);
                 }
                 if done {
                     break;
                 }
             }
         });
-        Self { stop, task, results }
+        Self { stop, task, live, results }
     }
 
     pub async fn stop(mut self) {
+        if let Some(live) = self.live.take() {
+            live.abort();
+        }
         self.stop.notify_one();
         let _ = (&mut self.task).await;
     }
@@ -1523,6 +1700,9 @@ impl BackgroundRefresh {
 
 impl Drop for BackgroundRefresh {
     fn drop(&mut self) {
+        if let Some(live) = &self.live {
+            live.abort();
+        }
         self.task.abort();
     }
 }

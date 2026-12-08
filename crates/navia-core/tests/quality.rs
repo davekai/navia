@@ -340,3 +340,40 @@ fn a_file_at_or_below_the_limit_is_not_transcoded() {
     wait_status(&p, PlayerStatus::Stopped, Duration::from_secs(15));
     assert!(s.requests().iter().all(|r| r.format.as_deref() == Some("raw")), "{:?}", s.requests());
 }
+
+/// a lossless original this build can't read comes as FLAC, bit for bit, without asking for the original.
+#[test]
+fn an_unreadable_lossless_original_plays_as_flac() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pcm = synth(44_100, 44_100, 0.6);
+    let wav = dir.path().join("a.wav");
+    write_wav(&wav, &pcm, 44_100);
+    // through a pipe, as the server's ffmpeg sends it: no length or sample count in the header
+    let piped = std::process::Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-i", wav.to_str().unwrap(), "-c:a", "flac", "-f", "flac", "-"]).output().unwrap();
+    assert!(piped.status.success());
+    let mut files = Files::default();
+    files.raw.insert("a".into(), b"MAC not readable here ".iter().cycle().take(16 * 1024).copied().collect());
+    files.transcoded.insert(("a".into(), "flac".into()), piped.stdout);
+    files.transcoded.insert(("a".into(), "mp3".into()), mp3(dir.path(), "a", 1));
+    let server = TestServer::start(files, Faults { transcode_mime: Some("audio/flac"), ..Default::default() });
+    let path = dir.path().join("lib.sqlite");
+    let library = Library::open(&LibraryConfig { path: path.clone() }).unwrap();
+    insert_song(&path, "a", serde_json::json!({ "suffix": "ape" }));
+    let quality = QualityControl::new(library, client(&server.url), None).unwrap();
+    let resolver = Arc::new(ServerResolver::new(client(&server.url)).unwrap().with_quality(quality));
+    let backend = CaptureBackend { speed: 8.0, rates: (8_000, 192_000), ..Default::default() };
+    let capture = backend.capture.clone();
+    let p = Player::with_backend(resolver, Box::new(backend), PlayerConfig { policy: OutputPolicy::FollowTrack, ..Default::default() }).unwrap();
+    p.set_queue(vec![QueueItem::new("a".into(), Some(1000))], 0, 0, false);
+    wait_status(&p, PlayerStatus::Stopped, Duration::from_secs(15));
+
+    let formats: Vec<Option<String>> = server.requests().iter().filter(|r| r.endpoint == "stream").map(|r| r.format.clone()).collect();
+    assert_eq!(formats, [Some("flac".to_string())]);
+    let reference = common::audio::to_f32(&pcm);
+    let audio = capture.samples();
+    let start = audio.iter().position(|v| *v != 0.0).unwrap() / 2 * 2;
+    assert!(audio[start..].starts_with(&reference[..reference.len() - 2]), "the FLAC transcode wasn't bit-exact");
+}

@@ -195,6 +195,18 @@ pub fn field_by_id(id: &str) -> Option<&'static Field> {
     FIELD_BY_ID.get(id).copied()
 }
 
+/// whether a field reads star ratings, which a server can turn off.
+pub fn rates(f: &Field) -> bool {
+    f.group == RATINGS_GROUP
+}
+
+const RATINGS_GROUP: &str = n_("Ratings");
+
+/// whether a field reads favorites, which a server can turn off.
+pub fn favors(f: &Field) -> bool {
+    f.id.ends_with("loved")
+}
+
 /// Older names Navidrome accepts, and the field each one means.
 pub(crate) const FIELD_ALIASES: &[(&str, &str)] = &[("albumtype", "releasetype"), ("recordingdate", "date"), ("replaygain_album_gain", "rgalbumgain"), ("replaygain_album_peak", "rgalbumpeak"), ("replaygain_track_gain", "rgtrackgain"), ("replaygain_track_peak", "rgtrackpeak")];
 

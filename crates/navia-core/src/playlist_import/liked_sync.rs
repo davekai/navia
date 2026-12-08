@@ -1,7 +1,9 @@
 //! Liked Songs on Spotify merged with the favorites on the server. one way, new likes become
 //! favorites (a song unstarred here isn't starred again), two-way, likes and un-likes go both
 //! ways. likes the library lacks are skipped. both sides are compared with what they agreed on at
-//! the last merge, kept in `liked_sync_base`.
+//! the last merge, kept in `liked_sync_base`. a song leaves Spotify's Liked Songs only when its
+//! favorite was seen going from liked to not liked here (`liked_unstarred`), never because the
+//! local copy lacks it.
 
 use std::collections::HashSet;
 
@@ -32,7 +34,13 @@ pub enum LikedMode {
     TwoWay,
 }
 
+/// off while the server has favorites off, with the chosen mode kept for when they're back.
 pub fn mode(db: &Library) -> LikedMode {
+    if db.favorites_off() { LikedMode::Off } else { chosen_mode(db) }
+}
+
+/// the mode chosen, kept while the server has favorites off.
+pub fn chosen_mode(db: &Library) -> LikedMode {
     match db.meta(MODE_KEY).ok().flatten().as_deref() {
         Some("sync") => LikedMode::Sync,
         Some("two_way") => LikedMode::TwoWay,
@@ -43,7 +51,12 @@ pub fn mode(db: &Library) -> LikedMode {
 /// a new mode starts from nothing agreed, except one way after two-way, which keeps the likes it
 /// already handled.
 pub fn set_mode(db: &Library, next: LikedMode) -> crate::Result<()> {
-    let keep = mode(db) == LikedMode::TwoWay && next == LikedMode::Sync;
+    let before = chosen_mode(db);
+    // choosing the mode it has keeps the unlikes waiting.
+    if before == next {
+        return Ok(());
+    }
+    let keep = before == LikedMode::TwoWay && next == LikedMode::Sync;
     db.set_meta(MODE_KEY, match next {
         LikedMode::Off => None,
         LikedMode::Sync => Some("sync"),
@@ -52,7 +65,51 @@ pub fn set_mode(db: &Library, next: LikedMode) -> crate::Result<()> {
     if !keep {
         write_base(db, &[])?;
     }
+    db.write_quiet(|tx| Ok(tx.execute("DELETE FROM liked_unstarred", []).map(drop)?))?;
     Ok(())
+}
+
+/// favorites unstarred since the last merge, of songs still in the library.
+fn unstarred(db: &Library) -> crate::Result<HashSet<String>> {
+    db.read(|c| {
+        let mut st = c.prepare_cached("SELECT song_id FROM liked_unstarred WHERE song_id IN (SELECT id FROM song)")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<HashSet<String>>>()?)
+    })
+}
+
+fn forget_unstarred(db: &Library, songs: &[String]) -> crate::Result<()> {
+    if songs.is_empty() {
+        return Ok(());
+    }
+    db.write_quiet(|tx| {
+        let mut st = tx.prepare_cached("DELETE FROM liked_unstarred WHERE song_id = ?1")?;
+        for s in songs {
+            st.execute([s])?;
+        }
+        Ok(())
+    })
+}
+
+/// why changes here can't reach Spotify now: the local favorites may not be the server's.
+fn unsure(syncer: &Syncer, db: &Library, starred: &HashSet<String>, pairs: &[Pair]) -> crate::Result<Option<&'static str>> {
+    let client = syncer.client();
+    if client.login_refused() || client.is_offline() {
+        return Ok(Some("the server login isn't working"));
+    }
+    if db.syncing() {
+        return Ok(Some("a library sync is under way"));
+    }
+    if !db.matched_since_open() {
+        return Ok(Some("the library hasn't matched the server since it opened"));
+    }
+    if !db.read(|c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM song)", [], |r| r.get::<_, bool>(0))?))? {
+        return Ok(Some("the library is empty"));
+    }
+    if starred.is_empty() && pairs.iter().any(|(r, s)| r.is_some() && s.is_some()) {
+        return Ok(Some("no favorites while likes are paired"));
+    }
+    Ok(None)
 }
 
 /// what starts a merge.
@@ -146,6 +203,7 @@ async fn match_likes(db: &Library, deezer: &Deezer, tracks: &mut Vec<SourceTrack
 /// one merge of Liked Songs with the favorites, as the stored mode says (or once).
 pub async fn merge(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyLibrary, pass: Pass) -> Result<LikedReport, LikedError> {
     let two_way = match (&pass, mode(db)) {
+        _ if db.favorites_off() => return Err(LikedError::Off),
         (Pass::Once, _) => false,
         (_, LikedMode::Off) => return Err(LikedError::Off),
         (_, m) => m == LikedMode::TwoWay,
@@ -167,14 +225,18 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
     }
     syncer.refresh_stars().await?;
     let starred: HashSet<String> = db.starred_ids(StarTable::Song)?.into_iter().collect();
+    let removed = if two_way { unstarred(db)? } else { HashSet::new() };
 
     // Spotify's side: the likes new since the last merge, and the ones gone.
     let (mut fresh, gone): (Vec<SourceTrack>, HashSet<String>) = match &pass {
         Pass::Local => (Vec::new(), HashSet::new()),
         Pass::Full | Pass::Once => {
-            let (all, _) = lib.liked_songs().await?;
+            let read = lib.liked_songs().await?;
+            let all = read.tracks;
             let now: HashSet<&str> = all.iter().map(|t| t.id.as_str()).collect();
-            let gone = known.iter().filter(|r| !now.contains(r.as_str())).cloned().collect();
+            // a read cut short, or empty against agreed likes, says nothing about likes gone.
+            let whole = read.whole && !(all.is_empty() && !known.is_empty());
+            let gone = if whole { known.iter().filter(|r| !now.contains(r.as_str())).cloned().collect() } else { HashSet::new() };
             // likes the library lacked last time are matched again by name: it may have them now.
             let lacked: HashSet<&str> = pairs.iter().filter(|(_, s)| s.is_none()).filter_map(|(r, _)| r.as_deref()).collect();
             let mut again: Vec<SourceTrack> = all.iter().filter(|t| lacked.contains(t.id.as_str())).cloned().collect();
@@ -235,14 +297,22 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
     }
     pairs.retain(|(r, _)| !r.as_ref().is_some_and(|r| gone.contains(r)));
     syncer.set_songs_starred(&unstar, false).await?;
+    // un-likes on Spotify aren't removals here.
+    forget_unstarred(db, &unstar)?;
     report.unstarred = unstar.len();
 
-    if two_way {
-        let now_starred: HashSet<String> = starred.iter().cloned().chain(star.iter().cloned()).filter(|s| !unstar.contains(s)).collect();
-        // favorites unstarred here leave Liked Songs.
-        let unlike: Vec<String> = pairs.iter().filter(|(r, s)| r.is_some() && s.as_ref().is_some_and(|s| !now_starred.contains(s))).filter_map(|(r, _)| r.clone()).collect();
+    let now_starred: HashSet<String> = starred.iter().cloned().chain(star.iter().cloned()).filter(|s| !unstar.contains(s)).collect();
+    let unsure = if two_way { unsure(syncer, db, &now_starred, &pairs)? } else { None };
+    if let Some(why) = unsure {
+        tracing::info!("Liked Songs: nothing sent to Spotify, {why}");
+    }
+    if two_way && unsure.is_none() {
+        // only favorites seen going from liked to not liked here leave Liked Songs.
+        let unlike: Vec<String> = pairs.iter().filter(|(r, s)| r.is_some() && s.as_ref().is_some_and(|s| removed.contains(s) && !now_starred.contains(s))).filter_map(|(r, _)| r.clone()).collect();
         lib.unlike(&unlike).await?;
         report.unliked = unlike.len();
+        forget_unstarred(db, &removed.iter().cloned().collect::<Vec<_>>())?;
+        let unlike: HashSet<String> = unlike.into_iter().collect();
         pairs.retain(|(r, s)| !(r.as_ref().is_some_and(|r| unlike.contains(r))) && s.as_ref().is_none_or(|s| r.is_some() || now_starred.contains(s)));
 
         // favorites new here are found on Spotify and liked there.

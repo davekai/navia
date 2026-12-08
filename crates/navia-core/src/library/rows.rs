@@ -163,6 +163,9 @@ impl Library {
             return Ok(index.clone());
         }
         let mut index = crate::song_filters::FilterIndex::default();
+        let settings = crate::capabilities::ServerSettings::stored(self);
+        index.ratings_off = settings.as_ref().is_some_and(|s| s.ratings_off());
+        index.favorites_off = settings.as_ref().is_some_and(|s| s.favorites_off());
         let mut after = -1i64;
         loop {
             let chunk: Vec<(i64, String)> = self.read(|c| {
@@ -196,6 +199,7 @@ impl Library {
             return Ok(index.clone());
         }
         let mut index = crate::album_filters::AlbumFilterIndex::default();
+        index.favorites_off = self.favorites_off();
         let mut names = std::collections::HashMap::new();
         let mut after = -1i64;
         loop {
@@ -255,7 +259,9 @@ impl Library {
                 b.add_song(*rowid as u32, &parse::<crate::artist_filters::SongCredits>(data)?);
             }
         }
-        let index = std::sync::Arc::new(b.finish());
+        let mut index = b.finish();
+        index.favorites_off = self.favorites_off();
+        let index = std::sync::Arc::new(index);
         *self.inner.artist_filters.lock().expect("artist filters cache") = Some((version, index.clone()));
         Ok(index)
     }

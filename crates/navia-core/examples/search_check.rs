@@ -42,7 +42,7 @@ fn main() {
         let r: navia_core::library::SearchResults = r;
         let ms = median(times);
         all.push(ms);
-        println!("{q:?}  ({ms:.2} ms)");
+        println!("{q:?}  ({ms:.2} ms)  best: {:?}", r.best);
         let artists: Vec<&str> = r.artists.iter().take(3).map(|a| a.name.as_str()).collect();
         let albums: Vec<String> = r.albums.iter().take(3).map(|a| format!("{} - {}", a.name, a.artist.as_deref().unwrap_or(""))).collect();
         let songs: Vec<String> = r.songs.iter().take(5).map(|s| format!("{} - {}", s.title, s.artist.as_deref().unwrap_or(""))).collect();

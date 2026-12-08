@@ -1,17 +1,34 @@
-//! Reports output device changes so a device list can refresh while it's open.
-//! On Linux it listens to the pulse protocol, which PipeWire also serves. Elsewhere [`watch`] returns `None`.
+//! reports output device changes so a device list can refresh while it's open.
+//! on Linux it listens to the pulse protocol, which PipeWire also serves. on Windows it registers
+//! an `IMMNotificationClient` with WASAPI. elsewhere [`watch`] returns `None`.
 
 /// Stops watching when dropped.
 pub struct DeviceWatch {
     #[cfg(target_os = "linux")]
     socket: std::os::unix::net::UnixStream,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     threads: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    stop: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Changes that arrive this close together are reported once.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// calls `on_change` once per burst of changes sent on `rx`, until every sender is gone.
+#[cfg(any(target_os = "linux", windows))]
+fn settle_thread(rx: std::sync::mpsc::Receiver<()>, on_change: impl Fn() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("navia-device-notify".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                while rx.recv_timeout(SETTLE).is_ok() {}
+                on_change();
+            }
+        })
+        .ok()
+}
 
 /// Calls `on_change` on a background thread whenever outputs or the default output change.
 /// `None` when there is no sound server to watch.
@@ -56,19 +73,102 @@ pub fn watch(on_change: impl Fn() + Send + 'static) -> Option<DeviceWatch> {
             }
         })
         .ok()?;
-    let notify_thread = std::thread::Builder::new()
-        .name("navia-device-notify".into())
-        .spawn(move || {
-            while rx.recv().is_ok() {
-                while rx.recv_timeout(SETTLE).is_ok() {}
-                on_change();
-            }
-        })
-        .ok()?;
+    let notify_thread = settle_thread(rx, on_change)?;
     Some(DeviceWatch { socket: stream, threads: vec![reader_thread, notify_thread] })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod wasapi {
+    use std::sync::mpsc::Sender;
+
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl, eRender};
+    use windows::core::PCWSTR;
+
+    /// sends on every change to the output endpoints or the default output.
+    #[windows::core::implement(IMMNotificationClient)]
+    pub(super) struct Client(pub(super) Sender<()>);
+
+    impl IMMNotificationClient_Impl for Client_Impl {
+        fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+            let _ = self.0.send(());
+            Ok(())
+        }
+
+        fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+            let _ = self.0.send(());
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+            let _ = self.0.send(());
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+            if flow == eRender {
+                let _ = self.0.send(());
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+/// calls `on_change` on a background thread whenever outputs or the default output change.
+/// `None` when the endpoint enumerator can't be had.
+#[cfg(windows)]
+pub fn watch(on_change: impl Fn() + Send + 'static) -> Option<DeviceWatch> {
+    use std::sync::mpsc::channel;
+
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+
+    let (tx, rx) = channel::<()>();
+    let (stop, stopped) = channel::<()>();
+    let (ready_tx, ready) = channel::<bool>();
+    // the registration lives on its own thread in the multithreaded apartment, whatever the caller's apartment is.
+    let com_thread = std::thread::Builder::new()
+        .name("navia-device-watch".into())
+        .spawn(move || unsafe {
+            let joined = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let registered = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).and_then(|enumerator| {
+                let client: IMMNotificationClient = wasapi::Client(tx).into();
+                enumerator.RegisterEndpointNotificationCallback(&client).map(|()| (enumerator, client))
+            });
+            let _ = ready_tx.send(registered.is_ok());
+            if let Ok((enumerator, client)) = registered {
+                let _ = stopped.recv();
+                let _ = enumerator.UnregisterEndpointNotificationCallback(&client);
+            }
+            if joined {
+                CoUninitialize();
+            }
+        })
+        .ok()?;
+    if !ready.recv().unwrap_or(false) {
+        let _ = com_thread.join();
+        return None;
+    }
+    // not joined: it ends with the last sender, when the system lets go of the client.
+    settle_thread(rx, on_change)?;
+    Some(DeviceWatch { threads: vec![com_thread], stop: Some(stop) })
+}
+
+#[cfg(windows)]
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        self.stop.take();
+        self.threads.drain(..).for_each(|t| {
+            let _ = t.join();
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn watch(_on_change: impl Fn() + Send + 'static) -> Option<DeviceWatch> {
     None
 }

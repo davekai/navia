@@ -45,6 +45,7 @@ pub struct LiveOpener {
 impl LiveOpener {
     pub fn new(url: String) -> Result<Self> {
         let client = Client::builder()
+            .no_gzip()
             .user_agent(crate::client::user_agent())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))

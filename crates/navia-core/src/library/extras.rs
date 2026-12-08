@@ -4,12 +4,17 @@
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::Library;
-use crate::client::{Album, Playlist, Song, Starred};
+use crate::client::{Album, Artist, Playlist, Song, Starred};
 use crate::error::{Error, Result};
 use crate::library::text::normalize;
 
 /// Oldest plays are dropped beyond this, matching the in-memory queue bound.
 const MAX_UNSENT_PLAYS: u32 = 2000;
+
+/// records songs about to lose their favorite while Liked Songs is two-way, so the next merge
+/// unlikes them on Spotify. callers add the songs' condition.
+const RECORD_UNSTARRED: &str = "INSERT OR IGNORE INTO liked_unstarred(song_id) SELECT id FROM song
+    WHERE EXISTS (SELECT 1 FROM meta WHERE key = 'spotify_liked_mode' AND value = 'two_way') AND starred IS NOT NULL";
 
 /// How many annotations a refresh changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,6 +22,14 @@ pub struct AnnotationChanges {
     pub songs: u64,
     pub albums: u64,
     pub artists: u64,
+}
+
+/// what [`Library::apply_named`] changed, in rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NamedChanges {
+    pub stars: u64,
+    pub plays: u64,
+    pub art: u64,
 }
 
 /// A play that has not yet reached the server.
@@ -211,7 +224,7 @@ impl Library {
 
     // ---- stars and play counts ----------------------------------------------------------
 
-    /// Make the local stars match the server's list exactly.
+    /// make the local stars match the server's list.
     pub(crate) fn apply_starred(&self, starred: &Starred) -> Result<AnnotationChanges> {
         let changes = self.write(|tx| {
             let songs = apply_stars(tx, "song", starred.song.iter().map(|s| (s.id.as_str(), s.starred.as_deref())))?;
@@ -250,6 +263,34 @@ impl Library {
         })
     }
 
+    /// the stars and plays of freshly fetched albums (with their songs), songs and artists, and the
+    /// artists' pictures. other rows stay as they are.
+    pub(crate) fn apply_named(&self, albums: &[Album], songs: &[Song], artists: &[Artist]) -> Result<NamedChanges> {
+        let changes = self.write(|tx| {
+            let mut out = NamedChanges::default();
+            for album in albums {
+                out.stars += set_star(tx, "album", &album.id, album.starred.as_deref())?;
+                out.plays += set_annotation(tx, "album", &album.id, album.play_count, album.played.as_deref())?;
+            }
+            for song in albums.iter().flat_map(|a| &a.song).chain(songs) {
+                if song.starred.is_none() {
+                    tx.prepare_cached(&format!("{RECORD_UNSTARRED} AND id = ?1"))?.execute([&song.id])?;
+                }
+                out.stars += set_star(tx, "song", &song.id, song.starred.as_deref())?;
+                out.plays += set_annotation(tx, "song", &song.id, song.play_count, song.played.as_deref())?;
+            }
+            for artist in artists {
+                out.stars += set_star(tx, "artist", &artist.id, artist.starred.as_deref())?;
+                out.art += set_artist_picture(tx, artist)?;
+            }
+            Ok(out)
+        })?;
+        if changes.stars > 0 {
+            self.contents_changed();
+        }
+        Ok(changes)
+    }
+
     /// A play just reached the server: count it locally so it shows before the next refresh.
     pub fn record_play(&self, song_id: &str, played_at_ms: u64) -> Result<()> {
         self.write(|tx| {
@@ -269,6 +310,9 @@ impl Library {
         let table = table.name();
         let stamp = on.then(|| iso8601_ms(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)));
         self.write(|tx| {
+            if song && !on {
+                tx.execute(&format!("{RECORD_UNSTARRED} AND id = ?1"), [id])?;
+            }
             let sql = if stamp.is_some() {
                 format!("UPDATE {table} SET starred = ?1, data = json_set(data, '$.starred', ?1) WHERE id = ?2")
             } else {
@@ -310,7 +354,7 @@ impl Library {
     }
 }
 
-/// Reconcile one table's stars with the server's list.
+/// reconcile one table's stars with the server's list.
 fn apply_stars<'a>(tx: &Transaction, table: &str, items: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Result<u64> {
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS star_incoming (id TEXT PRIMARY KEY, starred TEXT); DELETE FROM star_incoming;")?;
     {
@@ -318,6 +362,9 @@ fn apply_stars<'a>(tx: &Transaction, table: &str, items: impl Iterator<Item = (&
         for (id, starred) in items {
             st.execute(params![id, starred])?;
         }
+    }
+    if table == "song" {
+        tx.execute(&format!("{RECORD_UNSTARRED} AND id NOT IN (SELECT id FROM star_incoming)"), [])?;
     }
     let removed = tx.execute(&format!("UPDATE {table} SET starred = NULL, data = json_remove(data, '$.starred') WHERE starred IS NOT NULL AND id NOT IN (SELECT id FROM star_incoming)"), [])?;
     let added = tx.execute(
@@ -328,6 +375,38 @@ fn apply_stars<'a>(tx: &Transaction, table: &str, items: impl Iterator<Item = (&
         [],
     )?;
     Ok((removed + added) as u64)
+}
+
+/// one row's star as the server has it. returns how many rows changed.
+fn set_star(tx: &Transaction, table: &str, id: &str, starred: Option<&str>) -> Result<u64> {
+    Ok(tx.execute(
+        &format!(
+            "UPDATE {table} SET starred = ?1,
+                data = CASE WHEN ?1 IS NULL THEN json_remove(data, '$.starred') ELSE json_set(data, '$.starred', ?1) END
+             WHERE id = ?2 AND starred IS NOT ?1"
+        ),
+        params![starred, id],
+    )? as u64)
+}
+
+/// an artist's picture fields as `getArtist` has them. the cover id carries the picture's date, so a new one loads.
+fn set_artist_picture(tx: &Transaction, artist: &Artist) -> Result<u64> {
+    let stored: Option<String> = tx.query_row("SELECT data FROM artist WHERE id = ?1", [&artist.id], |r| r.get(0)).optional()?;
+    let Some(stored) = stored else { return Ok(0) };
+    let Ok(serde_json::Value::Object(mut data)) = serde_json::from_str::<serde_json::Value>(&stored) else { return Ok(0) };
+    let fresh = serde_json::to_value(artist).map_err(|e| Error::Sync(e.to_string()))?;
+    const KEYS: [&str; 2] = ["coverArt", "artistImageUrl"];
+    if KEYS.iter().all(|k| fresh.get(*k) == data.get(*k)) {
+        return Ok(0);
+    }
+    for key in KEYS {
+        match fresh.get(key) {
+            Some(v) => data.insert(key.to_string(), v.clone()),
+            None => data.remove(key),
+        };
+    }
+    let data = serde_json::Value::Object(data).to_string();
+    Ok(tx.execute("UPDATE artist SET data = ?1 WHERE id = ?2", params![data, artist.id])? as u64)
 }
 
 /// Set one row's play count and last-played. Returns how many rows changed.

@@ -17,6 +17,7 @@ pub const DESKTOP_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 pub const ACCOUNTS: &str = "https://accounts.spotify.com";
 pub const REDIRECT_PORT: u16 = 8898;
 pub const SCOPES: &[&str] = &["playlist-read-private", "playlist-read-collaborative", "playlist-modify-private", "playlist-modify-public", "user-library-read"];
+/// where builds before per-account connections kept the one refresh token.
 pub const REFRESH_KEY: &str = "spotify-refresh-token";
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -175,12 +176,21 @@ impl std::fmt::Debug for Access {
     }
 }
 
+/// the secret name of a server account's refresh token, `account` being its `Credentials::account_key`.
+pub fn refresh_key(account: &str) -> String {
+    format!("{REFRESH_KEY}:{account}")
+}
+
 pub struct SpotifyAccount {
     accounts: String,
     http: reqwest::Client,
     secrets: Option<Arc<dyn SecretStore>>,
+    key: String,
+    /// whether the token kept before per-account connections was looked for.
+    adopted: std::sync::Mutex<bool>,
     held_refresh: std::sync::Mutex<Option<String>>,
     access: Mutex<Option<Access>>,
+    offline: crate::client::OfflineSwitch,
 }
 
 impl std::fmt::Debug for SpotifyAccount {
@@ -190,17 +200,43 @@ impl std::fmt::Debug for SpotifyAccount {
 }
 
 impl SpotifyAccount {
-    pub fn new(accounts: &str, secrets: Option<Arc<dyn SecretStore>>) -> Self {
+    /// `account` is the server account's `Credentials::account_key`.
+    pub fn new(accounts: &str, secrets: Option<Arc<dyn SecretStore>>, account: &str) -> Self {
         let http = reqwest::Client::builder().user_agent(user_agent()).timeout(REQUEST_TIMEOUT).build().unwrap_or_default();
-        Self { accounts: accounts.trim_end_matches('/').to_string(), http, secrets, held_refresh: std::sync::Mutex::new(None), access: Mutex::new(None) }
+        Self { accounts: accounts.trim_end_matches('/').to_string(), http, secrets, key: refresh_key(account), adopted: std::sync::Mutex::new(false), held_refresh: std::sync::Mutex::new(None), access: Mutex::new(None), offline: Default::default() }
+    }
+
+    /// the server client's offline switch: while it's on, nothing goes to Spotify either.
+    pub fn with_offline(mut self, offline: crate::client::OfflineSwitch) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline.is_on()
     }
 
     fn refresh_token(&self) -> Option<String> {
-        self.secrets.as_ref().and_then(|s| s.get(REFRESH_KEY).ok().flatten()).or_else(|| self.held_refresh.lock().unwrap().clone())
+        let Some(s) = &self.secrets else { return self.held_refresh.lock().unwrap().clone() };
+        self.adopt_global(s.as_ref());
+        s.get(&self.key).ok().flatten().or_else(|| self.held_refresh.lock().unwrap().clone())
+    }
+
+    /// the token kept for the whole app moves to the first account that looks, and the old secret goes.
+    fn adopt_global(&self, s: &dyn SecretStore) {
+        let mut adopted = self.adopted.lock().unwrap();
+        if std::mem::replace(&mut *adopted, true) {
+            return;
+        }
+        let Ok(Some(token)) = s.get(REFRESH_KEY) else { return };
+        if !matches!(s.get(&self.key), Ok(Some(_))) && s.set(&self.key, &token).is_err() {
+            return;
+        }
+        let _ = s.delete(REFRESH_KEY);
     }
 
     fn keep_refresh(&self, token: &str) {
-        let in_keyring = self.secrets.as_ref().is_some_and(|s| s.set(REFRESH_KEY, token).is_ok());
+        let in_keyring = self.secrets.as_ref().is_some_and(|s| s.set(&self.key, token).is_ok());
         *self.held_refresh.lock().unwrap() = (!in_keyring).then(|| token.to_string());
     }
 
@@ -272,12 +308,16 @@ impl SpotifyAccount {
 
     fn forget_refresh(&self) {
         if let Some(s) = &self.secrets {
-            let _ = s.delete(REFRESH_KEY);
+            let _ = s.delete(&self.key);
         }
         *self.held_refresh.lock().unwrap() = None;
     }
 
+    /// every signed-in request starts here, so the offline switch stops them all.
     pub async fn access_token(&self) -> Result<String, ConnectError> {
+        if self.offline() {
+            return Err(ConnectError::Connection(crate::client::OFFLINE.into()));
+        }
         // held through the renewal: Spotify may rotate the refresh token, so a second renewal
         // racing with the old one would be refused and sign out.
         let mut held = self.access.lock().await;
@@ -394,7 +434,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})))
             .mount(&server).await;
         let secrets = Arc::new(MemSecrets(std::sync::Mutex::new(BTreeMap::new())));
-        let account = SpotifyAccount::new(&server.uri(), Some(secrets.clone()));
+        let account = SpotifyAccount::new(&server.uri(), Some(secrets.clone()), "a");
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -408,11 +448,11 @@ mod tests {
         let scopes = account.sign_in(port, move |link| tx.send(link.to_string()).unwrap()).await.unwrap();
         back.await.unwrap();
         assert_eq!(scopes, ["playlist-read-private", "user-library-read"]);
-        assert_eq!(secrets.get(REFRESH_KEY).unwrap().as_deref(), Some("r1"));
+        assert_eq!(secrets.get(&refresh_key("a")).unwrap().as_deref(), Some("r1"));
         assert_eq!(account.access_token().await.unwrap(), "a1");
         account.forget_access().await;
         assert_eq!(account.access_token().await.unwrap(), "a2", "renewed");
-        assert_eq!(secrets.get(REFRESH_KEY).unwrap().as_deref(), Some("r2"), "a rotated refresh token is kept");
+        assert_eq!(secrets.get(&refresh_key("a")).unwrap().as_deref(), Some("r2"), "a rotated refresh token is kept");
         account.forget_access().await;
         assert_eq!(account.access_token().await, Err(ConnectError::SignedOut), "a refused refresh signs out");
         assert!(!account.signed_in());
@@ -431,13 +471,13 @@ mod tests {
             .expect(1)
             .mount(&server).await;
         let secrets = mem();
-        secrets.set(REFRESH_KEY, "r1").unwrap();
-        let account = Arc::new(SpotifyAccount::new(&server.uri(), Some(secrets.clone())));
+        secrets.set(&refresh_key("a"), "r1").unwrap();
+        let account = Arc::new(SpotifyAccount::new(&server.uri(), Some(secrets.clone()), "a"));
         let calls: Vec<_> = (0..4).map(|_| { let a = account.clone(); tokio::spawn(async move { a.access_token().await }) }).collect();
         for c in calls {
             assert_eq!(c.await.unwrap().unwrap(), "a2");
         }
-        assert_eq!(secrets.get(REFRESH_KEY).unwrap().as_deref(), Some("r2"));
+        assert_eq!(secrets.get(&refresh_key("a")).unwrap().as_deref(), Some("r2"));
     }
 
     #[tokio::test]
@@ -447,8 +487,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
             .mount(&server).await;
         let secrets = mem();
-        secrets.set(REFRESH_KEY, "r1").unwrap();
-        let account = SpotifyAccount::new(&server.uri(), Some(secrets.clone()));
+        secrets.set(&refresh_key("a"), "r1").unwrap();
+        let account = SpotifyAccount::new(&server.uri(), Some(secrets.clone()), "a");
         assert_eq!(account.access_token().await, Err(ConnectError::Busy(7)));
         assert!(account.signed_in());
     }
@@ -459,7 +499,7 @@ mod tests {
         Mock::given(method("POST")).and(path("/api/token"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})))
             .mount(&server).await;
-        let account = SpotifyAccount::new(&server.uri(), Some(mem()));
+        let account = SpotifyAccount::new(&server.uri(), Some(mem()), "a");
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -474,5 +514,21 @@ mod tests {
         back.await.unwrap();
         assert!(matches!(got, Err(ConnectError::Refused(_))), "{got:?}");
         assert!(!account.signed_in());
+    }
+
+    #[tokio::test]
+    async fn each_account_keeps_its_own_token_and_the_old_one_moves_to_the_first() {
+        let secrets = mem();
+        secrets.set(REFRESH_KEY, "old").unwrap();
+        let a = SpotifyAccount::new(ACCOUNTS, Some(secrets.clone()), "a");
+        let b = SpotifyAccount::new(ACCOUNTS, Some(secrets.clone()), "b");
+        assert!(a.signed_in());
+        assert_eq!(secrets.get(&refresh_key("a")).unwrap().as_deref(), Some("old"));
+        assert_eq!(secrets.get(REFRESH_KEY).unwrap(), None, "the app-wide secret is gone");
+        assert!(!b.signed_in(), "a second account doesn't get it");
+        b.keep_refresh("rb");
+        assert_eq!(secrets.get(&refresh_key("a")).unwrap().as_deref(), Some("old"));
+        a.sign_out().await;
+        assert!(!a.signed_in() && b.signed_in(), "a disconnect leaves the other account's token");
     }
 }

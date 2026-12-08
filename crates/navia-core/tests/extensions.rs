@@ -477,6 +477,10 @@ async fn real_server_one_write_round() {
 
 // Listen-along sharing.
 
+async fn scrobbles(fake: &FakeServer) -> Vec<(String, String)> {
+    requests(fake, "scrobble").await.iter().map(|p| (get(p, "submission").unwrap().to_string(), get(p, "c").unwrap().to_string())).collect()
+}
+
 /// "Share what I'm playing" changes only the client name of playback reports, adding a zero-width space.
 /// Turning it on mid-song moves the session to the marked name.
 #[tokio::test]
@@ -498,8 +502,13 @@ async fn sharing_marks_only_playback_reports() {
     // the marked session starts before the plain one stops, so a follower never sees it gone
     let want = [("starting", CLIENT_NAME), ("playing", CLIENT_NAME), ("starting", marked.as_str()), ("playing", marked.as_str()), ("stopped", CLIENT_NAME)];
     assert_eq!(reports, want.map(|(a, b)| (a.to_string(), b.to_string())));
-    let scrobbles: Vec<(String, String)> = requests(&fake, "scrobble").await.iter().map(|p| (get(p, "submission").unwrap().to_string(), get(p, "c").unwrap().to_string())).collect();
-    assert_eq!(scrobbles, vec![("false".to_string(), marked.clone()), ("true".to_string(), CLIENT_NAME.to_string())], "now-playing marked, the play itself not");
+    // the live states say what plays, so only the play itself goes out, unmarked
+    assert_eq!(scrobbles(&fake).await, vec![("true".to_string(), CLIENT_NAME.to_string())]);
+    // without live states, the now-playing scrobble is the playback report and carries the mark
+    let legacy = PlayReporter::new(Arc::new(client.clone()));
+    legacy.track_started(TrackPlay { song_id: "s3".into(), duration: std::time::Duration::from_secs(200), started_at_ms: 1_700_000_000_000 }).await;
+    legacy.advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(scrobbles(&fake).await[1..], [("false".to_string(), marked.clone())]);
     assert!(client.sharing());
     client.set_sharing(false);
     assert_eq!(client.report_client_name(), CLIENT_NAME);

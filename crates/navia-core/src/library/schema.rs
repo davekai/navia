@@ -279,7 +279,14 @@ fn migrations() -> Vec<String> {
         PRIMARY KEY (kind, id)
     ) WITHOUT ROWID;".to_string(),
     // which source a kept top songs answer is for, so a changed setting asks again.
-    "ALTER TABLE top_songs ADD COLUMN source TEXT NOT NULL DEFAULT 'server';".to_string()]
+    "ALTER TABLE top_songs ADD COLUMN source TEXT NOT NULL DEFAULT 'server';".to_string(),
+    // favorites taken off while Liked Songs is two-way: only these unlike on Spotify. they are
+    // recorded where the cause is known (extras.rs), so a sync's own updates never count.
+    "CREATE TABLE liked_unstarred (song_id TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TRIGGER liked_unstarred_drop AFTER UPDATE OF starred ON song
+        WHEN OLD.starred IS NULL AND NEW.starred IS NOT NULL
+        BEGIN DELETE FROM liked_unstarred WHERE song_id = NEW.id; END;".to_string(),
+    "DROP TRIGGER IF EXISTS liked_unstarred_add;".to_string()]
 }
 
 /// Apply any migrations that haven't run. Each runs in its own transaction with its version

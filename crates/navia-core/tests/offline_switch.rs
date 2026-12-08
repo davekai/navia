@@ -114,6 +114,7 @@ async fn no_request_of_any_kind_reaches_the_server_while_on() {
     assert!(client.cover_art_url("al-1", Some(300)).is_err());
     assert!(artwork.cover("al-1", Some(300)).await.is_err());
     assert!(navia_core::listen_along::fetch(&client, true).await.is_err());
+    assert!(client.server_events().await.is_err());
     assert!(Syncer::new(client.clone(), library.clone(), Default::default()).full_sync(&|_| {}).await.is_err());
 
     // a play that counts is kept for later, as when the server can't be reached

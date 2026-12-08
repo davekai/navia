@@ -87,6 +87,7 @@ pub struct ArtistFilterIndex {
     names: Vec<String>,
     /// Each song's credited artists (indexes), for Downloaded.
     song_artists: HashMap<u32, Box<[u32]>>,
+    pub favorites_off: bool,
 }
 
 /// Builds an [`ArtistFilterIndex`]. Add the artists first, then the albums, then the songs.
@@ -246,7 +247,8 @@ impl ArtistFilterIndex {
             FilterId::Albums => any(&|a| a.albums > 0),
             FilterId::Added => any(&|a| a.first_added_ms.is_some()),
             FilterId::Role => any(&|a| a.has_roles),
-            FilterId::Favorite | FilterId::Plays | FilterId::Downloaded => !self.artists.is_empty(),
+            FilterId::Favorite => !self.favorites_off && !self.artists.is_empty(),
+            FilterId::Plays | FilterId::Downloaded => !self.artists.is_empty(),
             _ => false,
         }
     }

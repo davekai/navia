@@ -14,12 +14,12 @@ use navia_core::audio::player::{Player, PlayerConfig, ServerResolver};
 use navia_core::downloads::{CollectionEvent, DownloadEvent, DownloadManager, DownloadRequest};
 use navia_core::library::collections::CollectionKind as CoreCollectionKind;
 use navia_core::client::native::{PlaylistImageError, PlaylistImageSupport};
-use navia_core::capabilities::ServerFeatures;
+use navia_core::capabilities::{ServerFeatures, ServerSettings};
 use navia_core::client::{Album, Artist, Client, ClientConfig, Credentials, Playlist, Song, StarTarget, WritePolicy};
 use navia_core::connect::{self, Probe};
 use navia_core::library::browse::{AlbumOrder, RankedArtist};
 use navia_core::library::discography;
-use navia_core::library::sync::{BackgroundRefresh, PlaylistEditError, SyncOptions, Syncer};
+use navia_core::library::sync::{BackgroundRefresh, OnChange, PlaylistEditError, RefreshHooks, SyncOptions, Syncer};
 use navia_core::library::{Library, LibraryConfig, SongOrder, StarTable};
 use navia_core::song_filters::{FilterId, FilterKind, FilterState, FilterValue, OptionLabel};
 use navia_core::queue_sync::{QueueState, QueueSync, RemoteQueue};
@@ -1131,7 +1131,7 @@ pub fn open_core(server_url: String, username: String, password: String, options
             }
         }
     }));
-    Ok(Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), navidrome: Mutex::new(None), sharing: Mutex::new(None), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping }))
+    Ok(Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), navidrome: Mutex::new(None), sharing: Mutex::new(None), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping, account_key: key, spotify: Mutex::new(None) }))
 }
 
 #[derive(uniffi::Object)]
@@ -1179,6 +1179,9 @@ pub struct NaviaCore {
     sync_watch: Arc<navia_core::library::sync::SyncWatch>,
     /// Tells the app's listener that the watch changed. Set while background work runs.
     sync_ping: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// `Credentials::account_key`, which also names the account's data folder.
+    pub(crate) account_key: String,
+    pub(crate) spotify: Mutex<Option<crate::spotify_connect_api::SpotifyHere>>,
 }
 
 impl Drop for NaviaCore {
@@ -1195,14 +1198,27 @@ impl NaviaCore {
         MixRow { id: m.id, is_genre: m.kind == navia_core::library::for_you::MixKind::Genre, name: m.name, songs: self.songs_by_rowid(m.songs), artists: m.artists, seed, cover_album_ids: m.covers }
     }
 
-    /// The periodic refresh. Plays that couldn't be sent are retried only while reporting is on.
+    /// the periodic refresh and the server's live events. plays that couldn't be sent are retried only while
+    /// reporting is on.
     fn start_refresh(self: &Arc<Self>) {
         if !self.background_sync.load(Ordering::SeqCst) || self.background.lock().unwrap().is_some() {
             return;
         }
         let _guard = self.rt.enter();
         let syncer = Syncer::new(self.client.clone(), self.db.clone(), self.sync_options());
-        *self.background.lock().unwrap() = Some(BackgroundRefresh::spawn_with(syncer, REFRESH_EVERY, Some(self.reporter.clone())));
+        let core = Arc::downgrade(self);
+        let on_change: OnChange = Arc::new(move |_| {
+            let Some(core) = core.upgrade() else { return };
+            let _ = core.db.home_refresh();
+            if let Some(l) = core.listener.lock().unwrap().clone()
+                && let Ok(l) = l.lock()
+            {
+                l.on_event(CoreEvent::SyncDone);
+            }
+        });
+        // live events log in to the native API, which test runs never do.
+        let hooks = RefreshHooks { on_change: Some(on_change), live: !self.test_run };
+        *self.background.lock().unwrap() = Some(BackgroundRefresh::spawn_hooked(syncer, REFRESH_EVERY, Some(self.reporter.clone()), hooks));
     }
 
     fn start_mixes(self: &Arc<Self>) {
@@ -1313,6 +1329,9 @@ impl NaviaCore {
             *this.sharing.lock().unwrap() = Some(SharingRow { on, downloads: user.and_then(|u| u.download_role).unwrap_or(false) });
             *this.image_support.lock().unwrap() = this.client.playlist_image_support().await.ok();
             *this.navidrome.lock().unwrap() = this.client.is_navidrome().await.ok();
+            if let Some(settings) = ServerSettings::detect(&this.client).await {
+                let _ = settings.store(&this.db);
+            }
             if let Some(features) = ServerFeatures::detect(&this.client).await {
                 let _ = this.features.set(features);
                 this.reporter.set_live_reports(features.playback_report);
@@ -1379,6 +1398,7 @@ impl NaviaCore {
     /// Stops all background work before leaving this server: sync, the refresh schedule and in-flight downloads.
     /// Finished downloads stay on disk.
     pub fn shutdown(&self) {
+        self.release_spotify();
         self.sync_ping.lock().unwrap().take();
         self.background.lock().unwrap().take();
         if let Some(task) = self.first_sync.lock().unwrap().take() {
@@ -1697,6 +1717,9 @@ impl NaviaCore {
     /// Every `getNowPlaying` entry, for [`Self::listening_now`] and [`follow_step`]. Live states only where the server
     /// has `playbackReport`. Read-only.
     pub async fn now_playing(&self) -> Result<Vec<NowPlayingRow>, NaviaError> {
+        if self.db.now_playing_off() {
+            return Ok(Vec::new());
+        }
         // Test runs can read `getNowPlaying` entries from a JSON file on each check, so following can be tested without
         // real people.
         if self.test_run
@@ -1946,9 +1969,15 @@ impl NaviaCore {
         let _ = self.downloads.sync_collections();
     }
 
-    /// Clear All on the Downloads page. Turns every switch off and deletes every download.
-    pub fn clear_all_downloads(&self) {
-        let _ = self.downloads.clear_all();
+    /// the Downloads page's Clear All: turns every switch off and deletes every download, but a
+    /// kept Liked Songs and its songs with `keep_liked`.
+    pub fn clear_all_downloads(&self, keep_liked: bool) {
+        let _ = self.downloads.clear_all_but(keep_liked.then_some(navia_core::library::collections::CollectionKind::Liked));
+    }
+
+    /// songs on the device that a kept Liked Songs holds.
+    pub fn liked_download_ids(&self) -> Vec<String> {
+        self.downloads.held_by(navia_core::library::collections::CollectionKind::Liked).map(|s| s.into_iter().collect()).unwrap_or_default()
     }
 
     pub fn set_collection_listener(&self, listener: Box<dyn CollectionListener>) {
@@ -1990,7 +2019,7 @@ impl NaviaCore {
         if !self.report_plays.load(Ordering::SeqCst) {
             return;
         }
-        let (client, db) = (self.client.clone(), self.db.clone());
+        let (client, db, live) = (self.client.clone(), self.db.clone(), self.live_context());
         self.rt.spawn(async move {
             let target = match table {
                 StarKind::Song => StarTarget::Song(&id),
@@ -2006,7 +2035,7 @@ impl NaviaCore {
                 };
                 let _ = db.set_starred(t, &id, on);
                 if matches!(table, StarKind::Song) {
-                    crate::spotify_connect_api::favorite_changed();
+                    crate::spotify_connect_api::favorite_changed(live);
                 }
             }
         });
@@ -2400,6 +2429,21 @@ impl NaviaCore {
     /// otherwise.
     pub fn can_save_smart_playlists(&self) -> bool {
         *self.navidrome.lock().unwrap() != Some(false)
+    }
+
+    /// the server says star ratings are off, as last read from it.
+    pub fn star_ratings_off(&self) -> bool {
+        ServerSettings::stored(&self.db).is_some_and(|s| s.ratings_off())
+    }
+
+    /// the server says favorites are off, as last read from it.
+    pub fn favorites_off(&self) -> bool {
+        self.db.favorites_off()
+    }
+
+    /// the server says now playing is off, as last read from it.
+    pub fn now_playing_off(&self) -> bool {
+        self.db.now_playing_off()
     }
 
     /// Whether this server lets the user upload and remove playlist images. False until connected, and on servers
@@ -2839,11 +2883,6 @@ impl NaviaAutoplay {
     /// a new context starts a new plan.
     pub fn set_context(&self, key: u64, anchors: Vec<String>) {
         self.state.lock().unwrap().set_context(key, anchors.iter().map(String::as_str));
-    }
-
-    /// The listener picked the context `key` on purpose, such as a song from Search, so Autoplay is seeded by it only.
-    pub fn picked(&self, key: u64) {
-        self.state.lock().unwrap().picked(key);
     }
 
     /// Whether the offer is final (`Autoplay::ready`). Until then the queue shows "finding" and nothing is handed over.

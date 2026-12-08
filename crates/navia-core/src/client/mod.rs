@@ -4,6 +4,7 @@
 //! [`WritePolicy`] first, so a [`WritePolicy::ReadOnly`] client can't change the server.
 
 mod auth;
+pub mod events;
 mod form;
 mod login;
 pub mod models;
@@ -280,7 +281,8 @@ impl Client {
     }
 
     pub(crate) async fn fetch_file(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let reply = request.send().await;
+        // images come as stored, never decompressed on the way.
+        let reply = request.header(reqwest::header::ACCEPT_ENCODING, "identity").send().await;
         match &reply {
             Ok(r) => self.inner.form.settle_reply(Some(r.status().as_u16()), &form::content_type(r.headers())),
             Err(_) => self.inner.form.settle_reply(None, ""),
@@ -402,8 +404,16 @@ impl Client {
     }
 
     async fn request_as(&self, endpoint: &'static str, params: &[(&str, String)], client_name: &str) -> Result<Value> {
+        self.request_marked(endpoint, params, client_name, false).await
+    }
+
+    /// `own`: a change of this client's, which the server then leaves out of the live events it sends back here.
+    async fn request_marked(&self, endpoint: &'static str, params: &[(&str, String)], client_name: &str, own: bool) -> Result<Value> {
         let url = self.endpoint_url_as(endpoint, params, client_name)?;
-        let request = self.fetch(url.as_str()).await?;
+        let mut request = self.fetch(url.as_str()).await?;
+        if own {
+            request = request.header(events::CLIENT_ID_HEADER, events::instance_id());
+        }
         let result = async {
             let response = request.send().await?;
             let status = response.status();
@@ -441,7 +451,7 @@ impl Client {
         if self.write_policy() == WritePolicy::ReadOnly {
             return Err(Error::WritesDisabled { endpoint: endpoint.to_string() });
         }
-        self.request(endpoint, params).await
+        self.request_marked(endpoint, params, &self.inner.config.client_name, true).await
     }
 
     /// A playback report: a write under [`Self::report_client_name`].
@@ -467,7 +477,7 @@ impl Client {
             }
             form.finish()
         };
-        let request = self.inner.form.post_form(&self.inner.http, whole.as_str(), (url.as_str(), body)).await?;
+        let request = self.inner.form.post_form(&self.inner.http, whole.as_str(), (url.as_str(), body)).await?.header(events::CLIENT_ID_HEADER, events::instance_id());
         let result = async {
             let response = request.send().await?;
             let status = response.status();

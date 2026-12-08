@@ -117,6 +117,11 @@ impl Default for CpalBackend {
 #[cfg(target_os = "linux")]
 pub const ALSA_PERIOD_FRAMES: u32 = 2048;
 
+/// WASAPI shared-mode buffer, above the system minimum so a busy machine is less likely to run it dry.
+/// a device that refuses this size opens with the minimum.
+#[cfg(windows)]
+pub const WASAPI_BUFFER_MS: u32 = 40;
+
 static STALL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// For tests: the output callback sleeps `ms` once per second of audio from the third second on,
@@ -213,7 +218,17 @@ impl CpalBackend {
                 Self::open_with(device, rate, core, follows_default, BufferSize::Default)
             });
         }
-        Self::open_with(device, rate, core, follows_default, BufferSize::Default)
+        #[cfg(windows)]
+        let preferred = Some(BufferSize::Fixed(rate * WASAPI_BUFFER_MS / 1000));
+        #[cfg(not(windows))]
+        let preferred = None;
+        match preferred {
+            Some(buffer) => Self::open_with(device, rate, core.clone(), follows_default, buffer).or_else(|e| {
+                tracing::info!(target: crate::audio::HEALTH_LOG, "output: buffer {buffer:?} refused ({e}), using the device's own");
+                Self::open_with(device, rate, core, follows_default, BufferSize::Default)
+            }),
+            None => Self::open_with(device, rate, core, follows_default, BufferSize::Default),
+        }
     }
 
     fn open_with(device: &cpal::Device, rate: u32, core: Arc<Mutex<RenderCore>>, follows_default: bool, buffer: BufferSize) -> Result<Box<dyn OutputHandle>> {
@@ -414,7 +429,19 @@ where
     let err_state = shared.clone();
     let mut scratch = vec![0.0f32; 16 * 1024];
     let data_state = shared.clone();
+    #[cfg(windows)]
+    let mut whole_buffer: Option<usize> = None;
     let data_callback = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+        // WASAPI doesn't report its glitches. each callback fills what has played, and the first
+        // fills the whole empty buffer, so asking for that much again means it ran dry.
+        #[cfg(windows)]
+        match whole_buffer {
+            None => whole_buffer = Some(data.len()),
+            Some(whole) if data.len() >= whole => {
+                data_state.xruns.fetch_add(1, Ordering::AcqRel);
+            }
+            Some(_) => {}
+        }
         let timestamp = info.timestamp();
         let latency = timestamp.playback.duration_since(timestamp.callback);
         let latency_frames = (latency.as_secs_f64() * f64::from(rate)).max(0.0) as u64;
@@ -461,7 +488,7 @@ where
         } else {
             err_state.xruns.fetch_add(1, Ordering::AcqRel);
         }
-        tracing::warn!("audio stream error: {e}");
+        tracing::warn!(target: crate::audio::HEALTH_LOG, "audio stream error: {e}");
     };
     device.build_output_stream::<T, _, _>(*config, data_callback, error_callback, None).map_err(|e| cpal_err("open stream", e))
 }

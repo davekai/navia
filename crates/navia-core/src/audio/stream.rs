@@ -112,9 +112,10 @@ pub struct HttpFetcher {
 impl HttpFetcher {
     pub fn new() -> Result<Self> {
         let ua = crate::client::user_agent();
-        let ranged = crate::client::keep_alive_blocking(Client::builder()).user_agent(ua.clone()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60)).build()?;
+        // audio comes as stored, so ranges and lengths stay byte-true.
+        let ranged = crate::client::keep_alive_blocking(Client::builder()).no_gzip().user_agent(ua.clone()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60)).build()?;
         // Live transcodes can legitimately take the whole track's length.
-        let sequential = crate::client::keep_alive_blocking(Client::builder()).user_agent(ua).connect_timeout(Duration::from_secs(10)).timeout(None::<Duration>).build()?;
+        let sequential = crate::client::keep_alive_blocking(Client::builder()).no_gzip().user_agent(ua).connect_timeout(Duration::from_secs(10)).timeout(None::<Duration>).build()?;
         Ok(Self { ranged, sequential, status: Arc::default(), offline: Default::default(), form: None })
     }
 

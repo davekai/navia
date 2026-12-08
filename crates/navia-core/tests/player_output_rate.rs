@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::audio::{synth, write_wav};
 use navia_core::audio::output::{CaptureBackend, DeviceCaps, DeviceInfo, OutputBackend, OutputHandle, RateHold};
-use navia_core::audio::player::{FileResolver, OutputPolicy, Player, PlayerConfig, PlayerEvent, QueueItem};
+use navia_core::audio::player::{FileResolver, OutputPolicy, Player, PlayerConfig, PlayerEvent, PlayerStatus, QueueItem};
 use navia_core::audio::render::RenderCore;
 use navia_core::{Error, Result};
 
@@ -147,7 +147,8 @@ fn a_device_change_takes_the_new_devices_rate_without_a_crossfade() {
     back_to_the_default_opens_at_its_rate(0);
 }
 
-/// A device that won't start is an `OutputError` naming it, not a song error.
+/// A device that won't start is an `OutputError` naming it, not a song error. Nothing can be heard,
+/// so the player shows paused at the start, not playing, and Play tries the device again.
 #[test]
 fn a_device_that_cannot_start_is_its_own_error() {
     let dir = tempdir("refuse");
@@ -165,6 +166,18 @@ fn a_device_that_cannot_start_is_its_own_error() {
         other => panic!("expected an output error, got {other:?}"),
     }
     assert!(!events.iter().any(|e| matches!(e, PlayerEvent::Error(_))), "{events:?}");
+    run.player.sync();
+    std::thread::sleep(Duration::from_millis(300));
+    let snapshot = run.player.snapshot();
+    assert_eq!(snapshot.status, PlayerStatus::Paused, "{snapshot:?}");
+    assert_eq!(snapshot.position_ms, 0);
+
+    let tries = run.opens.lock().unwrap().len();
+    run.player.play();
+    assert!(wait_for(Duration::from_secs(5), || run.opens.lock().unwrap().len() > tries), "Play didn't open the device again");
+    assert!(wait_for(Duration::from_secs(5), || run.events.lock().unwrap().len() > events.len()), "the second try wasn't reported");
+    run.player.sync();
+    assert_eq!(run.player.snapshot().status, PlayerStatus::Paused);
     let _ = std::fs::remove_dir_all(dir);
 }
 

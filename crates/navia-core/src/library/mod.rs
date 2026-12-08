@@ -24,6 +24,7 @@ mod schema;
 pub mod search;
 pub mod search_history;
 pub mod sync;
+mod server_events;
 pub mod taste;
 pub mod top;
 pub mod home;
@@ -33,7 +34,7 @@ pub use rows::SongOrder;
 pub use search::SearchKind;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -149,6 +150,8 @@ struct Inner {
     /// The fuzzy search index, kept current from the writer's changes.
     search: search::SearchState,
     roundup_today: Mutex<Option<(i32, u32, u32)>>,
+    /// see [`Library::matched_since_open`].
+    matched: AtomicBool,
 }
 
 type ContentsHook = Box<dyn Fn() + Send + Sync>;
@@ -209,6 +212,7 @@ impl Library {
                 not_recommended: Mutex::new(None),
                 search,
                 roundup_today: Mutex::new(None),
+                matched: AtomicBool::new(false),
             }),
         };
         // One-time setting changes, each run once per library.
@@ -614,6 +618,20 @@ impl Library {
 
     pub(crate) fn meta(&self, key: &str) -> Result<Option<String>> {
         self.read(|c| Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?))
+    }
+
+    /// the local copy matched the server since it opened, and no check since failed on the login.
+    pub fn matched_since_open(&self) -> bool {
+        self.inner.matched.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_matched(&self, on: bool) {
+        self.inner.matched.store(on, Ordering::Release);
+    }
+
+    /// a sync holds the gate now.
+    pub(crate) fn syncing(&self) -> bool {
+        self.inner.sync_gate.try_lock().is_err()
     }
 
     pub(crate) fn try_sync_gate(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {

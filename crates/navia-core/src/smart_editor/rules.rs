@@ -430,6 +430,18 @@ pub fn next_sort_field(sorts: &[SortKey]) -> &'static str {
 }
 
 impl EditorState {
+    /// unless the server has star ratings off, and always for rules that already use one.
+    pub fn offers_ratings(&self, ratings_off: bool) -> bool {
+        let rated = |id: &str| field_by_id(id).is_some_and(super::fields::rates);
+        !ratings_off || self.sorts.iter().any(|s| rated(&s.field)) || flatten(&self.rows).iter().any(|r| matches!(r.row, Row::Simple(rule) if rated(&rule.field)))
+    }
+
+    /// unless the server has favorites off, and always for rules that already use one.
+    pub fn offers_favorites(&self, favorites_off: bool) -> bool {
+        let favored = |id: &str| field_by_id(id).is_some_and(super::fields::favors);
+        !favorites_off || self.sorts.iter().any(|s| favored(&s.field)) || flatten(&self.rows).iter().any(|r| matches!(r.row, Row::Simple(rule) if favored(&rule.field)))
+    }
+
     /// The rows a group holds, `None` for the top level.
     pub fn rows_of_mut(&mut self, group: Option<u64>) -> Option<&mut Vec<Row>> {
         match group {
@@ -678,6 +690,18 @@ mod tests {
         assert_eq!(st.limit, "50");
         assert!(st.rows.iter().all(|r| matches!(r, Row::Simple(_))));
         assert_eq!(to_criteria(&st), serde_json::from_str::<Value>(raw).unwrap());
+    }
+
+    /// a server with star ratings off hides the rating fields, but a rule already using one keeps them.
+    #[test]
+    fn rating_fields_stay_offered_for_rules_that_use_them() {
+        let plain = parse_criteria(Some(r#"{"all":[{"is":{"loved":true}}]}"#), say());
+        assert!(plain.offers_ratings(false));
+        assert!(!plain.offers_ratings(true));
+        let nested = parse_criteria(Some(r#"{"all":[{"any":[{"gt":{"rating":3}}]}]}"#), say());
+        assert!(nested.offers_ratings(true));
+        let sorted = parse_criteria(Some(r#"{"all":[{"is":{"loved":true}}],"sort":"-albumrating"}"#), say());
+        assert!(sorted.offers_ratings(true));
     }
 
     #[test]

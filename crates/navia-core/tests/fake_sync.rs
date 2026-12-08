@@ -747,3 +747,44 @@ async fn session_connects_syncs_and_refreshes_in_background() {
     assert_eq!(session.library().search("late arrival", 5, None).unwrap().songs.len(), 1);
     bg.stop().await;
 }
+
+/// favorites turned off on the server hide their filters and stop the Liked Songs merge, and come back with the next
+/// check once the server has them on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_favorites_setting_follows_each_check() {
+    use navia_core::playlist_import::liked_sync::{self, LikedMode};
+    use navia_core::song_filters::FilterId;
+    let mut st = state(many(12, "1", "a"), &[("1", "Main")]);
+    st.canned.insert("getStarred2".into(), serde_json::json!({"starred2": {}}));
+    st.canned.insert("getAlbumList2".into(), serde_json::json!({"albumList2": {"album": []}}));
+    st.canned.insert("getPlaylists".into(), serde_json::json!({"playlists": {"playlist": []}}));
+    let server = FakeServer::start(st).await;
+    let favorites = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = favorites.clone();
+    wiremock::Mock::given(wiremock::matchers::path("/app/"))
+        .respond_with(move |_: &wiremock::Request| {
+            let config = serde_json::json!({"enableFavourites": flag.load(Ordering::SeqCst), "enableNowPlaying": false});
+            wiremock::ResponseTemplate::new(200).set_body_string(format!("<script>window.__APP_CONFIG__ = {};</script>", serde_json::Value::String(config.to_string())))
+        })
+        .mount(&server.server)
+        .await;
+    let fx = fixture();
+    let sync = syncer(&server, &fx.library);
+    sync.full_sync(&|_| {}).await.unwrap();
+    liked_sync::set_mode(&fx.library, LikedMode::Sync).unwrap();
+    let offered = |lib: &Library| {
+        [lib.song_filters().unwrap().available(), lib.album_filters().unwrap().available(), lib.artist_filters().unwrap().available()].map(|a| a.contains(&FilterId::Favorite))
+    };
+
+    assert!(sync.check_for_changes(&|_| {}).await.unwrap().settings);
+    assert!(fx.library.favorites_off() && fx.library.now_playing_off());
+    assert_eq!(offered(&fx.library), [false; 3]);
+    assert_eq!(liked_sync::mode(&fx.library), LikedMode::Off);
+
+    favorites.store(true, Ordering::SeqCst);
+    assert!(sync.check_for_changes(&|_| {}).await.unwrap().settings);
+    assert!(!fx.library.favorites_off());
+    assert_eq!(offered(&fx.library), [true; 3]);
+    assert_eq!(liked_sync::mode(&fx.library), LikedMode::Sync, "the chosen mode is kept");
+    assert!(!sync.check_for_changes(&|_| {}).await.unwrap().settings);
+}

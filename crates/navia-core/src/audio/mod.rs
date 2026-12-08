@@ -17,12 +17,17 @@ pub mod output;
 pub mod player;
 pub mod processing;
 #[cfg(target_os = "linux")]
+mod priority;
+#[cfg(target_os = "linux")]
 pub mod pulse;
 pub mod render;
 pub mod resample;
 pub mod sleep;
 pub mod stream;
 pub mod transition;
+
+/// log target of the lines on how playback holds up (underruns, output priority), which every app shows.
+pub const HEALTH_LOG: &str = "navia_core::audio_health";
 
 pub use decode::{Decoder, GaplessSource, TrackSource};
 pub use engine::{EngineConfig, EngineControl, EngineEvent, EngineOutput, EngineParts, OutputMode, TrackFeed, TrackOpener, TrackRequest, spawn, spawn_feed};

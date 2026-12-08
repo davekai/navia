@@ -49,6 +49,8 @@ const PUSH_SETTLE: Duration = Duration::from_secs(2);
 pub const LINKED_EVERY: Duration = Duration::from_secs(10 * 60);
 /// how long a signed-out loop waits before looking again, if nothing wakes it.
 const SIGNED_OUT_WAIT: Duration = Duration::from_secs(60);
+/// how often the push looks at the offline switch, which has no wake of its own.
+const OFFLINE_CHECK: Duration = Duration::from_secs(2);
 
 /// what hears the syncs that ran on their own.
 pub trait LiveSink: Send + Sync {
@@ -182,6 +184,9 @@ pub async fn refresh_linked(cx: &LiveContext) {
 /// the synced Spotify playlists whose revision moved since they last synced, and Liked Songs: at
 /// launch, after a dropped socket, and as the fallback while it can't connect.
 pub async fn catch_up(cx: &LiveContext) -> Result<(), LibraryError> {
+    if cx.lib.offline() {
+        return Ok(());
+    }
     automatic(catch_up_now(cx)).await
 }
 
@@ -413,11 +418,18 @@ async fn session(cx: &LiveContext, mut ws: Socket, stop: &Notify) -> End {
     ping.tick().await;
     let mut heard = Instant::now();
     let mut renew_at = tokio::time::Instant::now() + RENEW_AFTER;
+    let mut offline_check = tokio::time::interval(OFFLINE_CHECK);
     loop {
         tokio::select! {
             _ = stop.notified() => {
                 let _ = ws.close(None).await;
                 return End::Stopped;
+            }
+            _ = offline_check.tick() => {
+                if cx.lib.offline() {
+                    let _ = ws.close(None).await;
+                    return End::Dropped;
+                }
             }
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
@@ -485,6 +497,14 @@ async fn run(cx: LiveContext, wake: Arc<Notify>, stop: Arc<Notify>) {
     let mut backoff = BACKOFF_MIN;
     let mut checked: Option<Instant> = None;
     loop {
+        if cx.lib.offline() {
+            cx.sink.connected(false);
+            tokio::select! {
+                _ = stop.notified() => return,
+                _ = tokio::time::sleep(OFFLINE_CHECK) => {}
+            }
+            continue;
+        }
         if !cx.lib.signed_in() {
             cx.sink.connected(false);
             tokio::select! {

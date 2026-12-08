@@ -135,8 +135,6 @@ pub struct Autoplay {
     /// The server's answers, one list per seed, in seed order.
     answers: Vec<Vec<Song>>,
     based: Option<Based>,
-    /// The context the listener picked on purpose, such as a song from Search.
-    picked: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -295,16 +293,18 @@ impl Autoplay {
         self.chosen = seeds;
     }
 
-    /// Before a context's first ask, anchors it like a refresh: the song playing and what was heard.
+    /// before a context's first ask, anchors it on the song playing and what was heard since the context began.
     pub fn anchor_on_heard(&mut self, playing: Option<&str>) {
-        let picked = self.picked.is_some() && self.picked == self.context_key;
         let Some(based) = self.based.as_mut().filter(|b| !b.asked) else { return };
         based.asked = true;
-        if picked {
-            return;
-        }
+        let (since, own) = (based.since, based.seeds.clone());
         let seeds = match self.db() {
-            Some(db) => engine::playlog::refresh_seeds(db, engine::playlog::now_ms(), playing, engine::ANCHORS),
+            Some(db) => {
+                let mut events = engine::playlog::events_from_row(db, since).unwrap_or_default();
+                // the row at the start is the context's own song only when it was logged first
+                events.retain(|e| e.id > since || own.contains(&e.song_id));
+                engine::playlog::refresh_seeds_from(&events, playing, engine::ANCHORS)
+            }
             None => playing.filter(|p| !p.is_empty()).map(str::to_string).into_iter().collect(),
         };
         if seeds.is_empty() {
@@ -315,11 +315,6 @@ impl Autoplay {
             let lib = self.lib.clone();
             self.navia.set_context(lib.as_ref().map(|a| &a.0), seeds);
         }
-    }
-
-    /// Marks the context `key` as picked on purpose. Its first ask is then seeded by its own songs, not by what was heard.
-    pub fn picked(&mut self, key: u64) {
-        self.picked = Some(key);
     }
 
     pub fn stale(&self) -> bool {
@@ -1242,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_song_alone_seeds_the_first_ask() {
+    fn a_new_contexts_first_ask_ignores_plays_from_before_it() {
         use crate::play_queue::PlayQueue;
         use engine::playlog::{Ended, Origin, record_end, record_start};
         for mode in [AutoplayMode::Navia, AutoplayMode::Server] {
@@ -1250,13 +1245,14 @@ mod tests {
             let t = engine::playlog::now_ms() - 300_000;
             let heard = record_start(&lib, "earlier", Some(200_000), Origin::User, t).unwrap();
             record_end(&lib, heard, 200_000, Ended::Finished, false, t + 200_000).unwrap();
+            let replaced = record_start(&lib, "replaced", Some(200_000), Origin::User, t + 200_000).unwrap();
+            record_end(&lib, replaced, 150_000, Ended::Replaced, false, t + 350_000).unwrap();
             let mut q: PlayQueue<String> = PlayQueue::new();
-            q.start(vec!["picked".to_string()], 0, false);
-            a.picked(q.context());
+            q.start(vec!["started".to_string()], 0, false);
             context_from(&mut a, &q);
-            record_start(&lib, "picked", Some(200_000), Origin::User, t + 200_000).unwrap();
-            a.anchor_on_heard(Some("picked"));
-            assert_eq!(a.wanted_fetch(), Some(vec!["picked".to_string()]), "{mode:?}");
+            record_start(&lib, "started", Some(200_000), Origin::User, t + 350_000).unwrap();
+            a.anchor_on_heard(Some("started"));
+            assert_eq!(a.wanted_fetch(), Some(vec!["started".to_string()]), "{mode:?}");
         }
     }
 

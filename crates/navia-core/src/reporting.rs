@@ -302,15 +302,6 @@ impl LiveTracker {
         out
     }
 
-    /// the playing state of `song` where it is now, if the server was told it plays.
-    pub fn playing_again(&self, song: &str, now: std::time::Instant) -> Option<(String, PlaybackState, u64)> {
-        if !self.announced || self.status != Some(PlayerStatus::Playing) || self.song.as_deref() != Some(song) {
-            return None;
-        }
-        let moved = self.position_at.map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
-        Some((song.to_string(), PlaybackState::Playing, self.position_ms + moved))
-    }
-
     /// Ends the server's session for this song, for quitting, private mode or reporting off.
     pub fn stop(&mut self) -> Option<(String, PlaybackState, u64)> {
         if !self.announced {
@@ -477,7 +468,9 @@ impl PlayReporter {
             let threshold = st.threshold;
             let Some(cur) = st.current.as_mut() else { return };
             cur.heard += heard_since_last;
-            let announce = (!cur.suppressed && !cur.announced && !heard_since_last.is_zero()).then(|| {
+            // where the server takes live states, those already tell it what plays.
+            let legacy = !self.live_enabled.load(AtomicOrdering::Acquire);
+            let announce = (legacy && !cur.suppressed && !cur.announced && !heard_since_last.is_zero()).then(|| {
                 cur.announced = true;
                 cur.play.song_id.clone()
             });
@@ -496,14 +489,6 @@ impl PlayReporter {
         if let Some(song_id) = announce {
             // a lost now-playing report isn't worth retrying
             let _ = self.sink.now_playing(&song_id).await;
-            // the scrobble restarts the server's clock at 0, so a song resumed mid-way says where it is again
-            let again = self.live.lock().expect("live reports").playing_again(&song_id, std::time::Instant::now());
-            if let Some((id, state, position)) = again
-                && self.live_enabled.load(AtomicOrdering::Acquire)
-                && !self.is_private()
-            {
-                let _ = self.sink.playback(&id, state, position).await;
-            }
         }
         if submit {
             let _ = self.flush().await;

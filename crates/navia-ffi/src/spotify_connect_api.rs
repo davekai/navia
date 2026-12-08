@@ -59,21 +59,44 @@ pub struct SpotifyConnection {
     pub(crate) library: Arc<SpotifyLibrary>,
     pub(crate) signing_in: Mutex<Option<tokio::task::AbortHandle>>,
     relay: Arc<Relay>,
-    live: Mutex<Option<LiveHandle>>,
 }
 
-static CONNECTED: Mutex<Option<(Arc<SpotifyAccount>, Arc<SpotifyLibrary>)>> = Mutex::new(None);
-static LIVE: Mutex<Option<LiveContext>> = Mutex::new(None);
-
-pub(crate) fn live_context() -> Option<LiveContext> {
-    LIVE.lock().unwrap().clone()
+/// a core's own Spotify connection, dropped with its account at `shutdown`.
+pub(crate) struct SpotifyHere {
+    account: Arc<SpotifyAccount>,
+    library: Arc<SpotifyLibrary>,
+    live: Option<LiveContext>,
+    push: Option<LiveHandle>,
 }
 
-pub(crate) fn favorite_changed() {
-    if let Some(cx) = live_context() {
+/// with Liked Songs two-way, a favorite changed in `cx`'s library reaches Spotify a few seconds later.
+pub(crate) fn favorite_changed(cx: Option<LiveContext>) {
+    if let Some(cx) = cx {
         tokio::spawn(async move {
             live::after_favorite(&cx).await;
         });
+    }
+}
+
+impl NaviaCore {
+    pub(crate) fn live_context(&self) -> Option<LiveContext> {
+        self.spotify.lock().unwrap().as_ref().and_then(|h| h.live.clone())
+    }
+
+    pub(crate) fn with_account(&self, spotify: Spotify) -> Spotify {
+        match self.spotify.lock().unwrap().as_ref() {
+            Some(h) if h.account.signed_in() => spotify.with_account(h.library.clone()),
+            _ => spotify,
+        }
+    }
+
+    /// the account is closing: its push stops and the engine no longer asks Spotify with it.
+    pub(crate) fn release_spotify(&self) {
+        let Some(here) = self.spotify.lock().unwrap().take() else { return };
+        if let Some(push) = here.push {
+            push.stop();
+        }
+        navia_core::engine::spotify_src::release(&here.library);
     }
 }
 
@@ -111,13 +134,6 @@ pub trait LiveListener: Send + Sync {
     fn on_live(&self, connected: bool);
 }
 
-pub(crate) fn with_account(spotify: Spotify) -> Spotify {
-    match CONNECTED.lock().unwrap().as_ref() {
-        Some((account, library)) if account.signed_in() => spotify.with_account(library.clone()),
-        _ => spotify,
-    }
-}
-
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct SourceSyncRow {
     pub done: u32,
@@ -133,28 +149,27 @@ impl NaviaCore {
     }
 
     pub fn spotify_connection(self: Arc<Self>, secrets: Box<dyn SecretStoreCallback>) -> Arc<SpotifyConnection> {
-        let account = Arc::new(SpotifyAccount::new(ACCOUNTS, Some(Arc::new(KeychainSecrets(secrets)))));
+        let account = Arc::new(SpotifyAccount::new(ACCOUNTS, Some(Arc::new(KeychainSecrets(secrets))), &self.account_key).with_offline(self.client.offline_switch()));
         let library = Arc::new(SpotifyLibrary::new(account.clone(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone())));
-        *CONNECTED.lock().unwrap() = Some((account.clone(), library.clone()));
         let relay = Arc::new(Relay::default());
-        // a reader or live context left from an account before would act on that account's library.
-        navia_core::engine::spotify_src::set_reader(None);
-        *LIVE.lock().unwrap() = None;
-        if self.external_allowed() {
-            navia_core::engine::spotify_src::set_reader(Some(library.clone()));
-            let core = self.clone();
-            *LIVE.lock().unwrap() = Some(LiveContext {
+        self.release_spotify();
+        let live = self.external_allowed().then(|| {
+            let core = Arc::downgrade(&self);
+            LiveContext {
                 db: self.db.clone(),
                 syncer: Syncer::new(self.writer.clone(), self.db.clone(), SyncOptions::default()),
                 deezer: Deezer::shared(),
                 lib: library.clone(),
-                reader: Arc::new(move || core.spotify_reader().ok()),
+                reader: Arc::new(move || core.upgrade().filter(|c| !c.client.is_offline())?.spotify_reader().ok()),
                 form: self.form_post(),
                 sink: relay.clone(),
                 dealer: Dealer::Resolve(live::APRESOLVE.into()),
-            });
-        }
-        Arc::new(SpotifyConnection { core: self, account, library, signing_in: Mutex::new(None), relay, live: Mutex::new(None) })
+            }
+        });
+        // the engine asks Spotify with this account only, a reader from an account before is replaced.
+        navia_core::engine::spotify_src::set_reader(live.is_some().then(|| library.clone()));
+        *self.spotify.lock().unwrap() = Some(SpotifyHere { account: account.clone(), library: library.clone(), live, push: None });
+        Arc::new(SpotifyConnection { core: self, account, library, signing_in: Mutex::new(None), relay })
     }
 }
 
@@ -180,8 +195,8 @@ impl SpotifyConnection {
             Ok(result) => {
                 let granted = result?;
                 navia_core::engine::spotify_src::set_setting(&self.core.db, Some(true)).map_err(|e| ConnectFailure::Unavailable { message: e.to_string() })?;
-                if let Some(live) = self.live.lock().unwrap().as_ref() {
-                    live.wake.notify_one();
+                if let Some(push) = self.core.spotify.lock().unwrap().as_ref().and_then(|h| h.push.as_ref()) {
+                    push.wake.notify_one();
                 }
                 Ok(granted)
             }
@@ -205,7 +220,7 @@ impl SpotifyConnection {
                 let _ = two_way::set_two_way(&self.core.db, &info.playlist_id, false);
             }
         }
-        if liked_sync::mode(&self.core.db) == LikedMode::TwoWay {
+        if liked_sync::chosen_mode(&self.core.db) == LikedMode::TwoWay {
             let _ = liked_sync::set_mode(&self.core.db, LikedMode::Sync);
         }
     }
@@ -419,7 +434,7 @@ impl SpotifyConnection {
 
     fn context(&self) -> Result<LiveContext, SyncFailure> {
         self.refuse_test_runs()?;
-        live_context().ok_or(SyncFailure::Unavailable { message: "Spotify isn't connected here.".into() })
+        self.core.live_context().ok_or(SyncFailure::Unavailable { message: "Spotify isn't connected here.".into() })
     }
 }
 
@@ -483,16 +498,16 @@ impl SpotifyConnection {
 impl SpotifyConnection {
     pub fn start_live(&self, listener: Box<dyn LiveListener>) {
         *self.relay.0.lock().unwrap() = Some(Arc::from(listener));
-        let Some(cx) = live_context() else { return };
-        let mut live = self.live.lock().unwrap();
-        if live.is_none() {
-            *live = Some(live::spawn(&self.core.runtime_handle(), cx));
+        let mut here = self.core.spotify.lock().unwrap();
+        let Some(here) = here.as_mut().filter(|h| Arc::ptr_eq(&h.account, &self.account)) else { return };
+        if let (Some(cx), None) = (here.live.clone(), here.push.as_ref()) {
+            here.push = Some(live::spawn(&self.core.runtime_handle(), cx));
         }
     }
 
     pub fn stop_live(&self) {
-        if let Some(live) = self.live.lock().unwrap().take() {
-            live.stop();
+        if let Some(push) = self.core.spotify.lock().unwrap().as_mut().filter(|h| Arc::ptr_eq(&h.account, &self.account)).and_then(|h| h.push.take()) {
+            push.stop();
         }
     }
 

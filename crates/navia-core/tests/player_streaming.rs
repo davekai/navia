@@ -434,3 +434,28 @@ fn a_whole_stream_dropped_right_after_its_last_byte_is_still_kept() {
         b.join().unwrap();
     }
 }
+
+/// replies are asked for compressed, audio never, so its ranges and lengths stay byte-true.
+#[test]
+fn json_is_asked_compressed_and_audio_as_stored() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let asked = runtime.block_on(async {
+        let json = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/ping")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#)).mount(&json).await;
+        client(&json.uri()).ping().await.unwrap();
+        let requests = json.received_requests().await.unwrap();
+        let ping = requests.iter().find(|r| r.url.path() == "/rest/ping").unwrap();
+        ping.headers.get("accept-encoding").map(|v| v.to_str().unwrap().to_string())
+    });
+    assert_eq!(asked.as_deref(), Some("gzip"));
+
+    let mut library = Library::default();
+    library.raw.insert("a".into(), wav_bytes(&synth(44_100, 44_100, 0.3), 44_100));
+    let server = TestServer::start(library, Faults::default());
+    let (p, _capture) = player(&server.url, 8.0, (8_000, 192_000), OutputPolicy::FollowTrack);
+    p.set_queue(items(&[("a", 1000)]), 0, 0, false);
+    wait_status(&p, PlayerStatus::Stopped, Duration::from_secs(15));
+    let streams = server.requests();
+    assert!(!streams.is_empty());
+    assert!(streams.iter().all(|r| r.accept_encoding.is_none()), "{:?}", streams.iter().map(|r| &r.accept_encoding).collect::<Vec<_>>());
+}

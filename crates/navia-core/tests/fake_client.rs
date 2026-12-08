@@ -39,6 +39,21 @@ async fn capabilities_report_what_was_actually_detected() {
     assert!(server.calls("scrobble") == 0);
 }
 
+/// the server's public page says which settings are on, without a login.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_settings_come_from_the_public_page() {
+    let server = FakeServer::start(open_state()).await;
+    let config = serde_json::json!({"enableStarRating": false, "enableFavourites": true, "enableNowPlaying": false, "devActivityPanel": true, "losslessFormats": "FLAC,APE,WV"});
+    let page = format!("<script>window.__APP_CONFIG__ = {};</script>", serde_json::Value::String(config.to_string()));
+    wiremock::Mock::given(wiremock::matchers::path("/app/")).respond_with(wiremock::ResponseTemplate::new(200).set_body_string(page)).mount(&server.server).await;
+    let c = Capabilities::detect(&server.read_only_client(), None).await.unwrap();
+    assert_eq!(c.star_ratings.support, Support::Unavailable);
+    assert_eq!(c.favorites.support, Support::Available);
+    let settings = navia_core::capabilities::ServerSettings::detect(&server.read_only_client()).await.unwrap();
+    assert_eq!((settings.now_playing, settings.live_events), (Some(false), Some(true)));
+    assert_eq!(settings.lossless_formats.as_deref(), Some(&["flac".to_string(), "ape".to_string(), "wv".to_string()][..]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_features_are_reported_as_missing_not_assumed() {
     let mut st = open_state();

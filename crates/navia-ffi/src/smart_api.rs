@@ -128,6 +128,10 @@ pub struct SmartFieldRow {
     pub hint: Option<String>,
     /// Playlist membership can't be sorted by.
     pub sortable: bool,
+    /// reads star ratings, which a server can turn off.
+    pub rates: bool,
+    /// reads favorites, which a server can turn off.
+    pub favors: bool,
 }
 
 /// A sort direction in words for a field's type, as a catalog key.
@@ -184,7 +188,7 @@ pub struct SmartSummaryRow {
 pub fn smart_fields() -> Vec<SmartFieldRow> {
     smart::FIELDS
         .iter()
-        .map(|f| SmartFieldRow { id: f.id.into(), label: f.label.into(), group: f.group.into(), unit: f.unit.map(Into::into), hint: f.hint.map(Into::into), sortable: f.kind != smart::FieldKind::Playlist })
+        .map(|f| SmartFieldRow { id: f.id.into(), label: f.label.into(), group: f.group.into(), unit: f.unit.map(Into::into), hint: f.hint.map(Into::into), sortable: f.kind != smart::FieldKind::Playlist, rates: smart::rates(f), favors: smart::favors(f) })
         .collect()
 }
 
@@ -387,6 +391,14 @@ impl NaviaSmartEditor {
     }
 
     /// Whether any rule is left once empty groups are ignored.
+    pub fn offers_ratings(&self, ratings_off: bool) -> bool {
+        self.edit(|st| st.offers_ratings(ratings_off))
+    }
+
+    pub fn offers_favorites(&self, favorites_off: bool) -> bool {
+        self.edit(|st| st.offers_favorites(favorites_off))
+    }
+
     pub fn has_rules(&self) -> bool {
         smart::has_rules(&self.state.lock().unwrap().rows)
     }

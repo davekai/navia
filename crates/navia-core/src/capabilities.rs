@@ -1,6 +1,7 @@
 //! What this server can do. Each answer says how it was detected, and [`Support::Unknown`] means we couldn't tell.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::client::{Client, Extension, MusicFolder, ServerInfo, TopSongsBy, User};
 use crate::error::{Error, Result};
@@ -50,6 +51,102 @@ pub struct Capabilities {
     pub similar_songs: Capability,
     pub star_ratings: Capability,
     pub favorites: Capability,
+}
+
+/// the public `/app/` page config of Navidrome, not OpenSubsonic. `None` where the page doesn't say.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSettings {
+    pub star_ratings: Option<bool>,
+    pub favorites: Option<bool>,
+    pub now_playing: Option<bool>,
+    /// `devActivityPanel`, which also mounts `/api/events`.
+    pub live_events: Option<bool>,
+    /// file suffixes the server counts as lossless, lowercase.
+    pub lossless_formats: Option<Vec<String>>,
+}
+
+const SETTINGS_KEY: &str = "server_settings";
+
+impl ServerSettings {
+    pub fn from_config(config: &Value) -> Self {
+        let flag = |key: &str| config.get(key).and_then(Value::as_bool);
+        let lossless = config.get("losslessFormats").and_then(Value::as_str).map(|list| list.split(',').map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect());
+        Self {
+            star_ratings: flag("enableStarRating"),
+            favorites: flag("enableFavourites"),
+            now_playing: flag("enableNowPlaying"),
+            live_events: flag("devActivityPanel"),
+            lossless_formats: lossless,
+        }
+    }
+
+    /// reads the page once per client. `None` without one, such as behind a proxy or on another server.
+    pub async fn detect(client: &Client) -> Option<Self> {
+        client.public_config().await.map(|c| Self::from_config(&c))
+    }
+
+    /// what the client already read, without asking the server.
+    pub fn known(client: &Client) -> Option<Self> {
+        client.public_config_slot().lock().unwrap().clone().flatten().map(|c| Self::from_config(&c))
+    }
+
+    /// the settings last kept for this library's server, for a launch that can't reach it.
+    pub fn stored(library: &Library) -> Option<Self> {
+        serde_json::from_str(&library.meta(SETTINGS_KEY).ok()??).ok()
+    }
+
+    /// writes only on a change, since a write rebuilds the filters.
+    pub fn store(&self, library: &Library) -> Result<()> {
+        if Self::stored(library).as_ref() == Some(self) {
+            return Ok(());
+        }
+        let text = serde_json::to_string(self).map_err(|e| Error::Sync(e.to_string()))?;
+        library.set_meta(SETTINGS_KEY, Some(&text))
+    }
+
+    pub fn ratings_off(&self) -> bool {
+        self.star_ratings == Some(false)
+    }
+
+    pub fn favorites_off(&self) -> bool {
+        self.favorites == Some(false)
+    }
+
+    pub fn now_playing_off(&self) -> bool {
+        self.now_playing == Some(false)
+    }
+
+    /// reads the page again and keeps it. true when the kept settings changed.
+    pub async fn reread(client: &Client, library: &Library) -> bool {
+        let Some(fresh) = client.reread_public_config().await.map(|c| Self::from_config(&c)) else { return false };
+        let changed = Self::stored(library).as_ref() != Some(&fresh);
+        changed && fresh.store(library).is_ok()
+    }
+
+    /// by the server's list where it gave one, and by the common ones.
+    pub fn is_lossless(settings: Option<&Self>, suffix: &str) -> bool {
+        let suffix = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+        settings.and_then(|s| s.lossless_formats.as_ref()).is_some_and(|list| list.contains(&suffix)) || crate::audio_quality::LOSSLESS.contains(&suffix.as_str())
+    }
+}
+
+/// the settings as last read from the server. unknown counts as on.
+impl Library {
+    pub fn favorites_off(&self) -> bool {
+        ServerSettings::stored(self).is_some_and(|s| s.favorites_off())
+    }
+
+    pub fn now_playing_off(&self) -> bool {
+        ServerSettings::stored(self).is_some_and(|s| s.now_playing_off())
+    }
+}
+
+fn setting_capability(settings: Option<&ServerSettings>, value: impl Fn(&ServerSettings) -> Option<bool>, name: &str) -> Capability {
+    match settings.and_then(value) {
+        Some(true) => Capability::yes(format!("the server's public configuration has {name} on")),
+        Some(false) => Capability::no(format!("the server's public configuration has {name} off")),
+        None => Capability::unknown(format!("no readable public configuration says whether {name} is on")),
+    }
 }
 
 /// The OpenSubsonic extensions Navia uses, from `getOpenSubsonicExtensions`.
@@ -147,9 +244,10 @@ impl Capabilities {
             }
         };
 
-        // No read API reports these, and a write probe would change server data.
-        let star_ratings = Capability::unknown("no read API reports whether star ratings are enabled");
-        let favorites = Capability::unknown("no read API reports whether favorites are enabled");
+        let settings = ServerSettings::detect(client).await;
+        let s = settings.as_ref();
+        let star_ratings = setting_capability(s, |s| s.star_ratings, "enableStarRating");
+        let favorites = setting_capability(s, |s| s.favorites, "enableFavourites");
         // Not probed because the first call for an artist can take seconds. Features try it on demand.
         let similar_songs = Capability::unknown("not probed, because it can be slow; try it on demand and handle an empty result");
 

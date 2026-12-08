@@ -70,7 +70,7 @@ async fn spotify_first_then_topped_up_from_deezer_and_the_server_and_a_changed_s
     Mock::given(method("GET")).and(path("/pathfinder/v1/query")).and(query_param("operationName", "queryArtistOverview"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"artistUnion": {"discography": {"topTracks": {"items": [top_track("s1", "Alpha"), top_track("s2", "Not Here")]}}}}})))
         .mount(&spotify).await;
-    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(Some("r".into()))))));
+    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(Some("r".into())))), "a"));
     let reader = Arc::new(SpotifyLibrary::new(account, &spotify.uri(), &spotify.uri(), Some(library.clone())));
 
     let dz = MockServer::start().await;
