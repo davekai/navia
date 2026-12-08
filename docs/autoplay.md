@@ -72,9 +72,10 @@ skips lower it.
 
 ## Seeds
 
-Your latest pick leads, at weight 1: the song Autoplay follows, or the song a radio starts from. Up to four more
-seeds count 0.2 each: songs you played at least halfway this session, and other recent picks. They only count
-when they agree with the lead, by similar artists, genre or artist. Radio from a song uses that song alone.
+Whatever you start (a song, a list or a radio) begins a new context. Until Autoplay first asks for songs, it
+follows the song you started, or the last 3 songs of the list. When it asks, it follows the song playing and up to
+two more songs you heard since that start. Songs heard before the start never count. Radio from a song uses that
+song alone.
 
 ## Order
 
