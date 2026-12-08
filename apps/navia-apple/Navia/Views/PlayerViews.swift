@@ -555,7 +555,9 @@ private func volumeLevel(_ player: any PlayerViewModel) -> Double { player.isMut
 struct FavoriteButton: View {
     let player: any PlayerViewModel
     var body: some View {
-        IconButton(symbol: "heart", label: L("Favorite"), active: player.current?.isFavorite ?? false, disabled: player.station != nil, pop: true) { player.toggleFavorite() }
+        if player.favoritesOn {
+            IconButton(symbol: "heart", label: L("Favorite"), active: player.current?.isFavorite ?? false, disabled: player.station != nil, pop: true) { player.toggleFavorite() }
+        }
     }
 }
 
@@ -958,7 +960,7 @@ struct PlayerBar: View {
                 .opacity(shown)
 
             GeometryReader { geo in
-                let fit = BarFit(width: geo.size.width / T.scale, canDock: canDock)
+                let fit = BarFit(width: geo.size.width / T.scale, canDock: canDock, heart: player.favoritesOn)
                 bar(drop: !fit.modes ? 3 : !fit.optional ? 2 : !fit.extras ? 1 : 0, compact: !fit.side)
                     // Centered above the play controls, outside the bar's glass so it stays clickable.
                     .overlayPreferenceValue(BarTransportAnchor.self) { anchor in
@@ -1124,7 +1126,7 @@ struct PlayerBar: View {
             // once raised, the line stays up while the pointer is anywhere over the block, so the times can be reached.
             .onHover { if !$0 { barScrubWait?.cancel(); barScrubHover = false } }
             .padding(.leading, T.barArtInset)
-
+        } center: {
             HStack(spacing: T.px(6)) {
                 if drop < 3 { ShuffleButton(shell: shell, size: T.px(20)) }
                 SkipButton(symbol: "backward.fill", size: T.px(23), label: L("Previous"), disabled: player.station != nil) { player.previous() }
@@ -1134,7 +1136,7 @@ struct PlayerBar: View {
             }
             .foregroundStyle(fg)
             .anchorPreference(key: BarTransportAnchor.self, value: .bounds) { $0 }
-
+        } trailing: {
             HStack(spacing: 0) {
                 if !compact {
                     if drop < 1 { TrackMenuButton(shell: shell) }
@@ -1177,10 +1179,11 @@ struct BarFit {
     private static let mode: CGFloat = 20 + 12
     let extras: Bool, optional: Bool, modes: Bool, side: Bool
 
-    init(width: CGFloat, canDock: Bool) {
+    /// `heart`: the server has favorites, so the optional group holds the heart beside the volume.
+    init(width: CGFloat, canDock: Bool, heart: Bool) {
         let base = (canDock ? 4 : 3) * Self.icon
         func right(extras: Bool, optional: Bool) -> CGFloat {
-            base + (optional ? 2 * Self.icon + 2 * Self.spacer : 0) + (extras ? 2 * Self.icon : 0) + Self.padTrailing
+            base + (optional ? (heart ? 2 : 1) * Self.icon + 2 * Self.spacer : 0) + (extras ? 2 * Self.icon : 0) + Self.padTrailing
         }
         func transport(_ modes: Bool) -> CGFloat {
             2 * Self.skip + Self.play + 2 * Self.transportGap + (modes ? 2 * (Self.mode + Self.transportGap) : 0)
@@ -1193,7 +1196,24 @@ struct BarFit {
     }
 }
 
-struct CenteredRow: Layout {
+/// `center` sits at the exact middle, the sides share what's left. A side may be empty.
+struct CenteredRow<Leading: View, Center: View, Trailing: View>: View {
+    let gap: CGFloat
+    @ViewBuilder let leading: Leading
+    @ViewBuilder let center: Center
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        // each slot is one view even when its content is empty, so the layout always gets three.
+        CenteredRowLayout(gap: gap) {
+            ZStack(alignment: .leading) { leading }
+            ZStack { center }
+            ZStack(alignment: .trailing) { trailing }
+        }
+    }
+}
+
+private struct CenteredRowLayout: Layout {
     let gap: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

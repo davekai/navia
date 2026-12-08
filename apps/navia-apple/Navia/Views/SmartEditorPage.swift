@@ -20,6 +20,9 @@ private let previewMax = 200
     private(set) var preview = SmartPreviewResult(rowids: [], matched: 0, sampled: 0, unchecked: [], checkable: false, sortUnchecked: [])
     private(set) var songs: [SongRow] = []
     private(set) var loading = true
+    private(set) var offersRatings = true
+    private(set) var offersFavorites = true
+    func offers(_ field: SmartFieldRow) -> Bool { (offersRatings || !field.rates) && (offersFavorites || !field.favors) }
     /// Filters that Save as Smart Playlist couldn't carry over because the server has no field for them.
     var dropped: String?
     @ObservationIgnored private(set) var editor = NaviaSmartEditor(criteria: nil, words: SmartText())
@@ -30,6 +33,8 @@ private let previewMax = 200
 
     func load(_ criteria: String?, playlists: [(id: String, name: String)]) {
         editor = NaviaSmartEditor(criteria: criteria, words: SmartText(playlists: playlists))
+        offersRatings = editor.offersRatings(ratingsOff: library?.starRatingsOff ?? false)
+        offersFavorites = editor.offersFavorites(favoritesOff: !(library?.favoritesOn ?? true))
         sync()
     }
 
@@ -331,7 +336,7 @@ private struct SmartEditorForm: View {
 
     private func sortOptions(_ field: String, first: Bool) -> [SelectOption] {
         var list = first ? [SelectOption(value: smartSortRandom, label: L("Random"))] : []
-        list += smartFieldList.filter(\.sortable).map { SelectOption(value: $0.id, label: L($0.label), group: L($0.group)) }
+        list += smartFieldList.filter { $0.sortable && model.offers($0) }.map { SelectOption(value: $0.id, label: L($0.label), group: L($0.group)) }
         // A saved sort field outside the catalog, such as a custom tag, stays offered under its own name.
         if !list.contains(where: { $0.value == field }) { list.insert(SelectOption(value: field, label: field), at: 0) }
         return list
@@ -522,7 +527,7 @@ private struct SmartRuleRowView: View {
     @ViewBuilder private var simple: some View {
         let key = row.key
         let fieldPill = GlassSelect(shell: shell, label: L("Field {key}", ["key": "\(key)"]), value: row.field,
-                                    options: smartFieldList.map { SelectOption(value: $0.id, label: L($0.label), group: L($0.group)) }, width: compact ? nil : T.smartFieldW) { id in model.edit { $0.setField(key: key, field: id) } }
+                                    options: smartFieldList.filter { model.offers($0) }.map { SelectOption(value: $0.id, label: L($0.label), group: L($0.group)) }, width: compact ? nil : T.smartFieldW) { id in model.edit { $0.setField(key: key, field: id) } }
         let opPill = GlassSelect(shell: shell, label: L("Condition {key}", ["key": "\(key)"]), value: row.op,
                                  options: smartOps(field: row.field).map { SelectOption(value: $0, label: L(smartOpLabel(op: $0))) }, width: compact ? nil : T.smartOpW) { op in model.edit { $0.setOp(key: key, op: op) } }
         if compact {

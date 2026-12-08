@@ -386,7 +386,9 @@ struct SongActions: View {
             } else {
                 IconButton(symbol: "arrow.down", label: L("Download"), width: T.actionW) { shell.library.setDownloaded(songs: [song], true) }
             }
-            IconButton(symbol: "heart", label: L("Favorite"), active: song.isFavorite, width: T.actionW, pop: true) { shell.library.toggleFavorite(song: song) }
+            if shell.library.favoritesOn {
+                IconButton(symbol: "heart", label: L("Favorite"), active: song.isFavorite, width: T.actionW, pop: true) { shell.library.toggleFavorite(song: song) }
+            }
             MenuIconButton(symbol: "ellipsis", label: L("More"), width: T.actionW) { SongMenu.single(song, shell: shell) }
         }
         .padding(.trailing, T.px(12))

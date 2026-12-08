@@ -610,13 +610,26 @@ enum SongMenu {
         let songsHeart = MenuEntry(title: L("Favorite"), checked: favorite, symbol: "heart", quick: true) {
             for song in songs where library.isFavorite(song: song) == favorite { library.toggleFavorite(song: song) }
         }
-        let heart = list.map { $0.favorite.map(asQuick) } ?? songsHeart
+        let heart: MenuEntry? = shell.library.favoritesOn ? list.map { $0.favorite.map(asQuick) } ?? songsHeart
+            : queueInQuick(shell: shell, list: list) ? asQuick(queueEntry(songs, shell: shell, list: list)) : nil
         let download = list.map { list in list.download.map(asQuick) ?? (list.downloads ? songsDownload : nil) } ?? songsDownload
         return [heart, download].compactMap { $0 } + [
             MenuEntry(title: one ? L("Play Next") : L("Play {n} Next", ["n": fmtInt(songs.count)]), enabled: can, symbol: "arrow.turn.up.right", quick: true,
                       action: run { found in found.reversed().forEach { shell.player.playNext($0) }; RowFlash.shared.flash(found.map(\.id)) }),
             add,
         ]
+    }
+
+    /// where the server has favorites off, Add to Queue takes the heart's place in the quick row.
+    private static func queueInQuick(shell: ShellModel, list: SongList?) -> Bool {
+        !shell.library.favoritesOn && (list == nil || list?.favorite != nil)
+    }
+
+    private static func queueEntry(_ songs: [SongRow], shell: ShellModel, list: SongList?) -> MenuEntry {
+        let run = acting(songs, list: list)
+        let counted = list == nil && songs.count > 1
+        return MenuEntry(title: counted ? L("Add {n} to Queue", ["n": fmtInt(songs.count)]) : L("Add to Queue"), enabled: list?.playable ?? !songs.isEmpty,
+                         symbol: "text.line.first.and.arrowtriangle.forward", action: run { found in found.forEach { shell.player.addToQueue($0) }; RowFlash.shared.flash(found.map(\.id)) })
     }
 
     private static func acting(_ songs: [SongRow], list: SongList?) -> (@escaping @MainActor ([SongRow]) -> Void) -> () -> Void {
@@ -663,7 +676,7 @@ enum SongMenu {
         var entries = quick([song], shell: shell) + [
             Self.play([song], shell: shell, action: play),
             .divider,
-            MenuEntry(title: L("Add to Queue")) { shell.player.addToQueue(song); RowFlash.shared.flash([song.id]) },
+        ] + (queueInQuick(shell: shell, list: nil) ? [] : [queueEntry([song], shell: shell, list: nil)]) + [
             MenuEntry(title: L("Song Radio"), enabled: !library.knownNoRadio(song)) { shell.startSongRadio(song) },
         ] + [shell.notRecommendedEntry(song: song)].compactMap { $0 } + [
             .divider,
@@ -705,11 +718,9 @@ enum SongMenu {
             list.saves ? [MenuEntry(title: L("Save as Playlist"), enabled: can, symbol: "plus.square", action: run { found in Task { await shell.saveAsPlaylist(found, name: list.source.title) } })] : nil
         } ?? []
         let counted = list == nil
-        return quick(songs, shell: shell, list: list) + playing + [
-            .divider,
-            MenuEntry(title: counted ? L("Add {n} to Queue", ["n": fmtInt(songs.count)]) : L("Add to Queue"), enabled: can, symbol: "text.line.first.and.arrowtriangle.forward",
-                      action: run { found in found.forEach { player.addToQueue($0) }; RowFlash.shared.flash(found.map(\.id)) }),
-        ] + (list?.radio ?? []) + [
+        let queued: [MenuEntry] = queueInQuick(shell: shell, list: list) ? [] : [queueEntry(songs, shell: shell, list: list)]
+        let middle = queued + (list?.radio ?? [])
+        return quick(songs, shell: shell, list: list) + playing + (middle.isEmpty ? [] : [MenuEntry.divider] + middle) + [
             .divider,
             adding(songs, list: list, title: counted ? L("Add {n} to Playlist", ["n": fmtInt(songs.count)]) : L("Add to Playlist"), shell: shell),
         ] + save + (remove.map { [$0] } ?? []) + [

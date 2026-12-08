@@ -13,6 +13,8 @@ struct IslandPlace: Equatable {
     let cameraBox: CGRect
     /// The menu bar's height on this screen, which a capsule centers in.
     let bar: CGFloat
+    /// at rest, the wings fold to the camera while menu bar items would sit under them.
+    var folded = false
 
     init(_ screen: NSScreen) {
         let f = screen.frame
@@ -41,7 +43,7 @@ struct IslandPlace: Equatable {
 
     func size(_ mode: IslandMode) -> CGSize {
         switch mode {
-        case .rest: CGSize(width: middle + T.islandWing * 2, height: band)
+        case .rest: CGSize(width: middle + (folded && hangs ? 0 : T.islandWing * 2), height: band)
         case .peek: CGSize(width: max(T.islandPeekW, middle + T.islandWing * 2), height: hangs ? band + T.islandPeekLineH : band)
         case .open: CGSize(width: max(T.islandOpenW, middle + T.islandWing * 4), height: (hangs ? band : 0) + Self.openBody)
         }
@@ -65,6 +67,15 @@ struct IslandPlace: Equatable {
         let w = (open.width + T.islandShoulder * 2 + T.islandGlowRoom * 2).rounded()
         let h = (drop + open.height + T.islandGlowRoom).rounded()
         return CGRect(x: (cameraBox.midX - w / 2).rounded(), y: screen.maxY - h, width: w, height: h)
+    }
+
+    var menuBar: IslandMenuBar { IslandMenuBar(screen: screen, camera: cameraBox, height: bar) }
+
+    /// where the resting wings reach, folded or not.
+    var wingsRect: CGRect {
+        var open = self
+        open.folded = false
+        return open.hitRect(.rest)
     }
 
     func hitRect(_ mode: IslandMode) -> CGRect {
@@ -222,6 +233,7 @@ struct IslandView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(T.islandSpring, value: mode)
+        .animation(T.islandSpring, value: place.folded)
         .animation(T.islandSpring, value: player.current?.id)
         .animation(T.easeOut(T.islandGlowFade), value: glow)
         .environment(\.colorScheme, .dark)
@@ -244,13 +256,15 @@ struct IslandView: View {
     }
 
     private var band: some View {
-        VStack(spacing: 0) {
+        let tucked = mode == .rest && place.folded && place.hangs
+        return VStack(spacing: 0) {
             HStack(spacing: 0) {
                 cover
                     .clipShape(RoundedRectangle(cornerRadius: place.restArtR, style: .continuous))
                     .matchedGeometryEffect(id: "art", in: ns)
                     .frame(width: place.restArt, height: place.restArt)
                     .frame(width: T.islandWing)
+                    .opacity(tucked ? 0 : 1)
                 if mode == .peek && !place.hangs {
                     peekLine.frame(maxWidth: .infinity)
                 } else {
@@ -260,6 +274,7 @@ struct IslandView: View {
                     .foregroundStyle(ink)
                     .matchedGeometryEffect(id: "wave", in: ns)
                     .frame(width: T.islandWing)
+                    .opacity(tucked ? 0 : 1)
             }
             .frame(height: place.band)
             if mode == .peek && place.hangs {
@@ -341,6 +356,7 @@ struct IslandView: View {
     private var transport: some View {
         CenteredRow(gap: T.islandTransportGap) {
             FavoriteButton(player: player)
+        } center: {
             HStack(spacing: T.islandTransportGap) {
                 ShuffleButton(shell: shell, size: T.islandMode)
                 SkipButton(symbol: "backward.fill", size: T.islandSkip, label: L("Previous"), disabled: player.station != nil) { player.previous() }
@@ -348,6 +364,7 @@ struct IslandView: View {
                 SkipButton(symbol: "forward.fill", size: T.islandSkip, label: L("Next"), disabled: player.station != nil) { player.next() }
                 RepeatButton(shell: shell, size: T.islandMode)
             }
+        } trailing: {
             TrackMenuButton(shell: shell)
         }
         .foregroundStyle(T.t1.color)

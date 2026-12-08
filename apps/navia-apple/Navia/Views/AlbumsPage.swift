@@ -40,7 +40,9 @@ struct AlbumsPage: View {
             model.onChange = { [weak albums] settings in albums?.filterSettings = settings }
             return model
         }
-        PageFrame(shell: shell, nav: .none, title: heading, detail: ownerName, edgeFade: layout == PageLayout.split.rawValue && albums.count > 0, refresh: .library) {
+        let narrowed = !albums.query.isEmpty || filters.isFiltering
+        let total = albums.count == 0 ? nil : Ln("{count} album", "{count} albums", albums.count)
+        PageFrame(shell: shell, nav: .none, title: heading, detail: ownerName ?? (narrowed ? Ln("{count} match", "{count} matches", albums.count) : total), edgeFade: layout == PageLayout.split.rawValue && albums.count > 0, refresh: .library) {
             GlassGroup {
                 SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: sorts, title: \.label, current: albums.sort, descending: sortDirection(true, get: { albums.descending }, set: { albums.descending = $0 })) { albums.sort = $0 }
             }

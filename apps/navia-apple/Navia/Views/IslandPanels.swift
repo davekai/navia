@@ -22,13 +22,20 @@ final class IslandPanel: NSPanel {
     @ObservationIgnored private var hoverSince: CFTimeInterval?
     @ObservationIgnored private var leftAt: CFTimeInterval?
     /// Holds the panel still through desktop swipes, nil where the window server lacks the calls.
-    @ObservationIgnored private let overlay = IslandOverlaySpace()
+    @ObservationIgnored private let overlay = IslandWindowServer.Space()
     @ObservationIgnored private(set) var concealed = false
-    @ObservationIgnored private var probe: IslandFrameProbe?
+    @ObservationIgnored private var probe: IslandWindowServer.Probe?
     @ObservationIgnored private var overviewTimer: Timer?
     @ObservationIgnored private var overviewWasVisible = false
     @ObservationIgnored private var lastProbe: CFTimeInterval = 0
     @ObservationIgnored private var desktopReadings = 0
+    /// free room beside the camera, nil while unknown or taken, which folds the wings.
+    @ObservationIgnored private(set) var menuRoom: CGFloat?
+    /// status item slots on this bar from Accessibility, and status windows from the window list.
+    @ObservationIgnored private var hostedItems: [CGRect] = []
+    @ObservationIgnored private var windowItems: [CGRect] = []
+    @ObservationIgnored private var windowsReadAt: CFTimeInterval = -.infinity
+    @ObservationIgnored private var onWings = false
 
     init(place: IslandPlace, display: CGDirectDisplayID, shell: ShellModel, panels: IslandPanels) {
         self.place = place
@@ -49,6 +56,8 @@ final class IslandPanel: NSPanel {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         self.panel = panel
+        menuRoom = shell.islandCoversMenus ? openRoom : nil
+        refold()
         let host = PanelHostingView(rootView: IslandHost(shell: shell, screen: self, panels: panels))
         host.sizingOptions = []
         // The island's own size never reaches the window: the host fills a plain view the panel's frame sizes.
@@ -77,8 +86,11 @@ final class IslandPanel: NSPanel {
 
     func move(to place: IslandPlace, display: CGDirectDisplayID) {
         self.display = display
+        var place = place
+        place.folded = self.place.folded
         if place != self.place { self.place = place }
         keepFrame()
+        refold()
     }
 
     /// `hover`: kept on screen but out of sight, to open when the pointer reaches it.
@@ -136,7 +148,7 @@ final class IslandPanel: NSPanel {
 
     private func readOverview() {
         defer { watchOverview() }
-        let overview = IslandFrameProbe.overviewIsVisible(on: place.screen)
+        let overview = IslandWindowServer.overviewShowing(on: place.screen)
         let appeared = overview && !overviewWasVisible
         overviewWasVisible = overview
         guard overview || concealed else { return }
@@ -144,7 +156,7 @@ final class IslandPanel: NSPanel {
         let every = concealed && !overview ? T.islandOverviewFast : T.islandOverviewProbe
         guard appeared || now - lastProbe >= every else { return }
         lastProbe = now
-        let probe = probe ?? IslandFrameProbe(collectionBehavior: panel.collectionBehavior)
+        let probe = probe ?? IslandWindowServer.Probe(collectionBehavior: panel.collectionBehavior)
         self.probe = probe
         if probe.serverAnimatesFrames(level: panel.level, screen: place.screen) {
             desktopReadings = 0
@@ -169,13 +181,80 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    // MARK: The menu bar
+
+    /// a hung island on a display showing a menu bar, out of full screen.
+    var watchesBar: Bool {
+        place.hangs && seen && !fullScreen && (NSScreen.screensHaveSeparateSpaces || NSScreen.screens.first?.frame == place.screen)
+    }
+
+    /// the room with nothing measured, for an island that may cover the menus.
+    var openRoom: CGFloat? { place.menuBar.room(beside: []) }
+
+    func setMenuRoom(_ room: CGFloat?) {
+        guard room != menuRoom else { return }
+        menuRoom = room
+        refold()
+    }
+
+    func setHostedItems(_ items: [CGRect]) {
+        guard items != hostedItems else { return }
+        hostedItems = items
+        refold()
+    }
+
+    /// before macOS 27 each status item has its own window, read from the window list as the pointer reaches the wings,
+    /// and again while one sits under them.
+    func readWindows(_ pointer: CGPoint, mode: IslandMode, now: CFTimeInterval) -> Bool {
+        let on = watchesBar && mode == .rest && place.wingsRect.contains(pointer)
+        let entered = on && !onWings
+        onWings = on
+        let covered = place.menuBar.covers(place.wingsRect, with: windowItems)
+        guard watchesBar, entered || (on || covered) && now - windowsReadAt >= T.islandStatusWindows else {
+            if !on, !covered, !windowItems.isEmpty { windowItems = [] }
+            return entered
+        }
+        windowsReadAt = now
+        let bar = place.menuBar
+        let items = IslandMenuBar.statusWindows(top: NSScreen.screens.first?.frame.maxY ?? place.screen.maxY, skipping: panel.windowNumber)
+            .filter(bar.fits).compactMap(bar.visible)
+        if items != windowItems {
+            windowItems = items
+            refold()
+        }
+        return entered
+    }
+
+    func clearBar() {
+        hostedItems = []
+        windowItems = []
+        onWings = false
+        menuRoom = openRoom
+        refold()
+    }
+
+    /// the wings fold while a status item sits under them or the menus leave too little room.
+    private func refold() {
+        let items = hostedItems + windowItems
+        let covered = place.menuBar.covers(place.wingsRect, with: items)
+        let fold = place.hangs && (covered || (menuRoom ?? 0) < T.islandWing)
+        if fold != place.folded { place.folded = fold }
+    }
+
+    /// a status item under this point takes its click, the camera never has one.
+    private func itemOwns(_ pointer: CGPoint) -> Bool {
+        let point = CGPoint(x: pointer.x, y: min(pointer.y, place.screen.maxY - IslandMenuBar.topRow))
+        guard !place.cameraBox.contains(point) else { return false }
+        return (hostedItems + windowItems).contains { $0.contains(point) }
+    }
+
     func near(_ pointer: CGPoint) -> Bool {
         seen && place.hitRect(.open).insetBy(dx: -T.islandNearRoom, dy: -T.islandNearRoom).contains(pointer)
     }
 
-    /// Outside the body, clicks pass through to what's below.
+    /// outside the body, and on a status item under the resting island, clicks pass through to what's below.
     func track(_ pointer: CGPoint, mode: IslandMode, now: CFTimeInterval) {
-        let inside = seen && place.hitRect(mode).contains(pointer)
+        let inside = seen && place.hitRect(mode).contains(pointer) && !(mode == .rest && itemOwns(pointer))
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         if inside {
             leftAt = nil
@@ -209,7 +288,7 @@ private struct IslandHost: View {
 
 /// The now-playing island around the camera on each chosen display (Settings > Island). It shows while a song is
 /// loaded, steps aside in full screen, and hides while the screen is locked or asleep. The pointer is read only while an island can be seen, so
-/// no event monitor or permission is needed.
+/// no event monitor is needed. With Accessibility its wings fold away from status items, and from menus unless it covers them.
 @MainActor @Observable final class IslandPanels {
     static let shared = IslandPanels()
 
@@ -226,6 +305,14 @@ private struct IslandHost: View {
     @ObservationIgnored private var lastSong: String?
     @ObservationIgnored private var peekEnd: Task<Void, Never>?
     @ObservationIgnored private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    @ObservationIgnored private var menuTimer: Timer?
+    @ObservationIgnored private var menuReading = false
+    @ObservationIgnored private var menuGeneration = 0
+    @ObservationIgnored private var statusTimer: Timer?
+    @ObservationIgnored private var statusReading = false
+    @ObservationIgnored private var statusGeneration = 0
+    @ObservationIgnored private var statusReadAt: CFTimeInterval = -.infinity
+    @ObservationIgnored private let menuQueue = DispatchQueue(label: "navia.island.menubar", qos: .utility)
     #if DEBUG
     /// Check runs hold a mode without the pointer.
     var pinned: IslandMode? { didSet { updateOpen() } }
@@ -245,7 +332,8 @@ private struct IslandHost: View {
         #if DEBUG
         if let pinned { return pinned }
         #endif
-        return screen.hovering ? .open : peeking && !screen.fullScreen ? .peek : .rest
+        // a folded island doesn't peek, which would cover the menus and items it folded for.
+        return screen.hovering ? .open : peeking && !screen.fullScreen && !screen.place.folded ? .peek : .rest
     }
 
     func openNavia() {
@@ -297,7 +385,7 @@ private struct IslandHost: View {
     private func observe() {
         guard let shell else { return }
         withObservationTracking {
-            _ = (shell.islandShown, shell.islandDisplay, shell.islandFullScreen, shell.player.current?.id)
+            _ = (shell.islandShown, shell.islandDisplay, shell.islandFullScreen, shell.islandCoversMenus, AccessibilityAccess.shared.granted, shell.player.current?.id)
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.update()
@@ -352,6 +440,7 @@ private struct IslandHost: View {
 
     /// Only while an island can be seen, quicker while the pointer is near one.
     private func retime() {
+        syncMenuBar()
         let every = pollEvery
         guard every != timer?.timeInterval else { return }
         timer?.invalidate()
@@ -362,7 +451,13 @@ private struct IslandHost: View {
 
     private func tick() {
         let pointer = NSEvent.mouseLocation, now = CACurrentMediaTime()
-        for screen in screens.values { screen.track(pointer, mode: mode(screen), now: now) }
+        var entered = false
+        for screen in screens.values {
+            let mode = mode(screen)
+            if screen.readWindows(pointer, mode: mode, now: now) { entered = true }
+            screen.track(pointer, mode: mode, now: now)
+        }
+        if entered { readStatus(now: true) }
         updateOpen()
         retime()
     }
@@ -371,7 +466,7 @@ private struct IslandHost: View {
 
     /// A steady full screen costs one window list read a second, and only a change moves the panels.
     private func readFullScreen(force: Bool = false) {
-        let displays = screens.isEmpty ? [] : FullScreenWatch.displays()
+        let displays = screens.isEmpty ? [] : IslandWindowServer.fullScreenDisplays()
         if force || displays != fullScreenDisplays {
             fullScreenDisplays = displays
             let hover = shell?.islandFullScreen == .hover
@@ -389,6 +484,123 @@ private struct IslandHost: View {
         }
         updateOpen()
         retime()
+    }
+
+    // MARK: The menu bar
+
+    private var barScreens: [String: IslandScreen] { screens.filter { $0.value.watchesBar } }
+
+    private static var menuOwner: pid_t? {
+        NSWorkspace.shared.menuBarOwningApplication?.processIdentifier ?? (NSApp.isActive ? getpid() : nil)
+    }
+
+    /// covering the menus needs no measuring, only a status item folds the wings. not covering them needs Accessibility,
+    /// and without it, or a measurement in time, the wings stay folded.
+    private func syncMenuBar() {
+        let watched = barScreens
+        for screen in screens.values where !screen.watchesBar { screen.clearBar() }
+        syncStatus(watched)
+        guard !watched.isEmpty, shell?.islandCoversMenus == false else {
+            stopMenuTimer()
+            for screen in watched.values { screen.setMenuRoom(screen.openRoom) }
+            return
+        }
+        guard AccessibilityAccess.shared.granted else {
+            stopMenuTimer()
+            for screen in watched.values { screen.setMenuRoom(nil) }
+            return
+        }
+        guard menuTimer == nil else { return }
+        let timer = Timer(timeInterval: T.islandMenuEvery, repeats: true) { _ in MainActor.assumeIsolated { IslandPanels.shared.readMenuRoom() } }
+        timer.tolerance = T.islandMenuTolerance
+        RunLoop.main.add(timer, forMode: .common)
+        menuTimer = timer
+        readMenuRoom()
+    }
+
+    private func stopMenuTimer() {
+        menuTimer?.invalidate()
+        menuTimer = nil
+        menuGeneration += 1
+    }
+
+    /// the menus on show belong to the menu bar's owner, which isn't the frontmost app while an accessory app has focus.
+    private func readMenuRoom() {
+        guard menuTimer != nil, !menuReading else { return }
+        let watched = barScreens
+        guard let pid = Self.menuOwner else {
+            for screen in watched.values { screen.setMenuRoom(nil) }
+            return
+        }
+        menuReading = true
+        menuGeneration += 1
+        let generation = menuGeneration
+        let top = NSScreen.screens.first?.frame.maxY ?? 0, wait = T.islandMenuWait, readWait = T.islandMenuReadWait
+        let bars = watched.map { key, screen in (key, screen.place.menuBar, screen.panel.windowNumber) }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(T.islandMenuWait))
+            guard let self, self.menuReading, self.menuGeneration == generation else { return }
+            for screen in self.barScreens.values { screen.setMenuRoom(nil) }
+        }
+        menuQueue.async {
+            var rooms: [String: CGFloat?] = [:]
+            for (key, bar, window) in bars {
+                rooms[key] = bar.measuredRoom(owner: pid, top: top, skipping: window, wait: wait, readWait: readWait)
+            }
+            let measured = rooms
+            Task { @MainActor in IslandPanels.shared.menuMeasured(measured, pid: pid, generation: generation) }
+        }
+    }
+
+    private func menuMeasured(_ rooms: [String: CGFloat?], pid: pid_t, generation: Int) {
+        menuReading = false
+        guard menuTimer != nil else { return }
+        guard menuGeneration == generation, Self.menuOwner == pid else { readMenuRoom(); return }
+        for (key, room) in rooms { screens[key]?.setMenuRoom(room) }
+    }
+
+    /// on macOS 27 the status items share one bar window, so their slots come from Accessibility: quickly while the
+    /// pointer is on a menu bar, rarely otherwise.
+    private func syncStatus(_ watched: [String: IslandScreen]) {
+        guard #available(macOS 27, *), AccessibilityAccess.shared.granted, !watched.isEmpty else {
+            statusTimer?.invalidate()
+            statusTimer = nil
+            statusGeneration += 1
+            statusReadAt = -.infinity
+            for screen in screens.values { screen.setHostedItems([]) }
+            return
+        }
+        guard statusTimer == nil else { return }
+        let timer = Timer(timeInterval: T.islandMenuEvery, repeats: true) { _ in MainActor.assumeIsolated { IslandPanels.shared.readStatus() } }
+        timer.tolerance = T.islandMenuTolerance
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
+        readStatus(now: true)
+    }
+
+    /// `now`: the pointer just reached the wings, which can need a fresh slot.
+    private func readStatus(now: Bool = false) {
+        guard statusTimer != nil, !statusReading else { return }
+        let bars = barScreens.mapValues(\.place.menuBar)
+        guard !bars.isEmpty, let top = NSScreen.screens.first?.frame.maxY else { return }
+        let pointer = NSEvent.mouseLocation, wait = T.islandMenuWait, readWait = T.islandMenuReadWait
+        let near = bars.values.contains { $0.rect.insetBy(dx: 0, dy: -T.islandMenuBarReach).contains(pointer) }
+        let time = CACurrentMediaTime()
+        guard now || time - statusReadAt >= (near ? T.islandStatusNear : T.islandStatusFar) else { return }
+        statusReadAt = time
+        statusReading = true
+        statusGeneration += 1
+        let generation = statusGeneration
+        menuQueue.async {
+            let frames = IslandMenuBar.slots(on: bars, top: top, wait: wait, readWait: readWait)
+            Task { @MainActor in IslandPanels.shared.statusRead(frames, bars: bars, generation: generation) }
+        }
+    }
+
+    private func statusRead(_ frames: [String: [CGRect]], bars: [String: IslandMenuBar], generation: Int) {
+        statusReading = false
+        guard statusTimer != nil, statusGeneration == generation, barScreens.mapValues(\.place.menuBar) == bars else { return }
+        for (key, screen) in screens { screen.setHostedItems(frames[key] ?? []) }
     }
 
     private func updateOpen() {
@@ -428,6 +640,8 @@ private struct IslandHost: View {
 
     /// Now, and again once the screens report their new frames, which can lag the notice.
     private func screensChanged() {
+        menuGeneration += 1
+        statusGeneration += 1
         update()
         screensSettle?.cancel()
         screensSettle = Task { [weak self] in
@@ -454,7 +668,8 @@ private struct IslandHost: View {
     }
 
     func report() -> [String: Any] {
-        ["peeking": peeking, "away": away, "polling": timer?.timeInterval ?? 0,
+        ["peeking": peeking, "away": away, "polling": timer?.timeInterval ?? 0, "coversMenus": shell?.islandCoversMenus ?? true,
+         "accessibility": AccessibilityAccess.shared.granted, "menuTimer": menuTimer != nil, "statusTimer": statusTimer != nil,
          "islands": screens.map { key, screen in
              ["key": key, "camera": "\(screen.place.camera)", "mode": "\(mode(screen))", "seen": screen.seen, "fullScreen": screen.fullScreen, "away": screen.away, "onSpace": screen.panel.isOnActiveSpace, "concealed": screen.concealed, "alpha": screen.panel.alphaValue, "window": screen.panel.windowNumber,
               "panel": NSStringFromRect(screen.panel.frame), "want": NSStringFromRect(screen.place.panelFrame),

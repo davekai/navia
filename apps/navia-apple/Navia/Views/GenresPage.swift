@@ -10,7 +10,8 @@ struct GenresPage: View {
         let page = shell.library.genrePage
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         let rows = needle.isEmpty ? page.all : page.all.filter { $0.name.lowercased().contains(needle) }
-        PageFrame(shell: shell, nav: .none, title: L("Genres"), hasRight: !page.all.isEmpty, refresh: .library) {
+        let detail = page.all.isEmpty ? nil : needle.isEmpty ? Ln("{count} genre", "{count} genres", page.all.count) : Ln("{count} match", "{count} matches", rows.count)
+        PageFrame(shell: shell, nav: .none, title: L("Genres"), detail: detail, hasRight: !page.all.isEmpty, refresh: .library) {
             SearchPill(placeholder: L("Search Genres"), text: $query, accent: shell.theme.accent)
         } content: {
             PageScroll {

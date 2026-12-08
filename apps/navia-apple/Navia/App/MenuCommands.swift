@@ -74,7 +74,7 @@ struct NaviaCommands: Commands {
                 .keyboardShortcut("]", modifiers: .command)
                 .disabled(!shell.canGoForward)
             Divider()
-            ForEach(SidebarPages.top + SidebarPages.library, id: \.1) { page in
+            ForEach(SidebarPages.top + SidebarPages.library(favorites: shell.library.favoritesOn), id: \.1) { page in
                 let button = Button(page.1) { open(page.0) }
                 if page.0 == .browse() { button.keyboardShortcut("f", modifiers: .command) } else { button }
             }

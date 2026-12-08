@@ -211,7 +211,7 @@ struct GetInfoLayer: View {
         if a.songCount > 0 { fields.append(.text(L("Songs"), fmtInt(Int(a.songCount)))) }
         if !roles.isEmpty { fields.append(.text(roles.count > 1 ? L("Roles") : L("Role"), roles.joined(separator: ", "))) }
         if a.playCount > 0 { fields.append(.text(L("Plays"), fmtInt(Int(a.playCount)))) }
-        fields.append(.text(L("Favorite"), a.starred != nil ? L("Yes") : L("No")))
+        if shell.library.favoritesOn { fields.append(.text(L("Favorite"), a.starred != nil ? L("Yes") : L("No"))) }
         if let mb = a.musicBrainzId { fields.append(.code(L("MusicBrainz Artist"), mb)) }
         // The biography is only in the About sheet, so Get Info stays technical.
         return VStack(alignment: .leading, spacing: T.infoSectionGap) {
@@ -224,7 +224,7 @@ struct GetInfoLayer: View {
         if let plays { fields.append(.text(L("Plays"), plays > 0 ? fmtInt(Int(plays)) : L("Never played"))) }
         if let played, !fmtDate(played).isEmpty { fields.append(.text(L("Last Played"), fmtDate(played))) }
         if let added, !fmtDate(added).isEmpty { fields.append(.text(L("Added"), fmtDate(added))) }
-        fields.append(.text(L("Favorite"), favorite ? L("Yes") : L("No")))
+        if shell.library.favoritesOn { fields.append(.text(L("Favorite"), favorite ? L("Yes") : L("No"))) }
         return fields
     }
 

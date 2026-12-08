@@ -33,6 +33,7 @@ struct RootView: View {
             .onChange(of: geo.size) { _, _ in shell.popups.close() }
             .onChange(of: covered, initial: true) { _, on in PointerGate.covered = on }
             .onChange(of: shell.library.state == .ready && shell.connect == nil, initial: true) { _, _ in shell.considerSpotifyAsk() }
+            .onChange(of: shell.library.favoritesOn, initial: true) { _, on in if !on { shell.favoritesTurnedOff() } }
             .onChange(of: geo.size.width >= T.sidebarMinWindow, initial: true) { _, fits in shell.sidebarFits = fits }
         }
         .ignoresSafeArea()
@@ -43,7 +44,7 @@ struct RootView: View {
         }
         .environment(\.colorScheme, .dark)
         .foregroundStyle(T.t1.color)
-        .background { if !isSnapshot { WindowConfigurator(translucent: shell.translucencyActive, shell: shell) } }
+        .background { if !isSnapshot { WindowConfigurator(translucent: shell.translucencyActive || shell.systemBackdrop, shell: shell) } }
     }
 
     private func stage(width: CGFloat, window: CGSize, lead: CGFloat, under: CGFloat) -> some View {
@@ -210,8 +211,11 @@ struct RootView: View {
             Color.clear
         } else if shell.translucencyActive {
             WindowBlur(live: shell.windowShown).allowsHitTesting(false).overlay(T.windowTint.color)
+        } else if shell.systemBackdrop {
+            // the system's window background, which takes the wallpaper tint when that setting is on.
+            WindowBlur(live: shell.windowShown, material: .windowBackground, state: .followsWindowActiveState).allowsHitTesting(false)
         } else {
-            T.bg.color
+            Color.clear
         }
     }
 
@@ -240,12 +244,14 @@ private struct ColumnPin: Layout {
 
 struct WindowBlur: NSViewRepresentable {
     let live: Bool
+    var material = T.windowMaterial
+    var state = NSVisualEffectView.State.active
 
     func makeNSView(context: Context) -> WindowBlurView {
         let view = WindowBlurView()
-        view.material = T.windowMaterial
+        view.material = material
         view.blendingMode = .behindWindow
-        view.state = .active
+        view.state = state
         view.live = live
         return view
     }

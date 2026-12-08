@@ -273,6 +273,7 @@ enum T {
     static var checkboxR: CGFloat { rXS }
     static var checkboxGlyph: CGFloat { px(13) }
     static var settingsChoiceW: CGFloat { px(240) }
+    static var settingsGrantedMark: CGFloat { px(16) }
     /// a hovered link's underline and its gap below the baseline.
     static var linkUnderline: CGFloat { px(1) }
     static var linkUnderlineGap: CGFloat { px(2) }
@@ -898,6 +899,14 @@ enum T {
     static var qualityBarText: CGFloat { displayText(11.5) }
     static var modeBadgeText: CGFloat { displayText(9.5) }
     static var topResultName: CGFloat { displayText(24) }
+    static var topResultArt: CGFloat { px(54) }
+    static var topResultArtGap: CGFloat { px(14) }
+    /// the top result card's top and leading padding.
+    static var topResultInset: CGFloat { px(16) }
+    static var topResultInsetEnd: CGFloat { px(24) }
+    /// the top result card's bottom padding, the gap under its header and between its buttons.
+    static var topResultSpace: CGFloat { px(12) }
+    static let topResultSongs = 6
 
     static var rSM: CGFloat { px(8) }
     static var rMD: CGFloat { px(12) }
@@ -1121,6 +1130,20 @@ enum T {
     static let islandOverviewFade = 0.14
     static let islandProbeSmall: CGFloat = 2
     static let islandProbeLarge: CGFloat = 40
+    /// menu bar room: how often (seconds) the menus are measured, how long a measurement and one read in it may take
+    /// before the island folds. status item slots are read at most every `islandStatusNear` while the pointer is on a
+    /// menu bar, else every `islandStatusFar`, and the window list every `islandStatusWindows` while the pointer is on the wings.
+    static let islandMenuEvery = 1.0
+    static let islandMenuWait = 0.3
+    static let islandMenuReadWait = 0.05
+    static let islandStatusNear = 0.25
+    static let islandStatusFar = 5.0
+    static let islandStatusWindows = 0.5
+    static let islandMenuTolerance = 0.2
+    /// how close (points) under the menu bar counts as on it.
+    static let islandMenuBarReach: CGFloat = 8
+    /// seconds after the system says the Accessibility list changed before the permission reads back new.
+    static let accessibilitySettle = 0.5
     static var islandSpring: Animation? { Motion.isReduced ? nil : .spring(response: 0.42, dampingFraction: 0.82) }
     static let islandFill = RGBA(0, 0, 0)
     static let islandGlowBlur: CGFloat = 16

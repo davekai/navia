@@ -115,7 +115,9 @@ private struct AlbumHeader: View {
             }
             ActionRow(spacing: T.px(8)) {
                 PlayActions(songs: tracks, shell: shell) {
-                    IconButton(symbol: "heart", label: L("Favorite"), active: current.isFavorite, inGlass: true, pop: true) { library.toggleFavorite(album: album.id) }
+                    if library.favoritesOn {
+                        IconButton(symbol: "heart", label: L("Favorite"), active: current.isFavorite, inGlass: true, pop: true) { library.toggleFavorite(album: album.id) }
+                    }
                     DownloadToggle(kind: .album, id: album.id, name: album.name, hasSongs: !tracks.isEmpty, shell: shell)
                     MenuIconButton(symbol: "ellipsis", label: L("More")) {
                         [MenuEntry(title: L("Add to Queue"), enabled: !tracks.isEmpty) { tracks.forEach { shell.player.addToQueue($0) }; RowFlash.shared.flash(tracks.map(\.id)) },
@@ -129,7 +131,7 @@ private struct AlbumHeader: View {
                     MenuIconButton(symbol: "rectangle.split.2x1", label: L("Columns"), size: T.px(16)) { AlbumColumn.menu(deezer: shell.deezerChoice == true) }
                 }
                 GlassGroup {
-                    SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter songs"), options: SongFilter.allCases, title: \.label, current: songs.filter) { songs.filter = $0 }
+                    SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter songs"), options: SongFilter.offered(favorites: shell.library.favoritesOn), title: \.label, current: songs.filter) { songs.filter = $0 }
                 }
                 SearchPill(placeholder: L("Search Album"), text: Binding(get: { songs.query }, set: { songs.query = $0 }), accent: shell.theme.accent)
             }

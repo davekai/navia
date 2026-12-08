@@ -66,6 +66,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         didSet { if let connected, connected != oldValue { core?.setOnline(online: connected) } }
     }
     private(set) var synced: SyncedDownloads?
+    /// the server lets this user favorite. its hearts, Liked Songs and the Favorites filters hide when it doesn't.
+    private(set) var favoritesOn = true
+    /// the server keeps what its players play. sharing hides when it doesn't.
+    private(set) var nowPlayingOn = true
     private var syncFailed = false
     /// refreshed on each `syncMeter` event.
     private(set) var syncProgress: SyncProgressRow?
@@ -215,6 +219,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         sources.onChange = { [weak self] in self?.playlistChanged() }
         self.sources = sources
         let spotify = SpotifyAccountModel(core: opened, sources: sources)
+        spotify.favoritesOn = favoritesOn
         spotify.onFavorites = { [weak self] in self?.loadFavorites() }
         self.spotify = spotify
         let notRecommended = NotRecommendedModel(core: opened)
@@ -405,6 +410,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     private func loadFavorites() {
         guard let core else { return }
+        favoritesOn = !core.favoritesOff()
+        nowPlayingOn = !core.nowPlayingOff()
+        spotify?.favoritesOn = favoritesOn
         let collection = collection
         let local = localStars
         Task.detached(priority: .utility) {
@@ -1224,7 +1232,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
 
     func searchResults(_ query: String, sort: SearchSort, favoritesOnly: Bool, limit: Int?) async -> SearchResults {
-        guard let core else { return SearchResults(topArtist: nil, topArtistSongs: [], artists: [], albums: [], songs: []) }
+        guard let core else { return SearchResults(top: nil, topSongs: [], artists: [], albums: [], songs: []) }
         let perKind = limit ?? 20
         let found = await Task.detached(priority: .userInitiated) {
             let found = core.search(query: query, limitPerKind: UInt32(perKind))
@@ -1239,7 +1247,17 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         var albums = found.1.map(applied)
         var songs = found.2.map { collection.apply($0) }
         var playlists: [PlaylistRow] = []
+        let top: (item: RecentItem, favorite: Bool)? = switch found.3 {
+        case .artist: artists.first.map { (.artist($0), $0.isFavorite) }
+        case .album: albums.first.map { (.album($0), $0.isFavorite) }
+        case .song: songs.first.map { (.song($0), $0.isFavorite) }
+        default: nil
+        }
+        let shownTop = top.flatMap { !favoritesOnly || $0.favorite ? $0.item : nil }
+        var topSongs: [SongRow] = []
+        if case .album(let album) = shownTop { topSongs = albumSongsNow(id: album.id) }
         if favoritesOnly {
+            topSongs = topSongs.filter(\.isFavorite)
             artists = artists.filter(\.isFavorite)
             albums = albums.filter(\.isFavorite)
             songs = songs.filter(\.isFavorite)
@@ -1258,8 +1276,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         case .year: albums.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .relevance: break
         }
-        // The top result is an artist only when an artist is the best match overall.
-        return SearchResults(topArtist: found.3 == .artist ? artists.first : nil, topArtistSongs: [], artists: artists, albums: albums, songs: limit == nil ? Array(songs.prefix(12)) : songs, playlists: playlists, full: full)
+        return SearchResults(top: shownTop, topSongs: topSongs, artists: artists, albums: albums, songs: limit == nil ? Array(songs.prefix(12)) : songs, playlists: playlists, full: full)
     }
 
 
@@ -1362,6 +1379,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     /// Stars change on the server, so they wait while offline. Explains why instead of doing nothing.
     private func starsAvailable() -> Bool {
+        guard favoritesOn else { return false }
         guard isOffline else { return true }
         onNotice?(L("Favorites need the server. Try again when you're back online."))
         return false
@@ -1494,6 +1512,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     var canChangePlaylistImages: Bool { core?.canChangePlaylistImages() ?? false }
     var canSaveSmartPlaylists: Bool { core?.canSaveSmartPlaylists() ?? true }
+    var starRatingsOff: Bool { core?.starRatingsOff() ?? false }
 
     func setPlaylistImage(id: String, path: String) async -> String? {
         guard let core else { return L("Changing a cover needs the server.") }

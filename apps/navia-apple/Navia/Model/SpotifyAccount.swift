@@ -128,6 +128,10 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     private(set) var syncing: Set<String> = []
     private(set) var problems: [String: String] = [:]
     private(set) var likedMode: ImportMode?
+    /// the server has favorites on. without them Liked Songs has nothing to merge into.
+    var favoritesOn = true {
+        didSet { if favoritesOn != oldValue { readLikedMode() } }
+    }
     @ObservationIgnored var onFavorites: () -> Void = {}
     private(set) var editable: Set<String>?
     private(set) var rowsRevision = 0
@@ -184,7 +188,7 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     }
 
     var isOn: Bool { state == .on }
-    var offersLiked: Bool { isOn || likedMode != nil }
+    var offersLiked: Bool { favoritesOn && (isOn || likedMode != nil) }
     var isBusy: Bool { busyUntil.map { $0 > .now } ?? false }
 
     var busyText: String? {
@@ -255,7 +259,7 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
             if account == nil { await loadAccount() }
             let me = account?.id
             var out: [AccountPlaylistInfo] = []
-            if let liked = lib.likedSongs {
+            if favoritesOn, let liked = lib.likedSongs {
                 out.append(AccountPlaylistInfo(id: Self.likedID, name: L("Liked Songs"), kind: .liked, owner: account?.name ?? "", picture: nil, count: Int(liked)))
             }
             editable = Set(lib.playlists.filter(\.editable).map(\.id))

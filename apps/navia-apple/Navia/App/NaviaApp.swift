@@ -16,8 +16,10 @@ struct NaviaApp: App {
         _ = LowPower.shared
     }
 
+    static let mainWindowID = "main"
+
     var body: some Scene {
-        Window("Navia", id: "main") {
+        Window("Navia", id: Self.mainWindowID) {
             RootView(shell: shell)
                 .frame(minWidth: T.windowMinW, minHeight: T.windowMinH - shell.titleAreaH)
                 #if DEBUG
@@ -38,9 +40,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// Closing the window quits Navia, but not while the mini player hides it, since AppKit counts an ordered-out
-    /// window as closed.
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !MiniPlayer.shared.isOpen }
+    /// closing the main window quits Navia, but not while the mini player stands in for it.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closing = ObjectIdentifier(note.object as AnyObject)
+            MainActor.assumeIsolated {
+                guard let main = MiniPlayer.shared.mainWindow, ObjectIdentifier(main) == closing else { return }
+                if MiniPlayer.shared.isOpen { MiniPlayer.shared.mainClosed(); return }
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    /// AppKit counts an ordered-out window as closed, so the island hiding in full screen would quit Navia.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 /// Handles a double-click on the top bar's empty space or the sidebar header the way the system's title bar
@@ -135,6 +148,7 @@ struct WindowConfigurator: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = ConfiguringView()
+        MiniPlayer.shared.openMain = context.environment.openWindow
         view.shell = shell
         view.translucent = translucent
         return view
@@ -285,7 +299,8 @@ struct WindowConfigurator: NSViewRepresentable {
             window.invalidateShadow()
         }
 
-        private var background: NSColor { translucent ? .clear : T.bg.ns }
+        /// the system's window background takes the wallpaper tint when that setting is on.
+        private var background: NSColor { translucent ? .clear : .windowBackgroundColor }
 
         private func noteTitleArea(of window: NSWindow) {
             let titleArea = window.frame.height - window.contentLayoutRect.height

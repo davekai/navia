@@ -5,7 +5,7 @@ struct SearchPage: View {
     let shell: ShellModel
     @State private var sort: SearchSort = .relevance
     @State private var descending = false
-    @PageState("favoritesOnly") private var favoritesOnly = false
+    @PageState("favoritesOnly") private var favoritesPicked = false
     @PageState("scope") private var scope = L("All Results")
     @State private var results: SearchResults?
     @State private var resultsFor: SearchKey?
@@ -14,6 +14,13 @@ struct SearchPage: View {
     @State private var grown = Grown()
     @Environment(\.pageContext.gutter) private var gutter
     @Environment(\.isSnapshot) private var isSnapshot
+    @Environment(\.pageInk) private var ink
+
+    /// only while the server has favorites on.
+    private var favoritesOnly: Bool {
+        get { favoritesPicked && shell.library.favoritesOn }
+        nonmutating set { favoritesPicked = newValue }
+    }
 
     private let scopes = [L("All Results"), L("Artists"), L("Albums"), L("Songs"), L("Playlists")]
     private var allResults: Bool { scope == L("All Results") }
@@ -72,8 +79,10 @@ struct SearchPage: View {
         PageFrame(shell: shell, nav: .search, hasRight: true) {
             GlassGroup {
                 sortButton
-                GlassDivider()
-                MenuIconButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), size: T.px(16)) { filterEntries }
+                if shell.library.favoritesOn {
+                    GlassDivider()
+                    MenuIconButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), size: T.px(16)) { filterEntries }
+                }
             }
             .opacity(searching ? 1 : 0)
             .animation(T.ease(T.pageFade), value: searching)
@@ -99,7 +108,7 @@ struct SearchPage: View {
 
     private func ordered(_ r: SearchResults) -> SearchResults {
         guard sort.hasDirection, descending != sort.startsDescending else { return r }
-        return SearchResults(topArtist: r.topArtist, topArtistSongs: r.topArtistSongs, artists: r.artists, albums: r.albums.reversed(), songs: r.songs,
+        return SearchResults(top: r.top, topSongs: r.topSongs, artists: r.artists, albums: r.albums.reversed(), songs: r.songs,
                              playlists: sort == .name ? r.playlists.reversed() : r.playlists, full: r.full)
     }
 
@@ -226,10 +235,14 @@ struct SearchPage: View {
 
     /// `settled` is false while a newer search is running, so "No results" never shows for a query not yet asked.
     private func resultsView(_ results: SearchResults, settled: Bool) -> some View {
-        let top = results.topArtist
-        let topSongs = top.map { shell.library.topSongs(for: $0) } ?? results.topArtistSongs
-        let showTop = top != nil && allResults
-        let inCard = Set(showTop ? topSongs.prefix(6).map(\.id) : [])
+        let top = allResults ? results.top : nil
+        let topSongs: [SongRow] = switch top {
+        case .artist(let artist)?: shell.library.topSongs(for: artist)
+        default: results.topSongs
+        }
+        let showTop = top != nil
+        var inCard = Set(topSongs.prefix(T.topResultSongs).map(\.id))
+        if case .song(let song)? = top { inCard.insert(song.id) }
         let songs = results.songs.filter { !inCard.contains($0.id) }
         let showSongs = show(L("Songs")) && !songs.isEmpty
         let showArtists = show(L("Artists")) && !results.artists.isEmpty
@@ -240,7 +253,7 @@ struct SearchPage: View {
         let online = favoritesOnly || onlinePending ? [] : online.playlists
         let showOnline = show(L("Playlists")) && (onlinePending || !online.isEmpty)
         let nothing = !showTop && !showSongs && !showArtists && !showAlbums && !showPlaylists && !showOnline
-        let has = [L("Artists"): top != nil || !results.artists.isEmpty, L("Albums"): !(results.albums.isEmpty && upcoming.isEmpty),
+        let has = [L("Artists"): !results.artists.isEmpty, L("Albums"): !(results.albums.isEmpty && upcoming.isEmpty),
                    L("Songs"): !results.songs.isEmpty, L("Playlists"): !results.playlists.isEmpty || !online.isEmpty]
         let listed = scopes.filter { $0 == L("All Results") || $0 == scope || has[$0] == true }
         return PageScroll(keep: "results-\(scope)", row: {
@@ -358,56 +371,90 @@ struct SearchPage: View {
                      menu: { PublicPlaylistMenu.entries(found, shell: shell) }) { shell.go(.publicPlaylist(found.id)) }
     }
 
-    private func topResult(_ top: ArtistRow, songs: [SongRow]) -> some View {
-        let library = shell.library
-        let radio = library.similarSongs(for: top)
+    private func topResult(_ top: RecentItem, songs: [SongRow]) -> some View {
+        let shown = Array(songs.prefix(T.topResultSongs))
+        let playable: [SongRow] = if case .song(let song) = top { [song] } else { songs }
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: T.px(14)) {
-                Button { opened(.artist(top)); shell.go(.artist(top.id)) } label: {
-                    HStack(spacing: T.px(14)) {
-                        ArtworkView(url: top.photoURL, kind: .artist, size: .square(T.px(54)))
-                            .clipShape(Circle())
-                        Text(top.name).font(.navia(T.topResultName, .semibold))
+            HStack(spacing: T.topResultSpace) {
+                Button { openTop(top) } label: {
+                    HStack(spacing: T.topResultArtGap) {
+                        topArt(top)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(top.name).font(.navia(T.topResultName, .semibold)).lineLimit(1).fullTextHelp(top.name)
+                            if top.kind != .artist {
+                                Text(top.line).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(1)
+                            }
+                        }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .rightClickMenu { ArtistMenu.entries(top, shell: shell) }
+                .rightClickMenu { topMenu(top, toolbar: false) }
                 Spacer(minLength: 0)
                 GlassGroup {
-                    Button { shell.player.play(songs, at: 0, shuffle: false) } label: {
-                        HStack(spacing: T.px(9)) {
-                            Image(systemName: "play.fill").font(.system(size: T.px(16)))
-                            Text(L("Play")).font(.navia(T.textMD, .medium))
-                        }
-                        .padding(.leading, T.px(13)).padding(.trailing, T.px(12))
-                        .frame(height: T.iconButtonH).contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(songs.isEmpty)
-                    .opacity(songs.isEmpty ? T.disabledOpacity : 1)
+                    TextPillButton(symbol: "play.fill", title: L("Play"), disabled: playable.isEmpty) { playTop(top, songs: playable) }
                 }
                 GlassGroup {
-                    MenuIconButton(symbol: "ellipsis", label: L("More")) {
-                        [MenuEntry(title: L("Go to Artist")) { shell.go(.artist(top.id)) },
-                         MenuEntry(title: L("Artist Radio"), enabled: !radio.isEmpty) { shell.startArtistRadio(top) }]
-                        + [shell.notRecommendedEntry(artist: top)].compactMap { $0 }
-                        + [shell.shareEntry(artist: top),
-                           SongMenu.info(.artist(top.id), shell: shell)]
-                    }
+                    MenuIconButton(symbol: "ellipsis", label: L("More")) { topMenu(top, toolbar: true) }
                 }
             }
-            .padding(.leading, T.px(16))
-            .padding(.trailing, T.px(24))
-            .padding(.bottom, T.px(12))
-            if !songs.isEmpty {
-                SongColumnsView(songs: Array(songs.prefix(6)), shell: shell, gutter: T.px(12), playsAlone: true, played: { opened(.song($0)) })
+            .padding(.leading, T.topResultInset)
+            .padding(.trailing, T.topResultInsetEnd)
+            .padding(.bottom, shown.isEmpty ? 0 : T.topResultSpace)
+            if !shown.isEmpty {
+                SongColumnsView(songs: shown, shell: shell, gutter: T.topResultSpace, playsAlone: true, played: { opened(.song($0)) })
             }
         }
-        .padding(.top, T.px(16))
-        .padding(.bottom, T.px(12))
+        .padding(.top, T.topResultInset)
+        .padding(.bottom, T.topResultSpace)
         .background(T.panel2.color, in: RoundedRectangle(cornerRadius: T.rLG, style: .continuous))
         .padding(.horizontal, T.gutter)
+    }
+
+    @ViewBuilder private func topArt(_ top: RecentItem) -> some View {
+        if case .artist(let artist) = top {
+            ArtworkView(url: artist.photoURL, kind: .artist, size: .square(T.topResultArt))
+                .clipShape(Circle())
+        } else {
+            let shape = RoundedRectangle(cornerRadius: T.rSM, style: .continuous)
+            ArtworkView(url: top.artworkURL, size: .square(T.topResultArt))
+                .clipShape(shape)
+        }
+    }
+
+    private func openTop(_ top: RecentItem) {
+        opened(top)
+        switch top {
+        case .artist(let artist): shell.go(.artist(artist.id))
+        case .album(let album): shell.go(.album(album.id))
+        case .song(let song): shell.playAlone(song)
+        default: break
+        }
+    }
+
+    private func playTop(_ top: RecentItem, songs: [SongRow]) {
+        if case .song(let song) = top {
+            opened(top)
+            shell.playAlone(song)
+        } else {
+            shell.player.play(songs, at: 0, shuffle: false)
+        }
+    }
+
+    /// the "…" button's artist menu is the short one, a right-click gets the artist's full menu.
+    private func topMenu(_ top: RecentItem, toolbar: Bool) -> [MenuEntry] {
+        switch top {
+        case .artist(let artist) where !toolbar: ArtistMenu.entries(artist, shell: shell)
+        case .artist(let artist):
+            [MenuEntry(title: L("Go to Artist")) { shell.go(.artist(artist.id)) },
+             MenuEntry(title: L("Artist Radio"), enabled: !shell.library.similarSongs(for: artist).isEmpty) { shell.startArtistRadio(artist) }]
+            + [shell.notRecommendedEntry(artist: artist)].compactMap { $0 }
+            + [shell.shareEntry(artist: artist),
+               SongMenu.info(.artist(artist.id), shell: shell)]
+        case .album(let album): AlbumMenu.entries(album, shell: shell)
+        case .song(let song): SongMenu.single(song, shell: shell, play: { playTop(top, songs: [song]) })
+        default: []
+        }
     }
 }
 

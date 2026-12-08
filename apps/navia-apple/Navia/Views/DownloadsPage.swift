@@ -20,7 +20,7 @@ struct DownloadsPage: View {
 
     @ViewBuilder private var content: some View {
         if let entries {
-            if entries.isEmpty && (shell.library.synced?.rows.isEmpty ?? true) {
+            if entries.isEmpty && kept.isEmpty {
                 EmptyStateView(title: L("No downloads yet"), hint: L("Choose Download in the menu of a song, album or playlist to play it offline."))
             } else {
                 list(entries)
@@ -40,7 +40,6 @@ struct DownloadsPage: View {
                 Spacer(minLength: 0)
                 ActionButton(title: L("Clear All"), symbol: "trash") { confirmClear(entries, total: total) }
             }
-            let kept = shell.library.synced?.rows ?? []
             let own = entries.filter { singles.contains($0.song.id) }
             if !kept.isEmpty {
                 VStack(alignment: .leading, spacing: T.px(6)) {
@@ -73,14 +72,24 @@ struct DownloadsPage: View {
         .frame(maxWidth: .infinity)
     }
 
+    /// kept Liked Songs stays on disk while the server has favorites off, unlisted until they're back.
+    private var kept: [SyncedDownloads.Row] {
+        (shell.library.synced?.rows ?? []).filter { shell.library.favoritesOn || $0.kind != .liked }
+    }
+
     private func confirmClear(_ entries: [DownloadEntry], total: Int64) {
+        // a hidden Liked Songs and its songs stay while the server has favorites off.
+        let keepLiked = !shell.library.favoritesOn
+        let liked = keepLiked ? shell.library.synced?.likedIDs() ?? [] : []
+        let entries = entries.filter { !liked.contains($0.song.id) }
+        let total = entries.reduce(Int64(0)) { $0 + $1.bytes }
         let songs = entries.map(\.song)
-        let kept = shell.library.synced?.rows.count ?? 0
+        let kept = self.kept.count
         var message = L("{songs} and {size} will be removed from this device. Nothing changes on the server.", ["songs": countLabel(entries.count), "size": formatSize(total)])
         if kept > 0 { message += " " + Ln("{count} playlist or album stops downloading.", "{count} playlists and albums stop downloading.", kept) }
         shell.confirm(ConfirmRequest(title: L("Clear all downloads?"), message: message, confirmTitle: L("Clear All")) { [library = shell.library] in
             // Kept playlists and albums stop too, so nothing downloads again.
-            if let synced = library.synced { synced.clearAll() } else { library.setDownloaded(songs: songs, false) }
+            if let synced = library.synced { synced.clearAll(keepLiked: keepLiked) } else { library.setDownloaded(songs: songs, false) }
         })
     }
 

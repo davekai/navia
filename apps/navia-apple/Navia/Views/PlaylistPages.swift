@@ -313,7 +313,7 @@ private struct PlaylistHeader: View {
                     GlassGroup {
                         SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: SongSort.playlistSorts, title: \.label, current: songs.sort, descending: sortDirection(songs.sort.hasDirection, get: { songs.descending }, set: { songs.descending = $0 })) { songs.sort = $0 }
                         GlassDivider()
-                        SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), options: SongFilter.allCases, title: \.label, current: songs.filter) { songs.filter = $0 }
+                        SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), options: SongFilter.offered(favorites: shell.library.favoritesOn), title: \.label, current: songs.filter) { songs.filter = $0 }
                     }
                     SearchPill(placeholder: L("Search Playlist"), text: Binding(get: { songs.query }, set: { songs.query = $0 }), accent: shell.theme.accent)
                 }

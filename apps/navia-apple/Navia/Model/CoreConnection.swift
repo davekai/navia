@@ -89,7 +89,22 @@ enum AccountPrefs {
     /// Call when a login becomes active. The first account ever signed in takes over state saved before accounts existed.
     static func activate(_ login: CoreLogin?) {
         current = login.map { accountKey(serverUrl: $0.url, username: $0.user) } ?? ""
-        if login != nil { migrateLegacyState() }
+        if login != nil {
+            migrateLegacyState()
+            migrateSpotifyStep()
+        }
+    }
+
+    /// whether the active account was shown the first-run connect step.
+    static let spotifyStepAsked = "spotifyStepAsked"
+
+    /// an install from before per-account asks: the account active now was asked if the old flag says true.
+    private static func migrateSpotifyStep() {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: spotifyStepAsked) != nil, !CoreMode.isTestRun else { return }
+        let asked = defaults.bool(forKey: spotifyStepAsked)
+        defaults.removeObject(forKey: spotifyStepAsked)
+        if asked { defaults.set(true, forKey: key(spotifyStepAsked)) }
     }
 
     /// The `UserDefaults` key for `name` under the active account.

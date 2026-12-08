@@ -480,7 +480,7 @@ import NaviaCoreFFI
         let top = artists.first
         let topRows = top.map { self.topSongs(for: $0) } ?? []
         let lists = favoritesOnly ? [] : playlists.filter { $0.name.lowercased().contains(needle) }.compactMap { playlist(id: $0.id) }
-        let results = SearchResults(topArtist: top, topArtistSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(20)), songs: Array(songs),
+        let results = SearchResults(top: top.map(RecentItem.artist), topSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(20)), songs: Array(songs),
                                     playlists: sort == .name ? lists.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : lists)
         lastSearch = (key, results, collection.revision)
         return results
@@ -495,6 +495,9 @@ import NaviaCoreFFI
     func createPlaylist(name: String, songs: [SongRow]) async throws -> String? { throw CoreCreateError.noServer }
     var canChangePlaylistImages: Bool { false }
     var canSaveSmartPlaylists: Bool { true }
+    var starRatingsOff: Bool { false }
+    var favoritesOn: Bool { true }
+    var nowPlayingOn: Bool { true }
     func setPlaylistImage(id: String, path: String) async -> String? { "Changing a cover needs the server." }
     func removePlaylistImage(id: String) async -> String? { "Changing a cover needs the server." }
     func updatePlaylistDetails(id: String, name: String?, comment: String?, isPublic: Bool?) async -> String? { L("Editing a playlist needs the server.") }
@@ -719,6 +722,8 @@ import NaviaCoreFFI
     func seek(to seconds: Double) {
         position = min(Double(current?.duration ?? 0), max(0, seconds))
     }
+
+    var favoritesOn: Bool { true }
 
     func toggleFavorite() {
         guard station == nil, let id = current?.id else { return }

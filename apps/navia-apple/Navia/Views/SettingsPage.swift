@@ -94,7 +94,9 @@ struct SettingsPage: View {
                 }
             }
             SettingsRow(label: L("Use Deezer and ListenBrainz for recommendations"),
-                        hint: L("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")) {
+                        hint: shell.player.autoplayEnabled && shell.player.autoplayMode == .navia
+                            ? L("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
+                            : L("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.deezerChoice == true }, set: { shell.setDeezerChoice($0) }), accent: theme.accent, label: L("Use Deezer and ListenBrainz for recommendations"))
             }
             NotRecommendedSettingsRow(shell: shell)
@@ -191,7 +193,27 @@ struct SettingsPage: View {
                     shell.islandDisplay = islandDisplayChoices.first { $0.id == key } ?? .automatic
                 }
             }
+            GatedSettingsRow(label: L("Cover menus"), hint: coverMenusHint, blocked: needsIsland) { _ in
+                ToggleSwitch(isOn: Binding(get: { shell.islandCoversMenus }, set: { shell.islandCoversMenus = $0 }), accent: theme.accent, label: L("Cover menus"))
+            }
+            GatedSettingsRow(label: L("Accessibility"), hint: access.granted ? L("Allowed. The island folds away from menu bar items under it.")
+                                                                              : L("Lets the island fold away from menu bar items under it."), blocked: needsIsland) { _ in
+                if access.granted {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: T.settingsGrantedMark)).foregroundStyle(theme.accentSoft.color)
+                        .accessibilityLabel(L("Allowed"))
+                } else {
+                    ActionButton(title: access.asked ? L("Open System Settings") : L("Allow"), compact: true) { access.request() }
+                }
+            }
+            .onAppear { access.refresh() }
         }
+    }
+
+    private var access: AccessibilityAccess { .shared }
+
+    private var coverMenusHint: String {
+        if !shell.islandCoversMenus, !access.granted { return L("Needs Accessibility to find the menus. Until then the resting island stays folded to the camera.") }
+        return L("The resting island covers the menus beside the camera. Off, it folds to the camera where they would sit under it.")
     }
 
     private var islandDisplayChoices: [IslandDisplay] {
@@ -238,8 +260,8 @@ struct SettingsPage: View {
     // MARK: Library
 
     private var library: some View {
-        SettingsSection(title: L("Library")) {
-            SettingsRow(label: L("Server"), hint: serverHint) {
+        SettingsSection(title: L("Server")) {
+            SettingsRow(label: L("Account"), hint: serverHint) {
                 HStack(spacing: T.px(10)) {
                     ActionButton(title: L("Change Server"), compact: true, enabled: canChangeServer) { shell.openChangeServer() }
                     ActionButton(title: L("Sign Out"), compact: true, enabled: canChangeServer) { shell.requestSignOut() }
@@ -317,11 +339,14 @@ struct SettingsPage: View {
             SettingsRow(label: L("Private Mode"), hint: L("Plays aren't counted or sent to scrobbling, others on the server can't see what you're playing, and Discord status is hidden.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.player.privateMode }, set: { shell.player.privateMode = $0 }), accent: theme.accent, label: L("Private Mode"))
             }
-            GatedSettingsRow(label: L("Share what I'm playing"), hint: L(shareHint), blocked: settingsNeeds(!shell.player.privateMode, L("Paused while Private mode is on."))) { _ in
-                ToggleSwitch(isOn: Binding(get: { shell.player.shareListening }, set: { shell.player.shareListening = $0 }), accent: theme.accent, label: L("Share what I'm playing"))
+            // sharing needs the server's now playing.
+            if shell.library.nowPlayingOn {
+                GatedSettingsRow(label: L("Share what I'm playing"), hint: L(shareHint), blocked: settingsNeeds(!shell.player.privateMode, L("Paused while Private mode is on."))) { _ in
+                    ToggleSwitch(isOn: Binding(get: { shell.player.shareListening }, set: { shell.player.shareListening = $0 }), accent: theme.accent, label: L("Share what I'm playing"))
+                }
             }
             // Only while sharing and not private.
-            if shell.player.shareListening, !shell.player.privateMode, let listen = shell.player.listen {
+            if shell.library.nowPlayingOn, shell.player.shareListening, !shell.player.privateMode, let listen = shell.player.listen {
                 SettingsRow(label: L("Let listeners control playback"), hint: L(controlHint)) {
                     ToggleSwitch(isOn: Binding(get: { listen.listenersControl }, set: { listen.listenersControl = $0 }), accent: theme.accent, label: L("Let listeners control playback"))
                 }

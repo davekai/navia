@@ -372,6 +372,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
             UserDefaults.standard.set(outputDevice, forKey: "outputDevice")
             player.setOutputDevice(outputDevice)
             airplay.outputChanged(outputDevice)
+            applyEqualizer()
         }
     }
     var airplay: AirPlayModel { .shared }
@@ -379,9 +380,14 @@ enum PlayerView: String { case lyrics, artwork, queue }
     private(set) var outputOptions: [(id: String, name: String)] = []
     @ObservationIgnored private var outputsLoaded = false
     @ObservationIgnored private var outputsLoading = false
+    /// a change that came while the list was being read, so it's read once more.
+    @ObservationIgnored private var outputsChanged = false
+    /// rereads the list as devices come and go, so the equalizer follows the output that plays.
+    @ObservationIgnored private var outputWatch: OutputDevicesWatch?
 
     /// `refresh` reads the list again, for a device plugged in since.
     func loadOutputs(refresh: Bool = false) {
+        if outputsLoading, refresh { outputsChanged = true }
         guard !outputsLoading, refresh || !outputsLoaded else { return }
         outputsLoading = true
         let sample = CoreMode.useSample
@@ -391,6 +397,11 @@ enum PlayerView: String { case lyrics, artwork, queue }
                 self?.outputsLoading = false
                 self?.outputsLoaded = true
                 self?.outputOptions = list
+                self?.applyEqualizer()
+                if self?.outputsChanged == true {
+                    self?.outputsChanged = false
+                    self?.loadOutputs(refresh: true)
+                }
             }
         }
     }
@@ -443,7 +454,13 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     /// bypass when it's off.
     func applyEqualizer() {
-        player.applyEqualizer(equalizer.state.plan(for: outputDevice ?? eqOutputDefault, sampleMode: CoreMode.useSample))
+        player.applyEqualizer(equalizer.state.plan(for: playingOutput, sampleMode: CoreMode.useSample))
+    }
+
+    /// a chosen output that's unplugged plays on the system default, so that's the profile heard.
+    private var playingOutput: String {
+        guard let device = outputDevice, !outputsLoaded || outputOptions.contains(where: { $0.id == device }) else { return eqOutputDefault }
+        return device
     }
 
     /// A short message over the page. It clears itself, and hovering keeps it.
@@ -641,6 +658,8 @@ enum PlayerView: String { case lyrics, artwork, queue }
     var islandGlow: Bool { didSet { UserDefaults.standard.set(islandGlow, forKey: "islandGlow") } }
     var islandFullScreen: IslandFullScreen { didSet { UserDefaults.standard.set(islandFullScreen.rawValue, forKey: "islandFullScreen") } }
     var islandDisplay: IslandDisplay { didSet { UserDefaults.standard.set(islandDisplay.key, forKey: "islandDisplay") } }
+    /// off, the resting island folds to the camera where the front app's menus would sit under it.
+    var islandCoversMenus: Bool { didSet { UserDefaults.standard.set(islandCoversMenus, forKey: "islandCoversMenus") } }
 
     /// While the island is open the player's views stay live for its lyric and progress.
     private(set) var islandOpen = false
@@ -655,6 +674,8 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     /// in full screen there is no desktop behind the window.
     var translucencyActive: Bool { windowTranslucency && !systemReduceTransparency && !inFullScreen }
+    /// full screen has no desktop behind it, so the window keeps the plain system color there.
+    var systemBackdrop: Bool { !translucencyActive && !inFullScreen }
 
     /// Scrobbling for this account. On unless turned off. Change it with `chooseScrobble`.
     var scrobblePlays: Bool {
@@ -775,6 +796,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         islandGlow = defaults.object(forKey: "islandGlow") as? Bool ?? false
         islandDisplay = IslandDisplay(key: defaults.string(forKey: "islandDisplay"))
         islandFullScreen = defaults.string(forKey: "islandFullScreen").flatMap(IslandFullScreen.init(rawValue:)) ?? .hide
+        islandCoversMenus = defaults.object(forKey: "islandCoversMenus") as? Bool ?? true
         betweenSongs = defaults.string(forKey: "betweenSongs").flatMap(BetweenSongs.init(rawValue:)) ?? .gapless
         crossfadeSeconds = min(12, max(1, defaults.object(forKey: "crossfadeSeconds") as? Int ?? 6))
         outputDevice = defaults.string(forKey: "outputDevice")
@@ -889,6 +911,8 @@ enum PlayerView: String { case lyrics, artwork, queue }
         applyCrossfade()
         if outputDevice != nil { player.setOutputDevice(outputDevice) }
         applyEqualizer()
+        if outputDevice != nil { loadOutputs() }
+        if outputWatch == nil { outputWatch = OutputDevicesWatch { [weak self] in self?.loadOutputs(refresh: true) } }
         library.setBackgroundSync(backgroundSync)
         player.setDiscordPublicAddress(discordPublicAddress)
         player.setDiscordCoversFrom(discordCoversFrom)
@@ -943,13 +967,11 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     private var asksSpotifyAccount: Bool {
         guard let spotify = (library as? CoreLibraryModel)?.spotify else { return false }
-        return !spotify.isOn && !UserDefaults.standard.bool(forKey: Self.spotifyStepAsked)
+        return !spotify.isOn && !UserDefaults.standard.bool(forKey: AccountPrefs.key(AccountPrefs.spotifyStepAsked))
     }
 
-    private static let spotifyStepAsked = "spotifyStepAsked"
-
     func answerSpotifyStep() {
-        UserDefaults.standard.set(true, forKey: Self.spotifyStepAsked)
+        UserDefaults.standard.set(true, forKey: AccountPrefs.key(AccountPrefs.spotifyStepAsked))
         if let spotify = (library as? CoreLibraryModel)?.spotify, spotify.state == .connecting { spotify.cancelSignIn() }
         connect = nil
         spotifyAskOpen = false
@@ -1071,7 +1093,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
     var recommendationHome: String? {
         switch player.queueSource?.link {
         case .playlist(let id)?: library.playlistTargets().first { $0.id == id }?.name
-        case .liked?: L("Liked Songs")
+        case .liked? where library.favoritesOn: L("Liked Songs")
         default: nil
         }
     }
@@ -1082,7 +1104,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         case .playlist(let id)?:
             guard let target = library.playlistTargets().first(where: { $0.id == id }) else { return }
             addSongsNow([entry.song], to: target, done: L("Added to {name}", ["name": target.name])) { if $0 { player.keepRecommended(entryID: entry.id) } }
-        case .liked?:
+        case .liked? where library.favoritesOn:
             if !library.isFavorite(song: entry.song) { library.toggleFavorite(song: entry.song) }
             player.keepRecommended(entryID: entry.id)
             RowFlash.shared.flash([entry.song.id])
@@ -1284,7 +1306,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         about = nil
         selectedSong = nil
         if case .browse = next { searchFocus += 1 }
-        guard next != route else { return }
+        guard next != route, next != .liked || library.favoritesOn else { return }
         backStack.append(leave())
         forwardStack.removeAll()
         pageMemory = PageMemory()
@@ -1314,6 +1336,19 @@ enum PlayerView: String { case lyrics, artwork, queue }
         pageMemory = next.memory
         route = next.route
         pageEntry = (pageEntry.count + 1, 1, Date())
+        syncHistory()
+    }
+
+    /// the server turned favorites off: Liked Songs leaves the page and the history.
+    func favoritesTurnedOff() {
+        backStack.removeAll { $0.route == .liked }
+        forwardStack.removeAll { $0.route == .liked }
+        if route == .liked {
+            // in place of Liked Songs, so Back can't return to it.
+            pageMemory = PageMemory()
+            route = .home
+            pageEntry = (pageEntry.count + 1, 1, Date())
+        }
         syncHistory()
     }
 

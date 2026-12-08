@@ -42,6 +42,10 @@ enum MiniSize {
     var hovering = false
 
     @ObservationIgnored weak var mainWindow: NSWindow?
+    /// opens the main window again after it really closed.
+    @ObservationIgnored var openMain: OpenWindowAction?
+    /// the main window closed while this stood in for it, so closing this opens a new one.
+    @ObservationIgnored private var mainGone = false
     @ObservationIgnored private(set) var panel: MiniPanel?
     @ObservationIgnored private weak var shell: ShellModel?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -84,9 +88,16 @@ enum MiniSize {
         panel?.orderOut(nil)
         ProcessInfo.processInfo.enableAutomaticTermination(Self.keepAlive)
         shell?.setMiniPlayerShown(false)
-        mainWindow?.makeKeyAndOrderFront(nil)
+        if mainGone {
+            mainGone = false
+            openMain?(id: NaviaApp.mainWindowID)
+        } else {
+            mainWindow?.makeKeyAndOrderFront(nil)
+        }
         NSApp.activate()
     }
+
+    func mainClosed() { mainGone = true }
 
     /// Toggles between compact and the large square, keeping the nearest corner in place.
     func switchSize() { resize(to: MiniSize.stacked(size) ? MiniSize.compact : MiniSize.large) }

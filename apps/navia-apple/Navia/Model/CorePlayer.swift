@@ -74,7 +74,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     /// Names the next list played, when its starter knows better than the page.
     @ObservationIgnored var nextSource: PlaySource?
     @ObservationIgnored var sourceProvider: (() -> PlaySource?)?
-    @ObservationIgnored private var pickNext = false
     @ObservationIgnored private var lastEqPlan: EqPlan??
 
     var current: SongRow? {
@@ -1142,6 +1141,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         saveSession()
     }
 
+    var favoritesOn: Bool { library.favoritesOn }
+
     func toggleFavorite() {
         guard let song = currentSong else { return }
         library.toggleFavorite(song: song)
@@ -1181,7 +1182,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     func playAlone(_ song: SongRow) {
-        pickNext = true
         play([song], at: 0, shuffle: nil)
     }
 
@@ -1196,8 +1196,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private func startList(_ list: StartList, at start: Int, first: SongRow?, shuffle wantShuffle: Bool) {
         let named = nextSource
         nextSource = nil
-        let picked = pickNext ? autoplayCore : nil
-        pickNext = false
         guard queue != nil, !refusedOffline(first) else { return }
         // When following a host that allows listener control, the chosen song plays for both.
         if let first, alongPlay(first) { return }
@@ -1222,7 +1220,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             }
             if smart { queue.setSmart(on: true) }
             if wantShuffle { _ = queue.mix(style: style) }
-            picked?.picked(key: queue.context())
         }
     }
 

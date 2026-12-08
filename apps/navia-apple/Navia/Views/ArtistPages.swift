@@ -19,7 +19,7 @@ struct ArtistsPage: View {
             return model
         }
         let narrowed = !artists.query.isEmpty || filters.isFiltering
-        PageFrame(shell: shell, nav: .none, title: L("Artists"), detail: narrowed ? Ln("{count} match", "{count} matches", artists.count) : nil, hasRight: any, refresh: .library) {
+        PageFrame(shell: shell, nav: .none, title: L("Artists"), detail: narrowed ? Ln("{count} match", "{count} matches", artists.count) : artists.count == 0 ? nil : Ln("{count} artist", "{count} artists", artists.count), hasRight: any, refresh: .library) {
             LayoutToggle(layout: $layout)
             SearchPill(placeholder: L("Search Artists"), text: Binding(get: { artists.query }, set: { artists.query = $0 }), accent: shell.theme.accent)
         } content: {
@@ -214,7 +214,9 @@ struct ArtistDetail: View {
         let library = shell.library
         return ActionRow(spacing: T.px(10), pushTrailing: !tight) {
             PlayActions(songs: library.playableSongs(for: artist), shell: shell) {
-                IconButton(symbol: "heart", label: L("Favorite"), active: current.isFavorite, inGlass: true, pop: true) { shell.library.toggleFavorite(artist: artist.id) }
+                if library.favoritesOn {
+                    IconButton(symbol: "heart", label: L("Favorite"), active: current.isFavorite, inGlass: true, pop: true) { shell.library.toggleFavorite(artist: artist.id) }
+                }
                 if ArtistAbout.of(current, shell: shell) != nil {
                     IconButton(symbol: "info.circle", label: L("About {name}", ["name": artist.name]), inGlass: true) { shell.openAbout(artist.id) }
                 }

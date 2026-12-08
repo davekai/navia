@@ -7,9 +7,11 @@ enum SidebarPages {
         [(.browse(), L("Search"), "magnifyingglass"), (.home, L("Home"), "house"), (.discover(.forYou), L("For You"), "sparkle"),
          (.discover(.new), L("New"), "square.grid.2x2"), (.discover(.radio), L("Radio"), "dot.radiowaves.left.and.right")]
     }
-    static var library: [(Route, String, String)] {
+    /// the Liked Songs entry only while the server has favorites on.
+    static func library(favorites: Bool) -> [(Route, String, String)] {
         [(.liked, L("Liked Songs"), "heart"), (.songs(genre: nil), L("Songs"), "music.note"),
          (.artists, L("Artists"), "music.microphone"), (.albums(.all), L("Albums"), "square.stack"), (.browse(genres: true), L("Genres"), "guitars")]
+            .filter { favorites || $0.0 != .liked }
     }
 }
 
@@ -170,7 +172,7 @@ private struct SidebarList: View {
                 songDrag.sidebarScroll = scroll
             })
             Section(L("Library"), isExpanded: $libraryOpen) {
-                ForEach(SidebarPages.library, id: \.1) { page($0.0, $0.1, $0.2) }
+                ForEach(SidebarPages.library(favorites: shell.library.favoritesOn), id: \.1) { page($0.0, $0.1, $0.2) }
             }
             if let listen = shell.player.listen {
                 let people = listen.active ? listen.listing : []

@@ -73,13 +73,15 @@ private nonisolated final class CollectionEvents: CollectionListener, @unchecked
 
     func singleIDs() -> Set<String> { Set(core.singleDownloadIds()) }
 
-    /// Clear All removes every download and stops kept collections.
-    func clearAll() {
+    /// the Clear All button: removes every download and stops kept collections, but a kept Liked Songs with `keepLiked`.
+    func clearAll(keepLiked: Bool) {
         let core = core
-        Task.detached(priority: .utility) { core.clearAllDownloads() }
+        Task.detached(priority: .utility) { core.clearAllDownloads(keepLiked: keepLiked) }
     }
 
-    /// Settings > Library > Download on metered connections. Off by default, per account.
+    func likedIDs() -> Set<String> { Set(core.likedDownloadIds()) }
+
+    /// Settings > Server > Download on metered connections. off by default, per account.
     var downloadOnMetered: Bool {
         get { _ = revision; return core.downloadOnMetered() }
         set { try? core.setDownloadOnMetered(on: newValue); revision &+= 1 }

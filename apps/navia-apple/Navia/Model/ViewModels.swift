@@ -348,6 +348,8 @@ nonisolated enum SongFilter: String, CaseIterable, Identifiable, Sendable {
     var label: String { switch self { case .all: L("All Songs"); case .favorites: L("Favorites"); case .downloaded: L("Downloaded") } }
     /// every Liked song is a favorite.
     static let likedFilters: [SongFilter] = [.all, .downloaded]
+    /// favorites only while the server has them on.
+    static func offered(favorites: Bool) -> [SongFilter] { favorites ? allCases : likedFilters }
 }
 
 protocol SongsViewModel: AnyObject, Observable {
@@ -527,8 +529,10 @@ nonisolated enum SearchSort: String, CaseIterable, Identifiable, Sendable {
 }
 
 nonisolated struct SearchResults: Sendable {
-    let topArtist: ArtistRow?
-    let topArtistSongs: [SongRow]
+    /// the best match overall (an artist, album or song), the top card of All Results.
+    let top: RecentItem?
+    /// the top card's songs when it isn't an artist, whose songs come from `topSongs(for:)`.
+    let topSongs: [SongRow]
     let artists: [ArtistRow]
     let albums: [AlbumRow]
     let songs: [SongRow]
@@ -794,6 +798,12 @@ protocol LibraryViewModel: AnyObject, Observable {
     var canChangePlaylistImages: Bool { get }
     /// false once the server is known not to be Navidrome, the only server that saves smart playlists.
     var canSaveSmartPlaylists: Bool { get }
+    /// the server says star ratings are off, as last read from it.
+    var starRatingsOff: Bool { get }
+    /// the server lets this user favorite, as last read from it.
+    var favoritesOn: Bool { get }
+    /// the server keeps what its players play, as last read from it.
+    var nowPlayingOn: Bool { get }
     /// Uploads this image file as the playlist's cover. Returns an error message, or nil.
     func setPlaylistImage(id: String, path: String) async -> String?
     /// Removes the playlist's uploaded image. Returns an error message, or nil.
@@ -887,6 +897,8 @@ protocol PlayerViewModel: AnyObject, Observable {
     func previous()
     func seek(to seconds: Double)
     func toggleFavorite()
+    /// the server lets this user favorite.
+    var favoritesOn: Bool { get }
     func play(songAt index: Int, in songs: any SongsViewModel)
     /// Replaces the queue. `shuffle` overrides the shuffle state, and nil keeps it.
     func play(_ songs: [SongRow], at index: Int, shuffle: Bool?)

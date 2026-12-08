@@ -114,14 +114,16 @@ struct SongColumns {
     var albumHeader: Bool { plays > 0 || heat > 0 }
 
     /// `width` is the row's width inside the gutters; `albumShown` is the album table's chosen columns.
-    init(width: CGFloat, compact: Bool, variant: SongListVariant = .full, shown: Set<SongColumn> = SongColumn.shown, albumShown: Set<AlbumColumn> = [.time]) {
+    /// without `hearts` (favorites off on the server) the row buttons lose the heart and the other columns take its room.
+    init(width: CGFloat, compact: Bool, variant: SongListVariant = .full, shown: Set<SongColumn> = SongColumn.shown, albumShown: Set<AlbumColumn> = [.time], hearts: Bool = true) {
         let cssWidth = width / T.scale
         let leftPad: CGFloat = 5
+        let heartCSS: CGFloat = hearts ? 0 : T.actionW / T.scale
         if variant == .album {
             added = 0; artist = 0; album = 0; genre = 0
             let narrow = cssWidth <= 500, wide = cssWidth > 700
             let lead: CGFloat = narrow ? 40 : 55
-            let actions: CGFloat = narrow ? 124 : 132
+            let actions: CGFloat = (narrow ? 124 : 132) - heartCSS
             time = albumShown.contains(.time) ? (narrow ? T.px(58) : T.timeColW) : 0
             plays = wide && albumShown.contains(.plays) ? T.playsColW : 0
             heat = wide && albumShown.contains(.heat) ? T.popularityColW : 0
@@ -132,7 +134,8 @@ struct SongColumns {
         }
         heat = 0
         let lead: CGFloat = compact ? 24 : 55
-        let timeCSS: CGFloat, actionsCSS: CGFloat
+        let timeCSS: CGFloat
+        var actionsCSS: CGFloat
         var fr: (title: CGFloat, artist: CGFloat, album: CGFloat, genre: CGFloat)
         var fixed: (added: CGFloat, plays: CGFloat) = (0, 0)
         switch cssWidth {
@@ -143,6 +146,7 @@ struct SongColumns {
             (timeCSS, actionsCSS, fr) = (T.timeColW / T.scale, 132, (298, 172, 228, 95))
             fixed = (shown.contains(.added) ? 122 : 0, shown.contains(.plays) ? T.playsColW / T.scale : 0)
         }
+        actionsCSS -= heartCSS
         if !shown.contains(.artist) || variant.twoLine(compact: compact) { fr.artist = 0 }
         if !shown.contains(.album) { fr.album = 0 }
         if !shown.contains(.genre) { fr.genre = 0 }
@@ -214,7 +218,7 @@ struct SongsTable: NSViewRepresentable {
         if let heading = trailing?.heading { trailing?.heading = toned(heading) }
         context.coordinator.update(songs: songs, shell: shell, revision: revision, editRevision: editRevision, nowPlayingID: nowPlayingID,
                                    colors: TableColors(accent: shell.theme.accent, accentSoft: shell.theme.accentSoft, onAccent: shell.theme.onAccent, ink: tone?.ink ?? .neutral, muted: covered),
-                                   variant: variant, compact: compact, offline: shell.library.isOffline, pageHeader: pageHeader.map(toned),
+                                   variant: variant, compact: compact, offline: shell.library.isOffline, hearts: shell.library.favoritesOn, pageHeader: pageHeader.map(toned),
                                    backdropHeight: tone == nil ? T.pageTintH : PageBackdrop.reach(windowHeight: ctx.windowHeight),
                                    leadingInset: ctx.tableLeading, trailingInset: ctx.tableTrailing, bottomInset: bottomInset, discs: discs)
         context.coordinator.setSort(sort, descending: descending)
@@ -320,6 +324,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private(set) var trailingInset: CGFloat = 0
     /// Offline, rows for songs not on this device are dimmed.
     private(set) var offline = false
+    private(set) var hearts = true
     var unavailable: Set<String> = [] {
         didSet { if unavailable != oldValue { refreshVisibleRows() } }
     }
@@ -409,9 +414,11 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     func update(songs: any SongsViewModel, shell: ShellModel, revision: Int, editRevision: Int, nowPlayingID: String?, colors: TableColors,
-                variant: SongListVariant, compact: Bool, offline: Bool, pageHeader: AnyView?, backdropHeight: CGFloat = T.pageTintH,
+                variant: SongListVariant, compact: Bool, offline: Bool, hearts: Bool, pageHeader: AnyView?, backdropHeight: CGFloat = T.pageTintH,
                 leadingInset: CGFloat, trailingInset: CGFloat, bottomInset: CGFloat, discs: [Int: String]? = nil) {
         self.songs = songs
+        let heartsChanged = hearts != self.hearts
+        self.hearts = hearts
         let discsChanged = discs != self.discs
         self.discs = discs
         self.shell = shell
@@ -453,6 +460,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         header.trailingInset = trailingInset
         if compactChanged || insetsChanged || variantChanged { header.needsLayout = true; header.needsDisplay = true }
         if bottomChanged || !didLayout || compactChanged || insetsChanged { applyLayout() }
+        if heartsChanged { columnsChanged() }
         if revision != lastRevision || compactChanged || variantChanged || discsChanged || inkChanged {
             lastRevision = revision
             lastEdit = editRevision
@@ -460,7 +468,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             rescaleHeat()
             albumHeader = variant == .album && columns(width: rowWidth).albumHeader
             table.reloadData()
-        } else if colorsChanged || nowChanged || insetsChanged || offlineChanged || editRevision != lastEdit {
+        } else if colorsChanged || nowChanged || insetsChanged || offlineChanged || heartsChanged || editRevision != lastEdit {
             lastEdit = editRevision
             refreshVisibleRows()
         }
@@ -478,7 +486,7 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     var albumShown: Set<AlbumColumn> { AlbumColumn.shown(deezer: shell?.deezerChoice == true) }
 
     func columns(width: CGFloat) -> SongColumns {
-        SongColumns(width: width, compact: compact, variant: variant, albumShown: albumShown)
+        SongColumns(width: width, compact: compact, variant: variant, albumShown: albumShown, hearts: hearts)
     }
 
     private var rowWidth: CGFloat { table.bounds.width - 2 * T.gutter - leadingInset - trailingInset }
@@ -1854,7 +1862,7 @@ final class SongCell: NSTableCellView {
         let missing = !trailing && controller.isMissing(song)
         missingNote = missing ? controller.missing.map { (song.title, $0.note) } : nil
         download.isHidden = song.isDownloaded || trailing || unavailable
-        star.isHidden = trailing || unavailable
+        star.isHidden = trailing || unavailable || !controller.hearts
         more.isHidden = unavailable && !missing
         let dim = unavailable || (controller.offline && controller.shell?.library.playsOffline(song: song) != true)
         [thumb, number, name, explicit, time, artist, album, genre, added, plays, heat].forEach { $0.alphaValue = dim ? T.rowUnavailableOpacity : 1 }
@@ -2063,7 +2071,7 @@ final class SongCell: NSTableCellView {
         let buttonH = T.iconButtonH
         let y = (h - buttonH) / 2
         var right = bounds.width - T.gutter - trailingInset - T.px(12)
-        for button in [more, star, download] {
+        for button in [more, star, download] where button !== star || controller?.hearts != false {
             right -= T.actionW
             button.frame = NSRect(x: right, y: y, width: T.actionW, height: buttonH)
         }
