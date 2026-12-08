@@ -4,7 +4,7 @@
 %global debug_package %{nil}
 
 Name:           navia
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        Music client for Navidrome
 License:        GPL-3.0-or-later
@@ -90,6 +90,9 @@ test "$(%{buildroot}%{_bindir}/%{name} --version)" = "%{name} %{version}"
 %{_datadir}/icons/hicolor/*/apps/%{app_id}.*
 
 %changelog
+* Tue Dec 08 2026 davekai - 0.4.1-1
+- Navia 0.4.1
+
 * Sun Dec 06 2026 davekai - 0.4.0-1
 - Navia 0.4.0
 
