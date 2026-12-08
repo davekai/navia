@@ -40,7 +40,9 @@ impl Shell {
     pub fn page_title_detail(&self) -> Option<SharedString> {
         match &self.route {
             Route::Albums(AlbumScope::Artist(id, _)) => self.artists.iter().find(|a| &a.id == id).map(|a| a.name.clone()),
+            Route::Albums(AlbumScope::All) => self.albums_title_detail(),
             Route::Artists => self.artists_title_detail(),
+            Route::Genres => self.genres_title_detail(),
             _ => None,
         }
     }
@@ -202,7 +204,7 @@ impl Shell {
                 .collect();
             this.open_toolbar_menu(rows, event, cx);
         }));
-        let pill = glass_pill(&t).occlude().child(sort_btn).child(divider(&t)).child(filter_btn).into_any_element();
+        let pill = glass_pill(&t).occlude().child(sort_btn).when(self.favorites_on, |d| d.child(divider(&t)).child(filter_btn)).into_any_element();
         self.toolbar(vec![pill])
     }
 

@@ -22,6 +22,7 @@ mod heat;
 mod catalog;
 mod chrome;
 mod assets;
+mod audio_log;
 mod color;
 mod page_tone;
 mod bar_glow;
@@ -38,6 +39,7 @@ mod model;
 mod persist;
 mod playlist_menu;
 mod sample;
+mod list_keys;
 mod selection;
 mod shell;
 mod shell_data;
@@ -152,6 +154,7 @@ fn main() {
     let Some(instance) = single_instance::claim() else { return };
     desktop::start_session();
     testing::mark_process_start();
+    audio_log::start();
     testing::start_frame_log();
     core_player::limit_allocator_arenas();
     #[cfg(target_os = "windows")]

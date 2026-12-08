@@ -408,7 +408,7 @@ impl Shell {
             plays.map(|p| Field { label: tr("Plays").into(), value: Self::text(if p > 0 { fmt_int(p as i64) } else { tr("Never played").to_string() }), copy: None }),
             played.and_then(day).map(|d| Field { label: tr("Last Played").into(), value: Self::text(d), copy: None }),
             added.and_then(day).map(|d| Field { label: tr("Added").into(), value: Self::text(d), copy: None }),
-            Some(Field { label: tr("Favorite").into(), value: Self::text(yes_no(favorite)), copy: None }),
+            self.favorites_on.then(|| Field { label: tr("Favorite").into(), value: Self::text(yes_no(favorite)), copy: None }),
         ];
         self.info_section(tr("Your Listening"), fields, None, cx)
     }
@@ -508,7 +508,7 @@ impl Shell {
             (a.song_count > 0).then(|| Field { label: tr("Songs").into(), value: Self::text(fmt_int(a.song_count as i64)), copy: None }),
             (!roles.is_empty()).then(|| Field { label: if roles.len() > 1 { tr("Roles") } else { tr("Role") }.into(), value: Self::text(roles.join(", ")), copy: None }),
             (a.play_count > 0).then(|| Field { label: tr("Plays").into(), value: Self::text(fmt_int(a.play_count as i64)), copy: None }),
-            Some(Field { label: tr("Favorite").into(), value: Self::text(yes_no(a.starred.is_some())), copy: None }),
+            self.favorites_on.then(|| Field { label: tr("Favorite").into(), value: Self::text(yes_no(a.starred.is_some())), copy: None }),
             a.music_brainz_id.clone().map(|m| Field { label: tr("MusicBrainz Artist").into(), value: self.code(m.clone()), copy: Some(m) }),
         ];
         out.extend(self.info_section(tr("Artist"), fields, None, cx));

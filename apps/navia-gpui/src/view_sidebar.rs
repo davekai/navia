@@ -177,7 +177,8 @@ impl Shell {
         scroll = scroll.child(group).child(self.heading(0, tr("Library"), cx));
         if !self.sidebar_folded[0] {
             let mut group = div().flex().flex_col();
-            for (i, (name, label, route)) in library_items().into_iter().enumerate() {
+            let favorites = self.favorites_on;
+            for (i, (name, label, route)) in library_items().into_iter().enumerate().filter(|(_, (_, _, r))| *r != Route::Liked || favorites) {
                 group = group.child(self.nav_item(("nav-lib", i), name, label, route, cx));
             }
             scroll = scroll.child(group);
@@ -229,7 +230,7 @@ impl Shell {
                 .rounded(t.s(R_MD))
                 .bg(t.row())
                 .child(icon(&t, "cloud-slash-fill", 20.0, t.chrome_ink(t.t_nav())))
-                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).text_color(t.chrome_ink(t.t_nav())).child(div().font_weight(FontWeight::MEDIUM).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).child(tr("Downloads only"))))
+                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).text_color(t.chrome_ink(t.t_nav())).child(div().font_weight(FontWeight::MEDIUM).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).truncate().child(tr("Downloads only"))))
                 .mb(t.s(12.0))
                 // the switch is the way back, so no Retry while it's on
                 .when(!self.offline_switch, |d| d.child(
@@ -261,7 +262,8 @@ impl Shell {
                 crate::ui::backdrop_blur_reaching(corners, t.s(radius), gpui::Edges { right: t.s(reach), ..Default::default() })
             };
             placed
-                .child(crate::ui::backdrop_blur(corners, t.s(SIDEBAR_UNDER_BLUR), 1.0, px(0.0)))
+                // keeps alpha, or the clear pixels past the window's rounded corners thin the corners
+                .child(blur(SIDEBAR_UNDER_BLUR, 0.0))
                 .child(div().absolute().inset_0().opacity(SIDEBAR_NEAR_SHARE).child(blur(SIDEBAR_BLUR, 3.0 * SIDEBAR_BLUR)))
                 .child(div().absolute().inset_0().opacity(SIDEBAR_WIDE_SHARE).child(blur(SIDEBAR_BLUR_WIDE, SIDEBAR_BLEED)))
                 .child(crate::chrome::round_corners(div().absolute().inset_0(), corners).bg(t.sidebar_material(false)))

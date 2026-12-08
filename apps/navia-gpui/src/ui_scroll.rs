@@ -54,6 +54,26 @@ impl ScrollSource {
             ScrollSource::Handle(handle) => handle.set_offset(point(px(0.0), px(-y))),
         }
     }
+
+    /// page up and page down move by `page`.
+    pub fn scroll_key(&self, key: ScrollKey, page: f32) {
+        let Some(m) = self.metrics() else { return };
+        let y = match key {
+            ScrollKey::PageUp => m.offset - page,
+            ScrollKey::PageDown => m.offset + page,
+            ScrollKey::Top => 0.0,
+            ScrollKey::End => m.max,
+        };
+        self.set_offset(y.clamp(0.0, m.max));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScrollKey {
+    PageUp,
+    PageDown,
+    Top,
+    End,
 }
 
 pub struct BarState {

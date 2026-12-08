@@ -118,7 +118,12 @@ pub struct TableCols {
     pub cols: [Option<Pixels>; 5],
 }
 
-pub fn table_cols(theme: &crate::theme::Theme, width: f32, lead: f32, chosen: [bool; 5]) -> TableCols {
+/// the row buttons' width in tokens: Download, the heart where the server has favorites, and More.
+pub fn actions_w(narrow: bool, hearts: bool) -> f32 {
+    (if narrow { 124.0 } else { 132.0 }) - if hearts { 0.0 } else { ACTION_W }
+}
+
+pub fn table_cols(theme: &crate::theme::Theme, width: f32, lead: f32, chosen: [bool; 5], hearts: bool) -> TableCols {
     let tokens = width / theme.token_scale();
     let on = |c: OptCol| chosen[c as usize];
     // Column, then fr share or fixed tokens.
@@ -127,14 +132,14 @@ pub fn table_cols(theme: &crate::theme::Theme, width: f32, lead: f32, chosen: [b
         Fixed(f32),
     }
     let (title_fr, time, actions, cols): (f32, f32, f32, Vec<(OptCol, W)>) = if tokens <= 500.0 {
-        (1.0, 58.0, 124.0, vec![])
+        (1.0, 58.0, actions_w(true, hearts), vec![])
     } else if tokens <= 700.0 {
-        (1.0, 62.0, 124.0, [OptCol::Artist].into_iter().filter(|c| on(*c)).map(|c| (c, W::Fr(1.0))).collect())
+        (1.0, 62.0, actions_w(true, hearts), [OptCol::Artist].into_iter().filter(|c| on(*c)).map(|c| (c, W::Fr(1.0))).collect())
     } else if tokens <= 900.0 {
-        (2.0, 70.0, 132.0, [(OptCol::Artist, 1.2), (OptCol::Album, 1.4)].into_iter().filter(|(c, _)| on(*c)).map(|(c, f)| (c, W::Fr(f))).collect())
+        (2.0, 70.0, actions_w(false, hearts), [(OptCol::Artist, 1.2), (OptCol::Album, 1.4)].into_iter().filter(|(c, _)| on(*c)).map(|(c, f)| (c, W::Fr(f))).collect())
     } else {
         let all = [(OptCol::Artist, W::Fr(172.0)), (OptCol::Album, W::Fr(228.0)), (OptCol::Genre, W::Fr(95.0)), (OptCol::Added, W::Fixed(122.0)), (OptCol::Plays, W::Fixed(76.0))];
-        (298.0, 78.0, 132.0, all.into_iter().filter(|(c, _)| on(*c)).collect())
+        (298.0, 78.0, actions_w(false, hearts), all.into_iter().filter(|(c, _)| on(*c)).collect())
     };
     let fixed: f32 = 5.0 + lead + time + actions + cols.iter().map(|(_, w)| if let W::Fixed(t) = w { *t } else { 0.0 }).sum::<f32>();
     let frs: f32 = title_fr + cols.iter().map(|(_, w)| if let W::Fr(f) = w { *f } else { 0.0 }).sum::<f32>();
@@ -255,7 +260,8 @@ impl Shell {
         match variant {
             RowVariant::Album => {
                 let narrow = tokens <= 500.0;
-                let (lead, time_w, actions) = if narrow { (40.0, 58.0, 124.0) } else { (55.0, TIME_COL_W, 132.0) };
+                let (lead, time_w) = if narrow { (40.0, 58.0) } else { (55.0, TIME_COL_W) };
+                let actions = actions_w(narrow, self.favorites_on);
                 let wide = tokens > 700.0;
                 let time = self.album_column_on(AlbumCol::Time).then_some(time_w);
                 let plays = (wide && self.album_column_on(AlbumCol::Plays)).then_some(PLAYS_COL_W);
@@ -266,7 +272,7 @@ impl Shell {
                 RowCols { width: px(width), lead: t.s(lead), title: px((width - fixed * t.token_scale()).max(0.0)), time: time.map(|w| t.s(w)), cols, heat: heat.map(|w| t.s(w)), actions: t.s(actions), gutter: t.s(m.gutter) }
             }
             RowVariant::Full => {
-                let c = table_cols(&t, width, 55.0, self.table_columns(false));
+                let c = table_cols(&t, width, 55.0, self.table_columns(false), self.favorites_on);
                 RowCols { width: px(width), lead: t.s(55.0), title: c.title, time: Some(c.time), cols: c.cols, heat: None, actions: c.actions, gutter: t.s(m.gutter) }
             }
         }
@@ -619,7 +625,7 @@ impl Shell {
         let mut c = self.row_columns(RowVariant::Full, layout);
         if compact {
             let lead = 24.0;
-            let tc = table_cols(&t, f32::from(c.width), lead, self.table_columns(true));
+            let tc = table_cols(&t, f32::from(c.width), lead, self.table_columns(true), self.favorites_on);
             c = RowCols { lead: t.s(lead), title: tc.title, time: Some(tc.time), cols: tc.cols, actions: tc.actions, ..c };
         }
         let name_color: Hsla = if self.player.song_ix == Some(song_ix as usize) { t.accent_soft_hsla() } else { t.t1().into() };
@@ -667,7 +673,7 @@ impl Shell {
             .justify_end()
             .pr(t.s(9.0))
             .child(if downloaded { div().w(t.s(ACTION_W)).flex_none() } else { action("arrow-down-regular") })
-            .child(action(if starred { "heart-fill" } else { "heart-regular" }))
+            .when(self.favorites_on, |d| d.child(action(if starred { "heart-fill" } else { "heart-regular" })))
             .child(action("dots-three-bold"));
         row.child(div().flex_1()).child(actions).into_any_element()
     }
@@ -701,7 +707,7 @@ impl Shell {
                     .into_any_element()
             },
         );
-        row.child(
+        row.when(self.favorites_on, |d| d.child(
             icon_button_colored(&t, ("row-star", key), tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, false, t.t1().into(), hover).w(t.s(ACTION_W)).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 if !starred {
@@ -709,7 +715,7 @@ impl Shell {
                 }
                 this.toggle_song_star(song_ix, cx);
             })),
-        )
+        ))
         .child(
             icon_button_colored(&t, ("row-more", key), tr("More"), "dots-three-bold", false, color, hover).w(t.s(ACTION_W)).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -815,7 +821,7 @@ impl Shell {
                     })),
             )
             .child(div().mr(t.s(16.0)).flex_none().text_color(dim).child(clock(song.duration_s)))
-            .child(self.song_actions(("mini", id_key), song_ix, None, t.s(132.0), cx))
+            .child(self.song_actions(("mini", id_key), song_ix, None, t.s(actions_w(false, self.favorites_on)), cx))
             .into_any_element()
     }
 

@@ -184,6 +184,45 @@ pub fn account_key(url: &str, user: &str) -> String {
     Credentials::new(user, "").account_key(url)
 }
 
+/// for secrets a copy must never take from the installed app (run with its own folders, a
+/// developer login, a script or read-only): a file `name` in its config folder. `None` for the
+/// installed app, or when a `NAVIA_TEST_*` switch already replaces the keyring.
+pub fn copy_secrets(name: &str) -> Option<std::sync::Arc<dyn navia_core::audio::airplay::SecretStore>> {
+    let separate = ["NAVIA_CONFIG_DIR", "NAVIA_DATA_DIR"].iter().any(|v| std::env::var_os(v).is_some())
+        || std::env::var_os(navia_core::connect::DEVELOPER_ENV).is_some_and(|v| v == "1")
+        || crate::core_library::driven_run()
+        || crate::core_library::read_only_run();
+    if !separate || !matches!(test_mode(), TestSecrets::Real) {
+        return None;
+    }
+    Some(std::sync::Arc::new(FileSecrets(crate::persist::config_dir().map(|d| d.join(name)).unwrap_or_default())))
+}
+
+/// secrets in a file only this user can read. an empty path keeps nothing.
+struct FileSecrets(PathBuf);
+
+impl navia_core::audio::airplay::SecretStore for FileSecrets {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(read_test_file(&self.0).get(key).and_then(Value::as_str).map(str::to_string))
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        if self.0.as_os_str().is_empty() {
+            return Err("no folder".into());
+        }
+        let mut all = read_test_file(&self.0);
+        all[key] = json!(value);
+        write_private(&self.0, &serde_json::to_vec(&all).unwrap_or_default()).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        let mut all = read_test_file(&self.0);
+        let Some(map) = all.as_object_mut().filter(|m| m.contains_key(key)) else { return Ok(()) };
+        map.remove(key);
+        write_private(&self.0, &serde_json::to_vec(&all).unwrap_or_default()).map_err(|e| e.to_string())
+    }
+}
+
 /// Keyring storage for secrets other than the password, such as AirPlay's identity key.
 /// An `Err` makes the core fall back to a file only this user can read.
 pub struct KeyringSecrets;
@@ -192,7 +231,7 @@ impl navia_core::audio::airplay::SecretStore for KeyringSecrets {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         match test_mode() {
             TestSecrets::None => Err("no keyring".into()),
-            TestSecrets::File(path) => Ok(read_test_file(&path).get(key).and_then(Value::as_str).map(str::to_string)),
+            TestSecrets::File(path) => FileSecrets(path).get(key),
             TestSecrets::Real => match keyring::Entry::new(SERVICE, key).and_then(|e| e.get_password()) {
                 Ok(v) => Ok(Some(v)),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -204,11 +243,7 @@ impl navia_core::audio::airplay::SecretStore for KeyringSecrets {
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         match test_mode() {
             TestSecrets::None => Err("no keyring".into()),
-            TestSecrets::File(path) => {
-                let mut all = read_test_file(&path);
-                all[key] = json!(value);
-                write_private(&path, &serde_json::to_vec(&all).unwrap_or_default()).map_err(|e| e.to_string())
-            }
+            TestSecrets::File(path) => FileSecrets(path).set(key, value),
             TestSecrets::Real => keyring::Entry::new(SERVICE, key).and_then(|e| e.set_password(value)).map_err(|e| keyring_problem(&e).to_string()),
         }
     }
@@ -216,13 +251,7 @@ impl navia_core::audio::airplay::SecretStore for KeyringSecrets {
     fn delete(&self, key: &str) -> Result<(), String> {
         match test_mode() {
             TestSecrets::None => Err("no keyring".into()),
-            TestSecrets::File(path) => {
-                let mut all = read_test_file(&path);
-                if let Some(map) = all.as_object_mut() {
-                    map.remove(key);
-                }
-                write_private(&path, &serde_json::to_vec(&all).unwrap_or_default()).map_err(|e| e.to_string())
-            }
+            TestSecrets::File(path) => FileSecrets(path).delete(key),
             TestSecrets::Real => match keyring::Entry::new(SERVICE, key).and_then(|e| e.delete_credential()) {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(keyring_problem(&e).to_string()),

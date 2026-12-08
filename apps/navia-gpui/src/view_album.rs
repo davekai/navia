@@ -292,15 +292,20 @@ impl Shell {
         let menu_songs = songs.as_ref().clone();
         let album_name = album.name.clone();
         let album_id_info = album.id.clone();
-        let actions = vec![
-            icon_button(&t, "album-star", tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, starred)
-                .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                    if !starred {
-                        crate::ui::pop("album-star");
-                    }
-                    this.toggle_album_star(&album_id, cx);
-                }))
-                .into_any_element(),
+        let mut actions = Vec::new();
+        if self.favorites_on {
+            actions.push(
+                icon_button(&t, "album-star", tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, starred)
+                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                        if !starred {
+                            crate::ui::pop("album-star");
+                        }
+                        this.toggle_album_star(&album_id, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        actions.extend([
             self.download_toggle("album-download", CollectionKind::Album, album.id.clone(), album.name.clone(), has_songs, cx),
             icon_button(&t, "album-more", tr("More"), "dots-three-bold", false)
                 .stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
@@ -314,7 +319,7 @@ impl Shell {
                     this.open_toolbar_menu(rows, event, cx);
                 }))
                 .into_any_element(),
-        ];
+        ]);
         let filter = self.album_detail.filter;
         let row = div()
             .flex()
@@ -343,6 +348,7 @@ impl Shell {
         let set = std::rc::Rc::new(set);
         options
             .iter()
+            .filter(|f| **f != SongFilter::Favorites || self.favorites_on)
             .map(|&f| {
                 let set = set.clone();
                 MenuRow::check(f.label(), current == f, move |this, cx| {

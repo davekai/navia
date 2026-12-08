@@ -517,11 +517,12 @@ impl Shell {
             return self.list_rows(songs, list);
         }
         if songs.len() > 1 {
-            let (a, n) = (songs.to_vec(), songs.len());
+            let count = crate::i18n::fmt_int(songs.len() as i64);
             let mut rows = lead(self.song_quick_rows(songs, SharedString::default(), true));
-            let count = crate::i18n::fmt_int(n as i64);
-            rows.push(MenuRow::item(trf("Add {n} to Queue", &[("n", &count)]), "queue-regular", move |this, cx| this.add_to_queue(&a, cx)));
-            rows.push(MenuRow::Divider);
+            if self.favorites_on {
+                rows.push(Self::song_queue_row(songs));
+                rows.push(MenuRow::Divider);
+            }
             rows.push(self.add_to_playlist_row(trf("Add {n} to Playlist", &[("n", &count)]), songs.to_vec(), SharedString::default()));
             rows.extend(remove);
             rows.push(MenuRow::Divider);
@@ -531,7 +532,9 @@ impl Shell {
         let Some(&song_ix) = songs.first() else { return Vec::new() };
         let Some(song) = self.song_peek(song_ix) else { return Vec::new() };
         let mut rows = lead(self.song_quick_rows(songs, song.title.clone(), true));
-        rows.push(MenuRow::item(tr("Add to Queue"), "queue-regular", move |this, cx| this.add_to_queue(&[song_ix], cx)));
+        if self.favorites_on {
+            rows.push(Self::song_queue_row(songs));
+        }
         // hidden once the server has nothing for this song; unknown stays offered since asking is slow.
         if !self.no_song_radio.contains(&song.id) {
             rows.push(MenuRow::item(tr("Song Radio"), "radio-regular", move |this, cx| this.start_song_radio(song_ix, cx)));
@@ -587,7 +590,14 @@ impl Shell {
             if quick { row.quick(MenuIcon::Named("plus-regular")) } else { row }
         };
         let mut rows: Vec<MenuRow> = Vec::new();
-        rows.extend(list.favorite.clone());
+        let queue = if can { MenuRow::item(tr("Add to Queue"), "queue-regular", run(|this, found, cx| this.add_to_queue(&found, cx))) } else { MenuRow::disabled(tr("Add to Queue"), "queue-regular", tr("No songs to play")) };
+        // where the server has favorites off, Add to Queue takes the heart's place.
+        let queue_quick = list.favorite.is_some() && !self.favorites_on;
+        match list.favorite.clone() {
+            Some(favorite) if self.favorites_on => rows.push(favorite),
+            Some(_) => rows.push(queue.clone().quick(MenuIcon::Named("queue-regular"))),
+            None => {}
+        }
         match list.download.clone() {
             Some(own) => rows.push(own),
             None if list.downloads && !songs.is_empty() => rows.push(self.song_download_row(songs)),
@@ -615,8 +625,12 @@ impl Shell {
             })
         });
         rows.extend(Self::play_rows(can, play));
-        rows.push(MenuRow::Divider);
-        rows.push(if can { MenuRow::item(tr("Add to Queue"), "queue-regular", run(|this, found, cx| this.add_to_queue(&found, cx))) } else { MenuRow::disabled(tr("Add to Queue"), "queue-regular", tr("No songs to play")) });
+        if !queue_quick || !list.radio.is_empty() {
+            rows.push(MenuRow::Divider);
+        }
+        if !queue_quick {
+            rows.push(queue);
+        }
         rows.extend(list.radio.clone());
         rows.push(MenuRow::Divider);
         rows.push(adding(false));
@@ -653,11 +667,12 @@ impl Shell {
             }
         })
         .quick(MenuIcon::Named(if favorite { "heart-fill" } else { "heart-regular" }));
+        let lead = if self.favorites_on { favorite_row } else { Self::song_queue_row(songs).quick(MenuIcon::Named("queue-regular")) };
         let download_row = self.song_download_row(songs);
         let next_label: SharedString = if one { tr("Play Next").into() } else { trf("Play {n} Next", &[("n", &n)]).into() };
         let add_label: SharedString = if one { tr("Add to Playlist").into() } else { trf("Add {n} to Playlist", &[("n", &n)]).into() };
         with_favorite
-            .then_some(favorite_row)
+            .then_some(lead)
             .into_iter()
             .chain([
                 download_row,
@@ -665,6 +680,12 @@ impl Shell {
                 self.add_to_playlist_row(add_label, songs.to_vec(), name).quick(MenuIcon::Named("plus-regular")),
             ])
             .collect()
+    }
+
+    fn song_queue_row(songs: &[u32]) -> MenuRow {
+        let label: SharedString = if songs.len() == 1 { tr("Add to Queue").into() } else { trf("Add {n} to Queue", &[("n", &crate::i18n::fmt_int(songs.len() as i64))]).into() };
+        let queued = songs.to_vec();
+        MenuRow::item(label, "queue-regular", move |this, cx| this.add_to_queue(&queued, cx))
     }
 
     fn song_download_row(&self, songs: &[u32]) -> MenuRow {

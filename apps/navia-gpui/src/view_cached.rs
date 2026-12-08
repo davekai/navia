@@ -69,9 +69,14 @@ impl CachedView {
         self.rows.iter().filter_map(|r| r.rowid).collect()
     }
 
-    fn keys(&self) -> Vec<u32> {
+    pub fn keys(&self) -> Vec<u32> {
         self.rows.iter().map(|r| r.key).collect()
     }
+}
+
+/// the page block that draws row `ix`, after the page's top spacer, the summary and its gap (`build_cached`).
+pub fn cached_row_block(ix: usize) -> usize {
+    3 + ix
 }
 
 impl Shell {
@@ -248,7 +253,7 @@ impl Shell {
     }
 
     /// Plays the list from this song, using the songs the library still has.
-    fn play_cached(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub fn play_cached(&mut self, ix: usize, cx: &mut Context<Self>) {
         let rows = &self.cached_view.rows;
         if rows.get(ix).is_none_or(|r| r.rowid.is_none()) {
             return;

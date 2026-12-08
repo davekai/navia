@@ -192,8 +192,9 @@ impl Shell {
         self.core.as_ref().is_some_and(|c| c.lib.spotify_sign_in_state() == SpotifySignIn::SignedIn)
     }
 
+    /// nothing to merge into while the server has favorites off.
     pub fn spotify_offers_liked(&self) -> bool {
-        self.spotify_connected() || self.core.as_ref().is_some_and(|c| c.lib.liked_mode() != LikedMode::Off)
+        self.favorites_on && (self.spotify_connected() || self.core.as_ref().is_some_and(|c| c.lib.liked_mode() != LikedMode::Off))
     }
 
     pub fn liked_source_rows(&mut self) -> Vec<MenuRow> {
@@ -260,11 +261,12 @@ impl Shell {
 
     pub fn spotify_playlists(&self) -> Option<Vec<AccountPlaylist>> {
         let lib = self.core.as_ref()?.lib.clone();
+        let favorites = self.favorites_on;
         lib.with_spotify(|s| {
             let library = s.library.as_ref()?.as_ref().ok()?;
             let me = s.account.as_ref().map(|a| a.id.clone());
             let mut out = Vec::new();
-            if let Some(count) = library.liked_songs {
+            if let Some(count) = library.liked_songs.filter(|_| favorites) {
                 out.push(AccountPlaylist { id: navia_core::playlist_import::spotify::LIKED_SONGS.to_string(), name: tr("Liked Songs").to_string(), owner: s.account.as_ref().map(|a| a.name.clone()).unwrap_or_default(), picture: None, liked: true, count: Some(count), kind: Kind::Liked });
             }
             out.extend(library.playlists.iter().map(|p| {
@@ -441,13 +443,20 @@ impl Shell {
         self.invalidate_page();
     }
 
-    pub fn asks_spotify_account(&self, connected: bool) -> bool {
-        !connected && !self.prefs.spotify_step_asked
+    /// the first-run step shows once per account, `key` being its `account_key`.
+    pub fn asks_spotify_account(&self, key: &str, connected: bool) -> bool {
+        !connected && !self.prefs.spotify_step_asked.contains(key)
+    }
+
+    pub(crate) fn spotify_step_key(&self) -> Option<String> {
+        self.core.as_ref().map(|c| crate::account::account_key(c.lib.server_url(), c.lib.username()))
     }
 
     fn answer_spotify_step(&mut self, cx: &mut Context<Self>) {
-        self.prefs.spotify_step_asked = true;
-        self.prefs.save();
+        if let Some(key) = self.spotify_step_key() {
+            self.prefs.spotify_step_asked.insert(key);
+            self.prefs.save();
+        }
         if let Some(core) = self.core.as_ref() {
             core.lib.cancel_spotify_sign_in();
         }
@@ -458,7 +467,7 @@ impl Shell {
     }
 
     fn consider_spotify_ask(&mut self) {
-        if !self.spotify_ask_open && self.connect.is_none() && self.core.is_some() && self.library_state == crate::shell::LibraryState::Ready && self.asks_spotify_account(self.spotify_connected()) {
+        if !self.spotify_ask_open && self.connect.is_none() && self.core.is_some() && self.library_state == crate::shell::LibraryState::Ready && self.spotify_step_key().is_some_and(|key| self.asks_spotify_account(&key, self.spotify_connected())) {
             self.spotify_ask_open = true;
         }
     }

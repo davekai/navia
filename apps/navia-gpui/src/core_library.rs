@@ -16,10 +16,10 @@ use gpui::SharedString;
 use navia_core::artwork::{ArtworkCache, ArtworkConfig};
 use navia_core::lyrics::{Lyrics, LyricsCache, LyricsKeeper};
 use navia_core::client::native::{PlaylistImageError, PlaylistImageSupport, SmartSaveError};
-use navia_core::capabilities::ServerFeatures;
+use navia_core::capabilities::{ServerFeatures, ServerSettings};
 use navia_core::client::{Client, ClientConfig, Credentials, Song as CoreSong, StarTarget, WritePolicy};
 use navia_core::library::discography;
-use navia_core::library::sync::{BackgroundRefresh, SyncOptions, Syncer};
+use navia_core::library::sync::{BackgroundRefresh, OnChange, RefreshHooks, SyncOptions, Syncer};
 use navia_core::library::taste::{self, Because};
 use navia_core::downloads::DownloadManager;
 use navia_core::library::{AlbumSort, Library as CoreDb, LibraryConfig, SongOrder, StarTable};
@@ -90,10 +90,15 @@ pub struct Connection {
     pub from_env: bool,
 }
 
+/// a scripted or benchmark run.
+pub fn driven_run() -> bool {
+    std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some()
+}
+
 /// Whether this run must never write to the server, whatever the settings say. Scripted and
 /// benchmark runs count, unless `NAVIA_REPORT_PLAYS=1` asks for reporting on purpose.
 pub fn read_only_run() -> bool {
-    let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+    let driven = crate::core_library::driven_run();
     let forced_on = std::env::var_os("NAVIA_REPORT_PLAYS").is_some_and(|v| v == "1");
     std::env::var_os("NAVIA_READ_ONLY").is_some_and(|v| v == "1") || (driven && !forced_on)
 }
@@ -264,6 +269,7 @@ impl CoreLibrary {
         });
         // Built here, off the UI thread, so the first frames don't wait for it.
         lib.rebuild_catalog();
+        lib.use_spotify_account();
         lib.register_spotify_reader();
         lib.refresh_linked_playlists();
         lib.load_spotify_account();
@@ -299,6 +305,9 @@ impl CoreLibrary {
             this.can_share.store(this.client.shares().await.is_ok(), Ordering::Relaxed);
             *this.image_support.lock().unwrap() = this.client.playlist_image_support().await.ok();
             *this.navidrome.lock().unwrap() = this.client.is_navidrome().await.ok();
+            if let Some(settings) = ServerSettings::detect(&this.client).await {
+                let _ = settings.store(&this.db);
+            }
             this.load_server_lists().await;
             if let Some(features) = ServerFeatures::detect(&this.client).await {
                 let _ = this.features.set(features);
@@ -417,7 +426,7 @@ impl CoreLibrary {
         self.tasks.lock().unwrap().push(task.abort_handle());
     }
 
-    /// Starts or stops the periodic refresh to match the setting.
+    /// starts or stops the periodic refresh and the server's live events to match the setting.
     fn apply_background_sync(self: &Arc<Self>) {
         let on = self.background_sync.load(Ordering::Relaxed) && self.first_sync_done.load(Ordering::Relaxed);
         let mut slot = self.background.lock().unwrap();
@@ -426,7 +435,17 @@ impl CoreLibrary {
         } else if slot.is_none() {
             let _guard = self.rt.enter();
             let syncer = Syncer::new(self.client.clone(), self.db.clone(), history_sync_options(&self.sync_watch));
-            *slot = Some(BackgroundRefresh::spawn_with(syncer, REFRESH_EVERY, self.writes_allowed.then(|| self.reporter.clone())));
+            let core = Arc::downgrade(self);
+            let on_change: OnChange = Arc::new(move |_| {
+                if let Some(core) = core.upgrade() {
+                    core.rebuild_catalog();
+                    core.send(CoreEvent::SyncDone);
+                }
+            });
+            // live events log in to the native API, which read-only and scripted runs never do.
+            let live = !read_only_run() && !crate::core_library::driven_run();
+            let hooks = RefreshHooks { on_change: Some(on_change), live };
+            *slot = Some(BackgroundRefresh::spawn_hooked(syncer, REFRESH_EVERY, self.writes_allowed.then(|| self.reporter.clone()), hooks));
         }
     }
 
@@ -650,6 +669,16 @@ impl CoreLibrary {
         }
     }
 
+    /// the server says star ratings are off, as last read from it.
+    pub fn star_ratings_off(&self) -> bool {
+        ServerSettings::stored(&self.db).is_some_and(|s| s.ratings_off())
+    }
+
+    /// the server says favorites are off, as last read from it.
+    pub fn favorites_off(&self) -> bool {
+        self.db.favorites_off()
+    }
+
     /// only Navidrome saves smart playlists. offered until the server says otherwise.
     pub fn saves_smart_playlists(&self) -> bool {
         *self.navidrome.lock().unwrap() != Some(false)
@@ -773,6 +802,9 @@ impl CoreLibrary {
     /// `getNowPlaying`, parsed, with live states where the server has `playbackReport`. Blocks, so
     /// call it off the UI thread. `None` when the server can't be reached.
     pub fn now_playing(&self) -> Option<Vec<navia_core::listen_along::NowPlaying>> {
+        if self.db.now_playing_off() {
+            return Some(Vec::new());
+        }
         // Scripted runs can answer from a JSON file of `getNowPlaying` entries, reread on each check so
         // a test can move the other player. That tests following without real people.
         if let Some(path) = std::env::var_os("NAVIA_TEST_NOW_PLAYING").filter(|_| read_only_run()) {
@@ -1428,7 +1460,7 @@ fn upcoming(album: navia_core::upcoming::UpcomingAlbum) -> Upcoming {
 }
 
 fn external_allowed() -> bool {
-    let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+    let driven = crate::core_library::driven_run();
     !driven || std::env::var_os("NAVIA_TEST_EXTERNAL").is_some_and(|v| v == "1")
 }
 
@@ -2019,7 +2051,7 @@ impl Library for CoreLibrary {
         // A real run fetches the songs once when a playlist is opened. Test and read-only runs never do,
         // because fetching a smart playlist changes its stamp on the server. The exception is the
         // playlist a test created itself and named in `NAVIA_TEST_PLAYLIST`.
-        let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+        let driven = crate::core_library::driven_run();
         let no_fetch = (driven || read_only_run()) && !named_test_playlist(playlist_id);
         let opening = !no_fetch && self.opened_playlists.lock().unwrap().insert(format!("rules:{playlist_id}"));
         if opening {

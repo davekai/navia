@@ -33,12 +33,14 @@ use crate::testing::{self, FrameClock, Sample, ScriptAction};
 use crate::theme::size::*;
 use crate::theme::{BASE_SCALE, Theme, motion};
 use crate::thumb_cache::{ThumbCache, ThumbKey};
+use crate::ui_scroll::ScrollKey;
 
 actions!(
     navia,
     [
         ZoomIn, ZoomOut, ZoomReset, Dismiss, FocusSearch, PlaySelected, OpenSettings, GetInfo, GoBack, GoForward, ToggleMiniPlayer, CheckForUpdates, ImportPlaylists, Quit, PlayPause, NextSong, PreviousSong,
-        ToggleShuffle, RepeatOff, RepeatAll, RepeatOne, VolumeUp, VolumeDown, ToggleSidebar, ToggleLyrics, ToggleQueue, ToggleFullScreenPlayer
+        ToggleShuffle, RepeatOff, RepeatAll, RepeatOne, VolumeUp, VolumeDown, ToggleSidebar, ToggleLyrics, ToggleQueue, ToggleFullScreenPlayer, SelectAll, ScrollPageUp, ScrollPageDown, ScrollToTop,
+        ScrollToEnd, CloseWindow, ToggleFullScreen
     ]
 );
 
@@ -47,6 +49,14 @@ pub const VOLUME_STEP: f32 = 5.0;
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = navia, no_json)]
 pub struct GoToPage(pub usize);
+
+/// the Up and Down keys in a song list, with Shift to extend the selection.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = navia, no_json)]
+pub struct MoveSelection {
+    pub by: isize,
+    pub extend: bool,
+}
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -69,6 +79,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f9", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-f", ToggleFullScreenPlayer, None),
         KeyBinding::new("ctrl-alt-m", ToggleMiniPlayer, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("up", MoveSelection { by: -1, extend: false }, None),
+        KeyBinding::new("down", MoveSelection { by: 1, extend: false }, None),
+        KeyBinding::new("shift-up", MoveSelection { by: -1, extend: true }, None),
+        KeyBinding::new("shift-down", MoveSelection { by: 1, extend: true }, None),
+        KeyBinding::new("pageup", ScrollPageUp, None),
+        KeyBinding::new("pagedown", ScrollPageDown, None),
+        KeyBinding::new("home", ScrollToTop, None),
+        KeyBinding::new("end", ScrollToEnd, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("f11", ToggleFullScreen, None),
     ]);
 }
 
@@ -284,6 +306,10 @@ pub struct Shell {
     pub trailing_rows: usize,
     pub search_active: bool,
     pub starred: HashSet<u32>,
+    /// the server lets this user favorite. its hearts, Liked Songs and Favorites filters hide when it doesn't.
+    pub favorites_on: bool,
+    /// the server keeps what its players play. Listening Now and sharing hide when it doesn't.
+    pub now_playing_on: bool,
     /// Favorited songs, most recently liked first. `starred` decides what's still in the list.
     pub liked_order: Vec<u32>,
     pub liked_view: crate::view_liked::LikedView,
@@ -320,8 +346,6 @@ pub struct Shell {
     pub autoplay_generation: u64,
     /// The queue context the offer belongs to. A new context clears it.
     pub autoplay_context: u64,
-    /// The context of a song picked from Search, which alone seeds Autoplay.
-    pub autoplay_picked: Option<u64>,
     /// Whether the offer is final. Until then the queue says it's finding songs.
     pub autoplay_ready: bool,
     /// Autoplay has new seeds to ask the server about once the queue shows.
@@ -792,6 +816,8 @@ impl Shell {
             trailing_rows: 1,
             search_active: false,
             starred: HashSet::new(),
+            favorites_on: true,
+            now_playing_on: true,
             liked_order: Vec::new(),
             liked_view: Default::default(),
             downloaded: HashSet::new(),
@@ -819,7 +845,6 @@ impl Shell {
             autoplay_rows: Vec::new(),
             autoplay_generation: 0,
             autoplay_context: 0,
-            autoplay_picked: None,
             autoplay_ready: false,
             autoplay_wants_fetch: false,
             autoplay_stale: false,
@@ -1101,6 +1126,8 @@ impl Shell {
         self.query.clear();
         self.search_active = false;
         self.starred.clear();
+        self.favorites_on = true;
+        self.now_playing_on = true;
         self.liked_order.clear();
         self.liked_view = Default::default();
         self.downloaded.clear();
@@ -1116,7 +1143,6 @@ impl Shell {
         self.autoplay.lock().unwrap().reset();
         self.autoplay_rows.clear();
         self.autoplay_context = 0;
-        self.autoplay_picked = None;
         self.autoplay_ready = false;
         self.autoplay_stale = false;
         self.autoplay_refreshed_from = None;
@@ -1284,16 +1310,6 @@ impl Shell {
             self.play_row(order_ix, cx);
         }
         cx.notify();
-    }
-
-    /// Enter plays the selected row, or the first selected one in the list.
-    pub fn play_selected(&mut self, cx: &mut Context<Self>) {
-        if self.search_active || self.route != Route::Songs {
-            return;
-        }
-        if let Some(order_ix) = self.selection.first_in(&self.order) {
-            self.play_row(order_ix, cx);
-        }
     }
 
     /// A right click on a song row. The menu acts on the selection, so a row outside it becomes the
@@ -1853,7 +1869,7 @@ impl Shell {
                 ScriptAction::OwnFrame(on) => self.set_system_title_bar(!on, cx),
                 ScriptAction::RowClick { row, ctrl, shift, count } => self.click_row(row, ctrl, shift, count, cx),
                 ScriptAction::RowMenu(row) => self.open_row_menu(row, point(px(0.0), px(0.0)), cx),
-                ScriptAction::Enter => self.play_selected(cx),
+                ScriptAction::Enter => self.play_selected(window, cx),
                 ScriptAction::Page(op) => self.page_script(&op, window.viewport_size(), cx),
                 ScriptAction::DockWidth(w) => {
                     self.set_dock_width(w, self.edge.content_size(window.viewport_size()), window.scale_factor(), cx);
@@ -2153,6 +2169,18 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates_from_menu(cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.main_window_closing(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| this.select_all_songs(window, cx)))
+            .on_action(cx.listener(|this, step: &MoveSelection, window, cx| this.move_selection(step.by, step.extend, window, cx)))
+            .on_action(cx.listener(|this, _: &ScrollPageUp, window, cx| this.scroll_page_key(ScrollKey::PageUp, window, cx)))
+            .on_action(cx.listener(|this, _: &ScrollPageDown, window, cx| this.scroll_page_key(ScrollKey::PageDown, window, cx)))
+            .on_action(cx.listener(|this, _: &ScrollToTop, window, cx| this.scroll_page_key(ScrollKey::Top, window, cx)))
+            .on_action(cx.listener(|this, _: &ScrollToEnd, window, cx| this.scroll_page_key(ScrollKey::End, window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| this.dismiss_top(cx)))
             .on_action(cx.listener(|this, _: &PlayPause, window, cx| this.menu_play_pause(window, cx)))
             .on_action(cx.listener(|this, _: &NextSong, window, cx| {
@@ -2191,7 +2219,7 @@ impl Render for Shell {
                     if this.route == Route::Search && this.focused_target() == Some(crate::ui_controls::TextTarget::Page) {
                         this.remember_search(cx);
                     }
-                    this.play_selected(cx);
+                    this.play_selected(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {

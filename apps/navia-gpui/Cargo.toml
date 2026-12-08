@@ -28,6 +28,9 @@ navia-core = { path = "../../crates/navia-core" }
 navia-integrations = { path = "../../crates/navia-integrations" }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 directories = "6"
+# the core's playback health lines on stderr (audio_log.rs). Both already in the tree.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 
 # Windows icon resource (build.rs). Not target-gated: build.rs compiles for every target, and
 # only acts when the target is Windows.

@@ -32,12 +32,13 @@ pub struct BarFit {
     pub side: bool,
 }
 
-pub fn bar_fit(width: f32, can_dock: bool) -> BarFit {
+/// `heart`: the server has favorites, so the optional group holds the heart beside the volume.
+pub fn bar_fit(width: f32, can_dock: bool, heart: bool) -> BarFit {
     let dock = if can_dock { 1.0 } else { 0.0 };
     // the artwork opens the full screen player.
     let base = (3.0 + dock) * ICON_W;
     let right = |extras: bool, optional: bool| {
-        let optional_w = if optional { 2.0 * ICON_W + 2.0 * SPACER } else { 0.0 };
+        let optional_w = if optional { (if heart { 2.0 } else { 1.0 }) * ICON_W + 2.0 * SPACER } else { 0.0 };
         let extras_w = if extras { 2.0 * ICON_W } else { 0.0 };
         base + optional_w + extras_w + PAD_R
     };
@@ -84,7 +85,7 @@ impl Shell {
         let width = t.s(width_tokens);
         // Narrowing drops extras in order. The expanded player keeps all of them.
         let can_dock = self.can_dock(layout);
-        let fit = bar_fit(width_tokens, can_dock);
+        let fit = bar_fit(width_tokens, can_dock, self.favorites_on);
         let (show_extras, show_optional, show_modes, show_side) = (fit.extras, fit.optional, fit.modes, fit.side);
         let art_px = (f32::from(t.s(BAR_ART)) * layout.scale).round() as u32;
         let (song_swap, song_ticker) = self.song_swap("bar-song", &song);
@@ -121,6 +122,7 @@ impl Shell {
             crate::ui::player_button(&t, "bar-star", if enabled { tr("Favorite") } else { tr(crate::ui::STATION_NO_STAR) }, name, 20.0, fg, if enabled { t.hover_ink() } else { fg }, crate::ui::Feel::BAR)
         };
         let station = self.player.station.is_some();
+        let favorites = self.favorites_on;
         let mode_color = fg;
         let shuffle = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Shuffle, "bar-shuffle", MODE, mode_color, crate::ui::Feel::BAR, cx));
         let repeat = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Repeat, "bar-repeat", MODE, mode_color, crate::ui::Feel::BAR, cx));
@@ -131,14 +133,14 @@ impl Shell {
         if show_optional {
             side = side
                 .when(show_extras, |d| d.child(crate::ui::menu_on_press(more_button.stop(&t), cx, |this, at, cx| this.open_player_menu(at - point(px(0.0), this.theme.s(320.0)), true, cx))))
-                .child(star_button(if starred { "heart-fill" } else { "heart-regular" }, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                .when(favorites, |d| d.child(star_button(if starred { "heart-fill" } else { "heart-regular" }, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                     if !starred {
                         crate::ui::pop("bar-star");
                     }
                     if let Some(song) = this.player.song_ix {
                         this.toggle_song_star(song as u32, cx);
                     }
-                }))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_STAR), cx)))))
+                }))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_STAR), cx))))))
                 .child(div().w(t.s(SPACER)).flex_none())
                 .when(show_extras, |d| d.child(crate::ui::menu_on_press(output_button.stop(&t), cx, |this, at, cx| this.open_output_menu(at - point(px(0.0), this.theme.s(70.0)), cx))))
                 .children(volume)
@@ -318,7 +320,7 @@ mod tests {
         for can_dock in [false, true] {
             let mut last = None;
             for width in (240..=BAR_W as i32).step_by(10) {
-                let fit = bar_fit(width as f32, can_dock);
+                let fit = bar_fit(width as f32, can_dock, true);
                 // Extras only come back as the bar widens, in order.
                 assert!(!fit.extras || fit.optional);
                 assert!(!fit.optional || fit.side);
@@ -332,15 +334,15 @@ mod tests {
         }
         // The full width (`BAR_W`, 1010) fits the whole right group and the dock button, but 930 doesn't.
         let all = BarFit { extras: true, optional: true, modes: true, side: true };
-        assert_eq!(bar_fit(BAR_W, true), all);
-        assert_eq!(bar_fit(900.0, true), BarFit { extras: false, ..all });
-        assert_eq!(bar_fit(900.0, false), all);
+        assert_eq!(bar_fit(BAR_W, true, true), all);
+        assert_eq!(bar_fit(900.0, true, true), BarFit { extras: false, ..all });
+        assert_eq!(bar_fit(900.0, false, true), all);
     }
 
     /// The widths where each group drops. Keep in step with `bar_fit`.
     #[test]
     fn steps_match_the_reference() {
-        let step = |width: f32, dock: bool, pick: fn(BarFit) -> bool| (pick(bar_fit(width, dock)), pick(bar_fit(width + 1.0, dock)));
+        let step = |width: f32, dock: bool, pick: fn(BarFit) -> bool| (pick(bar_fit(width, dock, true)), pick(bar_fit(width + 1.0, dock, true)));
         for (width, dock, pick) in [
             (880.0, false, (|f: BarFit| f.extras) as fn(BarFit) -> bool),
             (901.0, true, |f| f.extras),

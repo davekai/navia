@@ -248,6 +248,9 @@ impl Shell {
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        if route == Route::Liked && !self.favorites_on {
+            return;
+        }
         if self.route != route {
             self.keep_page_step();
             self.history.truncate(self.history_pos + 1);
@@ -262,6 +265,39 @@ impl Shell {
             self.route_arrival(cx);
             cx.notify();
         }
+    }
+
+    /// takes `gone` out of the history, and shows `instead` in its place when it's open.
+    pub fn drop_from_history(&mut self, gone: &Route, instead: Route, cx: &mut Context<Self>) {
+        let (mut history, mut steps, mut pos) = (Vec::new(), std::collections::HashMap::new(), 0);
+        for (i, r) in std::mem::take(&mut self.history).into_iter().enumerate() {
+            let was_gone = r == *gone;
+            let r = if was_gone { instead.clone() } else { r };
+            if history.last() != Some(&r) {
+                if let Some(step) = self.page_steps.remove(&i).filter(|_| !was_gone) {
+                    steps.insert(history.len(), step);
+                }
+                history.push(r);
+            }
+            if i == self.history_pos {
+                pos = history.len() - 1;
+            }
+        }
+        if history.is_empty() {
+            history.push(instead.clone());
+        }
+        self.history = history;
+        self.page_steps = steps;
+        self.history_pos = pos;
+        if self.route == *gone {
+            self.route = instead;
+            self.scroll_restore = None;
+            self.reset_page_state();
+            self.page_entered(1.0);
+            self.focus_arrival();
+            self.route_arrival(cx);
+        }
+        cx.notify();
     }
 
     fn page_entered(&mut self, direction: f32) {

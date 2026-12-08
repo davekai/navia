@@ -45,6 +45,20 @@ impl Shell {
 
     /// The tiles, hidden while filtering, then the matching rows several to a line. Each line is its own block, so only
     /// lines near the screen are built.
+    /// the count after the title: every genre, or the matches while the search narrows them.
+    pub fn genres_title_detail(&self) -> Option<SharedString> {
+        let all = &self.genres_view.page.all;
+        let needle = self.genres_view.query.trim().to_lowercase();
+        if all.is_empty() {
+            return None;
+        }
+        if needle.is_empty() {
+            return Some(trn("{count} genre", "{count} genres", all.len()).into());
+        }
+        let shown = all.iter().filter(|g| g.name.to_lowercase().contains(&needle)).count();
+        Some(trn("{count} match", "{count} matches", shown).into())
+    }
+
     pub fn build_genres(&mut self, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
         let page = self.genres_view.page.clone();

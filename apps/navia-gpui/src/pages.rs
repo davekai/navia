@@ -45,7 +45,7 @@ pub enum Route {
     Settings,
     Downloads,
     CachedSongs,
-    /// Settings > Library > Share Links.
+    /// Settings > Server > Share Links.
     Shares,
     Equalizer,
     /// The smart playlist editor, for a new playlist or an existing one by id.

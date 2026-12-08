@@ -35,7 +35,7 @@ impl Shell {
         let gutter = f32::from(t.s(GUTTER));
         let width = f32::from(layout.main_width) - gutter * 2.0;
         let lead = if self.compact { 24.0 } else { 55.0 };
-        let c = crate::view_rows::table_cols(&t, width, lead, self.table_columns(self.compact));
+        let c = crate::view_rows::table_cols(&t, width, lead, self.table_columns(self.compact), self.favorites_on);
         Columns {
             width: px(width),
             pad_left: t.s(5.0),
@@ -89,16 +89,17 @@ impl Shell {
         let topbar = self.render_topbar(layout, cx);
         crate::focus::set_section(crate::focus::SECTION_PAGE);
         let mut col = col.child(topbar);
-        let page_scroll = match self.route {
-            Route::Songs => Some(crate::ui_scroll::ScrollSource::Uniform(self.list_scroll.clone())),
-            _ => Some(crate::ui_scroll::ScrollSource::List(self.page.state.clone())),
-        };
-        if let Some(source) = page_scroll {
-            let t = self.theme;
-            let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.panel_gap() + t.s(12.0) } else { px(0.0) };
-            col = col.child(self.render_scrollbar("page", source, t.s(TOPBAR_H), bottom, cx));
-        }
+        let t = self.theme;
+        let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.panel_gap() + t.s(12.0) } else { px(0.0) };
+        col = col.child(self.render_scrollbar("page", self.page_scroll_source(), t.s(TOPBAR_H), bottom, cx));
         col.into_any_element()
+    }
+
+    pub fn page_scroll_source(&self) -> crate::ui_scroll::ScrollSource {
+        match self.route {
+            Route::Songs => crate::ui_scroll::ScrollSource::Uniform(self.list_scroll.clone()),
+            _ => crate::ui_scroll::ScrollSource::List(self.page.state.clone()),
+        }
     }
 
     fn edge_band_corners(&self, layout: &Layout) -> gpui::Corners<Pixels> {

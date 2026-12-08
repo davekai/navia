@@ -5,13 +5,16 @@ use gpui::prelude::*;
 use crate::focus::FocusStop;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, relative};
 
-use crate::model::Artist;
+use navia_core::library::SearchKind;
+use navia_core::library::search_history::OpenedKind;
+
 use crate::pages::{Block, CardItem, PageMetrics, Route};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
-use crate::ui::{glass_pill, icon, icon_button};
+use crate::ui::{glass_pill, icon_button};
 use crate::view_cards::ArtShape;
 use crate::view_menu::MenuRow;
+use crate::view_search_history::Opened;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchSort {
@@ -52,7 +55,7 @@ struct CoreSearch {
     albums: Vec<u32>,
     songs: Vec<u32>,
     playlists: Vec<u32>,
-    artist_leads: bool,
+    best: Option<SearchKind>,
     full: [bool; 4],
 }
 
@@ -102,7 +105,7 @@ impl Shell {
             albums: index_of(found.albums.iter().map(|a| a.id.as_str()).collect(), &album_ids),
             songs: core.lib.db.song_rowids(&song_ids).unwrap_or_default(),
             playlists: found.playlists.iter().filter_map(|p| self.playlists_full.iter().position(|q| q.id.as_ref() == p.id).map(|i| i as u32)).collect(),
-            artist_leads: found.best == Some(navia_core::library::SearchKind::Artist),
+            best: found.best,
             full,
         })
     }
@@ -172,13 +175,19 @@ impl Shell {
         let core = self.core_search(&self.search_query, limit);
         let full = core.as_ref().map_or([false; 4], |found| found.full);
         let core_playlists = core.as_ref().map(|found| found.playlists.clone()).unwrap_or_default();
-        let (artists, mut albums, artist_leads): (Vec<u32>, Vec<u32>, bool) = match &core {
-            Some(found) => (found.artists.clone(), found.albums.clone(), found.artist_leads),
+        let (artists, mut albums, best): (Vec<u32>, Vec<u32>, Option<SearchKind>) = match &core {
+            Some(found) => (found.artists.clone(), found.albums.clone(), found.best),
             None => (
                 (0..artists_data.len() as u32).filter(|i| artists_data[*i as usize].name.to_lowercase().contains(&needle)).collect(),
                 (0..albums_data.len() as u32).filter(|i| { let a = &albums_data[*i as usize]; a.name.to_lowercase().contains(&needle) || a.artist.to_lowercase().contains(&needle) }).collect(),
-                true,
+                Some(SearchKind::Artist),
             ),
+        };
+        let top: Option<Opened> = match best.filter(|_| all) {
+            Some(SearchKind::Artist) => artists.first().filter(|i| !fav_only || artists_data[**i as usize].starred).map(|i| Opened::Artist(*i)),
+            Some(SearchKind::Album) => albums.first().filter(|i| !fav_only || albums_data[**i as usize].starred).map(|i| Opened::Album(*i)),
+            Some(SearchKind::Song) => core.as_ref().and_then(|found| found.songs.first()).filter(|i| !fav_only || self.is_starred(**i)).map(|i| Opened::Song(*i)),
+            _ => None,
         };
         let artists: Vec<u32> = artists.into_iter().filter(|i| !fav_only || artists_data[*i as usize].starred).collect();
         albums.retain(|i| !fav_only || albums_data[*i as usize].starred);
@@ -193,11 +202,17 @@ impl Shell {
         if all {
             albums.truncate(20);
         }
-        let top = artists.first().copied().filter(|_| artist_leads);
-        let show_top = top.is_some() && all;
-        let top_tracks: Vec<u32> = top.filter(|_| show_top).map(|i| self.top_songs(&artists_data[i as usize].id)).unwrap_or_default();
-        let top_card: Vec<u32> = top_tracks.iter().filter(|s| !fav_only || self.is_starred(**s)).take(6).copied().collect();
-        let top_in_card: std::collections::HashSet<u32> = top_card.iter().copied().collect();
+        let show_top = top.is_some();
+        let top_tracks: Vec<u32> = match &top {
+            Some(Opened::Artist(i)) => self.top_songs(&artists_data[*i as usize].id),
+            Some(Opened::Album(i)) => self.album_tracks_cached(&albums_data[*i as usize].id),
+            _ => Vec::new(),
+        };
+        let top_card: Vec<u32> = top_tracks.iter().filter(|s| !fav_only || self.is_starred(**s)).take(TOP_RESULT_SONGS).copied().collect();
+        let mut top_in_card: std::collections::HashSet<u32> = top_card.iter().copied().collect();
+        if let Some(Opened::Song(i)) = &top {
+            top_in_card.insert(*i);
+        }
         let (matches, title_hits): (Vec<u32>, std::collections::HashSet<u32>) = if let Some(found) = core {
             (found.songs.clone(), found.songs.into_iter().collect())
         } else {
@@ -237,11 +252,10 @@ impl Shell {
         };
         let listed: Vec<SearchScope> = SearchScope::ALL.into_iter().filter(|s| *s == scope || has(*s)).collect();
         let mut sections: Vec<Vec<Block>> = Vec::new();
-        if let Some(i) = top.filter(|_| show_top) {
-            let artist = artists_data[i as usize].clone();
+        if let Some(top) = top {
             let list = self.add_list(top_card);
             self.page_mini_artist = false;
-            sections.push(vec![Shell::plain_block(move |this, layout, _, cx| this.render_top_result(&artist, list, layout, cx))]);
+            sections.push(vec![Shell::plain_block(move |this, layout, _, cx| this.render_top_result(&top, list, layout, cx))]);
         }
         let (columns, _) = crate::pages::grid_fit(self.grid_width(layout), m.grid_card, m.card_gap);
         let online_note = || -> SharedString { tr("Only the songs in the library play").into() };
@@ -378,87 +392,149 @@ impl Shell {
         page
     }
 
-    fn render_top_result(&mut self, artist: &Artist, list: usize, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top_result(&mut self, top: &Opened, list: usize, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
-        let photo = self.artwork(artist.image.as_ref(), "user-fill", 54.0, ArtShape::Circle, layout);
-        let id = artist.id.clone();
-        let (id2, menu_id) = (artist.id.clone(), artist.id.clone());
-        let name2 = artist.name.clone();
+        let rounded = ArtShape::Rounded(R_SM);
+        let (name, line, art, has_play): (SharedString, Option<String>, AnyElement, bool) = match top {
+            Opened::Artist(i) => {
+                let Some(a) = self.artists.get(*i as usize).cloned() else { return div().into_any_element() };
+                let has_play = !self.artist_playable(&a.id).is_empty();
+                (a.name.clone(), None, self.artwork(a.image.as_ref(), "user-fill", TOP_RESULT_ART, ArtShape::Circle, layout), has_play)
+            }
+            Opened::Album(i) => {
+                let Some(a) = self.albums.get(*i as usize).cloned() else { return div().into_any_element() };
+                let has_play = !self.album_tracks_cached(&a.id).is_empty();
+                (a.name.clone(), Some(format!("{} • {}", tr("Album"), a.artist)), self.artwork(Some(&a.id), "music-notes-fill", TOP_RESULT_ART, rounded, layout), has_play)
+            }
+            Opened::Song(i) => {
+                let Some(s) = self.song_at(*i) else { return div().into_any_element() };
+                (s.title.clone(), Some(format!("{} • {}", tr("Song"), s.artist)), self.artwork(Some(&s.album_id), "music-notes-fill", TOP_RESULT_ART, rounded, layout), true)
+            }
+            Opened::Playlist(_) | Opened::Genre(_) => return div().into_any_element(),
+        };
         let count = self.page.lists.get(list).map_or(0, |l| l.len());
-        let has_play = !self.artist_playable(&artist.id).is_empty();
+        let (open, menu, more, play) = (top.clone(), top.clone(), top.clone(), top.clone());
+        let title = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(div().id("name").truncate().text_size(t.text(TOP_RESULT_NAME)).font_weight(FontWeight::SEMIBOLD).child(name.clone()).full_text_tip(&t, name))
+            .when_some(line, |d, line| d.child(div().id("line").truncate().text_size(t.text(TEXT_MD)).text_color(t.t2()).child(line.clone()).full_text_tip(&t, line)));
         let header = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .pl(t.s(16.0))
-            .pr(t.s(24.0))
-            .pb(t.s(12.0))
+            .pl(t.s(TOP_RESULT_INSET))
+            .pr(t.s(TOP_RESULT_INSET_END))
+            .when(count > 0, |d| d.pb(t.s(TOP_RESULT_SPACE)))
             .child(
-                crate::ui::press_dim(div().id("top-artist"))
+                crate::ui::press_dim(div().id("top-result"))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(t.s(14.0))
-                    .text_size(t.text(TOP_RESULT_NAME))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                        this.opened_from_search(navia_core::library::search_history::OpenedKind::Artist, &id, cx);
-                        this.navigate(Route::Artist(id.clone()), cx)
+                    .min_w_0()
+                    .gap(t.s(TOP_RESULT_ART_GAP))
+                    .stop(&t)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_top_result(&open, cx)))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        let rows = this.top_result_menu(&menu, false);
+                        this.open_menu(rows, event.position, false, cx);
                     }))
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_artist_menu(menu_id.clone(), event.position, cx)))
-                    .child(photo)
-                    .child(div().id("name").truncate().child(artist.name.clone()).full_text_tip(&t, artist.name.clone())),
+                    .child(div().flex_none().child(art))
+                    .child(title),
             )
             .child(
-                div().flex().flex_row().items_center().gap(t.s(12.0)).child(
-                    glass_pill(&t).child(
-                        div()
-                            .id("top-play")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(t.s(9.0))
-                            .h(t.s(34.0))
-                            .pl(t.s(13.0))
-                            .pr(t.s(12.0))
-                            .rounded_full()
-                            .font_weight(FontWeight::MEDIUM)
-                            .opacity(if has_play { 1.0 } else { 0.4 })
-                            .when(has_play, |d| {
-                                let artist_id = artist.id.clone();
-                                d.child(crate::ui::hover_pill(&t)).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                                    let songs = this.artist_playable(&artist_id);
-                                    this.play_songs(songs, 0, false, cx);
-                                }))
-                            })
-                            .child(icon(&t, "play-fill", 18.0, t.t1()))
-                            .child(tr("Play")),
-                    ),
-                )
-                .child(
-                    glass_pill(&t).child(icon_button(&t, "top-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        let radio = this.similar_songs(&id2);
-                        let (go, radio_id, go_info) = (id2.clone(), id2.clone(), id2.clone());
-                        let mut rows = vec![MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(go.clone()), cx))];
-                        rows.push(if radio.is_empty() {
-                            MenuRow::disabled(tr("Artist Radio"), "radio-regular", tr("Needs similar-artist data from the server"))
-                        } else {
-                            MenuRow::item(tr("Artist Radio"), "radio-regular", move |this, cx| this.start_artist_radio(&radio_id, cx))
-                        });
-                        rows.extend(this.not_recommended_artist_row(go_info.clone(), name2.clone()));
-                        rows.push(this.share_row(navia_core::shares::ShareKind::Artist, go_info.clone()));
-                        rows.push(this.info_row(crate::view_info::InfoTarget::Artist(go_info.clone())));
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(t.s(TOP_RESULT_SPACE))
+                    .child(glass_pill(&t).child(crate::view_album::text_button(&t, "top-play", "play-fill", tr("Play"), has_play).when(has_play, |d| {
+                        d.stop(&t).on_click(cx.listener(move |this, _, _, cx| this.play_top_result(&play, cx)))
+                    })))
+                    .child(glass_pill(&t).child(icon_button(&t, "top-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        let rows = this.top_result_menu(&more, true);
                         this.open_toolbar_menu(rows, event, cx);
-                    }))),
-                ),
+                    })))),
             );
-        let mut card = div().mx(t.s(m.gutter)).pt(t.s(16.0)).pb(t.s(12.0)).rounded(t.s(R_LG)).bg(gpui::rgb(crate::theme::PANEL_2)).line_height(relative(1.3)).child(header);
-        let width = f32::from(layout.main_width) / t.token_scale() - m.gutter * 2.0 - 24.0;
+        let mut card = div().mx(t.s(m.gutter)).pt(t.s(TOP_RESULT_INSET)).pb(t.s(TOP_RESULT_SPACE)).rounded(t.s(R_LG)).bg(gpui::rgb(crate::theme::PANEL_2)).line_height(relative(CARD_LINE_HEIGHT)).child(header);
+        let width = f32::from(layout.main_width) / t.token_scale() - m.gutter * 2.0 - TOP_RESULT_SPACE * 2.0;
         for pos in 0..count {
-            card = card.child(div().pl(t.s(12.0)).child(self.render_mini_row_at(list, pos, width, cx)));
+            card = card.child(div().pl(t.s(TOP_RESULT_SPACE)).child(self.render_mini_row_at(list, pos, width, cx)));
         }
         card.into_any_element()
+    }
+
+    fn open_top_result(&mut self, top: &Opened, cx: &mut Context<Self>) {
+        match top {
+            Opened::Artist(i) => {
+                let Some(id) = self.artists.get(*i as usize).map(|a| a.id.clone()) else { return };
+                self.opened_from_search(OpenedKind::Artist, &id, cx);
+                self.navigate(Route::Artist(id), cx);
+            }
+            Opened::Album(i) => {
+                let Some(id) = self.albums.get(*i as usize).map(|a| a.id.clone()) else { return };
+                self.opened_from_search(OpenedKind::Album, &id, cx);
+                self.navigate(Route::Album(id), cx);
+            }
+            Opened::Song(_) => self.play_top_result(top, cx),
+            Opened::Playlist(_) | Opened::Genre(_) => {}
+        }
+    }
+
+    fn play_top_result(&mut self, top: &Opened, cx: &mut Context<Self>) {
+        match top {
+            Opened::Artist(i) => {
+                let Some(id) = self.artists.get(*i as usize).map(|a| a.id.clone()) else { return };
+                let songs = self.artist_playable(&id);
+                self.play_songs(songs, 0, false, cx);
+            }
+            Opened::Album(i) => {
+                let Some(id) = self.albums.get(*i as usize).map(|a| a.id.clone()) else { return };
+                let songs = self.album_tracks_cached(&id);
+                self.play_songs(songs, 0, false, cx);
+            }
+            Opened::Song(i) => {
+                if let Some(id) = self.song_at(*i).map(|s| s.id.clone()) {
+                    self.opened_from_search(OpenedKind::Song, &id, cx);
+                }
+                self.play_alone(*i, cx);
+            }
+            Opened::Playlist(_) | Opened::Genre(_) => {}
+        }
+    }
+
+    /// `toolbar` is the More button's short artist menu, the right click shows the full one.
+    fn top_result_menu(&mut self, top: &Opened, toolbar: bool) -> Vec<MenuRow> {
+        match top {
+            Opened::Artist(i) => {
+                let Some(a) = self.artists.get(*i as usize).cloned() else { return Vec::new() };
+                if !toolbar {
+                    return self.artist_menu_rows(&a.id);
+                }
+                let radio = self.similar_songs(&a.id);
+                let (go, radio_id) = (a.id.clone(), a.id.clone());
+                let mut rows = vec![MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(go.clone()), cx))];
+                rows.push(if radio.is_empty() {
+                    MenuRow::disabled(tr("Artist Radio"), "radio-regular", tr("Needs similar-artist data from the server"))
+                } else {
+                    MenuRow::item(tr("Artist Radio"), "radio-regular", move |this, cx| this.start_artist_radio(&radio_id, cx))
+                });
+                rows.extend(self.not_recommended_artist_row(a.id.clone(), a.name.clone()));
+                rows.push(self.share_row(navia_core::shares::ShareKind::Artist, a.id.clone()));
+                rows.push(self.info_row(crate::view_info::InfoTarget::Artist(a.id.clone())));
+                rows
+            }
+            Opened::Album(i) => self.albums.get(*i as usize).map(|a| a.id.clone()).map(|id| self.album_menu_rows(&id)).unwrap_or_default(),
+            Opened::Song(i) => {
+                let song = top.clone();
+                let play = Self::play_row_item(move |this, cx| this.play_top_result(&song, cx));
+                self.song_rows(&[*i], Some(play), None)
+            }
+            Opened::Playlist(_) | Opened::Genre(_) => Vec::new(),
+        }
     }
 }

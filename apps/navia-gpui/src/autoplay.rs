@@ -115,7 +115,6 @@ impl Shell {
             self.autoplay_rows.clear();
             self.autoplay_ready = false;
         }
-        let picked = self.autoplay_picked == Some(context);
         let queue = self.player.queue.clone();
         let playing = self.player.queue.get(self.player.queue_pos).copied();
         let list_left = self.list_songs_left();
@@ -135,9 +134,6 @@ impl Shell {
                     let mut s = state.lock().unwrap();
                     // the Navia mode's setting, play log and song details.
                     s.attach(lib.db.clone());
-                    if picked {
-                        s.picked(context);
-                    }
                     s.set_context(context, ids.into_iter());
                     if may_fetch && s.wanted_fetch().is_some() {
                         s.anchor_on_heard(playing.as_deref());

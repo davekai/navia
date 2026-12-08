@@ -1,7 +1,8 @@
-//! signing in to Spotify (`navia_core::spotify_connect`): one account for the app's life, its
-//! refresh token in the system keyring next to the server password.
+//! signing in to Spotify (`navia_core::spotify_connect`): each server account has its own
+//! connection, its refresh token in the system keyring next to the server password.
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use navia_core::deezer::Deezer;
 use navia_core::library::sync::{SyncOptions, Syncer};
@@ -28,40 +29,75 @@ pub enum SpotifySignIn {
     Failed(ConnectError),
 }
 
-static ACCOUNT: LazyLock<Arc<SpotifyAccount>> = LazyLock::new(|| Arc::new(SpotifyAccount::new(ACCOUNTS, Some(Arc::new(crate::account::KeyringSecrets)))));
 /// the wait for the browser and the page it waits on.
 static WAITING: Mutex<Option<(tokio::task::AbortHandle, String)>> = Mutex::new(None);
 static FAILED: Mutex<Option<ConnectError>> = Mutex::new(None);
-/// whether a refresh token is kept, read once: the keyring answers over D-Bus, too slow to ask each frame.
-/// 0 not read yet, 1 signed out, 2 signed in.
-static SIGNED_IN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub(super) fn signed_in() -> bool {
-    use std::sync::atomic::Ordering;
-    match SIGNED_IN.load(Ordering::Relaxed) {
-        0 => {
-            let on = ACCOUNT.signed_in();
-            SIGNED_IN.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
+/// the open library's own connection, from its open to its close.
+static OPEN: Mutex<Option<Arc<Open>>> = Mutex::new(None);
+
+struct Open {
+    /// `CoreLibrary::key` of the library it belongs to.
+    lib: usize,
+    account: Arc<SpotifyAccount>,
+    /// the paced reader on the account.
+    library: Arc<SpotifyLibrary>,
+    /// whether a refresh token is kept, read once: the keyring answers over D-Bus, too slow to ask each frame.
+    /// 0 not read yet, 1 signed out, 2 signed in.
+    signed_in: AtomicU8,
+    /// what every sync of an imported playlist or Liked Songs runs with, and the live push.
+    live: Mutex<Option<(LiveContext, Option<LiveHandle>)>>,
+}
+
+impl Open {
+    fn signed_in(&self) -> bool {
+        match self.signed_in.load(Ordering::Relaxed) {
+            0 => {
+                let on = self.account.signed_in();
+                self.note_signed_in(on);
+                on
+            }
+            known => known == 2,
         }
-        known => known == 2,
+    }
+
+    fn note_signed_in(&self, on: bool) {
+        self.signed_in.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    fn live(&self) -> Option<LiveContext> {
+        self.live.lock().unwrap().as_ref().map(|(cx, _)| cx.clone())
+    }
+
+    fn stop_live(&self) {
+        if let Some(handle) = self.live.lock().unwrap().as_mut().and_then(|(_, h)| h.take()) {
+            handle.stop();
+        }
     }
 }
 
-fn note_signed_in(on: bool) {
-    SIGNED_IN.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+fn open() -> Option<Arc<Open>> {
+    OPEN.lock().unwrap().clone()
+}
+
+pub(super) fn signed_in() -> bool {
+    open().is_some_and(|o| o.signed_in())
 }
 
 /// a refused renewal signs out in the core, the cache follows.
 fn note_library_error(e: &LibraryError) {
-    if matches!(e, LibraryError::SignedOut) {
-        note_signed_in(ACCOUNT.signed_in());
+    if matches!(e, LibraryError::SignedOut)
+        && let Some(open) = open()
+    {
+        open.note_signed_in(open.account.signed_in());
     }
 }
 
 /// what belonged to the library that was open: syncs under way and their results, problems.
 fn reset_account_state() {
     let mut state = STATE.lock().unwrap();
+    state.generation += 1;
+    state.busy_until_ms = None;
     state.syncing.clear();
     state.last = None;
     state.problems.clear();
@@ -69,16 +105,24 @@ fn reset_account_state() {
     state.liked_problem = None;
 }
 
-/// the paced reader on the account, made for the open library (by its address) when it starts.
-static LIBRARY: Mutex<Option<(usize, Arc<SpotifyLibrary>)>> = Mutex::new(None);
-static STATE: Mutex<SpotifyState> = Mutex::new(SpotifyState { library: None, account: None, busy_until_ms: None, syncing: Vec::new(), last: None, problems: Vec::new(), liked_last: None, liked_problem: None });
-/// what every sync of an imported playlist or Liked Songs runs with, and the live push.
-static LIVE: Mutex<Option<(LiveContext, Option<LiveHandle>)>> = Mutex::new(None);
+static STATE: Mutex<SpotifyState> = Mutex::new(SpotifyState { generation: 0, library: None, account: None, busy_until_ms: None, syncing: Vec::new(), last: None, problems: Vec::new(), liked_last: None, liked_problem: None });
 /// the key of Liked Songs' merge in `syncing` and `problems`.
 pub const LIKED_KEY: &str = liked_sync::LOCK;
 
+/// the state of the account open now, for a task to write its result into. none once another
+/// account opened, so a late result never shows there.
+fn state_of(generation: u64) -> Option<std::sync::MutexGuard<'static, SpotifyState>> {
+    Some(STATE.lock().unwrap()).filter(|s| s.generation == generation)
+}
+
+fn generation() -> u64 {
+    STATE.lock().unwrap().generation
+}
+
 /// what the account views show, read with [`CoreLibrary::with_spotify`].
 pub struct SpotifyState {
+    /// bumped when another account opens.
+    generation: u64,
     /// the account's playlists and Liked Songs, once read (`load_spotify_library`).
     pub library: Option<Result<AccountLibrary, LibraryError>>,
     /// the signed-in account's name and picture (`load_spotify_account`).
@@ -144,7 +188,7 @@ impl CoreLibrary {
         if let Some(e) = FAILED.lock().unwrap().clone() {
             return SpotifySignIn::Failed(e);
         }
-        if signed_in() { SpotifySignIn::SignedIn } else { SpotifySignIn::SignedOut }
+        if self.spotify_signed_in() { SpotifySignIn::SignedIn } else { SpotifySignIn::SignedOut }
     }
 
     /// starts signing in and returns the page for the view to open with `cx.open_url`, while one
@@ -159,23 +203,26 @@ impl CoreLibrary {
         if let Some((_, link)) = waiting.as_ref() {
             return Ok(link.clone());
         }
+        let Some(open) = self.open_spotify() else { return Err(ConnectError::SignedOut) };
         *FAILED.lock().unwrap() = None;
-        let pending = ACCOUNT.begin_sign_in(REDIRECT_PORT)?;
+        let pending = open.account.begin_sign_in(REDIRECT_PORT)?;
         let link = pending.link.clone();
-        let this = self.clone();
+        let (this, generation) = (self.clone(), generation());
         let task = self.rt.spawn(async move {
-            let done = ACCOUNT.finish_sign_in(pending).await;
+            let done = open.account.finish_sign_in(pending).await;
             if done.is_ok() {
                 // a new connection is used for recommendations until the listener says otherwise
                 let _ = navia_core::engine::spotify_src::set_setting(&this.db, Some(true));
             }
-            if let Err(ConnectError::Busy(secs)) = &done {
-                STATE.lock().unwrap().busy_until_ms = Some(navia_core::engine::playlog::now_ms() + *secs as i64 * 1000);
+            if let Err(ConnectError::Busy(secs)) = &done
+                && let Some(mut state) = state_of(generation)
+            {
+                state.busy_until_ms = Some(navia_core::engine::playlog::now_ms() + *secs as i64 * 1000);
             }
             let signed_in = done.is_ok();
             if signed_in {
-                note_signed_in(true);
-                if let Some((_, Some(handle))) = LIVE.lock().unwrap().as_ref() {
+                open.note_signed_in(true);
+                if let Some((_, Some(handle))) = open.live.lock().unwrap().as_ref() {
                     handle.wake.notify_one();
                 }
             }
@@ -207,7 +254,7 @@ impl CoreLibrary {
                 let _ = two_way::set_two_way(&self.db, &info.playlist_id, false);
             }
         }
-        if liked_sync::mode(&self.db) == LikedMode::TwoWay {
+        if liked_sync::chosen_mode(&self.db) == LikedMode::TwoWay {
             let _ = liked_sync::set_mode(&self.db, LikedMode::Sync);
         }
         {
@@ -217,59 +264,92 @@ impl CoreLibrary {
             state.problems.clear();
         }
         let this = self.clone();
-        note_signed_in(false);
+        let account = match self.open_spotify() {
+            Some(open) => {
+                open.note_signed_in(false);
+                open.account.clone()
+            }
+            None => self.new_spotify_account(),
+        };
         self.rt.spawn(async move {
-            ACCOUNT.sign_out().await;
+            account.sign_out().await;
             this.send(CoreEvent::Refreshed);
         });
     }
 }
 
 impl CoreLibrary {
+    /// makes this library's account the one everything Spotify uses: its own connection, or none.
+    /// whatever the library open before left (a sign-in under way, its problems, its reader) goes.
+    pub(crate) fn use_spotify_account(&self) {
+        let account = self.new_spotify_account();
+        let library = Arc::new(SpotifyLibrary::new(account.clone(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone())));
+        let before = OPEN.lock().unwrap().replace(Arc::new(Open { lib: self.key(), account, library, signed_in: AtomicU8::new(0), live: Mutex::new(None) }));
+        if let Some(before) = before {
+            before.stop_live();
+            navia_core::engine::spotify_src::release(&before.library);
+        }
+        self.cancel_spotify_sign_in();
+        *FAILED.lock().unwrap() = None;
+        reset_account_state();
+    }
+
     /// lets the Navia engine ask Spotify with the account (it checks the sign-in and the switch),
     /// and starts the live push that keeps synced playlists and Liked Songs current while Navia runs.
     pub(crate) fn register_spotify_reader(&self) {
-        if !external_allowed() {
-            return;
-        }
-        // a library opened after another (an account switch) reads and writes its own data.
-        self.stop_spotify_live();
-        let library = self.new_spotify_library();
-        *LIBRARY.lock().unwrap() = Some((self.key(), library.clone()));
-        reset_account_state();
+        let Some(open) = self.open_spotify().filter(|_| external_allowed()) else { return };
+        open.stop_live();
+        let library = open.library.clone();
         navia_core::engine::spotify_src::set_reader(Some(library.clone()));
-        let reader_lib = library.clone();
+        let reader_open = open.clone();
         let cx = LiveContext {
             db: self.db.clone(),
             syncer: Syncer::new(self.client.clone(), self.db.clone(), SyncOptions::default()),
             deezer: Deezer::shared(),
             lib: library,
-            reader: Arc::new(move || Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, None).ok().map(|s| if signed_in() { s.with_account(reader_lib.clone()) } else { s })),
+            reader: Arc::new(move || Spotify::new(SPOTIFY_WEB, SPOTIFY_API, SPOTIFY_PARTNER, None).ok().filter(|_| !reader_open.account.offline()).map(|s| if reader_open.signed_in() { s.with_account(reader_open.library.clone()) } else { s })),
             form: self.form_post(),
-            sink: Arc::new(Relay(self.events.clone())),
+            sink: Arc::new(Relay(self.events.clone(), generation())),
             dealer: Dealer::Resolve(live::APRESOLVE.into()),
         };
         let handle = live::spawn(self.rt.handle(), cx.clone());
-        *LIVE.lock().unwrap() = Some((cx, Some(handle)));
+        *open.live.lock().unwrap() = Some((cx, Some(handle)));
     }
 
     /// stops the live push, at quit.
     pub(crate) fn stop_spotify_live(&self) {
-        if let Some((_, Some(handle))) = LIVE.lock().unwrap().as_mut().map(|(cx, h)| (cx, h.take())) {
-            handle.stop();
+        if let Some(open) = self.open_spotify() {
+            open.stop_live();
         }
     }
 
     /// the library is closing (sign-out or an account switch): nothing keeps reading or writing its data.
     pub(crate) fn release_spotify(&self) {
-        self.stop_spotify_live();
-        *LIVE.lock().unwrap() = None;
-        let ours = LIBRARY.lock().unwrap().as_ref().is_some_and(|(key, _)| *key == self.key());
-        if ours {
-            *LIBRARY.lock().unwrap() = None;
-            navia_core::engine::spotify_src::set_reader(None);
-        }
+        let mut held = OPEN.lock().unwrap();
+        let Some(open) = held.take_if(|o| o.lib == self.key()) else { return };
+        drop(held);
+        open.stop_live();
+        *open.live.lock().unwrap() = None;
+        navia_core::engine::spotify_src::release(&open.library);
+        self.cancel_spotify_sign_in();
+        *FAILED.lock().unwrap() = None;
         reset_account_state();
+    }
+
+    /// this library's connection while it's the open one.
+    fn open_spotify(&self) -> Option<Arc<Open>> {
+        open().filter(|o| o.lib == self.key())
+    }
+
+    fn new_spotify_account(&self) -> Arc<SpotifyAccount> {
+        Arc::new(SpotifyAccount::new(ACCOUNTS, Some(crate::account::copy_secrets("spotify-secrets.json").unwrap_or_else(|| Arc::new(crate::account::KeyringSecrets))), &self.client.credentials().account_key(self.client.base_url())).with_offline(self.client.offline_switch()))
+    }
+
+    fn spotify_signed_in(&self) -> bool {
+        match self.open_spotify() {
+            Some(open) => open.signed_in(),
+            None => self.new_spotify_account().signed_in(),
+        }
     }
 
     pub(crate) fn live_context(&self) -> Option<LiveContext> {
@@ -277,19 +357,15 @@ impl CoreLibrary {
     }
 
     fn live(&self) -> Option<LiveContext> {
-        LIVE.lock().unwrap().as_ref().map(|(cx, _)| cx.clone())
+        self.open_spotify()?.live()
     }
 
     pub(super) fn spotify_library(&self) -> Arc<SpotifyLibrary> {
-        match LIBRARY.lock().unwrap().as_ref() {
-            Some((key, library)) if *key == self.key() => library.clone(),
+        match self.open_spotify() {
+            Some(open) => open.library.clone(),
             // a library that isn't the open one never shares the open one's reader.
-            _ => self.new_spotify_library(),
+            None => Arc::new(SpotifyLibrary::new(self.new_spotify_account(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone()))),
         }
-    }
-
-    fn new_spotify_library(&self) -> Arc<SpotifyLibrary> {
-        Arc::new(SpotifyLibrary::new(ACCOUNT.clone(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone())))
     }
 
     fn key(&self) -> usize {
@@ -299,7 +375,7 @@ impl CoreLibrary {
     /// `spotify` reading through the signed-in account, when there is one: private playlists and
     /// Liked Songs too.
     pub(crate) fn with_spotify_account(&self, spotify: Spotify) -> Spotify {
-        if signed_in() { spotify.with_account(self.spotify_library()) } else { spotify }
+        if self.spotify_signed_in() { spotify.with_account(self.spotify_library()) } else { spotify }
     }
 
     pub fn with_spotify<T>(&self, f: impl FnOnce(&SpotifyState) -> T) -> T {
@@ -313,11 +389,11 @@ impl CoreLibrary {
         if !external_allowed() || READING.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (this, library) = (self.clone(), self.spotify_library());
+        let (this, library, generation) = (self.clone(), self.spotify_library(), generation());
         self.rt.spawn(async move {
             let read = library.playlists().await;
             READING.store(false, Ordering::Release);
-            let mut state = STATE.lock().unwrap();
+            let Some(mut state) = state_of(generation) else { return };
             if let Err(e) = &read {
                 state.note_busy(e);
             }
@@ -329,15 +405,18 @@ impl CoreLibrary {
 
     /// reads the account's name and picture, sends `CoreEvent::Refreshed`.
     pub fn load_spotify_account(self: &Arc<Self>) {
-        if !external_allowed() || !signed_in() {
+        if !external_allowed() || !self.spotify_signed_in() {
             return;
         }
-        let (this, library) = (self.clone(), self.spotify_library());
+        let (this, library, generation) = (self.clone(), self.spotify_library(), generation());
         self.rt.spawn(async move {
-            match library.me().await {
-                Ok(me) => STATE.lock().unwrap().account = Some(me),
-                Err(e) => STATE.lock().unwrap().note_busy(&e),
+            let me = library.me().await;
+            let Some(mut state) = state_of(generation) else { return };
+            match me {
+                Ok(me) => state.account = Some(me),
+                Err(e) => state.note_busy(&e),
             }
+            drop(state);
             this.send(CoreEvent::Refreshed);
         });
     }
@@ -380,11 +459,10 @@ impl CoreLibrary {
     pub fn sync_two_way(self: &Arc<Self>, playlist_id: String) {
         let Some(cx) = self.live().filter(|_| external_allowed()) else { return };
         STATE.lock().unwrap().syncing.push(playlist_id.clone());
-        let events = self.events.clone();
+        let (events, generation) = (self.events.clone(), generation());
         self.rt.spawn(async move {
             let done = live::sync_playlist(&cx, &playlist_id).await;
-            {
-                let mut state = STATE.lock().unwrap();
+            if let Some(mut state) = state_of(generation) {
                 state.syncing.retain(|id| id != &playlist_id);
                 state.last = Some((playlist_id, done));
             }
@@ -394,7 +472,7 @@ impl CoreLibrary {
 
     /// after an edit here: a two-way playlist syncs a few seconds after the last edit of a burst.
     pub(crate) fn after_playlist_edit(&self, playlist_id: String) {
-        let Some(cx) = self.live().filter(|_| external_allowed() && signed_in()) else { return };
+        let Some(cx) = self.live().filter(|_| external_allowed() && self.spotify_signed_in()) else { return };
         self.rt.spawn(async move {
             live::after_edit(&cx, &playlist_id).await;
         });
@@ -433,11 +511,10 @@ impl CoreLibrary {
 
     fn merge_liked(&self, cx: LiveContext, pass: Pass) {
         STATE.lock().unwrap().syncing.push(LIKED_KEY.to_string());
-        let events = self.events.clone();
+        let (events, generation) = (self.events.clone(), generation());
         self.rt.spawn(async move {
             let done = live::merge_liked(&cx, pass).await;
-            {
-                let mut state = STATE.lock().unwrap();
+            if let Some(mut state) = state_of(generation) {
                 state.syncing.retain(|id| id != LIKED_KEY);
                 state.liked_last = Some(done);
             }
@@ -454,7 +531,7 @@ impl CoreLibrary {
 /// after a favorite changed here (on the runtime): with Liked Songs two-way, it reaches Spotify a
 /// few seconds later.
 pub(crate) fn favorite_changed() {
-    let Some(cx) = LIVE.lock().unwrap().as_ref().map(|(cx, _)| cx.clone()).filter(|_| external_allowed() && signed_in()) else { return };
+    let Some(cx) = open().filter(|o| external_allowed() && o.signed_in()).and_then(|o| o.live()) else { return };
     tokio::spawn(async move {
         live::after_favorite(&cx).await;
     });
@@ -468,18 +545,21 @@ fn send(events: &Events, event: CoreEvent) {
     }
 }
 
-/// what synced on its own: problems kept for Settings, views told to read again.
-struct Relay(Events);
+/// what synced on its own: problems kept for Settings, views told to read again. the generation
+/// of the account it syncs for.
+struct Relay(Events, u64);
 
 impl LiveSink for Relay {
     fn playlist_synced(&self, playlist_id: &str, result: &Result<UpdateReport, UpdateError>) {
-        STATE.lock().unwrap().note_problem(playlist_id, result.as_ref().map(drop).map_err(Clone::clone));
+        let Some(mut state) = state_of(self.1) else { return };
+        state.note_problem(playlist_id, result.as_ref().map(drop).map_err(Clone::clone));
+        drop(state);
         send(&self.0, CoreEvent::RemoteReady);
     }
 
     fn liked_merged(&self, result: &Result<LikedReport, LikedError>) {
         {
-            let mut state = STATE.lock().unwrap();
+            let Some(mut state) = state_of(self.1) else { return };
             if let Err(LikedError::Spotify(e)) = result {
                 state.note_busy(e);
             }

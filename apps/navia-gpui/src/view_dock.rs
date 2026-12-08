@@ -1029,7 +1029,7 @@ impl Shell {
                     .child(div().flex().min_w(px(0.0)).overflow_hidden().child(artists))
                     .children(self.output_badge(false, false, dim)),
             )
-            .child(
+            .when(self.favorites_on, |d| d.child(
                 crate::ui::player_button(&t, "meta-star", if station { tr(crate::ui::STATION_NO_STAR) } else { tr("Favorite") }, if starred { "heart-fill" } else { "heart-regular" }, 20.0, fg, fg, feel)
                     .when(!station, |d| {
                         d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
@@ -1040,7 +1040,7 @@ impl Shell {
                         }))
                     })
                     .when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_STAR), cx)))),
-            )
+            ))
             .child(
                 crate::ui::menu_on_press(crate::ui::player_menu_button(&t, "meta-more", tr("More"), "dots-three-bold", 20.0, fg, fg, feel).stop(&t), cx, |this, at, cx| this.open_player_menu(at + point(px(0.0), this.theme.s(14.0)), true, cx)),
             )

@@ -28,6 +28,8 @@ pub struct DownloadEntry {
     size: u64,
     /// Downloaded by itself, not only as part of a kept playlist or album.
     single: bool,
+    /// held by a kept Liked Songs.
+    liked: bool,
 }
 
 /// see [`Shell::list_song_row`].
@@ -89,6 +91,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let rows = cx.background_spawn(async move {
                 let singles: std::collections::HashSet<String> = lib.downloads.single_download_ids().unwrap_or_default().into_iter().collect();
+                let liked = lib.downloads.held_by(CollectionKind::Liked).unwrap_or_default();
                 let mut rows: Vec<DownloadEntry> = lib.downloads.entries().unwrap_or_default().into_iter().map(|(id, size)| {
                     let rowid = lib.rowid_for_song(&id);
                     let found = rowid.and_then(|r| lib.rows(&[r]).into_iter().next());
@@ -97,8 +100,8 @@ impl Shell {
                         // Downloaded, but the server no longer lists it.
                         None => (tr("Song no longer on the server").into(), SharedString::default(), SharedString::default(), SharedString::default()),
                     };
-                    let single = singles.contains(&id);
-                    DownloadEntry { id: id.into(), rowid, title, artist, album, album_id, size, single }
+                    let (single, in_liked) = (singles.contains(&id), liked.contains(&id));
+                    DownloadEntry { id: id.into(), rowid, title, artist, album, album_id, size, single, liked: in_liked }
                 }).collect();
                 rows.sort_by_cached_key(|r| r.title.to_lowercase());
                 rows
@@ -127,7 +130,9 @@ impl Shell {
     /// Kept playlists and albums first, then the songs downloaded on their own.
     pub fn build_downloads(&mut self, _layout: &Layout) -> Vec<Block> {
         let rows = self.downloads_view.rows.clone();
-        let collections = self.synced.rows.len();
+        // kept Liked Songs stays on disk while the server has favorites off, unlisted until they're back.
+        let kept: Vec<usize> = (0..self.synced.rows.len()).filter(|i| self.favorites_on || self.synced.rows[*i].kind != CollectionKind::Liked).collect();
+        let collections = kept.len();
         if rows.is_empty() && collections == 0 {
             return vec![Shell::plain_block(|this, layout, _, _| {
                 let empty = this.empty_state("arrow-down-regular", tr("No downloads yet"), tr("Choose Download in the menu of a song, album or playlist to play it offline."), false);
@@ -137,7 +142,7 @@ impl Shell {
         let mut blocks = vec![Shell::plain_block(|this, layout, _, cx| this.render_downloads_summary(layout, cx)), Block::Spacer(LIST_PAGE_GAP)];
         if collections > 0 {
             blocks.push(Shell::plain_block(|this, layout, _, _| this.downloads_heading(tr("Playlists and Albums"), Some(tr("Kept in step with the server: songs added download by themselves, and songs taken out are removed unless another download holds them.")), layout)));
-            blocks.extend((0..collections).map(|i| Shell::plain_block(move |this, layout, _, cx| this.render_collection_row(i, layout, cx))));
+            blocks.extend(kept.into_iter().map(|i| Shell::plain_block(move |this, layout, _, cx| this.render_collection_row(i, layout, cx))));
         }
         let singles: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].single).collect();
         if !singles.is_empty() {
@@ -250,7 +255,11 @@ impl Shell {
             .text_color(t.t2())
             .child(div().flex().flex_row().child(div().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(songs_on_device(count))).child(div().child(format!(" \u{b7} {}", trf("{size} on this device", &[("size", &format_size(total))])))))
             .child(glass_action(&t, "downloads-clear").child(icon(&t, "trash-regular", 16.0, t.t1())).child(tr("Clear All")).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                let collections = this.synced.rows.len();
+                // a hidden Liked Songs and its songs stay while the server has favorites off.
+                let keep_liked = !this.favorites_on;
+                let cleared: Vec<&DownloadEntry> = this.downloads_view.rows.iter().filter(|r| !(keep_liked && r.liked)).collect();
+                let (count, total) = (cleared.len(), cleared.iter().map(|r| r.size).sum());
+                let collections = this.synced.rows.iter().filter(|r| !(keep_liked && r.kind == CollectionKind::Liked)).count();
                 this.confirm = Some(Confirm::ClearDownloads { count, total, collections });
                 cx.notify();
             })));
@@ -326,12 +335,11 @@ impl Shell {
     pub fn clear_all_downloads(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let lib = core.lib.clone();
-        let ids: Vec<String> = self.downloads_view.rows.iter().map(|r| r.id.to_string()).collect();
         self.download_progress.clear();
-        let _ = ids;
+        let keep = (!self.favorites_on).then_some(CollectionKind::Liked);
         // Kept playlists and albums stop too, so nothing downloads again.
         cx.background_executor().spawn(async move {
-            let _ = lib.downloads.clear_all();
+            let _ = lib.downloads.clear_all_but(keep);
         }).detach();
         cx.notify();
     }

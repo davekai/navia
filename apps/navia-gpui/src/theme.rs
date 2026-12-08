@@ -122,6 +122,14 @@ pub mod size {
     pub const QUALITY_BAR_TEXT: f32 = display_text(11.5);
     pub const MODE_BADGE_TEXT: f32 = display_text(9.5);
     pub const TOP_RESULT_NAME: f32 = display_text(24.0);
+    pub const TOP_RESULT_ART: f32 = 54.0;
+    pub const TOP_RESULT_ART_GAP: f32 = 14.0;
+    /// the top result card's top and leading padding.
+    pub const TOP_RESULT_INSET: f32 = 16.0;
+    pub const TOP_RESULT_INSET_END: f32 = 24.0;
+    /// the top result card's bottom padding, the gap under its header and between its buttons.
+    pub const TOP_RESULT_SPACE: f32 = 12.0;
+    pub const TOP_RESULT_SONGS: usize = 6;
 
     pub const R_XS: f32 = 6.0;
     pub const R_SM: f32 = 8.0;

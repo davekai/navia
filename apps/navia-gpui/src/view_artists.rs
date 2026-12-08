@@ -87,10 +87,14 @@ impl Shell {
         self.artists.iter().enumerate().filter(move |(_, a)| a.performer && matches.is_none_or(|ids| ids.contains(&a.id)))
     }
 
-    /// The match count after the title while the list is narrowed.
+    /// the count after the title: every artist listed, or the matches while the list is narrowed.
     pub fn artists_title_detail(&self) -> Option<SharedString> {
         let narrowed = !self.artists_view.query.trim().is_empty() || self.artist_filters.is_filtering();
-        narrowed.then(|| crate::i18n::trn("{count} match", "{count} matches", self.artists_view.shown).into())
+        if narrowed {
+            return Some(trn("{count} match", "{count} matches", self.artists_view.shown).into());
+        }
+        let total = self.artists.iter().filter(|a| a.performer).count();
+        (total > 0).then(|| trn("{count} artist", "{count} artists", total).into())
     }
 
     pub fn build_artists(&mut self, layout: &Layout) -> Vec<Block> {

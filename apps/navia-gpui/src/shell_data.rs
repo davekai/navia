@@ -154,12 +154,7 @@ impl Shell {
 
     pub fn play_alone(&mut self, song_ix: u32, cx: &mut Context<Self>) {
         self.play_source = None;
-        let before = self.core.as_ref().map(|c| c.pq.context());
         self.play_songs(vec![song_ix], 0, false, cx);
-        let after = self.core.as_ref().map(|c| c.pq.context());
-        if after != before {
-            self.autoplay_picked = after;
-        }
     }
 
     fn play_as_radio(&mut self, song_ix: u32, cx: &mut Context<Self>) {
@@ -208,6 +203,9 @@ impl Shell {
     }
 
     pub fn toggle_album_star(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if !self.favorites_on {
+            return;
+        }
         if self.is_offline() {
             self.show_toast(tr(crate::core_player::STARS_NEED_SERVER), cx);
             return;
@@ -221,6 +219,9 @@ impl Shell {
     }
 
     pub fn toggle_artist_star(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if !self.favorites_on {
+            return;
+        }
         if self.is_offline() {
             self.show_toast(tr(crate::core_player::STARS_NEED_SERVER), cx);
             return;

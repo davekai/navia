@@ -222,7 +222,12 @@ impl Shell {
         let t = self.theme;
         let on = self.deezer.choice == Some(true);
         let control = switch(&t, "deezer", on, true, cx, move |this, cx| this.set_deezer_choice(!on, cx)).into_any_element();
-        let hint = tr("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.");
+        // only the Navia mode asks these services for Autoplay.
+        let hint = if self.prefs.autoplay && self.autoplay_mode == navia_core::engine::AutoplayMode::Navia {
+            tr("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
+        } else {
+            tr("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
+        };
         SettingRow::new(&t, tr("Use Deezer and ListenBrainz for recommendations"), Some(hint.into()), false, Some(control))
     }
 
@@ -432,8 +437,8 @@ impl Shell {
         .detach();
     }
 
-    /// Keeps the device list current as devices come and go and the system default changes. Only where the core can
-    /// watch, which is a Linux sound server.
+    /// keeps the device list, and with it the equalizer's output, current as devices come and go and the system
+    /// default changes. only where the core can watch: a Linux sound server or WASAPI.
     pub fn watch_outputs(&mut self, cx: &mut Context<Self>) {
         // List them at startup so the first menu already has them.
         self.ensure_outputs(cx);
@@ -897,7 +902,7 @@ impl Shell {
         ];
         if crate::global_shortcuts::can_configure() {
             let choose = settings_button(&t, "global-shortcuts", tr("Choose Keys…"), true).stop(&t).on_click(|_, _, _| crate::global_shortcuts::configure()).into_any_element();
-            rows.push(SettingRow::new(&t, tr("Shortcuts in other apps"), Some(tr("Favorite the current song, show the mini player or change the volume while another app is in front.").into()), false, Some(choose)));
+            rows.push(SettingRow::new(&t, tr("Shortcuts in other apps"), Some(crate::global_shortcuts::hint().into()), false, Some(choose)));
         }
         settings_card(&t, &self.settings_words(), tr("Startup and window"), rows)
     }
@@ -961,7 +966,7 @@ impl Shell {
             }))
         });
         let actions = div().flex().flex_row().items_center().flex_none().gap(t.s(10.0)).child(change).child(sign_out).into_any_element();
-        SettingRow::new(&t, tr("Server"), Some(hint), false, Some(actions))
+        SettingRow::new(&t, tr("Account"), Some(hint), false, Some(actions))
     }
 
     fn shares_row(&mut self, cx: &mut Context<Self>) -> SettingRow {
@@ -1007,7 +1012,7 @@ impl Shell {
             SettingRow::new(&t, tr("Download on metered connections"), Some(tr("Playlists and albums you keep downloaded wait while your system marks the connection as metered, like a phone hotspot. Turn this on to let them download there too. Downloading something yourself always runs.").into()), false, Some(metered)),
             self.shares_row(cx),
         ];
-        settings_card(&t, &self.settings_words(), tr("Library"), rows)
+        settings_card(&t, &self.settings_words(), tr("Server"), rows)
     }
 
     fn render_settings_connections(&mut self, _main_tokens: f32, _window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
@@ -1111,8 +1116,12 @@ impl Shell {
             None => tr("Sends plays to the server, which forwards them to whichever services it has set up.").into(),
         };
         let (count_row, cap_row) = self.render_play_threshold(cx);
-        let mut rows = vec![SettingRow::new(&t, tr("Private Mode"), Some(tr("Plays aren't counted or sent to scrobbling, others on the server can't see what you're playing, and Discord status is hidden.").into()), false, Some(private)), share_row];
-        rows.extend(control_row);
+        let mut rows = vec![SettingRow::new(&t, tr("Private Mode"), Some(tr("Plays aren't counted or sent to scrobbling, others on the server can't see what you're playing, and Discord status is hidden.").into()), false, Some(private))];
+        // sharing needs the server's now playing.
+        if self.now_playing_on {
+            rows.push(share_row);
+            rows.extend(control_row);
+        }
         rows.push(SettingRow::new(&t, tr("Discord status"), Some(discord_hint), false, Some(discord)));
         rows.push(discord_art);
         rows.push(covers_from);

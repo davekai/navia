@@ -8,7 +8,7 @@ use gpui::{AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, M
 use crate::color::{Srgb, player_fg, player_fg_dim, player_vivid};
 use crate::mini_player::MiniKind;
 use crate::persist::MiniLine;
-use crate::shell::Shell;
+use crate::shell::{NextSong, PreviousSong, Quit, Shell, VOLUME_STEP, VolumeDown, VolumeUp};
 use crate::theme::size::*;
 use crate::view_dock::ScrubVariant;
 
@@ -65,7 +65,20 @@ impl Shell {
             .relative()
             .font_family(crate::assets::FONT_FAMILY)
             .track_focus(focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.mini_key(event, cx)));
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.mini_key(event, cx)))
+            .on_action(cx.listener(|this, _: &NextSong, window, cx| {
+                if this.menu_state(window).next_enabled() {
+                    this.next(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PreviousSong, window, cx| {
+                if this.menu_state(window).next_enabled() {
+                    this.previous(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &VolumeUp, _, cx| this.change_volume(VOLUME_STEP, cx)))
+            .on_action(cx.listener(|this, _: &VolumeDown, _, cx| this.change_volume(-VOLUME_STEP, cx)))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()));
         let Some(song) = self.current_song().cloned() else { return root.into_any_element() };
 
         let tint = self.tint();

@@ -293,7 +293,7 @@ impl Shell {
                     Ok(lib) => {
                         let step = if ask {
                             Some(ConnectStep::Deezer)
-                        } else if first && this.asks_spotify_account(connected) {
+                        } else if first && this.asks_spotify_account(&crate::account::account_key(lib.server_url(), lib.username()), connected) {
                             Some(ConnectStep::SpotifyAccount)
                         } else {
                             None
@@ -429,7 +429,7 @@ impl Shell {
 
     fn connect_deezer_choice(&mut self, on: bool, cx: &mut Context<Self>) {
         self.set_deezer_choice(on, cx);
-        if self.asks_spotify_account(self.spotify_connected()) {
+        if self.spotify_step_key().is_some_and(|key| self.asks_spotify_account(&key, self.spotify_connected())) {
             if let Some(c) = self.connect.as_mut() {
                 c.step = Some(ConnectStep::SpotifyAccount);
             }

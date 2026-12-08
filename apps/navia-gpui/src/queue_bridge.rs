@@ -205,7 +205,7 @@ impl Shell {
                 };
                 targets.into_iter().find(|(t, _)| t.as_ref() == id).map(|(id, name)| (Some(id), name))
             }
-            SourceLink::Liked => Some((None, tr("Liked Songs").into())),
+            SourceLink::Liked if self.favorites_on => Some((None, tr("Liked Songs").into())),
             _ => None,
         }
     }

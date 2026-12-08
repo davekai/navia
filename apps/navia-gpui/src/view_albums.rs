@@ -40,11 +40,13 @@ pub struct AlbumsView {
     pub query: String,
     pub pane: SplitPane,
     facts: Option<Arc<AlbumFilterIndex>>,
+    /// how many albums the last build listed, for the title.
+    shown: usize,
 }
 
 impl Default for AlbumsView {
     fn default() -> Self {
-        Self { sort: AlbumSort::MostPlayed, descending: true, query: String::new(), pane: SplitPane::default(), facts: None }
+        Self { sort: AlbumSort::MostPlayed, descending: true, query: String::new(), pane: SplitPane::default(), facts: None, shown: 0 }
     }
 }
 
@@ -120,10 +122,20 @@ impl Shell {
         found
     }
 
+    /// the count after the title: every album listed, or the matches while the list is narrowed.
+    pub fn albums_title_detail(&self) -> Option<SharedString> {
+        let shown = self.albums_view.shown;
+        if !self.albums_view.query.trim().is_empty() || self.album_filters.is_filtering() {
+            return Some(trn("{count} match", "{count} matches", shown).into());
+        }
+        (shown > 0).then(|| trn("{count} album", "{count} albums", shown).into())
+    }
+
     pub fn build_albums(&mut self, scope: AlbumScope, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
         self.request_album_filters();
         let found = self.album_list(&scope);
+        self.albums_view.shown = found.len();
         // Cards name the album artist, except in an artist's own sections.
         let by_artist = matches!(scope, AlbumScope::Artist(_, section) if section != crate::model::ReleaseSection::AppearsOn);
         let mut blocks = Vec::new();

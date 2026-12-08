@@ -13,7 +13,7 @@ use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, d
 use crate::model::{Album, PlaylistDetails, Song};
 use crate::pages::{Block, PageMetrics, Route, RowVariant};
 use crate::shell::{Layout, Shell};
-use crate::smart_model::{EditorState, Evaluator, FIELDS, FieldKind, Issue, LimitUnit, PlaylistMembers, Preview, PreviewSong, Row, RuleValue, SORT_RANDOM, Say, Shape, SimpleRule, Source, album_hint_at, directions, editor_sentence, field_by_id, flatten, has_rules, iso_from_unix, op_label, ops_for, parse_criteria, playlist_ids, rows_complete, rule_issue, shape_of, to_criteria, today_days, MAX_GROUP_DEPTH};
+use crate::smart_model::{EditorState, Evaluator, FIELDS, FieldKind, favors, rates, Issue, LimitUnit, PlaylistMembers, Preview, PreviewSong, Row, RuleValue, SORT_RANDOM, Say, Shape, SimpleRule, Source, album_hint_at, directions, editor_sentence, field_by_id, flatten, has_rules, iso_from_unix, op_label, ops_for, parse_criteria, playlist_ids, rows_complete, rule_issue, shape_of, to_criteria, today_days, MAX_GROUP_DEPTH};
 use crate::theme::size::*;
 use crate::ui::{glass_edge, icon};
 use crate::ui_controls::{PillWidth, SelectOption, TextTarget, glass_action, pill_shell, primary_action, round_button, segmented_glass, small_glass_action, with_invalid_ring, with_ring};
@@ -34,6 +34,10 @@ pub struct SmartEditor {
     generation: u64,
     loading: bool,
     field_options: Rc<Vec<SelectOption>>,
+    /// the field lists hold the rating fields.
+    ratings: bool,
+    /// the field lists hold the favorite fields.
+    favorites: bool,
     /// Sort fields for the first row, with Random first, and for the rows after it.
     sort_options: Rc<Vec<SelectOption>>,
     next_sort_options: Rc<Vec<SelectOption>>,
@@ -50,17 +54,17 @@ pub struct SmartEditor {
 /// Rebuilds the editor's option lists after a language change.
 impl Shell {
     pub fn refresh_smart_options(&mut self) {
-        self.smart.field_options = field_options();
-        (self.smart.sort_options, self.smart.next_sort_options) = sort_options();
+        self.smart.field_options = field_options(self.smart.ratings, self.smart.favorites);
+        (self.smart.sort_options, self.smart.next_sort_options) = sort_options(self.smart.ratings, self.smart.favorites);
     }
 }
 
-fn field_options() -> Rc<Vec<SelectOption>> {
-    Rc::new(FIELDS.iter().map(|f| SelectOption::grouped(f.id, tr(f.label), tr(f.group))).collect())
+fn field_options(ratings: bool, favorites: bool) -> Rc<Vec<SelectOption>> {
+    Rc::new(FIELDS.iter().filter(|f| (ratings || !rates(f)) && (favorites || !favors(f))).map(|f| SelectOption::grouped(f.id, tr(f.label), tr(f.group))).collect())
 }
 
-fn sort_options() -> (Rc<Vec<SelectOption>>, Rc<Vec<SelectOption>>) {
-    let fields: Vec<SelectOption> = FIELDS.iter().filter(|f| f.kind != FieldKind::Playlist).map(|f| SelectOption::grouped(f.id, tr(f.label), tr(f.group))).collect();
+fn sort_options(ratings: bool, favorites: bool) -> (Rc<Vec<SelectOption>>, Rc<Vec<SelectOption>>) {
+    let fields: Vec<SelectOption> = FIELDS.iter().filter(|f| f.kind != FieldKind::Playlist && (ratings || !rates(f)) && (favorites || !favors(f))).map(|f| SelectOption::grouped(f.id, tr(f.label), tr(f.group))).collect();
     let mut first = vec![SelectOption::new(SORT_RANDOM, tr("Random"))];
     first.extend(fields.iter().cloned());
     (Rc::new(first), Rc::new(fields))
@@ -115,8 +119,10 @@ impl Shell {
         let generation = self.smart.generation;
         let name = existing.as_ref().map_or_else(String::new, |p| p.name.to_string());
         let opened = Some((name.trim().to_string(), to_criteria(&state)));
-        let (sort_options, next_sort_options) = sort_options();
-        self.smart = SmartEditor { for_route: Some(id.clone()), name, state, existing, preview: Preview::default(), dirty: true, generation, loading: true, field_options: field_options(), sort_options, next_sort_options, opened, saving: false, error: None, dropped };
+        let ratings = state.offers_ratings(self.core.as_ref().is_some_and(|core| core.lib.star_ratings_off()));
+        let favorites = state.offers_favorites(self.core.as_ref().is_some_and(|core| core.lib.favorites_off()));
+        let (sort_options, next_sort_options) = sort_options(ratings, favorites);
+        self.smart = SmartEditor { for_route: Some(id.clone()), name, state, existing, preview: Preview::default(), dirty: true, generation, loading: true, field_options: field_options(ratings, favorites), ratings, favorites, sort_options, next_sort_options, opened, saving: false, error: None, dropped };
         self.controls.text = None;
     }
 

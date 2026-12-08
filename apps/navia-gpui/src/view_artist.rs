@@ -116,16 +116,19 @@ impl Shell {
         let radio_id = artist.id.clone();
         let info_id = artist.id.clone();
         let artist_name = artist.name.clone();
-        let mut actions = vec![
-            icon_button(&t, "artist-star", tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, starred)
-                .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                    if !starred {
-                        crate::ui::pop("artist-star");
-                    }
-                    this.toggle_artist_star(&id, cx)
-                }))
-                .into_any_element(),
-        ];
+        let mut actions = Vec::new();
+        if self.favorites_on {
+            actions.push(
+                icon_button(&t, "artist-star", tr("Favorite"), if starred { "heart-fill" } else { "heart-regular" }, starred)
+                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                        if !starred {
+                            crate::ui::pop("artist-star");
+                        }
+                        this.toggle_artist_star(&id, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
         if self.artist_about(&artist.id).is_some() {
             let about_id = artist.id.clone();
             actions.push(icon_button(&t, "artist-about", trf("About {name}", &[("name", &artist.name)]), "info-regular", false).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.open_artist_about(about_id.clone(), cx))).into_any_element());

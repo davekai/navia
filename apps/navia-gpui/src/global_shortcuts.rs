@@ -1,6 +1,11 @@
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::shell::Shell;
 use gpui::Context;
+
+/// the server has favorites off: the favorite shortcut isn't bound or handled.
+static FAVORITES_OFF: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -50,6 +55,29 @@ impl Action {
 
     pub fn offered(media_keys_handled: bool) -> Vec<Action> {
         Self::ALL.into_iter().filter(|a| !(media_keys_handled && a.media_key())).collect()
+    }
+
+    /// whether it's bound now: the favorite shortcut only while the server has favorites.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn live(self) -> bool {
+        self != Action::Favorite || !FAVORITES_OFF.load(Ordering::Acquire)
+    }
+}
+
+/// follows the server's favorites setting: binds the favorite shortcut again, or without it.
+pub fn set_favorites(on: bool) {
+    if FAVORITES_OFF.swap(!on, Ordering::AcqRel) != !on {
+        imp::rebind();
+    }
+}
+
+/// what Settings says the shortcuts do.
+pub fn hint() -> String {
+    use crate::i18n::tr;
+    if FAVORITES_OFF.load(Ordering::Acquire) {
+        tr("Show the mini player or change the volume while another app is in front.").to_string()
+    } else {
+        tr("Favorite the current song, show the mini player or change the volume while another app is in front.").to_string()
     }
 }
 
@@ -153,6 +181,25 @@ mod imp {
         });
     }
 
+    /// binds the live shortcuts again in a fresh session, once they were bound.
+    pub fn rebind() {
+        let Some(portal) = PORTAL.get().filter(|p| p.bound.load(Ordering::Acquire)) else { return };
+        if portal.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("navia-shortcuts-rebind".into()).spawn(move || {
+            // a session binds once, so the old one closes and a new one binds.
+            if let Some(old) = portal.session.lock().unwrap().take() {
+                let _ = portal.connection.call_method(Some(DESKTOP), old.as_str(), Some("org.freedesktop.portal.Session"), "Close", &());
+            }
+            portal.bound.store(false, Ordering::Release);
+            if let Err(e) = bind(portal) {
+                eprintln!("navia: global shortcuts: {e}");
+            }
+            portal.busy.store(false, Ordering::Release);
+        });
+    }
+
     pub fn start(actions: Vec<Action>, tx: UnboundedSender<Pressed>) {
         let _ = std::thread::Builder::new().name("navia-shortcuts".into()).spawn(move || {
             if let Err(e) = run(actions, tx) {
@@ -208,6 +255,7 @@ mod imp {
         let shortcuts: Vec<(&str, HashMap<&str, Value>)> = portal
             .actions
             .iter()
+            .filter(|a| a.live())
             .map(|a| {
                 let mut d: HashMap<&str, Value> = HashMap::new();
                 d.insert("description", Value::from(a.description()));
@@ -282,7 +330,7 @@ mod imp {
             if portal.session.lock().unwrap().as_ref() != Some(&session) {
                 continue;
             }
-            let Some(action) = portal.actions.iter().copied().find(|a| a.id() == id) else { continue };
+            let Some(action) = portal.actions.iter().copied().find(|a| a.id() == id && a.live()) else { continue };
             let token = options.get("activation_token").and_then(|v| String::try_from(v.clone()).ok());
             if tx.unbounded_send(Pressed { action, token }).is_err() {
                 break;
@@ -302,6 +350,8 @@ mod imp {
     }
 
     pub fn configure() {}
+
+    pub fn rebind() {}
 
     pub fn start(_actions: Vec<Action>, _tx: UnboundedSender<Pressed>) {}
 }

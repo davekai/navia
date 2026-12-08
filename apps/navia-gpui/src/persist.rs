@@ -147,7 +147,10 @@ pub struct Prefs {
     pub mini_at: Option<(f32, f32)>,
     /// The one-time Always on Top hint was dismissed, on desktops without layer-shell.
     pub mini_hint_seen: bool,
-    pub spotify_step_asked: bool,
+    /// accounts (`account_key`) already shown the first-run connect step.
+    pub spotify_step_asked: std::collections::BTreeSet<String>,
+    /// the app-wide flag of older builds, given to the next account that opens.
+    pub spotify_step_legacy: bool,
     pub mini_on_minimize: bool,
     pub mini_line: MiniLine,
     pub top_nav: TopNav,
@@ -167,6 +170,11 @@ pub enum LyricSweep {
     Words,
     #[default]
     All,
+}
+
+/// 0.4.0 saved the app-wide ask on every save, so only a saved true means it was asked.
+fn spotify_step_legacy(value: &Value) -> bool {
+    value.get("spotify_step_asked").and_then(Value::as_bool) == Some(true)
 }
 
 impl LyricSweep {
@@ -233,7 +241,7 @@ pub enum DiscordArt {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { mode: PlayerMode::Dock, view: DockView::Artwork, sidebar_open: true, zoom: 100, zoom_rebased: false, accent: crate::color::DEFAULT_ACCENT, accent_system: false, volume: 80.0, muted: false, translucent: None, system_title_bar: false, dock_width: crate::theme::size::DOCK_W, sidebar_width: crate::theme::size::SIDEBAR_W, private_mode: false, share_listening: false, listeners_control: false, spotify_friends: Vec::new(), lanyard_address: String::new(), lyric_blur: true, lyric_effects: true, lyric_sweep: LyricSweep::All, lyric_sweep_migrated: false, backing_vocals_line: true, lyric_layer: None, lyric_layer_last: None, between_songs: BetweenSongs::Gapless, crossfade_s: 6, output_device: None, sidebar_orders: Default::default(), sidebar_pins: Default::default(), columns: [true, true, false, false, false], album_columns: [true, false, true], autoplay: true, shuffle_style: Default::default(), smart_shuffle: false, playlist_sorts: Default::default(), scrobble_choices: Default::default(), offline_accounts: Default::default(), discord_status: false, discord_art: DiscordArt::MatchPublic, discord_public_address: String::new(), discord_covers_from: Default::default(), library_sync: true, language: None, mini_size: None, mini_at: None, mini_hint_seen: false, spotify_step_asked: false, mini_on_minimize: false, mini_line: MiniLine::Lyrics, top_nav: TopNav::Always, close_to_tray: true, check_updates: true, album_split: false, artist_split: false, time_remaining: false }
+        Self { mode: PlayerMode::Dock, view: DockView::Artwork, sidebar_open: true, zoom: 100, zoom_rebased: false, accent: crate::color::DEFAULT_ACCENT, accent_system: false, volume: 80.0, muted: false, translucent: None, system_title_bar: false, dock_width: crate::theme::size::DOCK_W, sidebar_width: crate::theme::size::SIDEBAR_W, private_mode: false, share_listening: false, listeners_control: false, spotify_friends: Vec::new(), lanyard_address: String::new(), lyric_blur: true, lyric_effects: true, lyric_sweep: LyricSweep::All, lyric_sweep_migrated: false, backing_vocals_line: true, lyric_layer: None, lyric_layer_last: None, between_songs: BetweenSongs::Gapless, crossfade_s: 6, output_device: None, sidebar_orders: Default::default(), sidebar_pins: Default::default(), columns: [true, true, false, false, false], album_columns: [true, false, true], autoplay: true, shuffle_style: Default::default(), smart_shuffle: false, playlist_sorts: Default::default(), scrobble_choices: Default::default(), offline_accounts: Default::default(), discord_status: false, discord_art: DiscordArt::MatchPublic, discord_public_address: String::new(), discord_covers_from: Default::default(), library_sync: true, language: None, mini_size: None, mini_at: None, mini_hint_seen: false, spotify_step_asked: Default::default(), spotify_step_legacy: false, mini_on_minimize: false, mini_line: MiniLine::Lyrics, top_nav: TopNav::Always, close_to_tray: true, check_updates: true, album_split: false, artist_split: false, time_remaining: false }
     }
 }
 
@@ -305,6 +313,15 @@ impl Prefs {
         }
         self.lyric_sweep = LyricSweep::Words;
         self.lyric_sweep_migrated = true;
+        true
+    }
+
+    /// an install from before per-account asks: the account open now was already asked.
+    pub fn migrate_spotify_step(&mut self, key: &str) -> bool {
+        if !std::mem::take(&mut self.spotify_step_legacy) {
+            return false;
+        }
+        self.spotify_step_asked.insert(key.to_string());
         true
     }
 
@@ -464,7 +481,10 @@ impl Prefs {
             prefs.mini_at = x.as_f64().zip(y.as_f64()).map(|(x, y)| (x as f32, y as f32));
         }
         prefs.mini_hint_seen = value.get("mini_hint_seen").and_then(Value::as_bool).unwrap_or(false);
-        prefs.spotify_step_asked = value.get("spotify_step_asked").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(list) = value.get("spotify_step_accounts").and_then(Value::as_array) {
+            prefs.spotify_step_asked = list.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        }
+        prefs.spotify_step_legacy = spotify_step_legacy(&value);
         prefs.mini_on_minimize = value.get("mini_on_minimize").and_then(Value::as_bool).unwrap_or(false);
         prefs.top_nav = TopNav::from_id(value.get("top_nav").and_then(Value::as_str).unwrap_or_default());
         prefs.mini_line = if value.get("mini_line").and_then(Value::as_str) == Some("album") { MiniLine::Album } else { MiniLine::Lyrics };
@@ -490,7 +510,7 @@ impl Prefs {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let value = json!({
+        let mut value = json!({
             "mode": if self.mode == PlayerMode::Bar { "bar" } else { "dock" },
             "view": match self.view {
                 DockView::Lyrics => "lyrics",
@@ -551,7 +571,7 @@ impl Prefs {
             "mini_size": self.mini_size.map(|(w, h)| [w, h]),
             "mini_at": self.mini_at.map(|(x, y)| [x, y]),
             "mini_hint_seen": self.mini_hint_seen,
-            "spotify_step_asked": self.spotify_step_asked,
+            "spotify_step_accounts": self.spotify_step_asked,
             "mini_on_minimize": self.mini_on_minimize,
             "top_nav": self.top_nav.id(),
             "mini_line": if self.mini_line == MiniLine::Album { "album" } else { "lyrics" },
@@ -561,6 +581,9 @@ impl Prefs {
             "time_remaining": self.time_remaining,
             "artist_layout": if self.artist_split { "split" } else { "grid" },
         });
+        if self.spotify_step_legacy {
+            value["spotify_step_asked"] = json!(true);
+        }
         let _ = std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap_or_default());
     }
 }
@@ -600,6 +623,16 @@ mod migration_tests {
         let mut other = Prefs { zoom: 110, ..Prefs::default() };
         assert!(other.migrate_zoom());
         assert_eq!(other.zoom, 110);
+    }
+
+    #[test]
+    fn the_old_spotify_ask_goes_to_the_account_open_at_the_update_only() {
+        let mut prefs = Prefs { spotify_step_legacy: true, ..Prefs::default() };
+        assert!(prefs.migrate_spotify_step("a"));
+        assert!(!prefs.migrate_spotify_step("b"));
+        assert!(prefs.spotify_step_asked.contains("a") && !prefs.spotify_step_asked.contains("b"));
+        assert!(!spotify_step_legacy(&json!({"spotify_step_asked": false})), "a saved false was never asked");
+        assert!(spotify_step_legacy(&json!({"spotify_step_asked": true})));
     }
 
     #[test]

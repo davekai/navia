@@ -271,13 +271,13 @@ fn audio_backend(airplay: Option<&navia_core::audio::airplay::AirPlay>) -> Box<d
 
 /// Whether this run may use real outputs. Scripted and benchmark runs use a test sink.
 fn real_outputs_allowed() -> bool {
-    let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+    let driven = crate::core_library::driven_run();
     let real_output_allowed = std::env::var_os("NAVIA_TEST_REAL_OUTPUT").is_some_and(|v| v == "1");
     !driven || real_output_allowed
 }
 
 fn real_or_capture_backend() -> Box<dyn OutputBackend> {
-    let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+    let driven = crate::core_library::driven_run();
     // Set on purpose for the one check that playback reaches the real default device.
     let real_output_allowed = std::env::var_os("NAVIA_TEST_REAL_OUTPUT").is_some_and(|v| v == "1");
     if driven && !real_output_allowed {
@@ -379,7 +379,7 @@ pub fn discord_override() -> Option<&'static str> {
 
 /// True for scripted, benchmark and read-only test runs, which report nothing by default.
 fn quiet_run() -> bool {
-    env_flag("NAVIA_READ_ONLY") == Some(true) || std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some()
+    env_flag("NAVIA_READ_ONLY") == Some(true) || crate::core_library::driven_run()
 }
 
 impl Shell {
@@ -535,7 +535,11 @@ impl Shell {
 
     /// Connects the real library and player. The network side runs in the background.
     pub fn attach_core(&mut self, lib: Arc<CoreLibrary>, cx: &mut Context<Self>) {
-        crate::persist::set_active_account(Some(crate::account::account_key(lib.server_url(), lib.username())));
+        let key = crate::account::account_key(lib.server_url(), lib.username());
+        if self.prefs.migrate_spotify_step(&key) {
+            self.prefs.save();
+        }
+        crate::persist::set_active_account(Some(key));
         self.load_account_state();
         let (tx, mut rx) = unbounded::<CoreEvent>();
         self.core_generation += 1;
@@ -668,6 +672,7 @@ impl Shell {
         });
         self.rebuild_order();
         self.core_refresh_starred(cx);
+        self.core_refresh_server_settings(cx);
         self.core_refresh_downloaded(cx);
         self.start_imports();
         self.private_mode = self.prefs.private_mode;
@@ -791,6 +796,35 @@ impl Shell {
         cx.notify();
     }
 
+    /// follows the server's favorites and now playing settings, read again after each sync.
+    fn core_refresh_server_settings(&mut self, cx: &mut Context<Self>) {
+        let on = !self.core.as_ref().is_some_and(|c| c.lib.favorites_off());
+        let now_playing = !self.core.as_ref().is_some_and(|c| c.lib.db.now_playing_off());
+        if on == self.favorites_on && now_playing == self.now_playing_on {
+            return;
+        }
+        self.now_playing_on = now_playing;
+        self.favorites_on = on;
+        crate::global_shortcuts::set_favorites(on);
+        if !on {
+            use crate::shell::Route;
+            use navia_core::song_filters::FilterId;
+            self.drop_from_history(&Route::Liked, Route::Home, cx);
+            self.search_view.favorites = false;
+            for f in [&mut self.album_detail.filter, &mut self.playlist_detail.filter] {
+                if *f == crate::view_album::SongFilter::Favorites {
+                    *f = crate::view_album::SongFilter::All;
+                }
+            }
+            for f in [&mut self.song_filters, &mut self.album_filters, &mut self.artist_filters] {
+                f.state.set(FilterId::Favorite, None);
+            }
+            self.rebuild_order();
+        }
+        self.invalidate_page();
+        cx.notify();
+    }
+
     fn core_refresh_starred(&mut self, _cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let (lib, tx) = (core.lib.clone(), core.events.clone());
@@ -842,6 +876,9 @@ impl Shell {
     }
 
     pub fn toggle_song_star(&mut self, song_ix: u32, cx: &mut Context<Self>) {
+        if !self.favorites_on {
+            return;
+        }
         if self.is_offline() {
             self.show_toast(tr(STARS_NEED_SERVER), cx);
             return;
@@ -978,6 +1015,7 @@ impl Shell {
                 }
                 self.rebuild_order();
                 self.core_refresh_starred(cx);
+                self.core_refresh_server_settings(cx);
                 self.core_refresh_downloaded(cx);
                 if let Some(library) = self.library.clone() {
                     self.playlists = library.playlists();
@@ -1562,7 +1600,11 @@ impl Shell {
 
     /// Applies the equalizer settings for the output in use, whenever they change.
     fn core_sync_equalizer(&mut self) {
-        let output = self.prefs.output_device.clone().unwrap_or_else(|| crate::eq_model::OUTPUT_DEFAULT.to_string());
+        // a chosen output that's unplugged plays on the system default, so that's the profile heard.
+        let output = match &self.prefs.output_device {
+            Some(id) if self.outputs.is_empty() || self.outputs.iter().any(|(d, _)| d == id) => id.clone(),
+            _ => crate::eq_model::OUTPUT_DEFAULT.to_string(),
+        };
         let correction = self.eq_correction(&self.eq.profile_for(&output).headphone);
         let plan = self.eq.plan_for(&output, correction.as_ref());
         let Some(core) = self.core.as_mut() else { return };
@@ -2016,7 +2058,7 @@ impl Shell {
     /// device. Never in scripted runs unless `NAVIA_TEST_QUEUE_OFFER=1`.
     fn core_check_queue_offer(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
-        let driven = std::env::var_os("NAVIA_SCRIPT").is_some() || std::env::var_os("NAVIA_SCROLL_BENCH").is_some();
+        let driven = crate::core_library::driven_run();
         if driven && env_flag("NAVIA_TEST_QUEUE_OFFER") != Some(true) {
             return;
         }

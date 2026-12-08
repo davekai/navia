@@ -7,7 +7,7 @@ use gpui::{App, Context, Menu, MenuItem, Window};
 use crate::i18n::tr;
 use crate::persist::{DockView, PlayerMode};
 use crate::shell::{
-    CheckForUpdates, GetInfo, GoBack, GoForward, GoToPage, ImportPlaylists, NextSong, OpenSettings, PlayPause, PreviousSong, Quit, RepeatAll, RepeatOff, RepeatOne, Shell, ToggleFullScreenPlayer, ToggleLyrics,
+    CheckForUpdates, CloseWindow, GetInfo, GoBack, GoForward, GoToPage, ImportPlaylists, NextSong, OpenSettings, PlayPause, PreviousSong, Quit, RepeatAll, RepeatOff, RepeatOne, Shell, ToggleFullScreenPlayer, ToggleLyrics,
     ToggleMiniPlayer, ToggleQueue, ToggleShuffle, ToggleSidebar, VolumeDown, VolumeUp,
 };
 use navia_core::audio::player::Repeat;
@@ -29,6 +29,7 @@ pub struct MenuState {
     pub may_have_lyrics: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub favorites: bool,
 }
 
 impl MenuState {
@@ -48,7 +49,8 @@ impl MenuState {
 /// the Mac menu bar's own items, laid out the way Linux apps have them.
 pub fn menus(state: MenuState) -> Vec<Menu> {
     let repeat = |label: &'static str, mode: Repeat, action: Box<dyn gpui::Action>| MenuItem::Action { name: label.into(), action, os_action: None, checked: state.repeat == mode, disabled: !state.modes_enabled() };
-    let pages = crate::view_sidebar::go_pages().into_iter().enumerate().map(|(i, (label, _))| MenuItem::action(label, GoToPage(i)).disabled(state.signing_in));
+    // the Liked Songs page leaves the menu while the server has favorites off, as it leaves the sidebar.
+    let pages = crate::view_sidebar::go_pages().into_iter().enumerate().filter(|(_, (_, route))| state.favorites || *route != crate::pages::Route::Liked).map(|(i, (label, _))| MenuItem::action(label, GoToPage(i)).disabled(state.signing_in));
     vec![
         Menu::new(tr("File")).items([
             MenuItem::action(tr("Import Playlists\u{2026}"), ImportPlaylists),
@@ -56,6 +58,7 @@ pub fn menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action(tr("Get Info"), GetInfo),
             MenuItem::action(tr("Settings…"), OpenSettings),
             MenuItem::separator(),
+            MenuItem::action(tr("Close"), CloseWindow),
             MenuItem::action(tr("Quit"), Quit),
         ]),
         Menu::new(tr("View")).items([
@@ -335,7 +338,7 @@ mod imp {
                 let mut name = key.chars();
                 name.next().map(|c| c.to_uppercase().chain(name).collect()).unwrap_or_default()
             }
-            "f9" => "F9".into(),
+            _ if key.len() > 1 && key.starts_with('f') && key[1..].parse::<u8>().is_ok() => key.to_uppercase(),
             _ if key.chars().count() == 1 => key.to_uppercase(),
             _ => return None,
         });
@@ -379,6 +382,7 @@ impl Shell {
             may_have_lyrics: self.may_have_lyrics(),
             can_go_back: self.history_pos > 0,
             can_go_forward: self.history_pos + 1 < self.history.len(),
+            favorites: self.favorites_on,
         }
     }
 
@@ -390,7 +394,7 @@ impl Shell {
         f32::from(self.edge.content_size(window.viewport_size()).width) / (crate::theme::BASE_SCALE * self.theme.zoom)
     }
 
-    fn shortcut_blocked(&self) -> bool {
+    pub fn shortcut_blocked(&self) -> bool {
         self.connect.is_some() || self.dialog_open() || (!self.app_menu_click && (self.focused_target().is_some() || self.menu.is_some() || self.controls.select.is_some()))
     }
 
@@ -467,6 +471,7 @@ mod tests {
             may_have_lyrics: true,
             can_go_back: false,
             can_go_forward: false,
+            favorites: true,
         }
     }
 
