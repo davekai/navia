@@ -7,7 +7,7 @@ exclude = ["vendor"]
 
 [workspace.package]
 # Navia's version, the one source of truth: SemVer, a release is a git tag v<version>. tools/version.sh reads it for the Mac, Windows and Linux packages.
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false

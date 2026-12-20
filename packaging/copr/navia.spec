@@ -1,10 +1,11 @@
-# Built from the release tag. Needs network during the build: Cargo downloads the crates and
-# vendor/gpui/fetch-gpui.sh downloads the pinned GPUI. The COPR project has network enabled.
+# built from the release tag. needs network during the build: Cargo downloads the crates,
+# vendor/gpui/fetch-gpui.sh the pinned GPUI and packaging/ffmpeg/build.sh the pinned FFmpeg, which is linked into
+# the binary. The COPR project has network enabled.
 %global app_id com.davekai.Navia
 %global debug_package %{nil}
 
 Name:           navia
-Version:        0.4.1
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Music client for Navidrome
 License:        GPL-3.0-or-later
@@ -17,9 +18,15 @@ BuildRequires:  cargo >= 1.99
 BuildRequires:  rust >= 1.99
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
+BuildRequires:  bzip2
 BuildRequires:  clang
+BuildRequires:  clang-libs
 BuildRequires:  cmake
 BuildRequires:  curl
+BuildRequires:  make
+%ifarch x86_64
+BuildRequires:  nasm
+%endif
 BuildRequires:  patch
 BuildRequires:  perl
 BuildRequires:  pkgconfig
@@ -30,6 +37,7 @@ BuildRequires:  libxkbcommon-devel
 BuildRequires:  libzstd-devel
 BuildRequires:  opus-devel
 BuildRequires:  wayland-devel
+BuildRequires:  xz
 BuildRequires:  desktop-file-utils
 BuildRequires:  libappstream-glib
 
@@ -62,7 +70,9 @@ export CARGO_INCREMENTAL=0
 export NAVIA_PACKAGE_NAME=%{name}
 export NAVIA_COMMIT=
 export NAVIA_BUILD=
-cargo build --release --locked -j %{_smp_build_ncpus} -p navia-gpui
+NAVIA_PKG_JOBS=%{_smp_build_ncpus} packaging/ffmpeg/build.sh "$PWD/.ffmpeg"
+export FFMPEG_DIR="$PWD/.ffmpeg"
+cargo build --release --locked -j %{_smp_build_ncpus} -p navia-gpui --features video,navia-video/static
 
 %install
 install -Dm 755 target/release/navia-gpui %{buildroot}%{_bindir}/%{name}
@@ -90,6 +100,9 @@ test "$(%{buildroot}%{_bindir}/%{name} --version)" = "%{name} %{version}"
 %{_datadir}/icons/hicolor/*/apps/%{app_id}.*
 
 %changelog
+* Sun Dec 20 2026 davekai - 0.5.0-1
+- Navia 0.5.0
+
 * Tue Dec 08 2026 davekai - 0.4.1-1
 - Navia 0.4.1
 

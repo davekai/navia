@@ -2304,20 +2304,20 @@ dependencies = [
 
 [[package]]
 name = "navia-aubio"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "navia-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "audioadapter-buffers",
  "base64 0.22.1",
  "cpal",
- "directories",
+ "crc32fast",
  "fast_image_resize",
  "futures-executor",
  "futures-util",
@@ -2353,6 +2353,7 @@ dependencies = [
  "tracing",
  "ttf-parser",
  "unicode-normalization",
+ "unicode-segmentation",
  "url",
  "windows",
  "windows-core",
@@ -2361,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "navia-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "directories",
  "navia-core",
@@ -2377,9 +2378,10 @@ dependencies = [
 
 [[package]]
 name = "navia-integrations"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "log",
+ "navia-core",
  "reqwest",
  "serde_json",
  "souvlaki",
@@ -4377,6 +4379,12 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
