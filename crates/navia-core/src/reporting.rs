@@ -5,11 +5,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use crate::audio::player::PlayerStatus;
+use crate::client::account_id::renewed;
+use crate::client::new_ids::IdOf;
 use crate::client::{Client, PlaybackState};
 use crate::error::{Error, Result};
 
@@ -76,18 +78,18 @@ pub trait ReportSink: Send + Sync {
     async fn playback(&self, _song_id: &str, _state: PlaybackState, _position_ms: u64) -> Result<()> {
         Ok(())
     }
-    /// Marks the playback reports that follow as shared or not.
+    /// whether the playback reports that follow say that this player shares.
     fn set_shared(&self, _on: bool) {}
-    /// the further listen-along marks: listeners may control this player; it follows someone; it
-    /// has a song queued for the listening session.
-    fn set_listen_marks(&self, _control: bool, _following: bool, _queued: bool) {}
-    /// the client name live states go out under, where the sink has one.
-    fn report_name(&self) -> Option<String> {
+    /// the further listen-along flags: whether listeners may control this player, whether it follows someone, and
+    /// whether it has a song queued for the listening session.
+    fn set_listen_flags(&self, _control: bool, _following: bool, _queued: bool) {}
+    /// the `playbackRate` live states go out with, where the sink sends one.
+    fn report_rate(&self) -> Option<f64> {
         None
     }
-    /// a live state under an earlier client name (`None`: the current one).
-    async fn playback_as(&self, _name: Option<&str>, song_id: &str, state: PlaybackState, position_ms: u64) -> Result<()> {
-        self.playback(song_id, state, position_ms).await
+    /// true once after the server turned out not to have the session reported last.
+    fn take_lost(&self) -> bool {
+        false
     }
 }
 
@@ -102,26 +104,32 @@ impl ReportSink for Client {
     }
 
     async fn submit(&self, song_id: &str, played_at_ms: u64) -> Result<()> {
-        self.scrobble(song_id, true, Some(played_at_ms)).await
+        // a server that gave its songs new ids takes a play of an old one and drops it, so that's asked first. once known, the
+        // id goes out as the server has it.
+        let Some(new) = renewed(song_id) else { return self.scrobble(song_id, true, Some(played_at_ms)).await };
+        self.ids_renewed(IdOf::Song, song_id).await?;
+        self.scrobble(song_id, true, Some(played_at_ms)).await?;
+        // it was updated right in between.
+        if !self.ids_known() && self.ids_renewed(IdOf::Song, song_id).await? == Some(true) {
+            return self.scrobble(&new, true, Some(played_at_ms)).await;
+        }
+        Ok(())
     }
 
     fn set_shared(&self, on: bool) {
         self.set_sharing(on);
     }
 
-    fn set_listen_marks(&self, control: bool, following: bool, queued: bool) {
-        Client::set_listen_marks(self, control, following, queued);
+    fn set_listen_flags(&self, control: bool, following: bool, queued: bool) {
+        Client::set_listen_flags(self, control, following, queued);
     }
 
-    fn report_name(&self) -> Option<String> {
-        Some(self.report_client_name())
+    fn report_rate(&self) -> Option<f64> {
+        Some(Client::report_rate(self))
     }
 
-    async fn playback_as(&self, name: Option<&str>, song_id: &str, state: PlaybackState, position_ms: u64) -> Result<()> {
-        match name {
-            Some(name) => self.report_playback_as(name, song_id, state, position_ms).await,
-            None => self.report_playback(song_id, state, position_ms).await,
-        }
+    fn take_lost(&self) -> bool {
+        self.listen_channel().take_lost()
     }
 }
 
@@ -181,7 +189,11 @@ pub struct PlayReporter {
     state: Mutex<State>,
     /// Whether the server takes live states through `playbackReport`. Off until told.
     live_enabled: AtomicBool,
+    following: AtomicBool,
     live: Mutex<LiveTracker>,
+    /// the rate the server last got. held while reports go out, so they reach the server in the order things
+    /// happened.
+    sent_rate: tokio::sync::Mutex<Option<f64>>,
 }
 
 /// What the player did, for live playback reports.
@@ -207,13 +219,13 @@ pub struct LiveTracker {
     status: Option<PlayerStatus>,
     position_ms: u64,
     /// When `position_ms` was seen, for spotting seeks while playing.
-    position_at: Option<std::time::Instant>,
+    position_at: Option<Instant>,
     /// The server has been told about this song, with starting sent and no stop since.
     announced: bool,
 }
 
 impl LiveTracker {
-    pub fn on_event(&mut self, event: LiveEvent, now: std::time::Instant) -> Vec<(String, PlaybackState, u64)> {
+    pub fn on_event(&mut self, event: LiveEvent, now: Instant) -> Vec<(String, PlaybackState, u64)> {
         let mut out = Vec::new();
         let playing = self.status == Some(PlayerStatus::Playing);
         match event {
@@ -284,7 +296,7 @@ impl LiveTracker {
         out
     }
 
-    /// The current song's state again from `starting`, for a session that begins mid-song under a new client name.
+    /// the current song's state again from `starting`, for a session that begins mid-song.
     pub fn restart(&mut self) -> Vec<(String, PlaybackState, u64)> {
         let mut out = Vec::new();
         match self.status {
@@ -298,6 +310,16 @@ impl LiveTracker {
             }
             Some(PlayerStatus::Buffering) => self.announce(&mut out),
             _ => {}
+        }
+        out
+    }
+
+    /// the state the server has already, to send again with a new rate: it takes one for a song it knows only
+    /// with a playing or paused state, so a song still opening goes out as playing.
+    pub fn in_place(&self) -> Vec<(String, PlaybackState, u64)> {
+        let mut out = Vec::new();
+        if self.announced {
+            self.emit(&mut out, if self.status == Some(PlayerStatus::Paused) { PlaybackState::Paused } else { PlaybackState::Playing });
         }
         out
     }
@@ -332,7 +354,7 @@ pub fn play_counts(duration: Duration, heard: Duration, threshold: PlayThreshold
 
 impl PlayReporter {
     pub fn new(sink: Arc<dyn ReportSink>) -> Self {
-        Self { sink, store: None, state: Mutex::new(State { private: false, threshold: PlayThreshold::default(), current: None, queue: VecDeque::new() }), live_enabled: AtomicBool::new(false), live: Mutex::default() }
+        Self { sink, store: None, state: Mutex::new(State { private: false, threshold: PlayThreshold::default(), current: None, queue: VecDeque::new() }), live_enabled: AtomicBool::new(false), following: AtomicBool::new(false), live: Mutex::default(), sent_rate: Default::default() }
     }
 
     /// Turns live playback reports on where the server has `playbackReport`.
@@ -340,20 +362,22 @@ impl PlayReporter {
         self.live_enabled.store(on, AtomicOrdering::Release);
     }
 
-    /// Feeds one player event to the live reports and sends what it gives, in order.
-    /// Nothing goes out while private or without the extension. A lost report isn't retried.
+    /// [`Self::live_event_at`] for something that happened just now.
     pub async fn live_event(&self, event: LiveEvent) {
-        let reports = self.live.lock().expect("live reports").on_event(event, std::time::Instant::now());
-        if reports.is_empty() || !self.live_enabled.load(AtomicOrdering::Acquire) || self.is_private() {
-            return;
-        }
-        for (id, state, position) in reports {
-            let _ = self.sink.playback(&id, state, position).await;
-        }
+        self.live_event_at(event, Instant::now()).await;
+    }
+
+    /// feeds one player event from `at` to the live reports and sends what it gives, in order.
+    /// Nothing goes out while private or without the extension. A lost report isn't retried.
+    pub async fn live_event_at(&self, event: LiveEvent, at: Instant) {
+        let mut sent_rate = self.sent_rate.lock().await;
+        let reports = self.live.lock().expect("live reports").on_event(event, at);
+        self.send(&mut sent_rate, reports, at).await;
     }
 
     /// Tells the server this player stopped, if it was told something is playing.
     pub async fn stop_live(&self) {
+        let _sending = self.sent_rate.lock().await;
         let report = self.live.lock().expect("live reports").stop();
         if let Some((id, state, position)) = report
             && self.live_enabled.load(AtomicOrdering::Acquire)
@@ -362,42 +386,59 @@ impl PlayReporter {
         }
     }
 
-    /// "Share what I'm playing". Reports go on either way, under the marked client name while sharing.
-    /// The server keeps a session per client name, so the playing song restarts under the new one.
+    /// "Share what I'm playing". reports go on either way, their rate says whether this player shares.
     pub async fn set_sharing(&self, on: bool) {
-        self.relabel(|sink| sink.set_shared(on)).await;
+        self.change_rate(|sink| sink.set_shared(on)).await;
     }
 
-    /// the listen-along marks changed ("Let listeners control playback", following someone, a song
-    /// queued for the session): like [`Self::set_sharing`], the session moves to the new name.
-    pub async fn set_listen_marks(&self, control: bool, following: bool, queued: bool) {
-        self.relabel(|sink| sink.set_listen_marks(control, following, queued)).await;
+    /// the listen-along flags changed: "Let listeners control playback", following someone, a song queued for
+    /// the session.
+    pub async fn set_listen_flags(&self, control: bool, following: bool, queued: bool) {
+        self.following.store(following, AtomicOrdering::Release);
+        self.change_rate(|sink| sink.set_listen_flags(control, following, queued)).await;
     }
 
-    /// where the sink names its reports, the session starts under the new name before the old one
-    /// stops, so whoever follows this player never sees it gone in between.
-    async fn relabel(&self, change: impl FnOnce(&dyn ReportSink)) {
-        let old = self.sink.report_name();
-        let live = self.live_enabled.load(AtomicOrdering::Acquire) && !self.is_private();
-        let ended = if live { self.live.lock().expect("live reports").stop() } else { None };
-        // a sink without names can only stop the old session before it changes
-        if old.is_none()
-            && let Some((id, state, position)) = &ended
-        {
-            let _ = self.sink.playback(id, *state, *position).await;
-        }
+    async fn change_rate(&self, change: impl FnOnce(&dyn ReportSink)) {
+        let mut sent_rate = self.sent_rate.lock().await;
         change(&*self.sink);
-        let Some((id, state, position)) = ended else { return };
-        let renamed = old.is_none() || old != self.sink.report_name();
-        let again = self.live.lock().expect("live reports").restart();
-        if !renamed {
+        if self.sink.report_rate() != *sent_rate {
+            let reports = self.live.lock().expect("live reports").in_place();
+            self.send(&mut sent_rate, reports, Instant::now()).await;
+        }
+    }
+
+    /// tells a session again that the server turned out not to have: it restarted, or a report never got there.
+    pub async fn restore_lost(&self) {
+        let mut sent_rate = self.sent_rate.lock().await;
+        if !self.sink.take_lost() {
             return;
         }
-        for (id, state, position) in again {
-            let _ = self.sink.playback(&id, state, position).await;
-        }
-        if old.is_some() {
-            let _ = self.sink.playback_as(old.as_deref(), &id, state, position).await;
+        let reports = {
+            let mut live = self.live.lock().expect("live reports");
+            if live.announced { live.restart() } else { Vec::new() }
+        };
+        self.send(&mut sent_rate, reports, Instant::now()).await;
+    }
+
+    /// this player listens along with someone on the server.
+    pub fn following(&self) -> bool {
+        self.following.load(AtomicOrdering::Acquire)
+    }
+
+    fn live_now(&self) -> bool {
+        self.live_enabled.load(AtomicOrdering::Acquire) && !self.is_private()
+    }
+
+    /// sends states computed at `at`, with playing positions moved on to now.
+    async fn send(&self, sent_rate: &mut Option<f64>, reports: Vec<(String, PlaybackState, u64)>, at: Instant) {
+        for (id, state, position) in reports {
+            // private mode may have come on since the one before
+            if !self.live_now() {
+                return;
+            }
+            let moved = if state == PlaybackState::Playing { at.elapsed().as_millis() as u64 } else { 0 };
+            *sent_rate = self.sink.report_rate();
+            let _ = self.sink.playback(&id, state, position + moved).await;
         }
     }
 
@@ -405,7 +446,7 @@ impl PlayReporter {
     pub fn with_store(sink: Arc<dyn ReportSink>, store: Arc<dyn PlayStore>) -> Self {
         let queue = store.load().into_iter().map(|(seq, song_id, played_at_ms)| Pending { seq: Some(seq), song_id, played_at_ms }).collect();
         let threshold = store.play_threshold().unwrap_or_default();
-        Self { sink, store: Some(store), state: Mutex::new(State { private: false, threshold, current: None, queue }), live_enabled: AtomicBool::new(false), live: Mutex::default() }
+        Self { sink, store: Some(store), state: Mutex::new(State { private: false, threshold, current: None, queue }), live_enabled: AtomicBool::new(false), following: AtomicBool::new(false), live: Mutex::default(), sent_rate: Default::default() }
     }
 
     /// When a play counts, for this account.
@@ -500,9 +541,20 @@ impl PlayReporter {
         self.state.lock().expect("reporter state").current = None;
     }
 
+    /// plays stored meanwhile by something else, as when an older set of this account was joined.
+    fn take_stored(&self) {
+        let Some(store) = &self.store else { return };
+        let mut st = self.state.lock().expect("reporter state");
+        let queued: std::collections::HashSet<i64> = st.queue.iter().filter_map(|p| p.seq).collect();
+        for (seq, song_id, played_at_ms) in store.load().into_iter().filter(|(seq, _, _)| !queued.contains(seq)) {
+            push_bounded(&mut st.queue, Pending { seq: Some(seq), song_id, played_at_ms });
+        }
+    }
+
     /// Tries to send queued plays, stopping at the first failure so order is kept.
     /// Does nothing in private mode.
     pub async fn flush(&self) -> Result<()> {
+        self.take_stored();
         loop {
             let next = {
                 let st = self.state.lock().expect("reporter state");
@@ -566,11 +618,24 @@ mod tests {
         }
     }
 
-    /// Records live reports with the client name they went out under.
+    /// keeps live reports with the flags they went out with, as bits: shared 1, control 2. its first report can
+    /// take as long as to a far server.
     #[derive(Default)]
     struct LiveFake {
-        shared: std::sync::atomic::AtomicBool,
-        sent: Mutex<Vec<(bool, PlaybackState)>>,
+        flags: std::sync::atomic::AtomicU8,
+        lost: AtomicBool,
+        first_ms: std::sync::atomic::AtomicU64,
+        sent: Mutex<Vec<(u8, PlaybackState)>>,
+    }
+
+    impl LiveFake {
+        fn set(&self, bit: u8, on: bool) {
+            if on { self.flags.fetch_or(bit, AtomicOrdering::AcqRel) } else { self.flags.fetch_and(!bit, AtomicOrdering::AcqRel) };
+        }
+
+        fn take(&self) -> Vec<(u8, PlaybackState)> {
+            std::mem::take(&mut self.sent.lock().unwrap())
+        }
     }
 
     #[async_trait]
@@ -582,79 +647,101 @@ mod tests {
             Ok(())
         }
         async fn playback(&self, _: &str, state: PlaybackState, _: u64) -> Result<()> {
-            self.sent.lock().unwrap().push((self.shared.load(AtomicOrdering::Acquire), state));
+            let flags = self.flags.load(AtomicOrdering::Acquire);
+            tokio::time::sleep(Duration::from_millis(self.first_ms.swap(0, AtomicOrdering::AcqRel))).await;
+            self.sent.lock().unwrap().push((flags, state));
             Ok(())
         }
         fn set_shared(&self, on: bool) {
-            self.shared.store(on, AtomicOrdering::Release);
+            self.set(1, on);
+        }
+        fn set_listen_flags(&self, control: bool, _: bool, _: bool) {
+            self.set(2, control);
+        }
+        fn report_rate(&self) -> Option<f64> {
+            Some(1.0 + f64::from(self.flags.load(AtomicOrdering::Acquire)) * 1e-9)
+        }
+        fn take_lost(&self) -> bool {
+            self.lost.swap(false, AtomicOrdering::AcqRel)
         }
     }
 
-    /// like [`LiveFake`], with names: the stop of the old session goes out under its old name.
-    #[derive(Default)]
-    struct NamedFake(LiveFake);
-
-    #[async_trait]
-    impl ReportSink for NamedFake {
-        async fn now_playing(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn submit(&self, _: &str, _: u64) -> Result<()> {
-            Ok(())
-        }
-        async fn playback(&self, id: &str, state: PlaybackState, at: u64) -> Result<()> {
-            self.0.playback(id, state, at).await
-        }
-        fn set_shared(&self, on: bool) {
-            self.0.set_shared(on);
-        }
-        fn report_name(&self) -> Option<String> {
-            Some(self.0.shared.load(AtomicOrdering::Acquire).to_string())
-        }
-        async fn playback_as(&self, name: Option<&str>, _: &str, state: PlaybackState, _: u64) -> Result<()> {
-            let shared = name.map_or(self.0.shared.load(AtomicOrdering::Acquire), |n| n == "true");
-            self.0.sent.lock().unwrap().push((shared, state));
-            Ok(())
-        }
-    }
-
-    /// the new session starts before the old one stops, so a follower never sees the player gone.
-    #[tokio::test]
-    async fn a_renamed_session_starts_before_the_old_one_stops() {
-        let sink = Arc::new(NamedFake::default());
-        let r = PlayReporter::new(sink.clone());
-        r.set_live_reports(true);
-        r.live_event(LiveEvent::Track(Some("s".into()))).await;
-        r.live_event(LiveEvent::Status(PlayerStatus::Playing)).await;
-        r.set_sharing(true).await;
-        // the same name again: nothing to send
-        r.set_sharing(true).await;
-        use PlaybackState::*;
-        assert_eq!(*sink.0.sent.lock().unwrap(), vec![(false, Starting), (false, Playing), (true, Starting), (true, Playing), (false, Stopped)]);
-    }
-
-    #[tokio::test]
-    async fn sharing_moves_the_session_to_the_marked_name_and_never_stops_reporting() {
+    fn live() -> (Arc<LiveFake>, Arc<PlayReporter>) {
         let sink = Arc::new(LiveFake::default());
-        let r = PlayReporter::new(sink.clone());
+        let r = Arc::new(PlayReporter::new(sink.clone()));
         r.set_live_reports(true);
+        (sink, r)
+    }
+
+    /// one session all along: never a second start, never a stop. and sharing turned off leaves at once, whatever
+    /// the player is doing then.
+    #[tokio::test]
+    async fn sharing_and_flags_change_in_place_while_the_song_opens_plays_or_is_paused() {
+        use PlaybackState::*;
+        let (sink, r) = live();
+        r.live_event(LiveEvent::Track(Some("s".into()))).await;
+        r.set_sharing(true).await;
+        assert!(sink.take().is_empty(), "nothing plays yet");
+        for (status, known, again) in [(PlayerStatus::Buffering, Starting, Playing), (PlayerStatus::Playing, Playing, Playing), (PlayerStatus::Paused, Paused, Paused)] {
+            r.live_event(LiveEvent::Status(status)).await;
+            assert_eq!(sink.take(), [(1, known)]);
+            r.set_listen_flags(true, false, false).await;
+            r.set_listen_flags(true, false, false).await;
+            r.set_sharing(false).await;
+            r.set_listen_flags(false, false, false).await;
+            r.set_sharing(true).await;
+            assert_eq!(sink.take(), [(3, again), (2, again), (0, again), (1, again)]);
+        }
+        r.set_private(true).await;
+        assert_eq!(sink.take(), [(1, Stopped)]);
+        r.set_sharing(false).await;
+        r.set_sharing(true).await;
+        r.live_event(LiveEvent::Status(PlayerStatus::Playing)).await;
+        assert!(sink.take().is_empty());
+    }
+
+    /// a flag's report still on its way can't land after the stop and leave a private listener showing.
+    #[tokio::test]
+    async fn private_mode_is_the_last_word_whatever_is_still_on_its_way() {
+        let (sink, r) = live();
         r.live_event(LiveEvent::Track(Some("s".into()))).await;
         r.live_event(LiveEvent::Status(PlayerStatus::Playing)).await;
-        r.set_sharing(true).await;
-        r.live_event(LiveEvent::Status(PlayerStatus::Paused)).await;
-        r.set_sharing(false).await;
-        use PlaybackState::*;
-        assert_eq!(
-            *sink.sent.lock().unwrap(),
-            vec![(false, Starting), (false, Playing), (false, Stopped), (true, Starting), (true, Playing), (true, Paused), (true, Stopped), (false, Starting), (false, Paused)],
-        );
-        // In private mode the mark still follows the setting, but nothing is sent.
-        sink.sent.lock().unwrap().clear();
+        sink.first_ms.store(100, AtomicOrdering::Release);
+        let flag = tokio::spawn({
+            let r = r.clone();
+            async move { r.set_sharing(true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
         r.set_private(true).await;
-        sink.sent.lock().unwrap().clear();
-        r.set_sharing(true).await;
-        assert!(sink.sent.lock().unwrap().is_empty());
-        assert!(sink.shared.load(AtomicOrdering::Acquire));
+        flag.await.unwrap();
+        assert_eq!(sink.take().last(), Some(&(1, PlaybackState::Stopped)));
+    }
+
+    /// player events that waited behind a slow report aren't seeks: each is placed by when it happened.
+    #[tokio::test]
+    async fn a_slow_server_hears_no_seeks_that_didnt_happen() {
+        let (sink, r) = live();
+        let start = Instant::now();
+        r.live_event_at(LiveEvent::Track(Some("s".into())), start).await;
+        sink.first_ms.store(1300, AtomicOrdering::Release);
+        r.live_event_at(LiveEvent::Status(PlayerStatus::Playing), start).await;
+        for quarter in 1..=8u64 {
+            let ms = quarter * 250;
+            r.live_event_at(LiveEvent::Position(ms), start + Duration::from_millis(ms)).await;
+        }
+        assert_eq!(sink.take(), [(0, PlaybackState::Starting), (0, PlaybackState::Playing)]);
+    }
+
+    #[tokio::test]
+    async fn a_session_the_server_lost_is_told_again_once() {
+        let (sink, r) = live();
+        r.live_event(LiveEvent::Track(Some("s".into()))).await;
+        r.live_event(LiveEvent::Status(PlayerStatus::Playing)).await;
+        sink.take();
+        sink.lost.store(true, AtomicOrdering::Release);
+        r.restore_lost().await;
+        r.restore_lost().await;
+        assert_eq!(sink.take(), [(0, PlaybackState::Starting), (0, PlaybackState::Playing)]);
     }
 
     fn play(id: &str, secs: u64) -> TrackPlay {

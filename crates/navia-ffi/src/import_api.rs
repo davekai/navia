@@ -339,6 +339,12 @@ pub(crate) fn service_row(s: Service) -> ImportService {
     }
 }
 
+/// the public web page of a playlist imported from `service`.
+#[uniffi::export]
+pub fn playlist_source_link(service: ImportService, source_id: String) -> String {
+    service_core(service).playlist_link(&source_id)
+}
+
 fn service_core(s: ImportService) -> Service {
     match s {
         ImportService::Deezer => Service::Deezer,
@@ -615,3 +621,15 @@ impl NaviaCore {
     }
 }
 
+/// what a pasted text looks like before it's read: its service, and whether it's someone's profile.
+#[derive(uniffi::Record)]
+pub struct ImportLinkKind {
+    pub service: ImportService,
+    pub profile: bool,
+}
+
+/// reads a pasted link without following it (`navia_core::playlist_import::link::parse`). none when it can't be one.
+#[uniffi::export]
+pub fn import_link_guess(text: String) -> Option<ImportLinkKind> {
+    navia_core::playlist_import::link::parse(&text).ok().map(|l| ImportLinkKind { service: service_row(l.service()), profile: l.is_profile() })
+}

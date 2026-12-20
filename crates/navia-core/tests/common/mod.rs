@@ -72,6 +72,68 @@ pub struct State {
     /// every request in order: how it was sent and where its parameters were.
     pub sent: Vec<Sent>,
     pub starred_songs: Option<Vec<String>>,
+    /// the `serverVersion` in each answer. with one, an id the server doesn't have is an error, as on a real server, and a
+    /// star or play of one is accepted and dropped.
+    pub version: Option<String>,
+    /// songs whose file is gone for now. the server keeps them, their favorites and their rows in playlists, and hides
+    /// them everywhere but in `getSong`.
+    pub missing: std::collections::HashSet<String>,
+    /// this many `getSong` calls fail with an error that says nothing about the song.
+    pub busy: usize,
+}
+
+impl State {
+    /// what updating Navidrome to 0.64 does: every older id is written anew, and nothing else changes.
+    pub fn update_ids(&mut self) {
+        use navia_core::client::account_id::canonical;
+        fn anew(v: &mut Value) {
+            match v {
+                Value::String(s) => *s = canonical(s),
+                Value::Array(a) => a.iter_mut().for_each(anew),
+                Value::Object(o) => o.values_mut().for_each(anew),
+                _ => {}
+            }
+        }
+        self.version = Some("0.64.2".into());
+        self.songs.iter_mut().for_each(|s| s.id = canonical(&s.id));
+        self.starred_songs.iter_mut().flatten().for_each(|id| *id = canonical(id));
+        self.stream = self.stream.drain().map(|(id, bytes)| (canonical(&id), bytes)).collect();
+        self.canned = self
+            .canned
+            .drain()
+            .map(|(key, mut body)| {
+                anew(&mut body);
+                (key.split_once(':').map_or(key.clone(), |(endpoint, id)| format!("{endpoint}:{}", canonical(id))), body)
+            })
+            .collect();
+    }
+
+    /// what the server shows of a playlist: the rows whose file is there.
+    fn shown(&self, body: &Value) -> Value {
+        let mut body = body.clone();
+        if let Some(entry) = body["playlist"]["entry"].as_array_mut().filter(|_| !self.missing.is_empty()) {
+            entry.retain(|e| !e["id"].as_str().is_some_and(|id| self.missing.contains(id)));
+            body["playlist"]["songCount"] = json!(body["playlist"]["entry"].as_array().unwrap().len());
+        }
+        body
+    }
+
+    /// the list of playlists counts every row, also the ones it doesn't show.
+    fn counted(&self, body: &Value) -> Value {
+        let mut body = body.clone();
+        let edited = !self.missing.is_empty() || !self.playlist_updates.is_empty() || !self.playlist_saves.is_empty();
+        for p in body["playlists"]["playlist"].as_array_mut().into_iter().flatten().filter(|_| edited) {
+            let rows = self.canned.get(&format!("getPlaylist:{}", p["id"].as_str().unwrap_or_default())).and_then(|b| b["playlist"]["entry"].as_array()).map(Vec::len);
+            if let Some(rows) = rows {
+                p["songCount"] = json!(rows);
+            }
+        }
+        body
+    }
+
+    fn has_song(&self, id: &str) -> bool {
+        self.version.is_none() || self.songs.iter().any(|s| s.id == id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -101,8 +163,16 @@ pub fn song(id: &str, title: &str, artist: &str, album: &str, library: &str) -> 
     FakeSong { id: id.into(), title: title.into(), artist: artist.into(), artist_id: format!("ar-{artist}"), album: album.into(), album_id: format!("al-{album}"), library: library.into(), extra: Value::Null }
 }
 
+fn missing() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "failed", "error": {"code": 70, "message": "data not found"}}}))
+}
+
 fn ok(body: Value, open_subsonic: bool) -> ResponseTemplate {
-    let mut response = json!({ "status": "ok", "version": "1.16.1", "type": "navidrome", "serverVersion": "9.9.9", "openSubsonic": open_subsonic });
+    ok_from("9.9.9", body, open_subsonic)
+}
+
+fn ok_from(version: &str, body: Value, open_subsonic: bool) -> ResponseTemplate {
+    let mut response = json!({ "status": "ok", "version": "1.16.1", "type": "navidrome", "serverVersion": version, "openSubsonic": open_subsonic });
     if let (Some(r), Value::Object(m)) = (response.as_object_mut(), body) {
         r.extend(m);
     }
@@ -167,10 +237,12 @@ impl Respond for Fake {
             content_type: request.headers.get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string),
         });
         let os = st.open_subsonic;
+        let version = st.version.clone().unwrap_or_else(|| "9.9.9".into());
+        let ok = |body: Value, open_subsonic: bool| ok_from(&version, body, open_subsonic);
         match endpoint.as_str() {
             "ping" => ok(json!({}), os),
             "star" | "unstar" if st.starred_songs.is_some() => {
-                let ids: Vec<String> = every.iter().filter(|(k, _)| k == "id").map(|(_, v)| v.clone()).collect();
+                let ids: Vec<String> = every.iter().filter(|(k, v)| k == "id" && st.has_song(v)).map(|(_, v)| v.clone()).collect();
                 let starred = st.starred_songs.as_mut().unwrap();
                 starred.retain(|s| !ids.contains(s));
                 if endpoint == "star" {
@@ -179,7 +251,7 @@ impl Respond for Fake {
                 ok(json!({}), os)
             }
             "getStarred2" if st.starred_songs.is_some() => {
-                let songs: Vec<Value> = st.starred_songs.as_ref().unwrap().iter().map(|id| json!({"id": id, "title": id, "starred": "2026-03-01T00:00:00Z"})).collect();
+                let songs: Vec<Value> = st.starred_songs.as_ref().unwrap().iter().filter(|id| !st.missing.contains(*id)).map(|id| json!({"id": id, "title": id, "starred": "2026-03-01T00:00:00Z"})).collect();
                 ok(json!({"starred2": {"song": songs}}), os)
             }
             "getOpenSubsonicExtensions" => {
@@ -216,14 +288,26 @@ impl Respond for Fake {
                     return ResponseTemplate::new(500).set_body_string("boom");
                 }
                 let folder = param("musicFolderId");
-                let in_folder = |s: &&FakeSong| folder.as_deref().is_none_or(|f| s.library == f);
+                let in_folder = |s: &&FakeSong| folder.as_deref().is_none_or(|f| s.library == f) && !st.missing.contains(&s.id);
                 let count = |k: &str, def: usize| param(k).and_then(|v| v.parse().ok()).unwrap_or(def);
                 let cap = st.page_cap.unwrap_or(usize::MAX);
                 let mut out = json!({});
                 let songs: Vec<&FakeSong> = st.songs.iter().filter(in_folder).collect();
                 let (sc, so) = (count("songCount", 20).min(cap), count("songOffset", 0));
                 if sc > 0 {
-                    let page: Vec<Value> = songs.iter().skip(so).take(sc).map(|s| song_json(s)).collect();
+                    let starred = |s: &FakeSong| st.version.is_some() && st.starred_songs.as_ref().is_some_and(|l| l.contains(&s.id));
+                    let page: Vec<Value> = songs
+                        .iter()
+                        .skip(so)
+                        .take(sc)
+                        .map(|s| {
+                            let mut v = song_json(s);
+                            if starred(s) {
+                                v["starred"] = json!("2026-03-01T00:00:00Z");
+                            }
+                            v
+                        })
+                        .collect();
                     if !page.is_empty() {
                         out["song"] = json!(page);
                     }
@@ -256,12 +340,21 @@ impl Respond for Fake {
                     return ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "failed", "error": {"code": 70, "message": "Album not found"}}}));
                 };
                 let mut album = album_entry(&st, first);
-                let songs: Vec<Value> = st.songs.iter().filter(|s| s.album_id == id).map(song_json).collect();
-                album["song"] = json!(songs);
+                let starred = |s: &FakeSong| st.starred_songs.as_ref().is_some_and(|l| l.contains(&s.id));
+                let songs = st.songs.iter().filter(|s| s.album_id == id && !st.missing.contains(&s.id)).map(|s| {
+                    let mut v = song_json(s);
+                    if starred(s) {
+                        v["starred"] = json!("2026-03-01T00:00:00Z");
+                    }
+                    v
+                });
+                album["song"] = songs.collect();
                 ok(json!({"album": album}), os)
             }
             "scrobble" => {
-                st.scrobbles.push((param("id").unwrap_or_default(), param("submission").unwrap_or_default(), param("time")));
+                if st.has_song(&param("id").unwrap_or_default()) {
+                    st.scrobbles.push((param("id").unwrap_or_default(), param("submission").unwrap_or_default(), param("time")));
+                }
                 ok(json!({}), os)
             }
             // With a name, a new playlist of those songs, owned by the tester.
@@ -276,7 +369,7 @@ impl Respond for Fake {
                 st.canned.insert(format!("getPlaylist:{id}"), playlist.clone());
                 ok(playlist, os)
             }
-            // Appends and removes by position in the list before this call, as Navidrome does.
+            // appends and removes by position in the list before this call, counting the rows it doesn't show, as Navidrome does.
             "updatePlaylist" => {
                 let pairs = all_pairs(request);
                 let id = pairs.iter().find(|(k, _)| k == "playlistId").map(|(_, v)| v.clone()).unwrap_or_default();
@@ -320,6 +413,15 @@ impl Respond for Fake {
                     None => ResponseTemplate::new(404),
                 }
             }
+            "getSong" if st.busy > 0 => {
+                st.busy -= 1;
+                ResponseTemplate::new(200).set_body_json(json!({"subsonic-response": {"status": "failed", "type": "navidrome", "error": {"code": 0, "message": "database is locked"}}}))
+            }
+            "getSong" if st.version.is_some() || st.songs.iter().any(|s| Some(&s.id) == param("id").as_ref()) => match st.songs.iter().find(|s| Some(&s.id) == param("id").as_ref()) {
+                Some(s) => ok(json!({"song": song_json(s)}), os),
+                None => missing(),
+            },
+            "getPlaylist" if st.version.is_some() && !st.canned.contains_key(&format!("getPlaylist:{}", param("id").unwrap_or_default())) => missing(),
             other => {
                 let key = param("id").map(|id| format!("{other}:{id}"));
                 let turn = [key.clone(), Some(other.to_string())].into_iter().flatten().find(|k| st.turns.contains_key(k));
@@ -331,6 +433,11 @@ impl Respond for Fake {
                     return ok(list[at % list.len()].clone(), os);
                 }
                 let body = key.and_then(|k| st.canned.get(&k).cloned()).or_else(|| st.canned.get(other).cloned()).unwrap_or_else(|| json!({}));
+                let body = match other {
+                    "getPlaylist" => st.shown(&body),
+                    "getPlaylists" => st.counted(&body),
+                    _ => body,
+                };
                 ok(body, os)
             }
         }

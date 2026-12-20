@@ -6,7 +6,6 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use super::Library;
 use crate::client::{Album, Artist, Playlist, Song, Starred};
 use crate::error::{Error, Result};
-use crate::library::text::normalize;
 
 /// Oldest plays are dropped beyond this, matching the in-memory queue bound.
 const MAX_UNSENT_PLAYS: u32 = 2000;
@@ -58,9 +57,7 @@ impl StarTable {
     }
 }
 
-fn json_err(e: serde_json::Error) -> Error {
-    Error::Sync(e.to_string())
-}
+use super::info::json_err;
 
 impl Library {
     // ---- playlists ----------------------------------------------------------------------
@@ -142,8 +139,8 @@ impl Library {
     }
 
     /// What a sync compares against the server's list: changed stamp, song count, cover id.
-    pub(crate) fn playlist_marker(&self, id: &str) -> Result<Option<(Option<String>, i64, Option<String>)>> {
-        self.read(|c| Ok(c.query_row("SELECT changed, song_count, json_extract(data, '$.coverArt') FROM playlist WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))
+    pub(crate) fn playlist_marker(&self, id: &str) -> Result<Option<(Option<String>, i64, Option<String>, Option<String>)>> {
+        self.read(|c| Ok(c.query_row("SELECT changed, song_count, json_extract(data, '$.coverArt'), name FROM playlist WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?))
     }
 
     pub(crate) fn store_playlist(&self, playlist: &Playlist) -> Result<()> {
@@ -160,7 +157,7 @@ impl Library {
             tx.execute(
                 "INSERT INTO playlist (id, name, sort_name, song_count, changed, readonly, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, sort_name=excluded.sort_name, song_count=excluded.song_count, changed=excluded.changed, readonly=excluded.readonly, data=excluded.data",
-                params![playlist.id, playlist.name, normalize(&playlist.name), playlist.song_count.unwrap_or(playlist.entry.len() as i64), playlist.changed, playlist.readonly.unwrap_or(false), data],
+                params![playlist.id, playlist.name, super::text::sort_key(&playlist.name), playlist.song_count.unwrap_or(playlist.entry.len() as i64), playlist.changed, playlist.readonly.unwrap_or(false), data],
             )?;
             tx.execute("DELETE FROM playlist_song WHERE playlist_id = ?1", [&playlist.id])?;
             let mut st = tx.prepare_cached("INSERT INTO playlist_song (playlist_id, position, song_id, data) VALUES (?1, ?2, ?3, ?4)")?;
@@ -178,7 +175,7 @@ impl Library {
             tx.execute(
                 "INSERT INTO playlist (id, name, sort_name, song_count, changed, readonly, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, sort_name=excluded.sort_name, song_count=excluded.song_count, changed=excluded.changed, readonly=excluded.readonly, data=excluded.data",
-                params![playlist.id, playlist.name, normalize(&playlist.name), playlist.song_count.unwrap_or(0), playlist.changed, playlist.readonly.unwrap_or(false), data],
+                params![playlist.id, playlist.name, super::text::sort_key(&playlist.name), playlist.song_count.unwrap_or(0), playlist.changed, playlist.readonly.unwrap_or(false), data],
             )?;
             Ok(())
         })
@@ -293,6 +290,7 @@ impl Library {
 
     /// A play just reached the server: count it locally so it shows before the next refresh.
     pub fn record_play(&self, song_id: &str, played_at_ms: u64) -> Result<()> {
+        let song_id = &*self.id_now(song_id);
         self.write(|tx| {
             let played = iso8601_ms(played_at_ms);
             let album_id: Option<String> = tx.query_row("SELECT album_id FROM song WHERE id = ?1", [song_id], |r| r.get(0)).optional()?.flatten();
@@ -306,6 +304,7 @@ impl Library {
 
     /// Set or clear a local star after the server accepted the change.
     pub fn set_starred(&self, table: StarTable, id: &str, on: bool) -> Result<()> {
+        let id = &*self.id_now(id);
         let song = table == StarTable::Song;
         let table = table.name();
         let stamp = on.then(|| iso8601_ms(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)));
@@ -435,7 +434,7 @@ fn bump_plays(tx: &Transaction, table: &str, id: &str, played: &str) -> Result<(
 }
 
 /// Milliseconds since the Unix epoch to `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub(super) fn iso8601_ms(ms: u64) -> String {
+pub(crate) fn iso8601_ms(ms: u64) -> String {
     let secs = ms / 1000;
     let days = secs / 86_400;
     let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
@@ -443,19 +442,7 @@ pub(super) fn iso8601_ms(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z", ms % 1000)
 }
 
-/// Days since 1970-01-01 to a calendar date (Howard Hinnant's algorithm).
-pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
-}
+pub(crate) use crate::dates::civil_from_days;
 
 #[cfg(test)]
 mod tests {

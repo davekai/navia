@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use navia_core::audio::output::CaptureBuffer;
-use navia_core::audio::player::{OutputPolicy as CorePolicy, Player, PlayerConfig, PlayerEvent, PlayerStatus as CoreStatus, QueueItem as CoreQueueItem, Repeat as CoreRepeat};
+use navia_core::audio::player::{OutputPolicy as CorePolicy, Player, PlayerEvent, PlayerStatus as CoreStatus, QueueItem as CoreQueueItem, Repeat as CoreRepeat};
 use navia_core::audio::sleep::SleepTimer;
-use navia_core::client::{Album, Artist, Credentials, Playlist, Song, WritePolicy};
-use navia_core::library::{AlbumSort as CoreAlbumSort, SongSort as CoreSongSort};
-use navia_core::session::{Session, SessionConfig};
+use navia_core::client::{Album, Artist, Playlist, Song};
 
 uniffi::setup_scaffolding!();
 
 mod airplay_api;
+mod apple_art_api;
+pub use apple_art_api::*;
 mod logging;
 pub use logging::*;
 mod core_api;
@@ -29,13 +29,18 @@ mod top_api;
 mod artist_picks_api;
 mod search_history_api;
 mod not_recommended_api;
+mod settings_api;
+pub use settings_api::*;
+mod text_api;
+pub use text_api::*;
+mod eq_api;
+pub use eq_api::*;
 pub use roundup_api::*;
 mod import_api;
 mod spotify_connect_api;
 mod spotify_search_api;
 pub use upcoming_api::*;
 pub use queue_api::*;
-
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum NaviaError {
@@ -225,18 +230,16 @@ pub struct PlaylistRow {
     pub readonly: Option<bool>,
     pub cover_art: Option<String>,
     pub comment: Option<String>,
-    /// True only for smart playlists the server has evaluated.
     pub smart: bool,
+    /// listed with the signed-in user's own playlists.
+    pub mine: bool,
+    /// the signed-in user may edit its details.
+    pub owned: bool,
 }
 
-pub(crate) fn playlist_row(p: Playlist) -> PlaylistRow {
-    PlaylistRow { smart: p.valid_until.is_some(), id: p.id, name: p.name, song_count: p.song_count, duration_seconds: p.duration, owner: p.owner, public: p.public, readonly: p.readonly, cover_art: p.cover_art, comment: p.comment }
-}
-
-impl From<Playlist> for PlaylistRow {
-    fn from(p: Playlist) -> Self {
-        playlist_row(p)
-    }
+pub(crate) fn playlist_row(p: Playlist, me: &str, admin: Option<bool>) -> PlaylistRow {
+    let (smart, mine, owned) = (p.is_smart(me), p.is_mine(me), p.is_owned(me, admin));
+    PlaylistRow { smart, mine, owned, id: p.id, name: p.name, song_count: p.song_count, duration_seconds: p.duration, owner: p.owner, public: p.public, readonly: p.readonly, cover_art: p.cover_art, comment: p.comment }
 }
 
 #[derive(uniffi::Record)]
@@ -269,13 +272,6 @@ impl From<navia_core::library::SearchKind> for SearchKind {
 }
 
 #[derive(uniffi::Record)]
-pub struct LibraryCounts {
-    pub artists: u64,
-    pub albums: u64,
-    pub songs: u64,
-}
-
-#[derive(uniffi::Record)]
 pub struct CoverArtRow {
     pub path: String,
     pub width: u32,
@@ -284,6 +280,25 @@ pub struct CoverArtRow {
     /// the server's no-cover placeholder: show it, but ask again after `placeholder_ttl_seconds()`,
     /// since a real cover may have been added by then.
     pub placeholder: bool,
+}
+
+/// a photo's colors to stretch over its page (`navia_core::artwork::PhotoField`).
+#[derive(uniffi::Record)]
+pub struct PhotoFieldRow {
+    pub side: u32,
+    /// `side` rows of as many sRGB pixels, red, green, blue and an opaque alpha, 16 bits each, little endian.
+    pub rgba16: Vec<u8>,
+    pub color_hex: String,
+    /// its mean color as it shows, for large lettering over it.
+    pub mean_hex: String,
+}
+
+impl From<navia_core::artwork::PhotoField> for PhotoFieldRow {
+    fn from(field: navia_core::artwork::PhotoField) -> Self {
+        let hex = |[r, g, b]: [u8; 3]| format!("{r:02x}{g:02x}{b:02x}");
+        let rgba16 = field.cells.iter().flat_map(|&[r, g, b]| [r, g, b, u16::MAX]).flat_map(u16::to_le_bytes).collect();
+        Self { side: navia_core::artwork::page::FIELD_SIDE, rgba16, color_hex: hex(field.color), mean_hex: hex(field.mean()) }
+    }
 }
 
 #[uniffi::export]
@@ -295,47 +310,6 @@ pub fn cover_step(pixels: u32) -> u32 {
 #[uniffi::export]
 pub fn placeholder_ttl_seconds() -> u32 {
     navia_core::artwork::NO_STORE_TTL.as_secs() as u32
-}
-
-#[derive(uniffi::Record)]
-pub struct GlowRow {
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(uniffi::Enum)]
-pub enum SongSort {
-    Title,
-    RecentlyAdded,
-    MostPlayed,
-}
-
-impl From<SongSort> for CoreSongSort {
-    fn from(s: SongSort) -> Self {
-        match s {
-            SongSort::Title => CoreSongSort::Title,
-            SongSort::RecentlyAdded => CoreSongSort::RecentlyAdded,
-            SongSort::MostPlayed => CoreSongSort::MostPlayed,
-        }
-    }
-}
-
-#[derive(uniffi::Enum)]
-pub enum AlbumSort {
-    Name,
-    RecentlyAdded,
-    MostPlayed,
-}
-
-impl From<AlbumSort> for CoreAlbumSort {
-    fn from(s: AlbumSort) -> Self {
-        match s {
-            AlbumSort::Name => CoreAlbumSort::Name,
-            AlbumSort::RecentlyAdded => CoreAlbumSort::RecentlyAdded,
-            AlbumSort::MostPlayed => CoreAlbumSort::MostPlayed,
-        }
-    }
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -488,7 +462,7 @@ pub struct OutputDevice {
 }
 
 /// One filter of the equalizer.
-#[derive(uniffi::Enum)]
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqFilterShape {
     Peaking,
     LowShelf,
@@ -503,7 +477,7 @@ pub struct EqBandRow {
     pub q: f32,
 }
 
-/// The equalizer's stages in processing order. None on `set_eq` means bypassed and bit-exact.
+/// the equalizer's chain, run as `EqSettings` documents. none on `set_eq` means bypassed and bit-exact.
 #[derive(uniffi::Record)]
 pub struct EqSettingsRow {
     pub preamp_db: f32,
@@ -514,6 +488,8 @@ pub struct EqSettingsRow {
     pub mono: bool,
     /// 0 to 1, or None when off.
     pub crossfeed: Option<f32>,
+    pub compressor: Option<EqCompressorPreset>,
+    pub reverb: Option<EqReverbRow>,
 }
 
 #[derive(uniffi::Record)]
@@ -816,6 +792,11 @@ impl NaviaPlayer {
         self.inner.set_following(on);
     }
 
+    /// a start or seek hasn't reached the speakers yet: the position shown is the one asked for.
+    pub fn settling(&self) -> bool {
+        self.inner.settling()
+    }
+
     /// a listening session waiting on the other side's song: the queue ends after the playing
     /// song instead of going on; Next still moves on.
     pub fn set_hold_after_current(&self, on: bool) {
@@ -839,6 +820,7 @@ impl NaviaPlayer {
 
     /// The equalizer's chain, or None for unprocessed bit-exact playback.
     pub fn set_eq(&self, settings: Option<EqSettingsRow>) {
+        use navia_core::audio::effects::ReverbSettings;
         use navia_core::audio::processing::{EqBand, EqSettings, FilterShape};
         let settings = settings.map(|s| EqSettings {
             preamp_db: s.preamp_db,
@@ -847,6 +829,8 @@ impl NaviaPlayer {
             balance: s.balance,
             mono: s.mono,
             crossfeed: s.crossfeed,
+            compressor: s.compressor.map(eq_api::compressor_in),
+            reverb: s.reverb.map(|r| ReverbSettings { preset: eq_api::reverb_in(r.preset), mix: r.mix }),
         });
         self.inner.set_eq(settings.as_ref());
     }
@@ -864,6 +848,11 @@ impl NaviaPlayer {
     /// the song a live stream says is playing, when it says.
     pub fn stream_title(&self) -> Option<String> {
         self.inner.stream_title()
+    }
+
+    /// what a live stream's headers said about it, once connected.
+    pub fn stream_facts(&self) -> Option<StreamFactsRow> {
+        self.inner.stream_facts().map(|f| StreamFactsRow { genre: f.genre, format: f.format, bitrate_kbps: f.bitrate })
     }
 
     pub fn set_output_policy(&self, policy: OutputPolicy) {
@@ -927,130 +916,6 @@ impl NaviaPlayer {
     }
 }
 
-/// One signed-in server. Create it with [`connect_session`].
-#[derive(uniffi::Object)]
-pub struct NaviaSession {
-    session: Session,
-}
-
-/// Connects to a server and opens its local library. Fails only on connection or auth problems.
-#[uniffi::export(async_runtime = "tokio")]
-pub async fn connect_session(server_url: String, username: String, password: String, read_only: bool, data_dir: Option<String>) -> Result<Arc<NaviaSession>, NaviaError> {
-    let (library_path, artwork_dir) = match &data_dir {
-        Some(dir) => (Some(std::path::Path::new(dir).join("library.sqlite")), Some(std::path::Path::new(dir).join("artwork"))),
-        None => (None, None),
-    };
-    let session = Session::connect(SessionConfig {
-        server_url,
-        credentials: Credentials::new(username, password),
-        write_policy: if read_only { WritePolicy::ReadOnly } else { WritePolicy::Allowed },
-        library_path,
-        artwork_dir,
-    })
-    .await?;
-    Ok(Arc::new(NaviaSession { session }))
-}
-
-#[uniffi::export(async_runtime = "tokio")]
-impl NaviaSession {
-    /// Syncs the catalog with the server, resuming an interrupted sync.
-    pub async fn sync(&self) -> Result<(), NaviaError> {
-        self.session.sync(&|_| {}).await?;
-        Ok(())
-    }
-
-    pub async fn refresh(&self, force: bool) -> Result<bool, NaviaError> {
-        Ok(matches!(self.session.refresh(force).await?, navia_core::library::sync::RefreshOutcome::Synced(_)))
-    }
-
-    pub async fn sync_playlists(&self) -> Result<u64, NaviaError> {
-        Ok(self.session.sync_playlists().await?.listed as u64)
-    }
-
-    /// Fetches one playlist now, as when it's opened. Smart playlists only update when fetched.
-    pub async fn refresh_playlist(&self, id: String) -> Result<(), NaviaError> {
-        Ok(self.session.refresh_playlist(&id).await?)
-    }
-
-    pub async fn refresh_annotations(&self) -> Result<u64, NaviaError> {
-        Ok(self.session.refresh_annotations().await?.stars_changed)
-    }
-
-    pub async fn cover(&self, cover_art_id: String, size: Option<u32>) -> Result<CoverArtRow, NaviaError> {
-        let cover = self.session.artwork().cover(&cover_art_id, size).await?;
-        Ok(CoverArtRow { path: cover.path.display().to_string(), width: cover.width, height: cover.height, tint_rgb: cover.tint.to_vec(), placeholder: cover.placeholder })
-    }
-
-    pub async fn glow(&self, cover_art_id: String, width: u32, height: u32) -> Result<GlowRow, NaviaError> {
-        let glow = self.session.artwork().glow(&cover_art_id, width, height).await?;
-        Ok(GlowRow { path: glow.path.display().to_string(), width: glow.width, height: glow.height })
-    }
-
-    pub async fn make_player(&self, device_id: Option<String>, policy: OutputPolicy) -> Result<Arc<NaviaPlayer>, NaviaError> {
-        let player = self.session.player(PlayerConfig { device: device_id, policy: policy.into(), ..Default::default() })?;
-        Ok(Arc::new(NaviaPlayer { inner: player, capture: None }))
-    }
-
-    pub fn counts(&self) -> Result<LibraryCounts, NaviaError> {
-        let c = self.session.library().counts()?;
-        Ok(LibraryCounts { artists: c.artists, albums: c.albums, songs: c.songs })
-    }
-
-    pub fn list_songs(&self, sort: SongSort, offset: u32, limit: u32) -> Result<Vec<SongRow>, NaviaError> {
-        Ok(self.session.library().list_songs(sort.into(), offset, limit, None)?.into_iter().map(Into::into).collect())
-    }
-
-    pub fn list_albums(&self, sort: AlbumSort, offset: u32, limit: u32) -> Result<Vec<AlbumRow>, NaviaError> {
-        Ok(self.session.library().list_albums(sort.into(), offset, limit, None)?.into_iter().map(Into::into).collect())
-    }
-
-    pub fn list_artists(&self, offset: u32, limit: u32) -> Result<Vec<ArtistRow>, NaviaError> {
-        Ok(self.session.library().list_artists(offset, limit)?.into_iter().map(Into::into).collect())
-    }
-
-    pub fn album_songs(&self, album_id: String) -> Result<Vec<SongRow>, NaviaError> {
-        Ok(self.session.library().album_songs(&album_id)?.into_iter().map(Into::into).collect())
-    }
-
-    pub fn search(&self, query: String, limit_per_kind: u32) -> Result<SearchResultsRow, NaviaError> {
-        let r = self.session.library().search(&query, limit_per_kind, None)?;
-        Ok(SearchResultsRow { artists: r.artists.into_iter().map(Into::into).collect(), albums: r.albums.into_iter().map(Into::into).collect(), songs: r.songs.into_iter().map(Into::into).collect(), playlists: r.playlists.into_iter().map(Into::into).collect(), best: r.best.map(Into::into) })
-    }
-
-    pub fn playlists(&self) -> Result<Vec<PlaylistRow>, NaviaError> {
-        Ok(self.session.library().playlists()?.into_iter().map(Into::into).collect())
-    }
-
-    pub fn playlist_songs(&self, id: String) -> Result<Vec<SongRow>, NaviaError> {
-        Ok(self.session.library().playlist(&id)?.map(|p| p.entry.into_iter().map(Into::into).collect()).unwrap_or_default())
-    }
-
-    pub fn song(&self, id: String) -> Result<Option<SongRow>, NaviaError> {
-        Ok(self.session.library().song(&id)?.map(Into::into))
-    }
-
-    /// A queue item for a song the UI already has.
-    pub fn queue_item(&self, song: SongRow) -> QueueItem {
-        QueueItem { id: song.id, duration_ms: song.duration_seconds.map(|d| (d as u64).saturating_mul(1000)), queued: false }
-    }
-
-    pub fn set_private_mode(&self, private: bool) -> bool {
-        // Reporting state is cheap to change, so do it on the caller's thread.
-        let reporter = self.session.reporter();
-        futures_block(async move { reporter.set_private(private).await });
-        private
-    }
-}
-
-fn futures_block<F: std::future::Future<Output = ()>>(f: F) {
-    tokio_handle().block_on(f);
-}
-
-fn tokio_handle() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("runtime"))
-}
-
 /// Writes interleaved stereo f32 samples as a WAV file, for comparing against ffmpeg decodes.
 fn write_float_wav(path: &str, samples: &[f32], rate: u32) -> std::io::Result<()> {
     use std::io::Write;
@@ -1082,7 +947,6 @@ pub fn moved_order(len: u64, positions: Vec<u64>, before: u64) -> Vec<u64> {
     let positions: Vec<usize> = positions.into_iter().map(|p| p as usize).collect();
     navia_core::queue_order::moved_order(len as usize, &positions, before as usize).unwrap_or_default().into_iter().map(|i| i as u64).collect()
 }
-
 
 /// a ready-made playlist cover: `id` is stable, `name` is its English catalog key.
 #[derive(uniffi::Record, Clone, Debug)]

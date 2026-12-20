@@ -13,8 +13,10 @@ pub const SPREAD_WINDOW: usize = crate::autoplay::SHOWN;
 /// Worth per earlier song by the artist in the window, then ×[`REPEAT_TAIL`] each.
 pub const REPEAT_CURVE: [f32; 6] = [1.0, 0.85, 0.7, 0.55, 0.42, 0.3];
 pub const REPEAT_TAIL: f32 = 0.7;
+/// [`repeat_weight`] is applied to this power, so one artist coming back costs more.
+pub const REPEAT_POW: f32 = 2.0;
 /// Per artist in the window, a safety limit only.
-pub const ARTIST_CEILING: usize = 6;
+pub const ARTIST_CEILING: usize = 4;
 pub const ALBUM_REPEAT: f32 = 0.75;
 /// Repeat k wants `SPACE_BASE + SPACE_STEP * k` songs since the last one.
 pub const SPACE_BASE: usize = 3;
@@ -22,7 +24,7 @@ pub const SPACE_STEP: usize = 2;
 pub const SPACE_POWER: f32 = 1.5;
 /// A known song's weight, easing from early to late over [`KNOWN_EASE`] songs.
 pub const KNOWN_EARLY: f32 = 1.25;
-pub const KNOWN_LATE: f32 = 0.75;
+pub const KNOWN_LATE: f32 = 0.55;
 pub const KNOWN_EASE: f32 = 4.0;
 /// The known share the drift guard steers back to.
 pub const KNOWN_SHARE: f32 = 0.35;
@@ -48,6 +50,24 @@ impl Item {
     }
 }
 
+/// how near a song is to what was asked for. a later step is taken only once the ones before have nothing left that
+/// keeps the two limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// a source around the anchor names it.
+    #[default]
+    Fits,
+    /// the same, but one of the popular songs most lists name.
+    Overplayed,
+    /// it fits and Autoplay suggested it before.
+    Earlier,
+    /// only the song before the anchor or a neighbor artist leads to it.
+    Reach,
+    ReachEarlier,
+    /// only its genre and era do.
+    Tags,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub item: Item,
@@ -56,21 +76,15 @@ pub struct Entry {
     /// Played, starred or in an own playlist.
     pub known: bool,
     pub new_artist: bool,
-    /// The fallback tiers, after everything else.
-    pub last: bool,
+    pub step: Step,
+    /// its place among the songs suggested before, 0 the longest ago. those go in that order, not by worth.
+    pub ago: Option<usize>,
 }
 
 /// Indexes into `entries` (best first). Ties keep the input order, so it's deterministic.
 pub fn soft_order(entries: &[Entry], history: &[Item]) -> Vec<usize> {
-    let group = |e: &Entry| {
-        if e.last {
-            2
-        } else if e.related >= RELATED_MIN && (!e.known || e.related >= KNOWN_RELATED) {
-            0
-        } else {
-            1
-        }
-    };
+    let group = |e: &Entry| (e.step, e.ago.is_none() && e.step != Step::Tags && !(e.related >= RELATED_MIN && (!e.known || e.related >= KNOWN_RELATED)));
+    let groups: std::collections::BTreeSet<(Step, bool)> = entries.iter().map(group).collect();
     let mut placed: Vec<Item> = history.to_vec();
     let start = placed.len();
     let mut known: Vec<bool> = Vec::new();
@@ -89,7 +103,10 @@ pub fn soft_order(entries: &[Entry], history: &[Item]) -> Vec<usize> {
             if (ceiling && repeats >= ARTIST_CEILING) || (apart && artist && last_artist == Some(e.item.artist.as_str())) {
                 return None;
             }
-            let mut v = e.score * repeat_weight(repeats);
+            if let Some(ago) = e.ago {
+                return Some(-(ago as f32));
+            }
+            let mut v = e.score * repeat_weight(repeats).powf(REPEAT_POW);
             if !e.item.album.is_empty() {
                 v *= ALBUM_REPEAT.powi(run.iter().filter(|p| p.album == e.item.album).count() as i32);
             }
@@ -110,7 +127,7 @@ pub fn soft_order(entries: &[Entry], history: &[Item]) -> Vec<usize> {
         };
         // The ceiling and "not twice in a row" give way only when nothing else is left.
         let best = |ceiling: bool, apart: bool| {
-            (0..3).find_map(|g| {
+            groups.iter().find_map(|&g| {
                 let mut best: Option<(usize, f32)> = None;
                 for i in (0..entries.len()).filter(|&i| !used[i] && group(&entries[i]) == g) {
                     if let Some(v) = worth(i, ceiling, apart)
@@ -223,7 +240,7 @@ mod tests {
     }
 
     fn entry(artist: &str, album: &str, score: f32) -> Entry {
-        Entry { item: item(artist, album), score, related: score, known: false, new_artist: false, last: false }
+        Entry { item: item(artist, album), score, related: score, known: false, new_artist: false, step: Step::Fits, ago: None }
     }
 
     #[test]

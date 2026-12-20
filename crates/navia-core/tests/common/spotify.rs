@@ -1,30 +1,14 @@
 
 use std::sync::Arc;
 
-use navia_core::audio::airplay::SecretStore;
 use navia_core::library::sync::{SyncOptions, Syncer};
 use navia_core::library::{Library, LibraryConfig};
 use navia_core::playlist_import::spotify_library::SpotifyLibrary;
-use navia_core::spotify_connect::SpotifyAccount;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{FakeServer, FakeSong, State, song};
-
-pub struct Kept(pub Option<String>);
-
-impl SecretStore for Kept {
-    fn get(&self, _: &str) -> Result<Option<String>, String> {
-        Ok(self.0.clone())
-    }
-    fn set(&self, _: &str, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-    fn delete(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 pub fn entry(id: &str, title: &str, artist: &str) -> Value {
     json!({"id": id, "title": title, "artist": artist, "artistId": format!("ar-{artist}"), "artists": [{"id": format!("ar-{artist}"), "name": artist}], "album": format!("{title} LP"), "albumId": format!("al-{id}"), "duration": 200, "genre": "Rock", "year": 2000})
@@ -43,12 +27,24 @@ pub struct Setup {
     _dir: tempfile::TempDir,
 }
 
-pub async fn setup(signed_in: bool) -> Setup {
+/// a reader without an account against `spotify`, which serves the embed page its token comes from.
+pub async fn anonymous_reader(spotify: &MockServer, library: &Library) -> Arc<SpotifyLibrary> {
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
+    let state = json!({"props": {"pageProps": {"state": {"settings": {"session": {"accessToken": "anon", "accessTokenExpirationTimestampMs": until}}}}}});
+    let page = format!("<html><script id=\"__NEXT_DATA__\" type=\"application/json\">{state}</script></html>");
+    Mock::given(method("GET")).and(wiremock::matchers::path_regex("^/embed/")).respond_with(ResponseTemplate::new(200).set_body_string(page)).mount(spotify).await;
+    Arc::new(SpotifyLibrary::anonymous(&spotify.uri(), &spotify.uri(), Some(library.clone())).with_spclient(&spotify.uri()))
+}
+
+/// the library, the fakes and an anonymous Spotify reader, with recommendations from outside `on` or off.
+pub async fn setup(on: bool) -> Setup {
     let with_extra = |mut s: FakeSong| {
         s.extra = json!({"duration": 200, "genre": "Rock", "year": 2000});
         s
     };
-    let mut songs: Vec<FakeSong> = vec![with_extra(song("thin", "Thin Seed", "Anchor Band", "Thin Seed LP", "1")), with_extra(song("full", "Full Seed", "Other Band", "Full Seed LP", "1"))];
+    let mut thin = with_extra(song("thin", "Thin Seed", "Anchor Band", "Thin Seed LP", "1"));
+    thin.extra["isrc"] = json!(["JPTEST0000001"]);
+    let mut songs: Vec<FakeSong> = vec![thin, with_extra(song("full", "Full Seed", "Other Band", "Full Seed LP", "1"))];
     songs.push(with_extra(song("r1", "Real One", "Real A", "Real One LP", "1")));
     songs.push(with_extra(song("r2", "Real Two", "Real B", "Real Two LP", "1")));
     songs.extend((0..20).map(|i| with_extra(song(&format!("o{i}"), &format!("Other {i}"), &format!("Act {i}"), &format!("Other {i} LP"), "1"))));
@@ -64,10 +60,9 @@ pub async fn setup(signed_in: bool) -> Setup {
         let full = json!({"similarSongs2": {"song": (0..20).map(|i| entry(&format!("o{i}"), &format!("Other {i}"), &format!("Act {i}"))).collect::<Vec<_>>()}});
         st.turns.insert("getSimilarSongs2:full".into(), vec![full.clone(), full]);
     }
+    navia_core::deezer::set_setting(&library, Some(on)).unwrap();
     let spotify = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/api/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "a", "expires_in": 3600}))).mount(&spotify).await;
-    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(signed_in.then(|| "r".to_string())))), "a"));
-    let reader = Arc::new(SpotifyLibrary::new(account, &spotify.uri(), &spotify.uri(), Some(library.clone())).with_spclient(&spotify.uri()));
+    let reader = anonymous_reader(&spotify, &library).await;
     Setup { server, spotify, library, reader, _dir: dir }
 }
 
@@ -94,6 +89,16 @@ pub async fn radio_answers(s: &MockServer, search_status: u16) {
         .mount(s).await;
 }
 
+/// the extender gives these tracks for any seed.
+pub async fn extender_answers(s: &MockServer, tracks: &[(&str, &str, &str)]) {
+    let found: Vec<Value> = tracks.iter().map(|(id, title, artist)| json!({"id": id, "name": title, "artists": [{"name": artist}], "album": {"id": "al", "name": format!("{title} LP")}, "duration": 200_000})).collect();
+    Mock::given(method("POST")).and(path("/playlistextender/extendp/")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"recommendedTracks": found}))).mount(s).await;
+}
+
+pub fn extends_asked(s: &MockServer) -> impl std::future::Future<Output = usize> + '_ {
+    async move { s.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().contains("extendp")).count() }
+}
+
 pub fn radios_asked(s: &MockServer) -> impl std::future::Future<Output = usize> + '_ {
     async move { s.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().contains("seed_to_playlist")).count() }
 }
@@ -102,3 +107,52 @@ pub fn ids(songs: &[navia_core::client::Song]) -> Vec<&str> {
     songs.iter().map(|s| s.id.as_str()).collect()
 }
 
+
+struct OneSecret;
+impl navia_core::audio::airplay::SecretStore for OneSecret {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(Some("refresh".into()))
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// a reader on a connected account, whose sign-in renews with `status`.
+pub async fn account_reader(spotify: &MockServer, library: &Library, status: u16) -> Arc<SpotifyLibrary> {
+    Mock::given(method("POST")).and(path("/api/token")).respond_with(ResponseTemplate::new(status).set_body_json(json!({"access_token": "account", "expires_in": 3600}))).mount(spotify).await;
+    let account = Arc::new(navia_core::spotify_connect::SpotifyAccount::new(&spotify.uri(), Some(Arc::new(OneSecret)), "a"));
+    Arc::new(SpotifyLibrary::new(account, &spotify.uri(), &spotify.uri(), Some(library.clone())).with_spclient(&spotify.uri()))
+}
+
+/// the account's Autoplay: the next `page` of `catalog` (id, title, artist) that the ask doesn't leave out.
+pub async fn autoplay_answers(s: &MockServer, catalog: &[(&str, &str, &str)], page: usize) {
+    let catalog: Vec<(String, Value)> = catalog.iter().map(|(id, title, artist)| (format!("spotify:track:{id}"), track(id, title, artist))).collect();
+    let uris: Vec<String> = catalog.iter().map(|(uri, _)| uri.clone()).collect();
+    Mock::given(method("GET")).and(wiremock::matchers::path_regex("^/radio-apollo/v3/tracks/"))
+        .respond_with(move |r: &wiremock::Request| {
+            let left_out = left_out(r);
+            let next: Vec<Value> = uris.iter().filter(|u| !left_out.contains(&u["spotify:track:".len()..].to_string())).take(page).map(|u| json!({"uri": u})).collect();
+            ResponseTemplate::new(200).set_body_json(json!({"tracks": next}))
+        })
+        .mount(s).await;
+    Mock::given(method("GET")).and(path("/pathfinder/v1/query")).and(query_param("operationName", "decorateContextTracks"))
+        .respond_with(move |r: &wiremock::Request| {
+            let asked: Value = r.url.query_pairs().find(|(k, _)| k == "variables").and_then(|(_, v)| serde_json::from_str(&v).ok()).unwrap_or_default();
+            let named: Vec<&Value> = asked["uris"].as_array().into_iter().flatten().filter_map(|u| catalog.iter().find(|(uri, _)| u.as_str() == Some(uri.as_str())).map(|(_, t)| t)).collect();
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"tracks": named}}))
+        })
+        .mount(s).await;
+}
+
+fn left_out(r: &wiremock::Request) -> Vec<String> {
+    r.url.query_pairs().find(|(k, _)| k == "prev_tracks").map(|(_, v)| v.split(',').map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// what each ask for the account's Autoplay left out.
+pub async fn autoplays_asked(s: &MockServer) -> Vec<Vec<String>> {
+    s.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().contains("/radio-apollo/")).map(left_out).collect()
+}

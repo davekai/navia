@@ -71,10 +71,6 @@ async fn setup_with(seed_artist: &str, similar_songs: &[(&str, &str, &str, &str,
     Setup { server, deezer: MockServer::start().await, library, _dir: dir }
 }
 
-fn no_listenbrainz() -> navia_core::listenbrainz::ListenBrainz {
-    navia_core::listenbrainz::ListenBrainz::new("http://127.0.0.1:9")
-}
-
 fn fast(deezer: &MockServer) -> Deezer {
     Deezer::new(deezer.uri()).with_timing(Duration::from_millis(1), Duration::from_secs(5))
 }
@@ -89,7 +85,7 @@ async fn a_song_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_autop
     assert_eq!(engine::mode(&s.library), AutoplayMode::Navia, "Navia is the default");
     let client = s.server.read_only_client();
     for _ in 0..5 {
-        let radio = radio_with(&client, &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz(), spotify: None }, "seed").await;
+        let radio = radio_with(&client, &s.library, Externals { deezer: &fast(&s.deezer), spotify: None }, "seed").await;
         let ids: Vec<&str> = radio.iter().map(|s| s.id.as_str()).collect();
         let mut sorted = ids.clone();
         sorted.sort();
@@ -111,7 +107,7 @@ async fn a_song_radio_in_the_navia_mode_is_ranked_spaced_and_left_out_like_autop
 async fn a_radio_in_the_server_mode_is_the_servers_order_as_before() {
     let s = setup().await;
     engine::set_mode(&s.library, AutoplayMode::Server).unwrap();
-    let radio = radio_with(&s.server.read_only_client(), &s.library, Externals { deezer: &fast(&s.deezer), listenbrainz: &no_listenbrainz(), spotify: None }, "seed").await;
+    let radio = radio_with(&s.server.read_only_client(), &s.library, Externals { deezer: &fast(&s.deezer), spotify: None }, "seed").await;
     let ids: Vec<&str> = radio.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, ["fa1", "fa2", "fa3", "inst", "short", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8"]);
     assert!(s.deezer.received_requests().await.unwrap().is_empty());
@@ -130,8 +126,8 @@ async fn a_radio_the_server_names_nothing_for_widens_through_the_seed_artists_ne
         st.canned.insert("getArtistInfo2".into(), json!({"artistInfo2": {"similarArtist": [{"id": "ar-Near Act", "name": "Near Act"}]}}));
     }
     let client = s.server.read_only_client();
-    let (deezer, listenbrainz) = (fast(&s.deezer), no_listenbrainz());
-    let ext = || Externals { deezer: &deezer, listenbrainz: &listenbrainz, spotify: None };
+    let deezer = fast(&s.deezer);
+    let ext = || Externals { deezer: &deezer, spotify: None };
     let radio = radio_with(&client, &s.library, ext(), "seed").await;
     let near_count = radio.iter().filter(|s| s.id.starts_with("near")).count();
     assert!(near_count >= 5, "the neighbor's songs come in: {:?}", radio.iter().map(|s| s.id.as_str()).collect::<Vec<_>>());

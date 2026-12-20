@@ -287,15 +287,6 @@ impl ServerResolver {
         self
     }
 
-    pub fn with_stream_config(mut self, config: StreamConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    pub fn with_fallback_formats(mut self, formats: Vec<String>) -> Self {
-        self.fallback_formats = formats;
-        self
-    }
 }
 
 impl TrackResolver for ServerResolver {
@@ -1090,6 +1081,13 @@ impl Player {
         Ok(Self { tx, net, queue, render, state, listeners, thread: Mutex::new(Some(thread)), live, source: Mutex::new(None), sleep })
     }
 
+    /// for a listener, which runs on the player thread: whether the event it just got is the queue running out
+    /// by itself, and then whether the queue was held there.
+    pub(crate) fn run_out(&self) -> impl Fn() -> Option<bool> + Send + 'static {
+        let render = self.render.clone();
+        move || render.ran_out.load(Ordering::Acquire).then(|| render.held.load(Ordering::Acquire))
+    }
+
     pub fn add_listener(&self, listener: impl Fn(&PlayerEvent) + Send + 'static) {
         lock(&self.listeners).push(Box::new(listener));
     }
@@ -1261,6 +1259,7 @@ impl Player {
     /// and Next still moves on. for a listening session waiting on the other side's song. set it
     /// a few seconds before the end, before the next song is decoded.
     pub fn set_hold_after_current(&self, on: bool) {
+        self.render.held.store(on, Ordering::Release);
         self.send(Command::HoldAfterCurrent(on));
     }
 
@@ -1315,6 +1314,11 @@ impl Player {
         self.live.lock().expect("live").as_ref().and_then(|o| o.title())
     }
 
+    /// what the live stream's headers said about it, once connected.
+    pub fn stream_facts(&self) -> Option<crate::audio::live::StreamFacts> {
+        self.live.lock().expect("live").as_ref().and_then(|o| o.facts())
+    }
+
     fn send_error(&self, message: String) {
         lock(&self.listeners).iter().for_each(|l| l(&PlayerEvent::Error(message.clone())));
     }
@@ -1365,6 +1369,11 @@ impl Player {
 
     pub fn quick_state(&self) -> (PlayerStatus, u64) {
         (lock(&self.state).status, self.render.position_ms())
+    }
+
+    /// a start or seek hasn't reached the speakers yet: the position shown is the one asked for.
+    pub fn settling(&self) -> bool {
+        self.render.held_position.load(Ordering::Acquire) != crate::audio::render::NO_HELD_POSITION
     }
 
     /// What the audible song is being delivered as, once it's open.
@@ -1450,14 +1459,18 @@ fn mode_for(policy: &OutputPolicy, caps: &crate::audio::output::DeviceCaps) -> O
 struct GlitchLog {
     xruns_seen: u64,
     dry_seen: u64,
+    starved_seen: u64,
     xruns: u64,
     dry_frames: u64,
+    starved_ms: u64,
     logged_at: Option<Instant>,
 }
 
 impl GlitchLog {
-    /// `xruns` is the open output's own count, which starts again at each open.
-    fn observe(&mut self, xruns: u64, dry_frames: u64, rate: u32, now: Instant) {
+    /// `xruns` is the open output's own count, which starts again at each open. `starved_ms` is
+    /// the streams' running total of waiting for the server's bytes, which tells a slow network
+    /// from a decoder held up on this machine.
+    fn observe(&mut self, xruns: u64, dry_frames: u64, starved_ms: u64, rate: u32, now: Instant) {
         if xruns < self.xruns_seen {
             self.xruns_seen = 0;
         }
@@ -1465,13 +1478,16 @@ impl GlitchLog {
         self.xruns_seen = xruns;
         self.dry_frames += dry_frames.saturating_sub(self.dry_seen);
         self.dry_seen = dry_frames;
+        self.starved_ms += starved_ms.saturating_sub(self.starved_seen);
+        self.starved_seen = starved_ms;
         if (self.xruns == 0 && self.dry_frames == 0) || self.logged_at.is_some_and(|at| now.duration_since(at) < GLITCH_LOG_EVERY) {
             return;
         }
         let dry_ms = self.dry_frames * 1000 / u64::from(rate.max(1));
-        tracing::warn!(target: crate::audio::HEALTH_LOG, "audio: {} output underruns, {dry_ms} ms of audio not ready in time", self.xruns);
+        tracing::warn!(target: crate::audio::HEALTH_LOG, "audio: {} output underruns, {dry_ms} ms of audio not ready in time, streams waited {} ms for the server", self.xruns, self.starved_ms);
         self.xruns = 0;
         self.dry_frames = 0;
+        self.starved_ms = 0;
         self.logged_at = Some(now);
     }
 }
@@ -2474,7 +2490,8 @@ impl Control {
                 state.xruns = xruns;
                 state.output_rate
             };
-            self.glitches.observe(xruns, self.shared.underrun_frames.load(Ordering::Acquire), rate, Instant::now());
+            let starved = self.net.as_ref().map_or(0, |n| n.starved_ms());
+            self.glitches.observe(xruns, self.shared.underrun_frames.load(Ordering::Acquire), starved, rate, Instant::now());
             if handle.failed() {
                 // Reopen at once. A device that won't start reports `OutputError` then.
                 tracing::warn!("the audio device was lost; opening the output again");
@@ -2491,8 +2508,10 @@ impl Control {
             self.end_sleep();
             self.end_play(PlayEnd::Finished);
             self.end_live();
+            self.shared.ran_out.store(true, Ordering::Release);
             self.set_status(PlayerStatus::Stopped);
             self.emit(PlayerEvent::QueueEnded);
+            self.shared.ran_out.store(false, Ordering::Release);
         }
         if self.status() == PlayerStatus::Playing && self.last_position_event.elapsed() >= POSITION_EVENT_EVERY {
             self.last_position_event = Instant::now();

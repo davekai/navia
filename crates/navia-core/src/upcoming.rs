@@ -34,7 +34,6 @@ const CHECK_KEEP_MS: i64 = DAY_MS;
 const RELEASES_LIMIT: u32 = 25;
 /// Deezer's other kinds are "single" and "compile".
 const RECORD_TYPES: &[&str] = &["album", "ep"];
-const VARIOUS_ARTISTS: &str = "various artists";
 /// library songs from a release that show it belongs to the artist, when others perform it.
 const OWNED_SONGS: usize = 2;
 const REQUEST_TIME: Duration = Duration::from_secs(20);
@@ -134,9 +133,7 @@ fn today() -> i64 {
     local_day(now_unix())
 }
 
-fn now_ms() -> i64 {
-    crate::engine::playlog::now_ms()
-}
+use crate::dates::now_ms;
 
 /// barcodes compared as digits, so a 12-digit UPC equals its 13-digit EAN.
 fn same_barcode(a: &str, b: &str) -> bool {
@@ -340,7 +337,7 @@ fn known_copy(db: &Library, album: &UpcomingAlbum) -> bool {
 /// an album or EP filed under the library artist.
 fn filed_under(album: &UpcomingAlbum, library_artist: &str) -> bool {
     let album_artist = key(&album.artist);
-    if (!album.record_type.is_empty() && !RECORD_TYPES.contains(&album.record_type.as_str())) || album_artist == key(VARIOUS_ARTISTS) {
+    if (!album.record_type.is_empty() && !RECORD_TYPES.contains(&album.record_type.as_str())) || crate::library::discography::is_various_artists(&album.artist) {
         return false;
     }
     album_artist.is_empty() || album_artist == key(library_artist)
@@ -459,10 +456,6 @@ pub async fn page(client: Option<&Client>, db: &Library, deezer: &Deezer, id: u6
     }
     let tracks = preview_tracks(db, &album);
     Some(UpcomingPage::Upcoming { album, tracks })
-}
-
-pub fn kept_album(db: &Library, id: u64) -> Option<UpcomingAlbum> {
-    kept::<UpcomingAlbum>(db, &format!("{ALBUM_PREFIX}{id}")).map(|(_, a)| a)
 }
 
 pub fn cover_url(image: &str, px: u32) -> Option<String> {

@@ -353,10 +353,6 @@ impl FriendsWatch {
         hit
     }
 
-    /// Forgets the remembered matches, for when the library changed a lot or another one opened.
-    pub fn forget_matches(&self) {
-        self.shared.matches.lock().unwrap().clear();
-    }
 }
 
 async fn run(shared: Arc<Shared>) {

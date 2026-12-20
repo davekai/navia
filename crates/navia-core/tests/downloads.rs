@@ -252,3 +252,28 @@ fn downloaded_songs_keep_their_lyrics() {
     assert!(cache.get("a").is_none() && cache.get("b").is_some());
     drop(keeper);
 }
+
+/// a song downloaded again after its server gave it a new id has two files, and only the new one shows.
+#[test]
+fn a_song_kept_under_its_old_id_too_takes_space_once() {
+    let (again, broken) = ("9autKHvHixDoYnIUmua4Kl", "dp7BT6uagNNv7OcM1j2ZBo");
+    let new = navia_core::client::account_id::canonical;
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("downloads");
+    std::fs::create_dir_all(&files).unwrap();
+    {
+        let library = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
+        for (id, name, size) in [(again.to_string(), "old", 5), (new(again), "new", 5), (broken.to_string(), "whole", 5), (new(broken), "cut", 9)] {
+            std::fs::write(files.join(name), b"12345").unwrap();
+            library.download_record_as(&id, name, size, None).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let (library, downloads, _) = manager("http://127.0.0.1:9", dir.path());
+        let mut left: Vec<String> = library.downloads().unwrap().into_iter().map(|d| d.1).collect();
+        left.sort();
+        assert_eq!(left, ["cut", "new", "whole"]);
+        assert_eq!(["old", "new", "whole", "cut"].map(|f| files.join(f).is_file()), [false, true, true, true], "nothing goes while the other copy isn't whole");
+        assert_eq!(downloads.local_path(again), Some(files.join("new")), "a queued song still finds it by the old id");
+    }
+}

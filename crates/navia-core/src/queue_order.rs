@@ -269,16 +269,24 @@ pub fn apply_order<T: Clone>(items: &[T], order: &[usize]) -> Vec<T> {
     order.iter().filter_map(|&i| items.get(i).cloned()).collect()
 }
 
+/// Splitmix64's step between outputs.
+pub(crate) const SPLITMIX_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Splitmix64's output mix of a state.
+pub(crate) fn splitmix(state: u64) -> u64 {
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Splitmix64, small and fast and good enough to shuffle a queue.
 struct SplitMix(u64);
 
 impl SplitMix {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.0 = self.0.wrapping_add(SPLITMIX_STEP);
+        splitmix(self.0)
     }
 }
 
@@ -370,8 +378,8 @@ mod tests {
         // Autoplay waits for every song of the shuffled list, then takes over.
         for current in 0..entries.len() {
             let left = entries.len() - current - 1;
-            assert_eq!(starts_now(true, Repeat::Off, false, left), current == entries.len() - 1);
-            assert!(!starts_now(true, Repeat::All, false, left));
+            assert_eq!(starts_now(true, Repeat::Off, false, left, 0, false), current == entries.len() - 1);
+            assert!(!starts_now(true, Repeat::All, false, left, 0, false));
         }
     }
 

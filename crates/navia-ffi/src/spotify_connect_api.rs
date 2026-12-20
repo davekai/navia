@@ -7,7 +7,7 @@ use navia_core::playlist_import::liked_sync::{self, LikedError, LikedMode, Liked
 use navia_core::playlist_import::live::{self, Dealer, LiveContext, LiveHandle, LiveSink};
 use navia_core::playlist_import::spotify::{SPOTIFY_PARTNER, SPOTIFY_WEB};
 use navia_core::playlist_import::spotify_library::{LibraryError, SpotifyLibrary};
-use navia_core::playlist_import::spotify_sync::{Counts, SyncError};
+use navia_core::playlist_import::spotify_sync::{self, Counts, SyncError};
 use navia_core::playlist_import::sync::{self as sources, UpdateError, UpdateReport};
 use navia_core::playlist_import::two_way::{self, BaseEntry, Row};
 use navia_core::playlist_import::{Service, Spotify};
@@ -69,6 +69,13 @@ pub(crate) struct SpotifyHere {
     push: Option<LiveHandle>,
 }
 
+impl SpotifyHere {
+    /// the reader on the account, while one is signed in.
+    pub(crate) fn signed_in_library(&self) -> Option<Arc<SpotifyLibrary>> {
+        self.account.signed_in().then(|| self.library.clone())
+    }
+}
+
 /// with Liked Songs two-way, a favorite changed in `cx`'s library reaches Spotify a few seconds later.
 pub(crate) fn favorite_changed(cx: Option<LiveContext>) {
     if let Some(cx) = cx {
@@ -96,7 +103,7 @@ impl NaviaCore {
         if let Some(push) = here.push {
             push.stop();
         }
-        navia_core::engine::spotify_src::release(&here.library);
+        navia_core::playlist_import::public::forget();
     }
 }
 
@@ -166,8 +173,8 @@ impl NaviaCore {
                 dealer: Dealer::Resolve(live::APRESOLVE.into()),
             }
         });
-        // the engine asks Spotify with this account only, a reader from an account before is replaced.
-        navia_core::engine::spotify_src::set_reader(live.is_some().then(|| library.clone()));
+        // public playlist searches kept for the account before are dropped.
+        navia_core::playlist_import::public::forget();
         *self.spotify.lock().unwrap() = Some(SpotifyHere { account: account.clone(), library: library.clone(), live, push: None });
         Arc::new(SpotifyConnection { core: self, account, library, signing_in: Mutex::new(None), relay })
     }
@@ -194,7 +201,6 @@ impl SpotifyConnection {
         match done {
             Ok(result) => {
                 let granted = result?;
-                navia_core::engine::spotify_src::set_setting(&self.core.db, Some(true)).map_err(|e| ConnectFailure::Unavailable { message: e.to_string() })?;
                 if let Some(push) = self.core.spotify.lock().unwrap().as_ref().and_then(|h| h.push.as_ref()) {
                     push.wake.notify_one();
                 }
@@ -484,6 +490,19 @@ impl SpotifyConnection {
         let done = self.core.on_runtime(async move { live::merge_liked(&cx, pass).await }).await?;
         done.as_ref().map_err(SyncFailure::from)?;
         Ok(liked_row(&done))
+    }
+
+    /// whether the Spotify playlist a two-way playlist syncs with is public, `None` unless this account owns it.
+    pub async fn public_on_spotify(&self, playlist_id: String) -> Result<Option<bool>, SyncFailure> {
+        self.refuse_test_runs()?;
+        let (library, db) = (self.library.clone(), self.core.db.clone());
+        Ok(self.core.on_runtime(async move { spotify_sync::public_on_spotify(&db, &library, &playlist_id).await }).await??)
+    }
+
+    pub async fn set_public_on_spotify(&self, playlist_id: String, make_public: bool) -> Result<(), SyncFailure> {
+        self.refuse_test_runs()?;
+        let (library, db) = (self.library.clone(), self.core.db.clone());
+        Ok(self.core.on_runtime(async move { spotify_sync::set_public_on_spotify(&db, &library, &playlist_id, make_public).await }).await??)
     }
 
     pub async fn merge_liked_now(&self) -> Result<LikedMergeRow, SyncFailure> {

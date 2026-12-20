@@ -433,6 +433,8 @@ async fn album_copyrights_come_from_the_native_songs_in_track_order() {
     let local = album_footer(&client, &library, "al-Alb", false).await.unwrap().unwrap();
     assert_eq!((local.source, local.lines), (AlbumFooterSource::RecordLabel, vec!["Fallback Records".to_string()]));
     assert!(client.album_copyrights("../x").await.is_err());
+    client.set_offline(true);
+    assert_eq!(album_footer(&client, &library, "al-Alb", true).await.unwrap().unwrap().source, AlbumFooterSource::RecordLabel);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -448,4 +450,62 @@ async fn a_failed_native_read_falls_back_to_the_labels_and_nothing_hides() {
     let footer = album_footer(&client, &library, "al-Alb", true).await.unwrap().unwrap();
     assert_eq!((footer.source, footer.lines), (AlbumFooterSource::RecordLabel, vec!["Fallback Records".to_string()]));
     assert!(album_footer(&client, &library, "unknown", true).await.unwrap().is_none());
+}
+
+/// a Navidrome that gave its songs new ids takes a play of an old one and drops it.
+#[tokio::test]
+async fn a_play_that_waited_through_a_server_update_still_counts() {
+    let old = "9autKHvHixDoYnIUmua4Kl";
+    let new = navia_core::client::account_id::canonical(old);
+    let server = FakeServer::start(State { songs: vec![song(old, "One", "A", "X", "1")], version: Some("0.63.2".into()), open_subsonic: true, ..State::default() }).await;
+    let client = server.client();
+    let sent = || server.state.lock().unwrap().scrobbles.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
+    ReportSink::submit(&client, old, 1).await.unwrap();
+    ReportSink::submit(&client, old, 2).await.unwrap();
+    assert_eq!((sent(), server.calls("getSong")), (vec![old.to_string(); 2], 1), "the server is asked once per version");
+    server.state.lock().unwrap().update_ids();
+    ReportSink::submit(&client, old, 3).await.unwrap();
+    ReportSink::submit(&client, old, 4).await.unwrap();
+    assert_eq!(sent()[2..], [new.clone(), new], "each once, under the id the server has");
+    assert_eq!(server.calls("getSong"), 3);
+}
+
+/// the server was updated and is too busy to say which ids it has. nothing may be taken over until it does.
+#[tokio::test]
+async fn a_server_that_cant_say_which_ids_it_has_is_asked_again() {
+    let old = ["9autKHvHixDoYnIUmua4Kl", "dp7BT6uagNNv7OcM1j2ZBo"];
+    let new = old.map(navia_core::client::account_id::canonical);
+    let songs = old.iter().map(|id| song(id, id, "A", "X", "1")).collect();
+    let state = State { folders: vec![("1".into(), "Music".into())], songs, starred_songs: Some(old.map(String::from).to_vec()), last_scan: Some("2026-01-01T00:00:00Z".into()), version: Some("0.63.2".into()), open_subsonic: true, ..State::default() };
+    let server = FakeServer::start(state).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Library::open(&LibraryConfig { path: dir.path().join("l.sqlite") }).unwrap();
+    let syncer = Syncer::new(server.client(), db.clone(), SyncOptions::default());
+    syncer.full_sync(&|_| {}).await.unwrap();
+    syncer.refresh_stars().await.unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.update_ids();
+        st.busy = 100;
+    }
+    let starred = || {
+        let mut ids = db.starred_ids(StarTable::Song).unwrap();
+        ids.sort();
+        ids
+    };
+    let sorted = |ids: &[String]| {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids
+    };
+    assert!(syncer.refresh_stars().await.is_err());
+    assert_eq!(starred(), sorted(&old.map(String::from)), "nothing is taken over");
+    // a play isn't sent into the dark either, as it would be lost or counted twice.
+    assert!(ReportSink::submit(&server.client(), old[0], 1).await.is_err());
+    assert!(server.state.lock().unwrap().scrobbles.is_empty());
+    server.state.lock().unwrap().busy = 1;
+    syncer.refresh_stars().await.unwrap();
+    assert_eq!(starred(), sorted(&new), "one song without an answer doesn't settle it, the next one does");
+    ReportSink::submit(&server.client(), old[0], 1).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().scrobbles.len(), 1);
 }

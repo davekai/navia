@@ -3,15 +3,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use navia_core::audio::engine::AlbumSpot;
+use navia_core::audio::decode::Decoder;
+use navia_core::audio::engine::{AlbumSpot, TrackOpener};
 use navia_core::audio::output::{CaptureBackend, CaptureBuffer};
-use navia_core::audio::player::{FileResolver, Player, PlayerConfig, PlayerStatus, QueueItem};
-use navia_core::client::Song;
+use navia_core::audio::player::{FileResolver, Player, PlayerConfig, PlayerStatus, QueueItem, TrackResolver};
+use navia_core::client::{PlaybackState, Song};
 use navia_core::lanyard::{self, Friend, FriendNow, Reach, SpotifyTrack};
-use navia_core::listen_along::{self as la, FollowStep, Followed, Local, NowPlaying, SessionState, SHARE_MARK};
+use navia_core::listen_along::{self as la, FollowStep, Followed, Local, NowPlaying, SessionState};
+use navia_core::listen_channel::{Flags, pack_rate};
+use navia_core::reporting::{PlayReporter, ReportSink};
 
 const RATE: usize = 48_000;
 /// Song length. Short songs keep runs quick, while the 5 s ring and a 3 s crossfade still fit.
@@ -78,8 +82,41 @@ struct Rig {
     capture: Arc<CaptureBuffer>,
 }
 
+/// opens like a slow link: each open waits `delay` first, as a mid-song start of a file without a
+/// seek table does over a high-latency connection.
+struct SlowResolver {
+    files: FileResolver,
+    delay: Duration,
+    opens: Arc<AtomicUsize>,
+}
+
+struct SlowOpener {
+    inner: Arc<dyn TrackOpener>,
+    delay: Duration,
+    opens: Arc<AtomicUsize>,
+}
+
+impl TrackResolver for SlowResolver {
+    fn opener(&self, item: &QueueItem) -> Arc<dyn TrackOpener> {
+        Arc::new(SlowOpener { inner: self.files.opener(item), delay: self.delay, opens: self.opens.clone() })
+    }
+}
+
+impl TrackOpener for SlowOpener {
+    fn open(&self, start_ms: u64) -> navia_core::Result<(Decoder, u64)> {
+        self.opens.fetch_add(1, Ordering::AcqRel);
+        std::thread::sleep(self.delay);
+        self.inner.open(start_ms)
+    }
+}
+
 impl Rig {
     fn new(mode: Mode) -> Self {
+        Self::opening_in(mode, Duration::ZERO).0
+    }
+
+    /// a rig whose opens each take `delay` of real time, and the count of opens.
+    fn opening_in(mode: Mode, delay: Duration) -> (Self, Arc<AtomicUsize>) {
         let dir = tempfile::tempdir().unwrap();
         let mut files: HashMap<String, PathBuf> = HashMap::new();
         for k in 0..6 {
@@ -89,7 +126,8 @@ impl Rig {
         }
         let backend = CaptureBackend { speed: SPEED, ..Default::default() };
         let capture = backend.capture.clone();
-        let player = Player::with_backend(Arc::new(FileResolver(files)), Box::new(backend), PlayerConfig::default()).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let player = Player::with_backend(Arc::new(SlowResolver { files: FileResolver(files), delay, opens: opens.clone() }), Box::new(backend), PlayerConfig::default()).unwrap();
         // s0 s1 continue one album, as do s2 s3, so Smart has album joins to keep gapless.
         player.set_album_lookup(Arc::new(|id: &str| {
             let k: i32 = id.trim_start_matches('s').parse().ok()?;
@@ -97,7 +135,7 @@ impl Rig {
         }));
         player.set_crossfade_ms(if mode == Mode::Gapless { 0 } else { CROSSFADE_MS });
         player.set_smart_crossfade(mode == Mode::Smart);
-        Rig { _dir: dir, player, capture }
+        (Rig { _dir: dir, player, capture }, opens)
     }
 
     /// The capture's clock, in ms of audio since the device opened.
@@ -163,7 +201,7 @@ struct Listener<'a> {
 impl<'a> Listener<'a> {
     fn start(rig: &'a Rig, kind: Kind, host: HostNow) -> Self {
         let player = match kind {
-            Kind::Server => format!("Navia{SHARE_MARK}"),
+            Kind::Server => "Navia".to_string(),
             Kind::Spotify => lanyard::friend_player(FRIEND_ID),
         };
         let mut me = Listener { rig, kind, followed: Followed { user: "Jo".into(), player }, song: usize::MAX, held: false };
@@ -179,7 +217,14 @@ impl<'a> Listener<'a> {
 
     fn local(&self) -> Local {
         let snap = self.rig.player.snapshot();
-        Local { song_id: format!("s{}", self.song), position_ms: snap.position_ms, playing: matches!(snap.status, PlayerStatus::Playing | PlayerStatus::Buffering), held: self.held, ..Default::default() }
+        Local {
+            song_id: format!("s{}", self.song),
+            position_ms: snap.position_ms,
+            playing: matches!(snap.status, PlayerStatus::Playing | PlayerStatus::Buffering),
+            held: self.held,
+            settling: self.rig.player.settling(),
+            ..Default::default()
+        }
     }
 
     /// One check, with the host as the server or Lanyard reports it now.
@@ -187,7 +232,7 @@ impl<'a> Listener<'a> {
         let now_ms = 10_000_000;
         let step = match self.kind {
             Kind::Server => {
-                let entry = NowPlaying { user: "Jo".into(), player: self.followed.player.clone(), song: song(host.song), state: Some(if host.playing { SessionState::Playing } else { SessionState::Paused }), position_ms: Some(host.position_ms), minutes_ago: 0 };
+                let entry = NowPlaying { user: "Jo".into(), player: self.followed.player.clone(), song: song(host.song), state: Some(if host.playing { SessionState::Playing } else { SessionState::Paused }), position_ms: Some(host.position_ms), minutes_ago: 0, rate: Some(pack_rate(1.0, Flags::default())) };
                 la::follow_step(&self.followed, &[entry], &self.local())
             }
             Kind::Spotify => {
@@ -208,7 +253,7 @@ impl<'a> Listener<'a> {
                     self.load(k, at, playing);
                     return;
                 }
-                if self.local().position_ms.abs_diff(at) > la::RESYNC_DRIFT.as_millis() as u64 {
+                if !self.rig.player.settling() && self.local().position_ms.abs_diff(at) > la::RESYNC_DRIFT.as_millis() as u64 {
                     self.rig.player.seek_ms(at);
                 }
                 if playing != self.local().playing {
@@ -371,6 +416,34 @@ fn follow_session(mode: Mode, kind: Kind) {
     rig.player.shutdown();
 }
 
+/// a mid-song start slower than the checks: it isn't started over on every check (which never
+/// played at all), it lands, catches up once and stays in step.
+#[test]
+fn a_start_slower_than_the_checks_lands_and_stays_in_step() {
+    // each open takes 1 s of real time, 4 s of the capture's clock, against checks every 500 ms
+    let (rig, opens) = Rig::opening_in(Mode::Gapless, Duration::from_secs(1));
+    let t0 = rig.now_ms();
+    let host = move |t: u64| HostNow { song: 2, position_ms: t.saturating_sub(t0) + 3_000, playing: true };
+    let mut me = Listener::start(&rig, Kind::Server, host(t0));
+    let mut t = t0;
+    while t < t0 + 14_000 {
+        t += 500;
+        rig.wait_until(t);
+        me.check(host(t));
+    }
+    let h = rig.heard_from(t0);
+    let at = |ms: u64| h.iter().rev().find(|(a, _)| *a <= ms).map(|x| x.1).unwrap();
+    for probe in [t0 + 10_000, t0 + 13_500] {
+        let want = host(probe);
+        match at(probe) {
+            Heard::Song(2, p) if p.abs_diff(want.position_ms) <= 2_600 => {}
+            other => panic!("at {} ms heard {other:?}, the host is at {} ms", probe - t0, want.position_ms),
+        }
+    }
+    assert_eq!(opens.load(Ordering::Acquire), 1, "the open was started over");
+    rig.player.shutdown();
+}
+
 impl Rig {
     /// [`Self::first_audio_after`] once it has had `ms` of audio to show up.
     fn first_audio_after_until(&self, from_ms: u64, ms: u64) -> Option<(u64, Heard)> {
@@ -488,6 +561,58 @@ fn the_crossfade_comes_back_after_following() {
 }
 
 /// a host waiting on a listener's session song: the queue ends after the playing song, so its own
+/// keeps the live states reported.
+#[derive(Default)]
+struct States(Mutex<Vec<(String, PlaybackState)>>);
+
+#[async_trait::async_trait]
+impl ReportSink for States {
+    async fn now_playing(&self, _: &str) -> navia_core::Result<()> {
+        Ok(())
+    }
+    async fn submit(&self, _: &str, _: u64) -> navia_core::Result<()> {
+        Ok(())
+    }
+    async fn playback(&self, id: &str, state: PlaybackState, _: u64) -> navia_core::Result<()> {
+        self.0.lock().unwrap().push((id.to_string(), state));
+        Ok(())
+    }
+}
+
+/// a host waiting for the listener's song, and a listener whose song ended, are still in the session: "stopped" would
+/// end it for the other side at once.
+#[test]
+fn a_songs_end_is_reported_as_a_stop_only_when_nobody_else_picks_what_comes_next() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in_rt = rt.enter();
+    for (held, following) in [(true, false), (false, true), (false, false)] {
+        let rig = Rig::new(Mode::Gapless);
+        let sink = Arc::new(States::default());
+        let reporter = Arc::new(PlayReporter::new(sink.clone()));
+        reporter.set_live_reports(true);
+        rt.block_on(reporter.set_listen_flags(false, following, false));
+        navia_core::session::attach_reporting(&rig.player, reporter);
+        let item = |k: usize| QueueItem::new(format!("s{k}"), Some(SONG_S as u64 * 1000));
+        rig.player.set_queue(if held { vec![item(0), item(1)] } else { vec![item(0)] }, 0, 14_000, false);
+        rig.wait_position(14_500);
+        rig.player.set_hold_after_current(held);
+        let limit = Instant::now() + Duration::from_secs(60);
+        while rig.player.snapshot().status != PlayerStatus::Stopped {
+            assert!(Instant::now() < limit, "the queue never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // the next song's start shows that what came before it has been told
+        rig.player.set_hold_after_current(false);
+        if held { rig.player.next() } else { rig.player.set_queue(vec![item(1)], 0, 0, false) }
+        while !sink.0.lock().unwrap().contains(&("s1".to_string(), PlaybackState::Starting)) {
+            assert!(Instant::now() < limit, "the next song was never reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = sink.0.lock().unwrap().contains(&("s0".to_string(), PlaybackState::Stopped));
+        assert_eq!(stopped, !held && !following, "held {held}, following {following}: {:?}", sink.0.lock().unwrap());
+    }
+}
+
 /// next song isn't started; Next then plays it. in every mode, since a crossfade holds a tail.
 #[test]
 fn holding_after_the_current_song_ends_the_queue_there() {

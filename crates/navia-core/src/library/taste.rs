@@ -18,8 +18,9 @@ use crate::error::Result;
 pub const HALF_LIFE_DAYS: f64 = 45.0;
 pub const NOW_HALF_LIFE_DAYS: f64 = 30.0;
 pub const RISING_HALF_LIFE_DAYS: f64 = 3.5;
+/// counted in listening days, so a quiet day ages nothing.
+pub const HOT_HALF_LIFE_DAYS: f64 = 3.0;
 pub const RISING_FULL_GAIN: f64 = 0.10;
-pub const RISING_WEIGHT: f64 = 0.75;
 pub const RISING_NEW_ARTIST: f64 = 1.5;
 pub const RISING_LISTENING_DAYS: usize = 7;
 pub const RISING_MIN_DAYS: usize = 2;
@@ -123,7 +124,7 @@ impl Taste {
 
     pub fn artists_now(&self) -> Vec<&Scored> {
         let mut out: Vec<&Scored> = self.artists.iter().collect();
-        out.sort_by(|a, b| b.into_now.total_cmp(&a.into_now).then(b.fallback.total_cmp(&a.fallback)).then(b.plays.cmp(&a.plays)).then(a.rowid.cmp(&b.rowid)));
+        out.sort_by(|a, b| b.into_now.total_cmp(&a.into_now).then_with(|| rank(a, b)));
         out
     }
 
@@ -213,35 +214,10 @@ pub fn local_day(now: i64) -> i64 {
 }
 
 pub fn now_unix() -> i64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    now + clock_offset()
+    crate::dates::now_ms().div_euclid(1000)
 }
 
-/// Seconds added to the day clock from `NAVIA_TEST_CLOCK_OFFSET` in test runs, so a run can
-/// cross local midnight on cue. Zero otherwise.
-fn clock_offset() -> i64 {
-    if !cfg!(debug_assertions) {
-        return 0;
-    }
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| std::env::var("NAVIA_TEST_CLOCK_OFFSET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-/// Seconds the local time zone is ahead of UTC at `now`.
-#[cfg(unix)]
-pub fn utc_offset(now: i64) -> i64 {
-    // SAFETY: localtime_r only writes the `tm` it's given.
-    unsafe {
-        let t = now as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
-    }
-}
-
-#[cfg(not(unix))]
-pub fn utc_offset(_now: i64) -> i64 {
-    0
-}
+pub use crate::dates::utc_offset;
 
 impl Library {
     /// The current scores, computed at most once per write or hour.
@@ -533,26 +509,30 @@ impl Rising {
     }
 }
 
+/// the higher of hot or rising, for artists played lately. the 45-day score breaks ties and
+/// orders the rest.
 fn into_now(artists: &mut [Scored], rising: &Rising) {
-    let best = artists.iter().map(|a| a.score).fold(0.0, f64::max);
     let total: f64 = artists.iter().map(|a| a.score).sum();
     let quick_total: f64 = rising.artists.values().map(|a| a.quick).sum();
-    if best <= 0.0 || quick_total <= 0.0 {
+    if total <= 0.0 || quick_total <= 0.0 {
         return;
     }
     let since = rising.listening.iter().rev().nth(RISING_LISTENING_DAYS - 1).or(rising.listening.first()).copied().unwrap_or(i64::MIN);
+    let later: HashMap<i64, usize> = rising.listening.iter().rev().enumerate().map(|(n, d)| (*d, n)).collect();
+    let hot = |r: &ArtistRecent| r.days.iter().map(|(d, n)| f64::from(*n) * 0.5f64.powf(later[d] as f64 / HOT_HALF_LIFE_DAYS)).sum::<f64>();
+    let hottest = rising.artists.values().map(hot).fold(0.0, f64::max);
     for a in artists.iter_mut().filter(|a| a.score > 0.0) {
-        let standing = (a.score / best).sqrt();
-        let rise = rising.artists.get(&a.rowid).map_or(0.0, |r| {
+        a.into_now = rising.artists.get(&a.rowid).map_or(0.0, |r| {
             let lately: Vec<u32> = r.days.iter().filter(|(d, _)| **d >= since).map(|(_, n)| *n).collect();
-            let qualifies = lately.len() >= RISING_MIN_DAYS || lately.iter().any(|n| *n >= RISING_MIN_PLAYS_IN_A_DAY);
+            if lately.len() < RISING_MIN_DAYS && lately.iter().all(|n| *n < RISING_MIN_PLAYS_IN_A_DAY) {
+                return 0.0;
+            }
             let mut gain = r.quick / quick_total - a.score / total;
             if r.days.keys().all(|d| *d >= since) {
                 gain *= RISING_NEW_ARTIST;
             }
-            if qualifies { (gain / RISING_FULL_GAIN).clamp(0.0, 1.0) } else { 0.0 }
+            (gain / RISING_FULL_GAIN).clamp(0.0, 1.0).max(hot(r) / hottest)
         });
-        a.into_now = standing + RISING_WEIGHT * rise;
     }
 }
 
@@ -759,7 +739,7 @@ mod tests {
             }
         }
         let names: std::collections::BTreeSet<&str> = ["a", "b", "c", "d"].into_iter().chain(extra.iter().map(|e| e.0)).collect();
-        let songs: Vec<Song> = names.iter().flat_map(|a| (0..8).map(move |i| song(&format!("{a}{i}"), a, 1, Some(NOW - DAY)))).collect();
+        let songs: Vec<Song> = names.iter().flat_map(|a| (0..12).map(move |i| song(&format!("{a}{i}"), a, 1, Some(NOW - DAY)))).collect();
         let artists: Vec<(&str, u32)> = names.iter().map(|a| (*a, 1)).collect();
         let lib = library(dir, &songs, &artists);
         let refs: Vec<(&str, i64)> = list.iter().map(|(s, t)| (s.as_str(), *t)).collect();
@@ -772,23 +752,26 @@ mod tests {
     }
 
     #[test]
-    fn a_new_artist_played_on_two_days_climbs_the_now_order_and_quiet_days_keep_it() {
+    fn a_current_binge_leads_the_now_order_and_quiet_days_keep_it() {
         let dir = tempfile::tempdir().unwrap();
-        let lib = staples_and(&dir, &[("n", 3, &[1, 2])]);
+        let lib = staples_and(&dir, &[("n", 12, &[1, 2])]);
         let t = lib.taste_at(NOW).unwrap();
         assert_eq!(artist_ids(&t), ["a", "b", "c", "d", "n"], "the 45-day order behind Your Top is unchanged");
-        assert_eq!(now_ids(&t), ["a", "n", "b", "c", "d"]);
-        assert_eq!(now_ids(&lib.taste_at(NOW + 6 * DAY).unwrap()), now_ids(&t));
+        assert_eq!(now_ids(&t), ["n", "a", "b", "c", "d"]);
+        for quiet in [1, 6, 30] {
+            assert_eq!(now_ids(&lib.taste_at(NOW + quiet * DAY).unwrap()), now_ids(&t), "{quiet} quiet days");
+        }
     }
 
     #[test]
-    fn one_day_with_an_artist_rises_only_as_a_binge_and_slides_back_unless_played_again() {
-        let fling = staples_and(&tempfile::tempdir().unwrap(), &[("f", 4, &[1])]);
-        assert_eq!(now_ids(&fling.taste_at(NOW).unwrap()), ["a", "b", "c", "d", "f"]);
-        let binge = staples_and(&tempfile::tempdir().unwrap(), &[("g", 8, &[1])]);
-        assert_eq!(now_ids(&binge.taste_at(NOW).unwrap()), ["g", "a", "b", "c", "d"]);
-        let after = staples_and(&tempfile::tempdir().unwrap(), &[("g", 8, &[7])]);
-        assert_eq!(now_ids(&after.taste_at(NOW).unwrap()), ["a", "b", "c", "d", "g"]);
+    fn one_day_with_an_artist_counts_only_as_a_binge_and_standing_orders_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let old: Vec<i64> = (60..=90).collect();
+        let lib = staples_and(&dir, &[("o", 5, &old), ("f", 4, &[1]), ("g", 8, &[1])]);
+        let t = lib.taste_at(NOW).unwrap();
+        assert_eq!(artist_ids(&t), ["a", "b", "c", "o", "d", "g", "f"]);
+        // g's binge ties the hottest staple at the top, and the 45-day score breaks the tie.
+        assert_eq!(now_ids(&t), ["a", "g", "b", "c", "d", "o", "f"]);
     }
 
     #[test]

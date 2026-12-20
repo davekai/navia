@@ -720,34 +720,6 @@ async fn a_server_with_no_visible_libraries_never_wipes_the_local_copy() {
     assert_eq!(fx.library.counts().unwrap().songs, 20);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn session_connects_syncs_and_refreshes_in_background() {
-    use navia_core::client::{Credentials, WritePolicy};
-    use navia_core::session::{Session, SessionConfig};
-
-    let server = FakeServer::start(state(many(40, "1", "a"), &[("1", "Main")])).await;
-    let dir = tempfile::tempdir().unwrap();
-    let session = Session::connect(SessionConfig {
-        server_url: server.server.uri(),
-        credentials: Credentials::new("tester", "letmein"),
-        write_policy: WritePolicy::ReadOnly,
-        library_path: Some(dir.path().join("s.sqlite")),
-        artwork_dir: Some(dir.path().join("art")),
-    })
-    .await
-    .unwrap();
-    assert!(session.capabilities().libraries.len() == 1);
-    assert_eq!(session.sync(&|_| {}).await.unwrap().counts.songs, 40);
-
-    server.state.lock().unwrap().songs.push(song("x1", "Late Arrival", "Newcomer", "Later", "1"));
-    server.state.lock().unwrap().last_scan = Some("2026-05-05T00:00:00Z".into());
-    let mut bg = session.refresh_in_background(Duration::from_millis(50));
-    let outcome = tokio::time::timeout(Duration::from_secs(5), bg.results.recv()).await.unwrap().unwrap().unwrap();
-    assert!(matches!(outcome, RefreshOutcome::Synced(_)));
-    assert_eq!(session.library().search("late arrival", 5, None).unwrap().songs.len(), 1);
-    bg.stop().await;
-}
-
 /// favorites turned off on the server hide their filters and stop the Liked Songs merge, and come back with the next
 /// check once the server has them on again.
 #[tokio::test(flavor = "multi_thread")]

@@ -176,6 +176,192 @@ impl LyricLine {
     }
 }
 
+/// the app's lyric timing tokens the line rules read, in seconds and characters a second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricPace {
+    /// how fast a line without word timing fills, in characters a second.
+    pub fill_chars_per_s: f32,
+    /// the longest such a fill takes.
+    pub line_max_s: f32,
+    /// the next line takes over this long before it starts.
+    pub move_lead_s: f32,
+    /// a last word sung this far into the next line keeps its line in focus.
+    pub overlap_min_s: f32,
+    /// a silence this long gets a gap row.
+    pub gap_min_s: f32,
+}
+
+fn ms_of(seconds: f32) -> u32 {
+    (seconds * 1000.0).round().max(0.0) as u32
+}
+
+/// one lyric line as the timing rules see it, whatever an app's line looks like.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LineTiming {
+    pub start_ms: u32,
+    pub end_ms: Option<u32>,
+    /// every timed word's start and end, backing vocals included.
+    pub words: Vec<(u32, Option<u32>)>,
+    /// no words to show, a pause.
+    pub blank: bool,
+    /// characters a paced fill counts: the main words, else the backing ones.
+    pub chars: usize,
+}
+
+impl LineTiming {
+    pub fn of(line: &LyricLine) -> Self {
+        let chars = line.parts().map_or_else(|| line.text.chars().count(), |p| if p.main.text.is_empty() { p.backing.text.chars().count() } else { p.main.text.chars().count() });
+        Self { start_ms: line.start_ms.unwrap_or(0), end_ms: line.end_ms, words: line.words.iter().map(|w| (w.start_ms, w.end_ms)).collect(), blank: line.text.trim().is_empty(), chars }
+    }
+
+    /// a pause row at `start_ms`.
+    pub fn gap(start_ms: u32) -> Self {
+        Self { start_ms, blank: true, ..Default::default() }
+    }
+
+    /// when the last of its words is sung out: the latest word end, or start without one.
+    pub fn last_word_end_ms(&self) -> Option<u32> {
+        self.words.iter().map(|&(start, end)| end.unwrap_or(start).max(start)).max()
+    }
+
+    /// when the line's singing ends: its own end or its last word's, whichever is later. none when its last word only
+    /// starts at or after its end, so the end can't be trusted.
+    pub fn singing_end_ms(&self) -> Option<u32> {
+        let last = self.words.iter().max_by_key(|w| w.0);
+        match (self.end_ms, last.and_then(|w| w.1)) {
+            (None, word) => word,
+            (Some(end), Some(word)) => Some(end.max(word)),
+            (Some(end), None) if last.is_some_and(|w| w.0 >= end) => None,
+            (Some(end), None) => Some(end),
+        }
+    }
+
+    /// how long the line's fill takes from its start: to its last word, or at a pace when it has no word timing.
+    pub fn fill_ms(&self, next_ms: u32, paced: bool, pace: &LyricPace) -> u32 {
+        let room = next_ms.saturating_sub(self.start_ms);
+        match self.words.iter().map(|w| w.0).max() {
+            Some(last) => last.saturating_sub(self.start_ms).min(room),
+            None if paced => {
+                let at_pace = ms_of(self.chars as f32 / pace.fill_chars_per_s);
+                at_pace.min(room).min(ms_of(pace.line_max_s)).min(self.end_ms.map_or(u32::MAX, |e| e.saturating_sub(self.start_ms)))
+            }
+            None => 0,
+        }
+    }
+}
+
+/// the line playing at `ms`: the last one started.
+pub fn active_line(lines: &[impl AsRef<LineTiming>], ms: u32) -> usize {
+    lines.iter().rposition(|l| l.as_ref().start_ms <= ms).unwrap_or(0)
+}
+
+/// when the list moves on from line `i` to the next: [`LyricPace::move_lead_s`] before the next starts, but never before
+/// line `i` has filled. none for the last line.
+pub fn leave_ms(lines: &[impl AsRef<LineTiming>], i: usize, paced: bool, pace: &LyricPace) -> Option<u32> {
+    let next = lines.get(i + 1)?.as_ref().start_ms;
+    let line = lines.get(i)?.as_ref();
+    let lead = next.saturating_sub(ms_of(pace.move_lead_s));
+    Some(if line.blank { lead } else { lead.max(line.start_ms + line.fill_ms(next, paced, pace)) })
+}
+
+/// the line the list shows as current at `ms`.
+pub fn shown_line(lines: &[impl AsRef<LineTiming>], ms: u32, paced: bool, pace: &LyricPace) -> usize {
+    let now = active_line(lines, ms);
+    match leave_ms(lines, now, paced, pace) {
+        Some(leave) if ms >= leave => now + 1,
+        _ => now,
+    }
+}
+
+/// while line `i`'s last word is held well into the next line, until when it keeps the focus.
+pub fn held_until_ms(lines: &[impl AsRef<LineTiming>], i: usize, pace: &LyricPace) -> Option<u32> {
+    let end = lines.get(i)?.as_ref().last_word_end_ms()?;
+    let next = lines.get(i + 1)?.as_ref().start_ms;
+    (end >= next + ms_of(pace.overlap_min_s)).then_some(end)
+}
+
+/// the line in focus: an earlier one still holding its last word, else the shown one.
+pub fn focus_line(lines: &[impl AsRef<LineTiming>], shown: usize, ms: u32, pace: &LyricPace) -> usize {
+    (0..shown).find(|&k| held_until_ms(lines, k, pace).is_some_and(|end| end > ms)).unwrap_or(shown)
+}
+
+/// lines after the focus that light with it, up to the shown one: those still being sung.
+pub fn co_lit_lines(lines: &[impl AsRef<LineTiming>], focus: usize, shown: usize, ms: u32) -> Vec<usize> {
+    (focus + 1..=shown).filter(|&i| lines.get(i).and_then(|l| l.as_ref().last_word_end_ms()).map_or(i == shown, |end| ms < end)).collect()
+}
+
+/// where pause rows go between `lines`: one at the start when the first line comes late, and after each line whose
+/// singing (or paced fill) ends a long silence before the next.
+pub fn pauses(lines: &[impl AsRef<LineTiming>], paced: bool, pace: &LyricPace) -> (bool, Vec<Option<u32>>) {
+    let gap = ms_of(pace.gap_min_s);
+    let leading = lines.first().is_some_and(|l| l.as_ref().start_ms >= gap);
+    let after = (0..lines.len())
+        .map(|i| {
+            let line = lines[i].as_ref();
+            let next = lines.get(i + 1)?.as_ref().start_ms;
+            if line.blank {
+                return None;
+            }
+            let end = if paced && line.words.is_empty() { Some(line.start_ms + line.fill_ms(next, true, pace)) } else { line.singing_end_ms() }?;
+            (end > line.start_ms && next.saturating_sub(end) >= gap).then_some(end)
+        })
+        .collect();
+    (leading, after)
+}
+
+/// a pause row long enough to show as one: from its start until the list moves on to the next line.
+pub fn pause_span(lines: &[impl AsRef<LineTiming>], i: usize, pace: &LyricPace) -> Option<(u32, u32)> {
+    let line = lines.get(i)?.as_ref();
+    let next = lines.get(i + 1)?.as_ref().start_ms;
+    (line.blank && next.saturating_sub(line.start_ms) >= ms_of(pace.gap_min_s)).then(|| (line.start_ms, next.saturating_sub(ms_of(pace.move_lead_s)).max(line.start_ms + 1)))
+}
+
+impl AsRef<LineTiming> for LineTiming {
+    fn as_ref(&self) -> &LineTiming {
+        self
+    }
+}
+
+/// scripts whose letters join, stack or reorder when shaped (Arabic, Syriac, N'Ko, Indic, Southeast Asian, Tibetan,
+/// Mongolian and the joiners), so their letters can't be moved one by one.
+pub const JOINED_SCRIPTS: [(u32, u32); 13] = [
+    (0x0600, 0x08FF),
+    (0x0900, 0x0DFF),
+    (0x0E00, 0x0FFF),
+    (0x1000, 0x109F),
+    (0x1780, 0x18AF),
+    (0x1A00, 0x1AAF),
+    (0x1B00, 0x1BFF),
+    (0x200C, 0x200D),
+    (0xA840, 0xA87F),
+    (0xA980, 0xA9DF),
+    (0xFB50, 0xFDFF),
+    (0xFE70, 0xFEFF),
+    (0x10D00, 0x11FFF),
+];
+
+/// the byte range of the text's last word, trailing spaces left out.
+pub fn last_word(text: &str) -> (usize, usize) {
+    let end = text.trim_end().len();
+    let start = text[..end].char_indices().filter(|(_, c)| c.is_whitespace()).last().map_or(0, |(k, c)| k + c.len_utf8());
+    (start, end)
+}
+
+/// each letter (grapheme cluster) of `text[start..end]` as a byte range, when every one can move by itself: a single
+/// character outside the joined scripts. combining sequences and joined scripts keep the word whole.
+pub fn loose_letters(text: &str, start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let word = text.get(start..end).filter(|w| !w.is_empty())?;
+    let joined = |c: char| JOINED_SCRIPTS.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)));
+    word.grapheme_indices(true)
+        .map(|(at, g)| {
+            let mut chars = g.chars();
+            let c = chars.next()?;
+            (chars.next().is_none() && !joined(c)).then_some((start + at, start + at + g.len()))
+        })
+        .collect()
+}
+
 pub const RTL_SCRIPTS: [(u32, u32); 5] = [(0x0590, 0x08FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF), (0x10800, 0x10FFF), (0x1E800, 0x1EFFF)];
 
 pub fn text_rtl(text: &str) -> Option<bool> {
@@ -271,7 +457,7 @@ struct CacheInner {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    crate::dates::now_ms().max(0) as u64 / 1000
 }
 
 impl LyricsCache {
@@ -1116,5 +1302,47 @@ mod tests {
             cache.put(&i.to_string(), Some(&lyrics));
         }
         assert!(cache.usage() <= 2_000, "{}", cache.usage());
+    }
+
+    fn pace() -> LyricPace {
+        LyricPace { fill_chars_per_s: 10.0, line_max_s: 6.0, move_lead_s: 0.3, overlap_min_s: 0.5, gap_min_s: 5.0 }
+    }
+
+    fn timed(start: u32, words: &[(u32, Option<u32>)]) -> LineTiming {
+        LineTiming { start_ms: start, end_ms: None, words: words.to_vec(), blank: false, chars: 10 }
+    }
+
+    #[test]
+    fn a_held_last_word_keeps_its_line_in_focus_and_lights_the_next_with_it() {
+        let p = pace();
+        let lines = [timed(0, &[(0, Some(900)), (1_000, Some(4_000))]), timed(3_000, &[(3_000, Some(3_500))]), timed(8_000, &[])];
+        assert_eq!(held_until_ms(&lines, 0, &p), Some(4_000));
+        let shown = shown_line(&lines, 3_200, false, &p);
+        assert_eq!(shown, 1);
+        assert_eq!(focus_line(&lines, shown, 3_200, &p), 0);
+        assert_eq!(co_lit_lines(&lines, 0, shown, 3_200), [1]);
+        assert_eq!(focus_line(&lines, shown, 4_100, &p), 1, "the hold is over");
+    }
+
+    #[test]
+    fn the_list_moves_on_once_a_line_has_filled_and_pauses_get_rows() {
+        let p = pace();
+        let mut slow = timed(0, &[]);
+        slow.chars = 40;
+        let lines = [slow, timed(2_000, &[(2_000, Some(2_400))]), timed(9_000, &[])];
+        assert_eq!(lines[0].fill_ms(2_000, true, &p), 2_000, "the pace can't outrun the next line");
+        assert_eq!(leave_ms(&lines, 0, false, &p), Some(1_700));
+        assert_eq!(leave_ms(&lines, 0, true, &p), Some(2_000));
+        assert_eq!(pauses(&lines, false, &p), (false, vec![None, Some(2_400), None]));
+        assert_eq!(pauses(&[LineTiming::gap(0), timed(6_000, &[])], false, &p).0, false);
+        assert!(pauses(&[timed(6_000, &[])], false, &p).0, "a late first line");
+    }
+
+    #[test]
+    fn letters_roll_one_by_one_only_outside_joined_scripts() {
+        let (a, b) = last_word("we go  ");
+        assert_eq!(loose_letters("we go  ", a, b), Some(vec![(3, 4), (4, 5)]));
+        let arabic = "سلام";
+        assert_eq!(loose_letters(arabic, 0, arabic.len()), None);
     }
 }

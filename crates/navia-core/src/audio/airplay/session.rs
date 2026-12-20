@@ -4,8 +4,8 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use navia_airplay::base::{AudioCodec, AudioFormat, PtpMode, StreamConfig, StreamType, TimingProtocol};
-use navia_airplay::crypto::ControlCipher;
+use navia_airplay::base::{AudioCodec, AudioFormat, PairingError, PtpMode, StreamConfig, StreamType, TimingProtocol};
+use navia_airplay::crypto::{ControlCipher, Tlv8};
 use navia_airplay::crypto::ed25519::IdentityKeyPair;
 use navia_airplay::crypto::keys::SessionKeys;
 use navia_airplay::pairing::{ControllerIdentity, PairSetup, PairVerify};
@@ -28,6 +28,19 @@ const LATENCY_MAX: u32 = 88_200;
 /// The PIN for transient pairing, fixed by the protocol.
 const TRANSIENT_PIN: &str = "3939";
 const RTSP_TIMEOUT: Duration = Duration::from_secs(5);
+/// HomeKit's TLV error for a controller the receiver doesn't know.
+const TLV_ERROR_AUTHENTICATION: u8 = 2;
+/// opening without a pairing this receiver accepts. a refused pairing has been forgotten by then.
+const NEEDS_PAIRING: &str = "needs pairing";
+
+/// true when only pairing with a PIN again can open this receiver.
+pub(crate) fn needs_pairing(e: &Error) -> bool {
+    matches!(e, Error::AirPlay(m) if m == NEEDS_PAIRING)
+}
+
+pub(crate) fn needs_pairing_error() -> Error {
+    ap(NEEDS_PAIRING)
+}
 
 /// Local ports for receiver traffic. 0 picks any free port.
 #[derive(Clone, Copy, Debug, Default)]
@@ -121,8 +134,15 @@ impl Session {
         let (mut rtsp, mut session, addr, client_id) = open(dev, stream_config(route), ids).await?;
         let keys = match route.pairing {
             Pairing::Pin => {
-                let paired = store.device(&dev.id).ok_or_else(|| Error::AirPlay("needs pairing".into()))?;
-                verify(&mut rtsp, &controller(store)?, &paired).await?
+                let paired = store.device(&dev.id).ok_or_else(needs_pairing_error)?;
+                match verify(&mut rtsp, &controller(store)?, &paired).await {
+                    Err(e) if needs_pairing(&e) => {
+                        tracing::warn!("airplay: {} refused our pairing, forgetting it", dev.name);
+                        store.forget(&dev.id)?;
+                        return Err(e);
+                    }
+                    keys => keys?,
+                }
             }
             Pairing::Transient => {
                 send(&mut rtsp, RtspRequest::get_info()).await?;
@@ -309,7 +329,7 @@ async fn start_timing(port: u16) -> Result<NtpTimingServer> {
     }
 }
 
-/// Pair-verify with a stored pairing.
+/// pair-verify with a stored pairing. a receiver that no longer accepts it gives [`NEEDS_PAIRING`].
 async fn verify(rtsp: &mut RtspConnection, controller: &ControllerIdentity, paired: &PairedDevice) -> Result<SessionKeys> {
     send(rtsp, RtspRequest::get_info()).await?;
     let mut pv = PairVerify::new_with_controller(controller);
@@ -317,9 +337,22 @@ async fn verify(rtsp: &mut RtspConnection, controller: &ControllerIdentity, pair
         pv.set_server_ltpk(ltpk);
     }
     let m2 = send(rtsp, RtspRequest::pair_verify(pv.generate_m1().map_err(ap)?, 3)).await?;
-    pv.process_m2(m2.body.as_deref().unwrap_or(&[])).map_err(|e| ap(format!("pairing was refused, pair again ({e})")))?;
+    let m2 = m2.body.unwrap_or_default();
+    pv.process_m2(&m2).map_err(|e| refusal(e, &m2))?;
     let m4 = send(rtsp, RtspRequest::pair_verify(pv.generate_m3().map_err(ap)?, 3)).await?;
-    pv.process_m4(m4.body.as_deref().unwrap_or(&[])).map_err(|e| ap(format!("pairing was refused, pair again ({e})")))
+    let m4 = m4.body.unwrap_or_default();
+    pv.process_m4(&m4).map_err(|e| refusal(e, &m4))
+}
+
+/// a receiver that was reset, or paired with another identity, answers with an authentication error
+/// or signs with a key we don't know. busy or backing off is only a failure.
+fn refusal(e: navia_airplay::Error, reply: &[u8]) -> Error {
+    let code = Tlv8::parse(reply).ok().and_then(|t| t.error());
+    match e {
+        navia_airplay::Error::Pairing(PairingError::Rejected) if code == Some(TLV_ERROR_AUTHENTICATION) => ap(NEEDS_PAIRING),
+        navia_airplay::Error::Pairing(PairingError::SignatureInvalid) => ap(NEEDS_PAIRING),
+        e => ap(format!("pair-verify failed ({e}, error {code:?})")),
+    }
 }
 
 /// HomeKit transient pairing: SRP with the fixed PIN, M1 to M4, nothing stored.
@@ -398,6 +431,94 @@ mod tests {
         let s = bind_udp(port, "test").unwrap();
         assert_ne!(s.local_addr().unwrap().port(), port);
         drop(held);
+    }
+
+    /// a receiver's side of pair-verify: M2 signed with its key, then `m4` as the reply to M3.
+    async fn fake_receiver(key: IdentityKeyPair, identifier: &'static str, m4: Vec<u8>) -> u16 {
+        use navia_airplay::crypto::chacha::{encrypt_with_nonce, nonce_from_string};
+        use navia_airplay::crypto::curve25519::EcdhKeyPair;
+        use navia_airplay::crypto::{TlvType, hkdf};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            for _ in 0..3 {
+                let (head, body) = loop {
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |v| v.trim().parse().unwrap());
+                        if buf.len() >= end + 4 + len {
+                            let body = buf[end + 4..end + 4 + len].to_vec();
+                            buf.drain(..end + 4 + len);
+                            break (head, body);
+                        }
+                    }
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the sender hung up");
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let cseq = head.lines().find_map(|l| l.strip_prefix("CSeq: ")).unwrap_or("0").trim().to_string();
+                let reply = match Tlv8::parse(&body).ok().and_then(|t| t.state()) {
+                    Some(1) => {
+                        let client: [u8; 32] = Tlv8::parse(&body).unwrap().get(TlvType::PublicKey).unwrap().try_into().unwrap();
+                        let ecdh = EcdhKeyPair::generate();
+                        let ours = ecdh.public_key();
+                        let session_key = hkdf::derive_pair_verify_key(&ecdh.diffie_hellman(&client).unwrap()).unwrap();
+                        let signed = [&ours[..], identifier.as_bytes(), &client[..]].concat();
+                        let mut inner = Tlv8::new();
+                        inner.set(TlvType::Identifier, identifier.as_bytes().to_vec());
+                        inner.set(TlvType::Signature, key.sign(&signed).to_vec());
+                        let mut m2 = Tlv8::new();
+                        m2.set(TlvType::State, vec![2]);
+                        m2.set(TlvType::PublicKey, ours.to_vec());
+                        m2.set(TlvType::EncryptedData, encrypt_with_nonce(&session_key, &nonce_from_string(b"PV-Msg02"), &inner.encode()).unwrap());
+                        m2.encode()
+                    }
+                    Some(3) => m4.clone(),
+                    _ => Vec::new(),
+                };
+                let head = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", reply.len());
+                sock.write_all(&[head.as_bytes(), &reply].concat()).await.unwrap();
+            }
+            // keep the connection open until the sender is done with it.
+            let _ = sock.read(&mut [0u8; 1]).await;
+        });
+        port
+    }
+
+    /// a receiver that no longer knows Navia's identity (another copy with its own keyring paired it, or it was
+    /// reset) answers M4 with authentication error 2, as an LG TV does. the pairing is forgotten so picking it asks
+    /// for a code, instead of failing on every try. a busy receiver keeps its pairing.
+    #[tokio::test]
+    async fn a_receiver_that_refuses_our_pairing_is_forgotten_and_asks_for_a_code() {
+        use super::super::device::Support;
+        use std::collections::HashMap;
+        const ID: &str = "02:00:00:00:00:01";
+        let receiver = IdentityKeyPair::from_seed(&[7; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = PairingStore::new(dir.path(), None);
+        store.identity().unwrap();
+        let pairing = PairedDevice { name: "TV".into(), ltpk: hex(&receiver.public_key()), identifier: ID.into() };
+        let txt: HashMap<String, String> = [("deviceid", ID), ("features", "0x7F8AD0,0x38BCF46"), ("flags", "0x244"), ("model", "TV")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let device = |port| AirPlayDevice::from_txt("TV", &txt, vec!["127.0.0.1".parse().unwrap()], port).unwrap();
+        let Support::Ready(route) = device(7000).support else { panic!("the TV's record should be playable") };
+        let ids = RemoteIds::new();
+        let connect = async |m4: &[u8]| Session::connect(&device(fake_receiver(IdentityKeyPair::from_seed(&[7; 32]), ID, m4.to_vec()).await), route, &store, &ids).await;
+
+        store.save_device(ID, pairing.clone()).unwrap();
+        assert!(connect(&[0x06, 0x01, 0x04]).await.is_ok(), "a receiver that knows us accepts");
+
+        let busy = connect(&[0x07, 0x01, 0x07, 0x06, 0x01, 0x04]).await.err().unwrap();
+        assert!(!needs_pairing(&busy), "busy is only a failure: {busy}");
+        assert_eq!(store.device(ID), Some(pairing.clone()), "a busy receiver keeps its pairing");
+
+        let refused = connect(&[0x07, 0x01, 0x02, 0x06, 0x01, 0x04]).await.err().unwrap();
+        assert!(needs_pairing(&refused), "{refused}");
+        assert_eq!(store.device(ID), None);
+        assert!(store.paired_ids().is_empty());
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use rusqlite::params_from_iter;
 
 use super::Library;
 use super::text::fts_query;
-use crate::client::Song;
+use crate::client::{Album, Artist, Song};
 use super::browse::RankedArtist;
 use crate::error::{Error, Result};
 
@@ -31,13 +31,53 @@ impl SongOrder {
         match self {
             SongOrder::MostPlayed => "s.play_count DESC, s.sort_name",
             SongOrder::Title => "s.sort_name",
-            SongOrder::Artist => "lower(coalesce(json_extract(s.data, '$.displayArtist'), json_extract(s.data, '$.artist'), '')), s.sort_name",
-            SongOrder::Album => "lower(coalesce(json_extract(s.data, '$.album'), '')), s.album_id, s.disc, s.track",
+            SongOrder::Artist => "s.artist_key, s.sort_name",
+            SongOrder::Album => "s.album_key, s.album_id, s.disc, s.track",
             SongOrder::Year => "s.year DESC, s.sort_name",
             SongOrder::Duration => "s.duration DESC, s.sort_name",
             SongOrder::Added => "s.created DESC, s.sort_name",
         }
     }
+
+    /// whether the list comes back largest or newest first.
+    pub fn descending(self) -> bool {
+        matches!(self, SongOrder::MostPlayed | SongOrder::Year | SongOrder::Duration | SongOrder::Added)
+    }
+}
+
+/// a song table's column, sorted the way the Songs page orders its songs: text by the server's
+/// sort name, an album in track order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SongColumn {
+    Title,
+    Artist,
+    Album,
+    Genre,
+    Year,
+    Duration,
+    Added,
+    Plays,
+}
+
+impl SongColumn {
+    /// the column's key, then what breaks ties, which stays ascending in both directions.
+    fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            SongColumn::Title => ("s.sort_name", ""),
+            SongColumn::Artist => ("s.artist_key", "s.sort_name"),
+            SongColumn::Album => ("s.album_key", "s.album_id, s.disc, s.track"),
+            SongColumn::Genre => ("navia_sort_key(coalesce(json_extract(s.data, '$.genre'), ''))", "s.sort_name"),
+            SongColumn::Year => ("s.year", ""),
+            SongColumn::Duration => ("s.duration", ""),
+            SongColumn::Added => ("s.created", ""),
+            SongColumn::Plays => ("s.play_count", ""),
+        }
+    }
+}
+
+/// how recently a song was heard: this session, its last play, or skipped lately, whichever is strongest.
+fn recency_of(id: &str, played: Option<&str>, heard: &std::collections::HashSet<String>, tired: &std::collections::HashMap<String, crate::engine::fatigue::Fatigue>, now_ms: u64) -> f32 {
+    crate::queue_order::recency(heard.contains(id), played.and_then(crate::dates::parse_iso8601_ms), now_ms).max(tired.get(id).map_or(0.0, |f| f.recency()))
 }
 
 impl Library {
@@ -62,6 +102,33 @@ impl Library {
                 for row in rows {
                     out.push(row? as u32);
                 }
+            }
+            Ok(out)
+        })
+    }
+
+    /// sorts a table's songs by a column: the places of `rowids` in sorted order. ties keep the
+    /// order given, and songs the library doesn't have stay at the end in their order.
+    pub fn sort_song_rows(&self, rowids: &[u32], column: SongColumn, ascending: bool) -> Result<Vec<usize>> {
+        self.sorted_places("s.rowid = j.value", &serde_json::to_string(rowids).unwrap_or_default(), column, ascending)
+    }
+
+    /// [`Self::sort_song_rows`] for song ids.
+    pub fn sort_song_ids(&self, ids: &[String], column: SongColumn, ascending: bool) -> Result<Vec<usize>> {
+        self.sorted_places("s.id = j.value", &serde_json::to_string(ids).unwrap_or_default(), column, ascending)
+    }
+
+    fn sorted_places(&self, join: &str, list: &str, column: SongColumn, ascending: bool) -> Result<Vec<usize>> {
+        let (key, ties) = column.keys();
+        let direction = if ascending { "" } else { " DESC" };
+        let ties = if ties.is_empty() { String::new() } else { format!("{ties}, ") };
+        let sql = format!("SELECT j.key FROM json_each(?1) j LEFT JOIN song s ON {join} ORDER BY s.rowid IS NULL, {key}{direction}, {ties}j.key");
+        self.read(|c| {
+            let mut st = c.prepare_cached(&sql)?;
+            let rows = st.query_map([list], |r| r.get::<_, i64>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row? as usize);
             }
             Ok(out)
         })
@@ -166,23 +233,28 @@ impl Library {
         let settings = crate::capabilities::ServerSettings::stored(self);
         index.ratings_off = settings.as_ref().is_some_and(|s| s.ratings_off());
         index.favorites_off = settings.as_ref().is_some_and(|s| s.favorites_off());
-        let mut after = -1i64;
-        loop {
-            let chunk: Vec<(i64, String)> = self.read(|c| {
-                let mut st = c.prepare_cached("SELECT rowid, data FROM song WHERE rowid > ?1 ORDER BY rowid LIMIT 2000")?;
-                let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-            })?;
-            let Some(last) = chunk.last() else { break };
-            after = last.0;
-            for (rowid, data) in &chunk {
-                let song: Song = serde_json::from_str(data).map_err(|e| Error::Sync(e.to_string()))?;
-                index.add(*rowid as u32, &song);
-            }
-        }
+        self.each_row("song", |rowid, song: Song| index.add(rowid, &song))?;
         let index = std::sync::Arc::new(index);
         *self.inner.song_filters.lock().expect("song filters cache") = Some((version, index.clone()));
         Ok(index)
+    }
+
+    /// every row of a table, parsed. it reads in short steps, so nothing else waits for a whole library.
+    fn each_row<T: serde::de::DeserializeOwned>(&self, table: &str, mut each: impl FnMut(u32, T)) -> Result<()> {
+        let sql = format!("SELECT rowid, data FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT 2000");
+        let mut after = -1i64;
+        loop {
+            let chunk: Vec<(i64, String)> = self.read(|c| {
+                let mut st = c.prepare_cached(&sql)?;
+                let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })?;
+            let Some(last) = chunk.last() else { return Ok(()) };
+            after = last.0;
+            for (rowid, data) in &chunk {
+                each(*rowid as u32, parse(data)?);
+            }
+        }
     }
 
     pub fn release_filter_indexes(&self) {
@@ -201,22 +273,40 @@ impl Library {
         let mut index = crate::album_filters::AlbumFilterIndex::default();
         index.favorites_off = self.favorites_off();
         let mut names = std::collections::HashMap::new();
-        let mut after = -1i64;
-        loop {
-            let chunk: Vec<(i64, String)> = self.read(|c| {
-                let mut st = c.prepare_cached("SELECT rowid, data FROM album WHERE rowid > ?1 ORDER BY rowid LIMIT 2000")?;
-                let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-            })?;
-            let Some(last) = chunk.last() else { break };
-            after = last.0;
-            for (_, data) in &chunk {
-                index.add(&parse::<crate::client::Album>(data)?, &mut names);
-            }
-        }
+        self.each_row("album", |rowid, album: Album| index.add(rowid, &album, &mut names))?;
         let index = std::sync::Arc::new(index);
         *self.inner.album_filters.lock().expect("album filters cache") = Some((version, index.clone()));
         Ok(index)
+    }
+
+    /// reads each album's song qualities for its Quality filter, once per index.
+    pub fn read_album_qualities(&self, index: &crate::album_filters::AlbumFilterIndex) -> Result<()> {
+        if index.qualities.get().is_some() {
+            return Ok(());
+        }
+        let albums: std::collections::HashMap<String, u32> = self.read(|c| {
+            let mut st = c.prepare_cached("SELECT id, rowid FROM album")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let mut found = std::collections::HashMap::with_capacity(albums.len());
+        self.each_row("song", |_, song: crate::album_filters::AlbumSong| {
+            if let Some(&album) = song.album_id.as_ref().and_then(|id| albums.get(id)) {
+                *found.entry(album).or_insert(0) |= song.tier();
+            }
+        })?;
+        let _ = index.qualities.set(found);
+        Ok(())
+    }
+
+    pub(crate) fn albums_fitting(&self, filters: &crate::song_filters::FilterState, now_ms: u64) -> Result<std::collections::HashSet<u32>> {
+        use crate::song_filters::FilterId;
+        let index = self.album_filters()?;
+        if filters.is_set(FilterId::Quality) {
+            self.read_album_qualities(&index)?;
+        }
+        let downloaded = if filters.is_set(FilterId::Downloaded) { self.downloaded_album_rowids()? } else { Default::default() };
+        Ok(index.matching(filters, &crate::song_filters::MatchContext { downloaded: &downloaded, now_ms }))
     }
 
     pub fn artist_filters(&self) -> Result<std::sync::Arc<crate::artist_filters::ArtistFilterIndex>> {
@@ -227,38 +317,9 @@ impl Library {
             return Ok(index.clone());
         }
         let mut b = crate::artist_filters::ArtistFilterBuilder::default();
-        for table in ["artist", "album"] {
-            let mut after = -1i64;
-            loop {
-                let chunk: Vec<(i64, String)> = self.read(|c| {
-                    let mut st = c.prepare_cached(&format!("SELECT rowid, data FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT 2000"))?;
-                    let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-                })?;
-                let Some(last) = chunk.last() else { break };
-                after = last.0;
-                for (_, data) in &chunk {
-                    if table == "artist" {
-                        b.add_artist(&parse::<crate::client::Artist>(data)?);
-                    } else {
-                        b.add_album(&parse::<crate::client::Album>(data)?);
-                    }
-                }
-            }
-        }
-        let mut after = -1i64;
-        loop {
-            let chunk: Vec<(i64, String)> = self.read(|c| {
-                let mut st = c.prepare_cached("SELECT rowid, data FROM song WHERE rowid > ?1 ORDER BY rowid LIMIT 2000")?;
-                let rows = st.query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-            })?;
-            let Some(last) = chunk.last() else { break };
-            after = last.0;
-            for (rowid, data) in &chunk {
-                b.add_song(*rowid as u32, &parse::<crate::artist_filters::SongCredits>(data)?);
-            }
-        }
+        self.each_row("artist", |_, artist: Artist| b.add_artist(&artist))?;
+        self.each_row("album", |_, album: Album| b.add_album(&album))?;
+        self.each_row("song", |rowid, song: crate::artist_filters::SongCredits| b.add_song(rowid, &song))?;
         let mut index = b.finish();
         index.favorites_off = self.favorites_off();
         let index = std::sync::Arc::new(index);
@@ -332,7 +393,7 @@ impl Library {
         Ok(rowids
             .iter()
             .map(|r| match found.get(r) {
-                Some((id, played)) => crate::queue_order::recency(heard.contains(id), played.as_deref().and_then(crate::queue_sync::parse_iso8601_ms), now_ms).max(tired.get(id).map_or(0.0, |f| f.recency())),
+                Some((id, played)) => recency_of(id, played.as_deref(), heard, &tired, now_ms),
                 None => 0.0,
             })
             .collect())
@@ -355,7 +416,7 @@ impl Library {
         let tired = crate::engine::fatigue::load(self, now_ms as i64);
         Ok(ids
             .iter()
-            .map(|id| crate::queue_order::recency(heard.contains(id), found.get(id).cloned().flatten().as_deref().and_then(crate::queue_sync::parse_iso8601_ms), now_ms).max(tired.get(id).map_or(0.0, |f| f.recency())))
+            .map(|id| recency_of(id, found.get(id).cloned().flatten().as_deref(), heard, &tired, now_ms))
             .collect())
     }
 
@@ -434,6 +495,19 @@ impl Library {
                 "SELECT s.rowid FROM song s JOIN album a ON a.id = s.album_id WHERE a.artist_id = ?1
                  ORDER BY a.year DESC, a.sort_name, s.disc, s.track",
             )?;
+            let rows = st.query_map([artist_id], |r| r.get::<_, i64>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row? as u32);
+            }
+            Ok(out)
+        })
+    }
+
+    /// row ids of the songs whose main artist this is, on any album.
+    pub fn main_artist_song_rowids(&self, artist_id: &str) -> Result<Vec<u32>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT rowid FROM song WHERE artist_id = ?1 ORDER BY rowid")?;
             let rows = st.query_map([artist_id], |r| r.get::<_, i64>(0))?;
             let mut out = Vec::new();
             for row in rows {

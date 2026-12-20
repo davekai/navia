@@ -23,6 +23,79 @@ const LOOKUP_TIME: Duration = Duration::from_secs(600);
 const KEY_PREFIX: &str = "album_heat:";
 const ISRC_TRIES: usize = 3;
 
+/// bars in the Heat meter.
+pub const BARS: usize = 5;
+/// Deezer's `rank` tops out near a million.
+const RANK_MAX: f64 = 1_000_000.0;
+/// the table's least popular song keeps a bar, so it doesn't read as unknown.
+const FLOOR: f64 = 0.15;
+
+/// how popular a song is on Deezer as a whole, in [`BARS`] steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeatLevel {
+    LittleKnown,
+    LessPopular,
+    FairlyPopular,
+    Popular,
+    VeryPopular,
+}
+
+impl HeatLevel {
+    pub fn of(rank: u64) -> Self {
+        match (rank as f64 / RANK_MAX * BARS as f64).ceil() as usize {
+            5.. => HeatLevel::VeryPopular,
+            4 => HeatLevel::Popular,
+            3 => HeatLevel::FairlyPopular,
+            2 => HeatLevel::LessPopular,
+            _ => HeatLevel::LittleKnown,
+        }
+    }
+}
+
+/// the ranks of a table's songs: its lowest and highest, and each song's place (ties share one).
+#[derive(Clone, Debug)]
+pub struct HeatScale<K> {
+    ranks: HashMap<K, u64>,
+    low: u64,
+    top: u64,
+}
+
+impl<K> Default for HeatScale<K> {
+    fn default() -> Self {
+        Self { ranks: HashMap::new(), low: 0, top: 0 }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> HeatScale<K> {
+    pub fn new(ranks: HashMap<K, u64>) -> Self {
+        let low = ranks.values().copied().min().unwrap_or(0);
+        let top = ranks.values().copied().max().unwrap_or(0);
+        Self { ranks, low, top }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranks.is_empty()
+    }
+
+    /// bars lit for a song. all are kept for the table's most popular songs, so a full meter always means the hottest.
+    pub fn lit(&self, song: &K) -> Option<usize> {
+        let rank = *self.ranks.get(song)?;
+        if rank >= self.top {
+            return Some(BARS);
+        }
+        // Deezer's ranks bunch near the top on a popular album, so the table's own range is stretched over the meter.
+        let share = if self.top > self.low { FLOOR + (1.0 - FLOOR) * ((rank - self.low) as f64 / (self.top - self.low) as f64) } else { 1.0 };
+        Some(((share * BARS as f64).ceil() as usize).clamp(1, BARS - 1))
+    }
+
+    /// a song's place in the table (1 the hottest), how many songs have a rank, and its level on Deezer.
+    pub fn place(&self, song: &K) -> Option<(usize, usize, HeatLevel)> {
+        let rank = *self.ranks.get(song)?;
+        let place = 1 + self.ranks.values().filter(|r| **r > rank).count();
+        Some((place, self.ranks.len(), HeatLevel::of(rank)))
+    }
+}
+
 fn cache_key(album_id: &str) -> String {
     format!("{KEY_PREFIX}{album_id}")
 }
@@ -365,5 +438,17 @@ mod tests {
         Mock::given(method("GET")).and(path("/search/album")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []}))).mount(&server).await;
         assert!(album_heat(&db, &client(&server), "al").await.is_empty());
         assert_eq!(kept_album_heat(&db, "al"), Some(HashMap::new()), "the miss is kept, so the page isn't asked again on every visit");
+    }
+
+    #[test]
+    fn the_hottest_song_fills_the_meter_and_the_coldest_keeps_a_bar() {
+        let scale = HeatScale::new(HashMap::from([("a", 900_000), ("b", 500_000), ("c", 100_000), ("d", 900_000)]));
+        assert_eq!(scale.lit(&"a"), Some(BARS));
+        assert_eq!(scale.lit(&"d"), Some(BARS), "ties at the top are both full");
+        assert_eq!(scale.lit(&"c"), Some(1));
+        assert_eq!(scale.lit(&"b"), Some(3));
+        assert_eq!(scale.lit(&"x"), None);
+        assert_eq!(scale.place(&"b"), Some((3, 4, HeatLevel::FairlyPopular)));
+        assert_eq!(HeatLevel::of(1), HeatLevel::LittleKnown);
     }
 }

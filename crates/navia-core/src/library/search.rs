@@ -130,7 +130,8 @@ struct Posting {
 }
 
 struct Term {
-    text: Box<str>,
+    /// shared with the vocabulary's key, so each word is stored once.
+    text: Arc<str>,
     chars: u16,
     ascii: bool,
     mask: u64,
@@ -181,7 +182,7 @@ struct KindIndex {
     docs: Vec<Doc>,
     by_rowid: HashMap<i64, u32>,
     terms: Vec<Term>,
-    vocab: BTreeMap<Box<str>, u32>,
+    vocab: BTreeMap<Arc<str>, u32>,
     dead: usize,
 }
 
@@ -218,8 +219,9 @@ impl KindIndex {
             return *id;
         }
         let id = self.terms.len() as u32;
-        self.terms.push(Term { text: word.into(), chars: word.chars().count().min(u16::MAX as usize) as u16, ascii: word.is_ascii(), mask: mask_of(word), postings: Vec::new() });
-        self.vocab.insert(word.into(), id);
+        let text: Arc<str> = word.into();
+        self.terms.push(Term { text: text.clone(), chars: word.chars().count().min(u16::MAX as usize) as u16, ascii: word.is_ascii(), mask: mask_of(word), postings: Vec::new() });
+        self.vocab.insert(text, id);
         id
     }
 
@@ -432,6 +434,7 @@ fn read_row(kind: SearchKind, r: &rusqlite::Row) -> rusqlite::Result<Row> {
 fn build(path: &std::path::Path) -> Result<Indexes> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    super::schema::register_functions(&c)?;
     let mut ix = Indexes::default();
     // Albums before artists, so artist popularity is complete. One snapshot for all three.
     c.execute_batch("BEGIN")?;
@@ -460,14 +463,19 @@ pub(crate) struct Changes {
 pub(crate) struct SearchState {
     index: Mutex<Option<Indexes>>,
     changes: Arc<Mutex<Changes>>,
+    /// an index exists or is being built, so writes are worth recording for it.
+    built: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SearchState {
     /// Records changed rows on the writer connection.
     pub(crate) fn watch(&self, writer: &mut Connection) -> Result<()> {
         let changes = self.changes.clone();
+        let built = self.built.clone();
         writer.update_hook(Some(move |_action, _db: &str, table: &str, rowid: i64| {
-            if let Some(kind) = SearchKind::from_table(table) {
+            if built.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(kind) = SearchKind::from_table(table)
+            {
                 changes.lock().expect("search changes").pending.push((kind, rowid));
             }
         }))?;
@@ -483,13 +491,31 @@ impl SearchState {
         }
     }
 
-    /// Builds the index now, so the first search doesn't wait for it.
+    /// builds the index now, so the next search doesn't wait for it.
     pub(crate) fn warm(&self, path: &std::path::Path) -> Result<()> {
         let mut guard = self.index.lock().expect("search index");
-        if guard.is_none() {
-            *guard = Some(build(path)?);
+        self.ensure(&mut guard, path)
+    }
+
+    /// builds on first use. writes before the build's snapshot are in it, later ones are recorded.
+    fn ensure(&self, guard: &mut Option<Indexes>, path: &std::path::Path) -> Result<()> {
+        if guard.is_some() {
+            return Ok(());
         }
+        self.built.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut self.changes.lock().expect("search changes").committed);
+        *guard = Some(build(path)?);
         Ok(())
+    }
+
+    /// drops the index until the next search builds it again.
+    pub(crate) fn release(&self) {
+        let mut guard = self.index.lock().expect("search index");
+        self.built.store(false, std::sync::atomic::Ordering::Relaxed);
+        *guard = None;
+        let mut changes = self.changes.lock().expect("search changes");
+        changes.committed = HashSet::new();
+        changes.pending = Vec::new();
     }
 }
 
@@ -545,9 +571,7 @@ pub(crate) struct Ranked {
 impl SearchState {
     pub(crate) fn search(&self, path: &std::path::Path, reader: &Connection, query: &str, limit: usize, libraries: Option<&[String]>) -> Result<Ranked> {
         let mut guard = self.index.lock().expect("search index");
-        if guard.is_none() {
-            *guard = Some(build(path)?);
-        }
+        self.ensure(&mut guard, path)?;
         let ix = guard.as_mut().expect("built");
         self.apply_changes(ix, reader)?;
         let q = Query::parse(query);
@@ -583,6 +607,7 @@ impl SearchState {
             }
         }
         let best = KINDS.into_iter().filter(|k| *k != SearchKind::Playlist).filter_map(|kind| hits[kind.index()].first().map(|h| (h.cross_kind(kind), kind))).min_by_key(|(key, _)| *key).map(|(_, kind)| kind);
+        let best = best.map(|kind| if exact_owner_leads(&ix.kinds, &hits, kind) { SearchKind::Artist } else { kind });
         Ok(Ranked { hits, best })
     }
 
@@ -643,6 +668,20 @@ impl SearchState {
 
 /// Plays, starred and album count, in `row_sql`'s order, for the hash-only check.
 const POPULARITY_COLUMNS: [&str; 4] = ["0, starred IS NOT NULL, album_count", "play_count, starred IS NOT NULL, 0", "play_count, starred IS NOT NULL, 0", "0, 0, song_count"];
+
+/// an artist leads over its own album or song when it matches the query at least as closely, however played or favorited.
+fn exact_owner_leads(kinds: &[KindIndex; 4], hits: &[Vec<Hit>; 4], best: SearchKind) -> bool {
+    if !matches!(best, SearchKind::Album | SearchKind::Song) {
+        return false;
+    }
+    let doc = |kind: SearchKind, hit: &Hit| kinds[kind.index()].by_rowid.get(&hit.rowid).map(|i| &kinds[kind.index()].docs[*i as usize]);
+    let (Some(artist_hit), Some(lead_hit)) = (hits[SearchKind::Artist.index()].first(), hits[best.index()].first()) else { return false };
+    if artist_hit.key.missed > lead_hit.key.missed || artist_hit.key.tier > lead_hit.key.tier {
+        return false;
+    }
+    let (Some(artist), Some(lead)) = (doc(SearchKind::Artist, artist_hit), doc(best, lead_hit)) else { return false };
+    !lead.owner.is_empty() && artist.owner == lead.owner
+}
 
 fn plays_bucket(plays: i64) -> u32 {
     64 - (plays.max(0) as u64).leading_zeros()
@@ -1240,6 +1279,17 @@ mod library_tests {
         assert_eq!(best("taylor"), Some(SearchKind::Artist), "the played artist leads over the unplayed exact title");
         assert_eq!(best("taylo"), Some(SearchKind::Artist));
         assert_eq!(best("blank space"), Some(SearchKind::Song), "a clearly better match still wins");
+    }
+
+    #[test]
+    fn an_artist_leads_over_its_own_favorite_album_named_after_it() {
+        let (_d, lib, cur) = library();
+        lib.apply_artists("1", &cur, 0, &[artist("be", "Billie Eilish", 1)]).unwrap();
+        let favorite = Album { artist_id: Some("be".into()), starred: Some("2026-04-09T11:16:49Z".into()), play_count: Some(145), ..album("al-pc", "Billie Eilish - Performances & Covers", "Billie Eilish") };
+        lib.apply_albums("1", &cur, 0, &[favorite]).unwrap();
+        for q in ["billie", "billie eil", "billie eilish"] {
+            assert_eq!(lib.search(q, 20, None).unwrap().best, Some(SearchKind::Artist), "{q}");
+        }
     }
 
     #[test]

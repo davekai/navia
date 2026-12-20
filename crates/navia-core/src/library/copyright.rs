@@ -89,7 +89,7 @@ fn distinct(items: impl Iterator<Item = String>) -> Vec<String> {
 /// see `client::native`, and [`super::discography::server_list_allowed`]) and the server has
 /// them, else the stored album's labels. errors only when the library can't be read.
 pub async fn album_footer(client: &Client, library: &Library, album_id: &str, use_server: bool) -> Result<Option<AlbumFooter>> {
-    let copyrights = if use_server {
+    let copyrights = if use_server && !client.is_offline() {
         client.album_copyrights(album_id).await.unwrap_or_else(|e| {
             if !matches!(e, crate::error::Error::HttpStatus { status: 404, .. }) {
                 eprintln!("navia: couldn't read an album's copyright tags, using its labels: {e}");

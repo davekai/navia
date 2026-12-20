@@ -153,7 +153,7 @@ pub fn genre_page_of(all: &[GenreOverview]) -> GenrePage {
     let rows = pick_genre_covers(all.iter(), 1, false);
     let mut used: HashSet<u32> = tiles.iter().flatten().map(|c| c.rowid).collect();
     let mut rest: Vec<&GenreOverview> = all.iter().filter(|g| !top.iter().any(|t| t.name == g.name)).collect();
-    rest.sort_by(|a, b| b.albums.cmp(&a.albums).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.name.cmp(&b.name)));
+    rest.sort_by(|a, b| b.albums.cmp(&a.albums).then_with(|| crate::library::text::sort_key(&a.name).cmp(&crate::library::text::sort_key(&b.name))).then_with(|| a.name.cmp(&b.name)));
     let browse = pick_genre_covers_after(&mut used, rest.iter().copied(), TILE_COVERS, false);
     GenrePage {
         top: top.iter().zip(tiles).map(|(g, c)| entry(g, c)).collect(),
@@ -170,7 +170,7 @@ pub fn sort_genres(all: &mut [GenreOverview]) {
             .then(b.taste.total_cmp(&a.taste))
             .then(b.taste_fallback.total_cmp(&a.taste_fallback))
             .then(b.albums.cmp(&a.albums))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| crate::library::text::sort_key(&a.name).cmp(&crate::library::text::sort_key(&b.name)))
             .then_with(|| a.name.cmp(&b.name))
     });
 }

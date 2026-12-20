@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use navia_integrations::art::{ArtSource, CoverSource, NoArt, PublicAddress, PublicAddressError, PublicArt, ServerLookup, parse_public_address, public_server_address};
 use navia_integrations::discord::{DiscordConfig, DiscordPresence};
-use navia_integrations::{PlaybackState, PlayerSnapshot, TrackInfo};
+use navia_integrations::{PlaybackState, PlayerSnapshot, StationPicture, TrackInfo};
+
+/// the player item id of an internet radio station, before its stream address.
+pub(crate) const STATION_ITEM: &str = "station:";
 
 use crate::core_api::NaviaCore;
 
@@ -149,8 +152,9 @@ impl NaviaDiscord {
         let presence = self.presence.lock().unwrap();
         let Some(presence) = presence.as_ref() else { return };
         let track = track.map(|t| {
-            let isrc = self.library_isrc(&t.id);
-            TrackInfo { id: t.id, title: t.title, artist: t.artist, album: t.album, duration: t.duration_ms.map(Duration::from_millis), album_id: t.album_id.filter(|id| !id.is_empty()), isrc, ..Default::default() }
+            let station = t.id.strip_prefix(STATION_ITEM).map(|url| StationPicture { url: self.server.lock().unwrap().as_ref().and_then(|core| core.station_picture(url, false)) });
+            let isrc = if station.is_some() { None } else { self.library_isrc(&t.id) };
+            TrackInfo { id: t.id, title: t.title, artist: t.artist, album: t.album, duration: t.duration_ms.map(Duration::from_millis), album_id: t.album_id.filter(|id| !id.is_empty()), isrc, station, ..Default::default() }
         });
         let snapshot = PlayerSnapshot {
             state: if playing { PlaybackState::Playing } else { PlaybackState::Paused },

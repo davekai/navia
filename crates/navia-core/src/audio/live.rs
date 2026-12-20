@@ -67,6 +67,10 @@ impl LiveOpener {
     pub fn title(&self) -> Option<String> {
         self.current.lock().expect("live").as_ref().and_then(|s| s.state.lock().expect("live state").title.clone())
     }
+
+    pub fn facts(&self) -> Option<StreamFacts> {
+        self.current.lock().expect("live").as_ref().map(|s| s.state.lock().expect("live state").facts.clone())
+    }
 }
 
 impl TrackOpener for LiveOpener {
@@ -76,6 +80,7 @@ impl TrackOpener for LiveOpener {
         let (resp, direct_url) = connect(&self.client, &self.url, &alive)?;
         let metaint = header_metaint(&resp);
         let shared = Arc::new(LiveShared::default());
+        shared.state.lock().expect("live state").facts = StreamFacts::of(resp.headers());
         *self.current.lock().expect("live") = Some(shared.clone());
         let pump_shared = shared.clone();
         let (client, url) = (self.client.clone(), direct_url);
@@ -188,6 +193,52 @@ fn read_text(mut resp: Response) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// what a stream says about itself in its response headers. each is absent when not sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamFacts {
+    /// `icy-genre`, as the station wrote it.
+    pub genre: Option<String>,
+    /// the codec named by its content type, such as "MP3".
+    pub format: Option<String>,
+    /// `icy-br`, in kbps.
+    pub bitrate: Option<u32>,
+}
+
+impl StreamFacts {
+    pub fn of(headers: &reqwest::header::HeaderMap) -> Self {
+        Self::read(|name| headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()))
+    }
+
+    /// from the header block an `ICY 200 OK` body starts with.
+    fn of_block(block: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(block);
+        Self::read(|name| text.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string())))
+    }
+
+    fn read(header: impl Fn(&str) -> Option<String>) -> Self {
+        let text = |name: &str| header(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Self {
+            genre: text("icy-genre"),
+            format: text("content-type").and_then(|t| stream_format(&t)).map(str::to_string),
+            bitrate: text("icy-br").and_then(|b| b.split(',').next().and_then(|b| b.trim().parse().ok())).filter(|b| *b > 0),
+        }
+    }
+}
+
+/// the codec a stream's content type names, for showing.
+pub fn stream_format(content_type: &str) -> Option<&'static str> {
+    let kind = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    Some(match kind.as_str() {
+        "audio/mpeg" | "audio/mp3" | "audio/mpeg3" => "MP3",
+        "audio/aac" | "audio/aacp" | "audio/x-aac" => "AAC",
+        "audio/mp4" | "audio/x-m4a" => "MP4",
+        "audio/ogg" | "application/ogg" | "audio/vorbis" => "Ogg",
+        "audio/opus" => "Opus",
+        "audio/flac" | "audio/x-flac" => "FLAC",
+        _ => return None,
+    })
+}
+
 fn header_metaint(resp: &Response) -> Option<usize> {
     resp.headers().get("icy-metaint").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok())
 }
@@ -198,6 +249,7 @@ struct LiveState {
     error: Option<String>,
     eof: bool,
     title: Option<String>,
+    facts: StreamFacts,
     /// Set once a reader is attached. A second `reader()` gets nothing.
     attached: bool,
 }
@@ -356,6 +408,12 @@ impl Demux {
                     }
                     return;
                 };
+                let facts = StreamFacts::of_block(&head[..end]);
+                let mut state = shared.state.lock().expect("live state");
+                if state.facts == StreamFacts::default() {
+                    state.facts = facts;
+                }
+                drop(state);
                 if let Some(interval) = header_block_metaint(&head[..end]) {
                     self.metaint = Some(interval);
                     self.until_meta = interval;
@@ -488,6 +546,18 @@ impl MediaSource for LiveReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_facts_come_from_headers_and_icy_blocks() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("content-type", "audio/mpeg".parse().unwrap());
+        headers.insert("icy-genre", " Lo-Fi ".parse().unwrap());
+        headers.insert("icy-br", "128".parse().unwrap());
+        assert_eq!(StreamFacts::of(&headers), StreamFacts { genre: Some("Lo-Fi".into()), format: Some("MP3".into()), bitrate: Some(128) });
+        let block = b"ICY 200 OK\r\nicy-genre:Jazz\r\ncontent-type:audio/aacp\r\nicy-br:64,64\r\n\r\n";
+        assert_eq!(StreamFacts::of_block(block), StreamFacts { genre: Some("Jazz".into()), format: Some("AAC".into()), bitrate: Some(64) });
+        assert_eq!(StreamFacts::of_block(b"ICY 200 OK\r\nicy-genre: \r\n\r\n"), StreamFacts::default());
+    }
 
     #[test]
     fn parses_stream_titles() {

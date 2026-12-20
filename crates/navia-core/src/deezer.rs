@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::client::user_agent;
-use crate::lanyard::matching::{find_named_or_bare, first_credited, key};
+use crate::lanyard::matching::{first_credited, key};
 use crate::library::Library;
 
 /// The account setting's key in `meta`. "1" is on, "0" off and absent unset.
@@ -58,6 +57,12 @@ pub fn gate(db: &Library) -> Gate {
     }
 }
 
+/// the same artist name as [`key`] compares them, except that a leading "the" must match too.
+fn same_name(a: &str, b: &str) -> bool {
+    let the = |n: &str| n.trim().to_lowercase().starts_with("the ");
+    key(a) == key(b) && !key(a).is_empty() && the(a) == the(b)
+}
+
 /// Deezer's public API.
 pub const DEEZER_API: &str = "https://api.deezer.com";
 
@@ -76,8 +81,8 @@ const ALBUM_SEARCH_LIMIT: u32 = 10;
 /// time between two requests: 40 in 5 s. Deezer refuses the 51st request inside 5 s (measured); the
 /// room left is for other software on the same address.
 const PACE: Duration = Duration::from_millis(125);
-/// Deezer artists with the same name compared by their top tracks, at most.
-const SAME_NAME_CHECKS: usize = 3;
+/// a library artist's songs looked through for an ISRC that confirms its Deezer artist.
+const ISRC_SCAN: usize = 20;
 /// Cache lifetimes for a name's artist, a name Deezer lacks, a radio's tracks and a track's ISRC.
 const ARTIST_TTL: Duration = Duration::from_secs(6 * 3600);
 const ARTIST_MISS_TTL: Duration = Duration::from_secs(3600);
@@ -98,7 +103,6 @@ const PLAYLIST_PAGES: usize = 100;
 const TRACK_SEARCH_LIMIT: u32 = 10;
 /// What the answers kept in the library may take (`deezer_cache`), least recently used out first.
 const STORE_MAX_BYTES: i64 = 20 * 1024 * 1024;
-
 
 /// Why Deezer gave nothing usable.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -296,10 +300,8 @@ pub struct Deezer {
     base: String,
     http: OnceLock<reqwest::Client>,
     caches: Mutex<Caches>,
-    /// When the next request may go.
-    next_slot: tokio::sync::Mutex<Instant>,
+    pacer: crate::pacer::Pacer,
     waiting: std::sync::atomic::AtomicUsize,
-    pace: Duration,
     pub(crate) budget: Duration,
     hourly: usize,
     /// Requests in flight by URL, so a repeated request waits for the one under way.
@@ -314,9 +316,8 @@ impl Deezer {
             base: base.into().trim_end_matches('/').to_string(),
             http: OnceLock::new(),
             caches: Mutex::default(),
-            next_slot: tokio::sync::Mutex::new(Instant::now()),
+            pacer: crate::pacer::Pacer::new(PACE),
             waiting: std::sync::atomic::AtomicUsize::new(0),
-            pace: PACE,
             budget: BUDGET,
             hourly: HOURLY_CAP,
             inflight: Mutex::default(),
@@ -331,7 +332,7 @@ impl Deezer {
 
     /// Test hook for another pace and time budget per radio.
     pub fn with_timing(mut self, pace: Duration, budget: Duration) -> Self {
-        self.pace = pace;
+        self.pacer.pace = pace;
         self.budget = budget;
         self
     }
@@ -343,8 +344,7 @@ impl Deezer {
     }
 
     pub(crate) fn http(&self) -> &reqwest::Client {
-        // Built at first use, so the app's version is set by then (`client::set_app_version`).
-        self.http.get_or_init(|| reqwest::Client::builder().user_agent(user_agent()).connect_timeout(CONNECT_TIMEOUT).build().unwrap_or_default())
+        self.http.get_or_init(|| crate::client::public_http(CONNECT_TIMEOUT))
     }
 
     /// One GET, paced, within `deadline`, with Deezer's errors read out of its 200 answers. The
@@ -395,26 +395,25 @@ impl Deezer {
             use std::sync::atomic::Ordering;
             let waiting = (priority == Priority::Normal).then(|| WaitingGuard::new(&self.waiting));
             let at = loop {
-                let mut slot = self.next_slot.lock().await;
                 if priority == Priority::Low && self.waiting.load(Ordering::SeqCst) > 0 {
-                    drop(slot);
-                    if Instant::now() + self.pace >= deadline {
+                    if Instant::now() + self.pacer.pace >= deadline {
                         return Err(DeezerError::Timeout);
                     }
-                    tokio::time::sleep(self.pace).await;
+                    tokio::time::sleep(self.pacer.pace).await;
                     continue;
                 }
-                let at = (*slot).max(Instant::now());
-                if at >= deadline {
+                let free = self.pacer.free_at().await;
+                if free >= deadline {
                     return Err(DeezerError::Timeout);
                 }
-                if priority == Priority::Low && at > Instant::now() {
-                    drop(slot);
-                    tokio::time::sleep_until(at).await;
+                if priority == Priority::Low && free > Instant::now() {
+                    tokio::time::sleep_until(free).await;
                     continue;
                 }
-                *slot = at + self.pace;
-                break at;
+                match self.pacer.claim(deadline).await {
+                    Some(at) => break at,
+                    None => return Err(DeezerError::Timeout),
+                }
             };
             drop(waiting);
             tokio::time::sleep_until(at).await;
@@ -470,8 +469,8 @@ impl Deezer {
         Ok(items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
     }
 
-    /// The Deezer artist for a library artist, by exact normalized name.
-    /// Among namesakes, the one whose top tracks the library has under this artist wins, then the most fans.
+    /// the Deezer artist for a library artist: the artist of one of its songs found by ISRC, else the namesake with
+    /// the most fans. "The Band" and "Band" are different artists.
     pub(crate) async fn artist_id(&self, db: &Library, name: &str, deadline: Instant) -> Result<Option<u64>, DeezerError> {
         let wanted = key(name);
         if wanted.is_empty() {
@@ -483,45 +482,45 @@ impl Deezer {
                 return Ok(known);
             }
         }
-        // the name as given first; only when Deezer has no artist by it, the first credited one.
-        let mut same: Vec<DeezerArtist> = Vec::new();
-        let first = first_credited(name);
-        for asked in std::iter::once(name).chain((first != name.trim()).then_some(first)) {
-            let body = self.get("/search/artist", &[("q", asked.to_string()), ("limit", "10".to_string())], deadline).await?;
-            let exact = key(asked);
-            same = Self::data::<DeezerArtist>(body)?.into_iter().filter(|a| a.id > 0 && !exact.is_empty() && key(&a.name) == exact).collect();
-            if !same.is_empty() {
-                break;
-            }
-        }
-        same.sort_by_key(|a| std::cmp::Reverse(a.nb_fan));
-        {
-            let mut caches = self.caches.lock().unwrap();
-            trim(&mut caches.fans, ARTIST_TTL);
-            for a in &same {
-                caches.fans.insert(a.id, (Instant::now(), a.nb_fan));
-            }
-        }
-        let found = match same.len() {
-            0 => None,
-            1 => Some(same[0].id),
-            _ => {
-                let mut best: Option<(usize, u64)> = None;
-                for artist in same.iter().take(SAME_NAME_CHECKS) {
-                    let Ok(body) = self.get(&format!("/artist/{}/top", artist.id), &[("limit", "10".to_string())], deadline).await else { break };
-                    let tracks = Self::data::<DeezerTrack>(body).unwrap_or_default();
-                    let owned = tracks.iter().filter(|t| find_named_or_bare(db, &t.title, &[name], &t.album.title, t.duration.map(|d| d * 1000)).is_some()).count();
-                    if best.is_none_or(|(n, _)| owned > n) {
-                        best = Some((owned, artist.id));
-                    }
-                }
-                best.map(|(_, id)| id).or(Some(same[0].id))
-            }
+        let found = match self.artist_by_isrc(db, name, deadline).await {
+            Some(id) => Some(id),
+            None => self.artist_by_name(name, deadline).await?,
         };
         let mut caches = self.caches.lock().unwrap();
         trim(&mut caches.artists, ARTIST_TTL);
         caches.artists.insert(wanted, (Instant::now(), found));
         Ok(found)
+    }
+
+    /// the credited artist with this name on the Deezer track of one of the library artist's songs, by its ISRC.
+    async fn artist_by_isrc(&self, db: &Library, name: &str, deadline: Instant) -> Option<u64> {
+        let artist = db.artist_by_name(name).ok().flatten()?;
+        let rows = db.main_artist_song_rowids(&artist.id).ok()?;
+        let songs = db.songs_by_rowid(&rows[..rows.len().min(ISRC_SCAN)]).ok()?;
+        let isrc = songs.iter().find_map(|(_, s)| s.isrc.iter().map(|i| i.trim()).find(|i| !i.is_empty()).map(str::to_string))?;
+        let body = self.track_by_isrc(&isrc, deadline).await.ok()?;
+        let credited = body.get("contributors").and_then(Value::as_array).into_iter().flatten().chain(body.get("artist"));
+        credited.filter_map(|a| Some((a.get("id")?.as_u64()?, a.get("name")?.as_str()?))).find(|(id, n)| *id > 0 && same_name(n, name)).map(|(id, _)| id)
+    }
+
+    /// the namesake with the most fans, the name as given first, then its first credited artist.
+    async fn artist_by_name(&self, name: &str, deadline: Instant) -> Result<Option<u64>, DeezerError> {
+        let mut same: Vec<DeezerArtist> = Vec::new();
+        let first = first_credited(name);
+        for asked in std::iter::once(name).chain((first != name.trim()).then_some(first)) {
+            let body = self.get("/search/artist", &[("q", asked.to_string()), ("limit", "10".to_string())], deadline).await?;
+            same = Self::data::<DeezerArtist>(body)?.into_iter().filter(|a| a.id > 0 && same_name(&a.name, asked)).collect();
+            if !same.is_empty() {
+                break;
+            }
+        }
+        same.sort_by_key(|a| std::cmp::Reverse(a.nb_fan));
+        let mut caches = self.caches.lock().unwrap();
+        trim(&mut caches.fans, ARTIST_TTL);
+        for a in &same {
+            caches.fans.insert(a.id, (Instant::now(), a.nb_fan));
+        }
+        Ok(same.first().map(|a| a.id))
     }
 
     pub(crate) async fn artist_fans(&self, artist: u64, deadline: Instant) -> Result<u64, DeezerError> {
@@ -549,12 +548,6 @@ impl Deezer {
 
     pub(crate) fn cached_radio(&self, artist: u64) -> Option<Vec<DeezerTrack>> {
         fresh(self.caches.lock().unwrap().radios.get(&artist), RADIO_TTL)
-    }
-
-    /// One fresh, uncached draw of an artist's radio, up to 100 tracks.
-    pub(crate) async fn radio_draw(&self, artist: u64, deadline: Instant) -> Result<Vec<DeezerTrack>, DeezerError> {
-        let body = self.get(&format!("/artist/{artist}/radio"), &[("limit", RADIO_LIMIT.to_string())], deadline).await?;
-        Ok(Self::data::<DeezerTrack>(body)?.into_iter().filter(|t| t.id > 0).collect())
     }
 
     /// The names of the artists Deezer relates to this one, best first.

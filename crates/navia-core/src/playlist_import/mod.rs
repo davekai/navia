@@ -48,6 +48,15 @@ impl Service {
             Service::Spotify => "Spotify",
         }
     }
+
+    /// the public web page of a playlist imported from this service.
+    pub fn playlist_link(self, source_id: &str) -> String {
+        match self {
+            Service::Spotify if source_id == spotify::LIKED_SONGS => "https://open.spotify.com/collection/tracks".to_string(),
+            Service::Spotify => format!("https://open.spotify.com/playlist/{source_id}"),
+            Service::Deezer => format!("https://www.deezer.com/playlist/{source_id}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -190,24 +199,28 @@ pub(crate) fn deezer_track(t: &ListedTrack) -> SourceTrack {
     }
 }
 
-fn now_ms() -> i64 {
-    crate::engine::playlog::now_ms()
+use crate::dates::now_ms;
+
+/// whether two titles are the same recording: the same title and tags, an artist in common (each list already split
+/// into names), and both lengths known and within `window_s`.
+pub(crate) fn same_recording(ours: &str, theirs: &str, our_artists: &[String], their_artists: &[String], lengths: (Option<i64>, Option<i64>), window_s: i64) -> bool {
+    let (ours, theirs) = (Version::parse(ours), Version::parse(theirs));
+    if ours.core != theirs.core || !ours.same_recording(&theirs) || ours.cut != theirs.cut {
+        return false;
+    }
+    if !their_artists.iter().any(|a| our_artists.contains(a)) {
+        return false;
+    }
+    let (Some(a), Some(b)) = lengths else { return false };
+    (a - b).abs() <= window_s
 }
 
 /// whether a Deezer search hit is the same recording as the track: the same title and tags, its
 /// artist among the track's, the length within 2 s, and the same album when the track names one.
 pub fn agrees(track: &SourceTrack, hit: &ListedTrack) -> bool {
-    let ours = Version::parse(&track.title);
-    let theirs = Version::parse(&hit.title);
-    if ours.core != theirs.core || !ours.same_recording(&theirs) || ours.cut != theirs.cut {
-        return false;
-    }
     let artists: Vec<String> = track.artists.iter().flat_map(|a| crate::lanyard::matching::names(a)).collect();
-    if !crate::lanyard::matching::names(&hit.artist.name).iter().any(|a| artists.contains(a)) {
-        return false;
-    }
-    let (Some(d), Some(h)) = (track.duration_s, hit.duration) else { return false };
-    if (d as i64 - h as i64).abs() > ISRC_LOOKUP_S {
+    let lengths = (track.duration_s.map(|d| d as i64), hit.duration.map(|d| d as i64));
+    if !same_recording(&track.title, &hit.title, &artists, &crate::lanyard::matching::names(&hit.artist.name), lengths, ISRC_LOOKUP_S) {
         return false;
     }
     track.album.is_empty() || crate::lanyard::matching::album_key(&track.album) == crate::lanyard::matching::album_key(&hit.album.title)

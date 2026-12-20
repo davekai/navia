@@ -150,12 +150,19 @@ pub(crate) struct NativeShared {
     session: Mutex<NativeSession>,
     /// held while logging in, so requests that start together share one login.
     login: tokio::sync::Mutex<()>,
+    /// hears the account's id from each login.
+    on_account_id: Mutex<Option<AccountIdHook>>,
 }
+
+type AccountIdHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// what this client has learned about the native API: a token to reuse (memory only), whether the
 /// server lists an artist's credited albums, and how long to wait after it limited or failed a request.
 pub(crate) struct NativeSession {
     token: Option<String>,
+    /// as [`super::account_id::canonical`] writes it.
+    account_id: Option<String>,
+    account_name: Option<String>,
     credited_albums: Option<bool>,
     navidrome: Option<bool>,
     held_until: Option<Instant>,
@@ -167,7 +174,7 @@ pub(crate) struct NativeSession {
 
 impl Default for NativeSession {
     fn default() -> Self {
-        Self { token: None, credited_albums: None, navidrome: None, held_until: None, backoff: Duration::ZERO, backoff_first: NATIVE_BACKOFF_FIRST, backoff_cap: NATIVE_BACKOFF_CAP }
+        Self { token: None, account_id: None, account_name: None, credited_albums: None, navidrome: None, held_until: None, backoff: Duration::ZERO, backoff_first: NATIVE_BACKOFF_FIRST, backoff_cap: NATIVE_BACKOFF_CAP }
     }
 }
 
@@ -252,7 +259,7 @@ impl Client {
         let response = self.native_send(self.inner.http.post(url).json(&body), "auth/login").await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.form_post().settle(super::login::Verdict::Refused);
+            self.form_post().refused_natively();
         }
         if !status.is_success() {
             return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "auth/login".to_string() });
@@ -260,7 +267,45 @@ impl Client {
         let value: Value = response.json().await?;
         let token = value.get("token").and_then(Value::as_str).map(str::to_string).ok_or_else(|| Error::Decode { endpoint: "auth/login".to_string(), detail: "no token in the reply".to_string() })?;
         self.native().token = Some(token.clone());
+        if let Some(id) = super::account_id::from_login(&value) {
+            {
+                let mut session = self.native();
+                session.account_id = Some(id.clone());
+                session.account_name = super::account_id::name_from_login(&value);
+            }
+            let hook = self.inner.native.on_account_id.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(&id);
+            }
+        }
         Ok(token)
+    }
+
+    /// the account's id, once a native login said it.
+    pub fn account_id(&self) -> Option<String> {
+        self.native().account_id.clone()
+    }
+
+    /// the account's name as the server spells it, once a native login said it.
+    pub(crate) fn account_name(&self) -> Option<String> {
+        self.native().account_name.clone()
+    }
+
+    /// [`Self::account_id`], with a login when none was made yet. `None` on other servers and where the login can't be reached.
+    pub async fn ask_account_id(&self) -> Option<String> {
+        if self.account_id().is_none() && self.is_navidrome().await.unwrap_or(false) {
+            let _ = self.session_token().await;
+        }
+        self.account_id()
+    }
+
+    /// calls `hook` with the account's id: now when it's known, and at every later login.
+    pub fn on_account_id(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let hook: AccountIdHook = Arc::new(hook);
+        *self.inner.native.on_account_id.lock().unwrap() = Some(hook.clone());
+        if let Some(id) = self.account_id() {
+            hook(&id);
+        }
     }
 
     /// a fresh login for a change the user asked for, so a token the server has since expired
@@ -424,7 +469,7 @@ impl Client {
             return Err(Error::HttpStatus { status: 404, endpoint: "api/song".to_string() });
         }
         let mark = match mark {
-            Some(m) => Some(parse_timestamp(m).ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: format!("unreadable mark {m}") })?),
+            Some(m) => Some(crate::dates::parse_rfc3339(m).ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: format!("unreadable mark {m}") })?),
             None => None,
         };
         let base = self.config().base_url.trim_end_matches('/').to_string();
@@ -439,7 +484,7 @@ impl Client {
             let rows = value.as_array().ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: "the reply isn't a list".to_string() })?;
             for row in rows {
                 let raw = row.get("updatedAt").and_then(Value::as_str).ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: "a song has no updatedAt".to_string() })?;
-                let at = parse_timestamp(raw).ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: format!("unreadable updatedAt {raw}") })?;
+                let at = crate::dates::parse_rfc3339(raw).ok_or_else(|| Error::Decode { endpoint: "api/song".to_string(), detail: format!("unreadable updatedAt {raw}") })?;
                 if out.newest.is_none() {
                     out.newest = Some(raw.to_string());
                 }
@@ -516,7 +561,7 @@ impl Client {
             return Err(SmartSaveError::Unsupported);
         }
         let base = self.config().base_url.trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder().timeout(self.config().timeout).build().map_err(|e| SmartSaveError::Connection(e.to_string()))?;
+        let http = super::http_client(self.config().timeout).map_err(|e| SmartSaveError::Connection(e.to_string()))?;
         let token = self.write_token().await.map_err(|e| match e {
             Error::HttpStatus { status: 429, .. } | Error::Waiting { .. } => SmartSaveError::Busy,
             Error::HttpStatus { status: 404 | 405, .. } => SmartSaveError::Unsupported,
@@ -539,7 +584,7 @@ impl Client {
                     return Err(SmartSaveError::NotSmart);
                 }
                 let owner = current.get("ownerName").and_then(Value::as_str).unwrap_or_default();
-                if !owner.is_empty() && !owner.eq_ignore_ascii_case(self.config().credentials.username()) && admin != Some(true) {
+                if !owner.is_empty() && !super::same_user(owner, self.config().credentials.username()) && admin != Some(true) {
                     return Err(SmartSaveError::NotAllowed);
                 }
                 let response = http.put(format!("{base}/api/playlist/{id}")).header("x-nd-authorization", &auth).json(&body).send().await.map_err(|e| SmartSaveError::Connection(e.to_string()))?;
@@ -576,7 +621,7 @@ impl Client {
         if self.is_offline() {
             return None;
         }
-        let http = reqwest::Client::builder().timeout(PUBLIC_CONFIG_TIMEOUT).user_agent(super::user_agent()).build().ok()?;
+        let http = super::http_client(PUBLIC_CONFIG_TIMEOUT).ok()?;
         let url = format!("{}/app/", self.config().base_url.trim_end_matches('/'));
         let response = http.get(url).send().await.ok()?;
         let status = response.status();
@@ -616,7 +661,7 @@ impl Client {
     /// Uploads `bytes` as the playlist's image. Only for an explicit user action. Logs in.
     pub async fn set_playlist_image(&self, id: &str, bytes: Vec<u8>) -> std::result::Result<(), PlaylistImageError> {
         let url = self.playlist_image_url(id)?;
-        let http = reqwest::Client::builder().timeout(IMAGE_UPLOAD_TIMEOUT).build().map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
+        let http = super::http_client(IMAGE_UPLOAD_TIMEOUT).map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
         let token = self.image_token().await?;
         let size = bytes.len() as u64;
         let boundary = format!("navia{:x}", md5::compute(&bytes));
@@ -634,7 +679,7 @@ impl Client {
     /// Removes an uploaded image so the server's own cover shows again. Logs in.
     pub async fn remove_playlist_image(&self, id: &str) -> std::result::Result<(), PlaylistImageError> {
         let url = self.playlist_image_url(id)?;
-        let http = reqwest::Client::builder().timeout(self.config().timeout).build().map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
+        let http = super::http_client(self.config().timeout).map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
         let token = self.image_token().await?;
         let response = http.delete(url).header("x-nd-authorization", format!("Bearer {token}")).send().await.map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
         image_result(response).await
@@ -673,7 +718,7 @@ impl Client {
         if !self.is_navidrome().await? {
             return Ok(false);
         }
-        let http = reqwest::Client::builder().timeout(self.config().timeout).build()?;
+        let http = super::http_client(self.config().timeout)?;
         let url = format!("{}/api/scrobble?_start=0&_end=1", self.config().base_url.trim_end_matches('/'));
         let response = self.native_send(http.get(url), "api/scrobble").await?;
         let status = response.status();
@@ -713,40 +758,6 @@ impl Client {
 pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     let value = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     value.trim().parse::<u64>().ok().map(Duration::from_secs)
-}
-
-/// an RFC 3339 time (`2026-11-18T13:16:22.016375086Z`, or with an offset) as Unix seconds and
-/// nanoseconds, comparable whatever the fraction's length or offset.
-fn parse_timestamp(s: &str) -> Option<(i64, u32)> {
-    let num = |s: &str| -> Option<i64> { s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten() };
-    let (date, rest) = s.split_once(['T', 't', ' '])?;
-    let mut d = date.splitn(3, '-');
-    let (year, month, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
-    let zone_at = rest.find(['Z', 'z', '+', '-'])?;
-    let (clock, zone) = rest.split_at(zone_at);
-    let (hms, fraction) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut t = hms.splitn(3, ':');
-    let (hour, minute, second) = (num(t.next()?)?, num(t.next()?)?, num(t.next()?)?);
-    let nanos = if fraction.is_empty() { 0 } else { num(&format!("{fraction:0<9}")[..9])? as u32 };
-    let offset = match zone {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            let (h, m) = zone[1..].split_once(':')?;
-            sign * (num(h)? * 3600 + num(m)? * 60)
-        }
-    };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // days from 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's days_from_civil).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset, nanos))
 }
 
 /// An id that can go in a path as it is. Navidrome's are short alphanumeric strings.
@@ -871,14 +882,14 @@ mod tests {
 
     #[test]
     fn timestamps_compare_whatever_their_fraction_or_offset() {
-        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some((0, 0)));
-        assert_eq!(parse_timestamp("2026-11-18T13:16:22.016375086Z"), Some((1_795_007_782, 16_375_086)));
-        assert_eq!(parse_timestamp("2026-11-18T13:16:22.5Z"), Some((1_795_007_782, 500_000_000)));
-        assert_eq!(parse_timestamp("2026-11-18T14:16:22+01:00"), parse_timestamp("2026-11-18T13:16:22Z"));
-        assert!(parse_timestamp("2026-11-18T13:16:22.45Z") < parse_timestamp("2026-11-18T13:16:22.5Z"));
-        assert_eq!(parse_timestamp("2000-02-29T00:00:00Z").map(|t| t.0), Some(951_782_400));
-        assert_eq!(parse_timestamp("yesterday"), None);
-        assert_eq!(parse_timestamp("2026-13-01T00:00:00Z"), None);
+        assert_eq!(crate::dates::parse_rfc3339("1970-01-01T00:00:00Z"), Some((0, 0)));
+        assert_eq!(crate::dates::parse_rfc3339("2026-11-18T13:16:22.016375086Z"), Some((1_795_007_782, 16_375_086)));
+        assert_eq!(crate::dates::parse_rfc3339("2026-11-18T13:16:22.5Z"), Some((1_795_007_782, 500_000_000)));
+        assert_eq!(crate::dates::parse_rfc3339("2026-11-18T14:16:22+01:00"), crate::dates::parse_rfc3339("2026-11-18T13:16:22Z"));
+        assert!(crate::dates::parse_rfc3339("2026-11-18T13:16:22.45Z") < crate::dates::parse_rfc3339("2026-11-18T13:16:22.5Z"));
+        assert_eq!(crate::dates::parse_rfc3339("2000-02-29T00:00:00Z").map(|t| t.0), Some(951_782_400));
+        assert_eq!(crate::dates::parse_rfc3339("yesterday"), None);
+        assert_eq!(crate::dates::parse_rfc3339("2026-13-01T00:00:00Z"), None);
     }
 
     #[test]

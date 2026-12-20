@@ -8,6 +8,7 @@ pub mod capture;
 pub mod decode;
 pub mod device_watch;
 pub mod edges;
+pub mod effects;
 pub mod engine;
 pub mod live;
 pub mod mp4;
@@ -16,6 +17,7 @@ mod opus;
 pub mod output;
 pub mod player;
 pub mod processing;
+pub mod eq_model;
 #[cfg(target_os = "linux")]
 mod priority;
 #[cfg(target_os = "linux")]
@@ -31,4 +33,5 @@ pub const HEALTH_LOG: &str = "navia_core::audio_health";
 
 pub use decode::{Decoder, GaplessSource, TrackSource};
 pub use engine::{EngineConfig, EngineControl, EngineEvent, EngineOutput, EngineParts, OutputMode, TrackFeed, TrackOpener, TrackRequest, spawn, spawn_feed};
+pub use effects::{CompressorPreset, ReverbPreset, ReverbSettings};
 pub use processing::{EqBand, EqSettings, Equalizer, FilterShape, ProcessingChain, Processor};

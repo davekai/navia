@@ -77,6 +77,10 @@ impl FormPost {
         self.0.login.settle(verdict);
     }
 
+    pub(crate) fn refused_natively(&self) {
+        self.0.login.refused_natively();
+    }
+
     pub(crate) fn settle_reply(&self, status: Option<u16>, content_type: &str) {
         match status {
             Some(200..300) if content_type.contains("json") => {}

@@ -34,7 +34,7 @@ const PACE: Duration = Duration::from_millis(250);
 /// a token this close to expiring is fetched again.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 /// the longest a "too many requests" keeps a route skipped.
-const LIMIT_MAX_MS: i64 = 86_400_000;
+pub(crate) const LIMIT_MAX_MS: i64 = 86_400_000;
 const ITEM_FIELDS: &str = "items(track(id,name,duration_ms,type,is_local,artists(name),album(id,name),external_ids(isrc))),total,next";
 /// the web player's persisted query for a playlist page, as of its bundle in November 2026, the
 /// current one is read from the bundle when this one is refused.
@@ -43,9 +43,9 @@ const HASH_KEY: &str = "spotify:query:fetchPlaylist";
 const ROUTE_PREFIX: &str = "spotify:route:";
 
 /// the embed page's anonymous token, Debug never shows it.
-struct Token {
-    value: String,
-    good_until: Instant,
+pub(crate) struct Token {
+    pub(crate) value: String,
+    pub(crate) good_until: Instant,
 }
 
 impl std::fmt::Debug for Token {
@@ -128,13 +128,11 @@ pub(super) fn player_pictures(playlist: &Value) -> Pictures {
     Pictures { cover: widest(playlist.pointer("/images/items/0/sources")), owner: widest(playlist.pointer("/ownerV2/data/avatar/sources")) }
 }
 
-fn now_ms() -> i64 {
-    crate::engine::playlog::now_ms()
-}
+use crate::dates::now_ms;
 
 fn retry_at(response: &reqwest::Response) -> Option<i64> {
-    let secs: i64 = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
-    Some(now_ms() + (secs.max(0) * 1000).min(LIMIT_MAX_MS))
+    let wait = crate::client::native::retry_after(response)?;
+    Some(now_ms() + (wait.as_millis() as i64).min(LIMIT_MAX_MS))
 }
 
 impl Spotify {
@@ -561,7 +559,7 @@ fn api_track(item: &Value) -> Option<SourceTrack> {
 }
 
 /// the anonymous token in an embed page's state, with how long it's good for.
-fn read_token(html: &str) -> Option<Token> {
+pub(crate) fn read_token(html: &str) -> Option<Token> {
     let state = state(html).ok()?;
     let session = state.pointer("/props/pageProps/state/settings/session")?;
     let value = session.get("accessToken").and_then(Value::as_str).filter(|t| !t.is_empty())?.to_string();
@@ -654,57 +652,7 @@ fn meta_content<'a>(html: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// text without its HTML tags (playlist descriptions can hold links).
-pub(crate) fn strip_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut inside = false;
-    for c in text.chars() {
-        match c {
-            '<' => inside = true,
-            '>' if inside => inside = false,
-            c if !inside => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-pub(crate) fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|e| *e <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let ch = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
-            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match ch {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+pub(crate) use crate::library::text::{strip_tags, unescape};
 
 /// the description and the track count from the playlist page. a playlist without a description
 /// gets a generated "Playlist · owner · N items" line, which isn't kept.

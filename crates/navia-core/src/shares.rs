@@ -112,14 +112,7 @@ pub fn end_of_day_ms(year: i32, month: u32, day: u32, offset_s: i64) -> Option<u
     if !(1..=12).contains(&month) || day == 0 || day > 31 {
         return None;
     }
-    // Days from the epoch in the proleptic Gregorian calendar.
-    let (y, m) = if month <= 2 { (year as i64 - 1, month as i64 + 9) } else { (year as i64, month as i64 - 3) };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * m + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + 86_399 - offset_s;
+    let secs = crate::dates::days_from_civil(i64::from(year), month, day) * 86_400 + 86_399 - offset_s;
     u64::try_from(secs).ok().map(|s| s * 1000)
 }
 
@@ -150,6 +143,21 @@ pub async fn create(client: &Client, library: &Library, target: ShareTarget, cho
     let share = client.create_share(&target.ids, &choice.description, choice.expires_ms, downloads.then_some(downloadable)).await?;
     remember(library, &share.id, &target, downloadable).await;
     Ok(link_from(share, Some((target, downloadable))))
+}
+
+/// a link that still works and holds exactly `target`, newest first.
+pub fn reusable<'a>(links: &'a [ShareLink], target: &ShareTarget, now_ms: u64) -> Option<&'a ShareLink> {
+    links.iter().filter(|l| &l.target == target && !l.expired(now_ms)).max_by_key(|l| l.created_ms)
+}
+
+/// the user's working link for `target`, made with the server's defaults when there is none.
+/// links made elsewhere for a playlist list its songs, so only links this device remembers are found.
+pub async fn link_for(client: &Client, library: &Library, target: ShareTarget, downloads: bool, now_ms: u64) -> Result<ShareLink> {
+    let links = list(client, library).await?;
+    if let Some(link) = reusable(&links, &target, now_ms) {
+        return Ok(link.clone());
+    }
+    create(client, library, target, ShareChoice::default(), downloads).await
 }
 
 /// Edits a link's description, its end date when one is chosen and downloads where allowed.
@@ -194,6 +202,29 @@ mod tests {
         assert_eq!(end_of_day_ms(2026, 11, 12, 3600), Some(1_794_524_399_000));
         assert_eq!(end_of_day_ms(2024, 2, 29, 0), Some(1_709_251_199_000));
         assert_eq!(end_of_day_ms(2026, 13, 1, 0), None);
+    }
+
+    #[test]
+    fn a_working_link_for_the_same_target_is_reused() {
+        let playlist = ShareTarget { kind: ShareKind::Playlist, ids: vec!["p1".into()] };
+        let link = |id: &str, target: &ShareTarget, created_ms, expires_ms| ShareLink {
+            id: id.into(),
+            url: format!("https://example.com/share/{id}"),
+            description: String::new(),
+            created_ms,
+            expires_ms,
+            last_visited_ms: None,
+            visits: 0,
+            target: target.clone(),
+            downloadable: None,
+            entries: Vec::new(),
+        };
+        let other = ShareTarget { kind: ShareKind::Playlist, ids: vec!["p2".into()] };
+        let songs = ShareTarget { kind: ShareKind::Song, ids: vec!["p1".into()] };
+        let links = vec![link("old", &playlist, 10, 500), link("ended", &playlist, 30, 90), link("new", &playlist, 20, 500), link("p2", &other, 40, 500), link("song", &songs, 50, 500)];
+        assert_eq!(reusable(&links, &playlist, 100).map(|l| l.id.as_str()), Some("new"));
+        assert_eq!(reusable(&links, &playlist, 600), None);
+        assert_eq!(reusable(&links[..2], &playlist, 100).map(|l| l.id.as_str()), Some("old"));
     }
 
     #[test]

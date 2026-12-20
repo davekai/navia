@@ -6,11 +6,6 @@ use super::Library;
 use crate::error::Result;
 
 impl Library {
-    /// Mark a finished download. Its path is relative to the downloads folder.
-    pub fn download_record(&self, song_id: &str, relative_path: &str, size: u64) -> Result<()> {
-        self.download_record_as(song_id, relative_path, size, None)
-    }
-
     /// Mark a finished download along with the format and rate it was made as.
     pub fn download_record_as(&self, song_id: &str, relative_path: &str, size: u64, quality: Option<(&str, u32)>) -> Result<()> {
         self.download_record_held(song_id, relative_path, size, quality, true)
@@ -52,6 +47,14 @@ impl Library {
             let mut st = c.prepare_cached("SELECT song_id, path, size FROM download")?;
             let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub(crate) fn downloaded_album_rowids(&self) -> Result<std::collections::HashSet<u32>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT DISTINCT a.rowid FROM download d JOIN song s ON s.id = d.song_id JOIN album a ON a.id = s.album_id")?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0).map(|v| v as u32))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
     }
 

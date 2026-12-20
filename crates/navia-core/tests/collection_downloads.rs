@@ -272,6 +272,41 @@ fn kept_collections_and_the_metered_setting_survive_a_restart() {
 }
 
 #[test]
+fn songs_whose_files_are_missing_on_the_server_keep_theirs_here() {
+    let rig = rig();
+    let m = rig.manager();
+    let scan = |at: &str, missing: &[&str]| {
+        {
+            let mut st = rig.server.state.lock().unwrap();
+            st.missing = missing.iter().map(|s| s.to_string()).collect();
+            st.last_scan = Some(at.into());
+        }
+        let syncer = Syncer::new(rig.server.read_only_client(), rig.library.clone(), SyncOptions::default());
+        rig.rt.block_on(async {
+            syncer.full_sync(&|_| {}).await.unwrap();
+            syncer.refresh_playlist("p1").await.unwrap();
+        });
+    };
+    rig.playlist("p1", &["a", "d"]);
+    m.collection_download_on(Playlist, "p1").unwrap();
+    m.collection_download_on(Album, ALBUM_X).unwrap();
+    assert!(wait_for(LIMIT, || on_device(&m, &["a", "b", "c", "d"])));
+
+    scan("2026-02-01T00:00:00Z", &["a", "b", "c"]);
+    assert!(rig.library.song("a").unwrap().is_none());
+    // a song really taken off goes all the same, which also shows that the pass is through.
+    rig.playlist("p1", &["a"]);
+    assert!(wait_for(LIMIT, || off_device(&m, &["d"])));
+    assert!(on_device(&m, &["a", "b", "c"]));
+
+    scan("2026-03-01T00:00:00Z", &[]);
+    let fetched = rig.stream_calls();
+    assert!(wait_for(LIMIT, || m.collection_status(Album, ALBUM_X).unwrap().is_some_and(|s| s.phase == CollectionPhase::Done)));
+    assert!(on_device(&m, &["a", "b", "c"]));
+    assert_eq!((m.synced_collections().unwrap().len(), rig.stream_calls()), (2, fetched));
+}
+
+#[test]
 fn a_removed_playlist_releases_its_songs() {
     let rig = rig();
     let m = rig.manager();

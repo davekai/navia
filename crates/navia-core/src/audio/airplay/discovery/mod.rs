@@ -139,7 +139,7 @@ impl Discovery {
     pub fn devices(&self) -> Vec<AirPlayDevice> {
         let m = self.seen.entries.lock().expect("airplay devices");
         let mut out: Vec<AirPlayDevice> = m.values().map(|e| e.device.clone()).collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by(|a, b| crate::library::text::sort_key(&a.name).cmp(&crate::library::text::sort_key(&b.name)));
         out.dedup_by(|a, b| a.id == b.id);
         out
     }

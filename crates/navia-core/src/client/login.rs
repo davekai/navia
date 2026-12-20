@@ -116,6 +116,14 @@ impl LoginGate {
         }
     }
 
+    /// a refusal from `/auth/login`. a proxy can answer there in the server's place, so it says nothing about a login the
+    /// server has accepted itself.
+    pub(crate) fn refused_natively(&self) {
+        if self.lock().state != State::Accepted {
+            self.settle(Verdict::Refused);
+        }
+    }
+
     pub(crate) fn settle(&self, verdict: Verdict) {
         {
             let mut gate = self.lock();

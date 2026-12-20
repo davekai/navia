@@ -295,7 +295,7 @@ impl AirPlay {
         };
         if route.pairing == Pairing::Pin && self.inner.store.device(&dev.id).is_none() {
             self.set_state(&dev.id, Some(OutputState::NeedsPairing));
-            return Err(Error::AirPlay("needs pairing".into()));
+            return Err(session::needs_pairing_error());
         }
         self.set_state(&dev.id, Some(OutputState::Connecting));
         let result = self.connect(&dev, route).or_else(|(e, firewall)| {
@@ -310,7 +310,9 @@ impl AirPlay {
                 return Err(Error::AirPlay("the receiver can't reach Navia: a firewall is likely blocking it".into()));
             }
             Err((e, false)) => {
-                self.set_state(&dev.id, Some(OutputState::Failed(e.to_string())));
+                // a receiver that refused our pairing is listed as unpaired, so picking it asks for a code.
+                let state = if session::needs_pairing(&e) { OutputState::NeedsPairing } else { OutputState::Failed(e.to_string()) };
+                self.set_state(&dev.id, Some(state));
                 return Err(e);
             }
         };

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use navia_core::audio::player::QueueItem as CoreQueueItem;
+use navia_core::client::account_id::renewed;
 use navia_core::play_queue::{Edit, Kind, ListUndo, PlayQueue, SmartRequest};
 use navia_core::queue_order;
 
@@ -82,6 +83,22 @@ impl NaviaCore {
 }
 
 impl NaviaQueue {
+    fn follow(&self, pq: &mut PlayQueue<String>) -> bool {
+        let mut old = Vec::new();
+        pq.each_song(|song| {
+            if renewed(song).is_some() {
+                old.push(song.clone());
+            }
+        });
+        let new = self.core.db.new_ids(old.iter().map(String::as_str)).unwrap_or_default();
+        pq.each_song(|song| {
+            if let Some(id) = new.get(song) {
+                song.clone_from(id);
+            }
+        });
+        !new.is_empty()
+    }
+
     fn note(st: &mut State, items: &[QueueItem]) -> Vec<String> {
         if st.durations.len() > DURATIONS_MAX {
             st.durations.clear();
@@ -358,8 +375,12 @@ impl NaviaQueue {
     /// Adds Autoplay's next song at the end. With `play`, the queue had ended, so it plays now. Only accepts songs for
     /// the current context, so a pick made before the listener started something else is dropped.
     pub fn hand_over(&self, song: QueueItem, play: bool) {
-        if self.autoplay.as_ref().is_some_and(|a| !a.state.lock().unwrap().offers(&song.id)) {
-            return;
+        if let Some(autoplay) = &self.autoplay {
+            let mut state = autoplay.state.lock().unwrap();
+            if !state.offers(&song.id) {
+                return;
+            }
+            state.handed_over(&song.id);
         }
         let mut st = self.state.lock().unwrap();
         let id = Self::note(&mut st, std::slice::from_ref(&song)).remove(0);
@@ -432,10 +453,15 @@ impl NaviaQueue {
         self.state.lock().unwrap().pq.context()
     }
 
+    /// changes only when the listener starts something (`PlayQueue::id`).
+    pub fn id(&self) -> u64 {
+        self.state.lock().unwrap().pq.id()
+    }
+
     /// The songs Autoplay's context is anchored on, oldest first (`PlayQueue::anchor_tail`). These are the end of the
     /// list in play order, never songs Autoplay added.
-    pub fn anchor_songs(&self, count: u64) -> Vec<String> {
-        self.state.lock().unwrap().pq.anchor_tail(count as usize)
+    pub fn anchor_songs(&self) -> Vec<String> {
+        self.state.lock().unwrap().pq.anchor_tail(navia_core::autoplay::ANCHORS)
     }
 
     /// Writes the model to `path` if it changed since the last save. Returns true when written.
@@ -459,10 +485,22 @@ impl NaviaQueue {
         std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_ok()
     }
 
+    /// gives songs whose server changed their ids the new ones. true when any did. what the player has goes on.
+    pub fn follow_ids(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let followed = self.follow(&mut st.pq);
+        if followed {
+            st.undo = None;
+            st.saved_revision = None;
+        }
+        followed
+    }
+
     /// Reads a model saved with `save` if its playing song is `current_id`. Not sent to the player until `load`.
     pub fn restore(&self, path: String, current_id: String) -> bool {
         let Ok(data) = std::fs::read(&path) else { return false };
-        let Ok(pq) = serde_json::from_slice::<PlayQueue<String>>(&data) else { return false };
+        let Ok(mut pq) = serde_json::from_slice::<PlayQueue<String>>(&data) else { return false };
+        self.follow(&mut pq);
         if pq.current().is_none_or(|e| e.song != current_id) {
             return false;
         }

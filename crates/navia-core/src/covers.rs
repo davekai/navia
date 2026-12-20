@@ -354,13 +354,94 @@ pub fn render_cover_rgba(style: &str, title: &str, size: u32) -> Option<Vec<u8>>
     Some(px.take())
 }
 
-/// `style` with `title`, `size` pixels square, as a PNG.
+/// `style` with `title`, `size` pixels square, as a PNG that names its style and title, so any app can draw it
+/// again when the playlist's name changes.
 pub fn render_cover_png(style: &str, title: &str, size: u32) -> Option<Vec<u8>> {
     let rgba = render_cover_rgba(style, title, size)?;
     let image = image::RgbaImage::from_raw(size, size, rgba)?;
     let mut out = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image).to_rgb8().write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Some(with_mark(out.into_inner(), style, title))
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+// an iTXt chunk holding "<style>\n<title>", placed right after the header.
+const MARK_KEYWORD: &[u8] = b"navia-cover";
+
+// the keyword's end, no compression, and empty language and translated keyword.
+const MARK_FIELDS: [u8; 5] = [0; 5];
+
+/// one of these covers, found in a playlist's image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawnCover {
+    pub style: &'static str,
+    /// it shows the name it was checked against.
+    pub titled: bool,
+}
+
+fn with_mark(mut png: Vec<u8>, style: &str, title: &str) -> Vec<u8> {
+    let mut data = MARK_KEYWORD.to_vec();
+    data.extend_from_slice(&MARK_FIELDS);
+    data.extend_from_slice(format!("{style}\n{title}").as_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(b"iTXt");
+    crc.update(&data);
+    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"iTXt");
+    chunk.extend_from_slice(&data);
+    chunk.extend_from_slice(&crc.finalize().to_be_bytes());
+    // the header chunk is always first and 25 bytes long.
+    let at = PNG_SIGNATURE.len() + 25;
+    png.splice(at..at, chunk);
+    png
+}
+
+fn read_mark(png: &[u8]) -> Option<(&str, &str)> {
+    let mut at = png.starts_with(PNG_SIGNATURE).then_some(PNG_SIGNATURE.len())?;
+    while let Some(head) = png.get(at..at + 8) {
+        let len = u32::from_be_bytes(head[..4].try_into().ok()?) as usize;
+        let data = png.get(at + 8..at + 8 + len)?;
+        match &head[4..] {
+            b"iTXt" => {
+                if let Some(text) = data.strip_prefix(MARK_KEYWORD).and_then(|rest| rest.strip_prefix(&MARK_FIELDS[..])) {
+                    return std::str::from_utf8(text).ok()?.split_once('\n');
+                }
+            }
+            b"IDAT" | b"IEND" => return None,
+            _ => {}
+        }
+        at += len + 12;
+    }
+    None
+}
+
+/// whether `image`, a playlist's image as the server sends it, is one of these covers, and whether it shows `name`.
+/// covers drawn before the mark are known by their art, which the title never reaches, and count as showing another
+/// name.
+pub fn drawn_cover(image: &[u8], name: &str) -> Option<DrawnCover> {
+    if let Some((style, title)) = read_mark(image) {
+        let style = COVER_STYLES.iter().find(|s| s.id == style)?.id;
+        return Some(DrawnCover { style, titled: title.trim() == name.trim() });
+    }
+    if !image.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let picture = image::load_from_memory_with_format(image, image::ImageFormat::Png).ok()?.into_rgba8();
+    let side = picture.width();
+    if side != picture.height() || side != COVER_EXPORT_PX {
+        return None;
+    }
+    let lower = picture.as_raw().len() / 2;
+    let style = COVER_STYLES.iter().find(|s| art(s.id, side).is_some_and(|(art, _)| same_pixels(&picture.as_raw()[lower..], &art.data()[lower..])))?.id;
+    Some(DrawnCover { style, titled: false })
+}
+
+/// the same opaque RGBA picture, allowing the rounding that differs between machines.
+fn same_pixels(a: &[u8], b: &[u8]) -> bool {
+    const OFF: u8 = 24;
+    let off = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| p[..3].iter().zip(&q[..3]).any(|(x, y)| x.abs_diff(*y) > OFF)).count();
+    a.len() == b.len() && off * 1000 <= a.len() / 4
 }
 
 #[cfg(test)]
@@ -408,6 +489,28 @@ mod tests {
         }));
         assert!(changed_below(0));
         assert!(!changed_below(size as usize / 2), "two lines at most");
+    }
+
+    #[test]
+    fn a_drawn_cover_names_its_style_and_title() {
+        let png = render_cover_png("moss", "Road Trip", 200).unwrap();
+        assert!(image::load_from_memory(&png).is_ok(), "still a valid PNG");
+        assert_eq!(drawn_cover(&png, " Road Trip "), Some(DrawnCover { style: "moss", titled: true }));
+        assert_eq!(drawn_cover(&png, "Night Drive"), Some(DrawnCover { style: "moss", titled: false }));
+    }
+
+    #[test]
+    fn a_cover_drawn_before_the_mark_is_known_by_its_art() {
+        let encode = |rgba: Vec<u8>| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let image = image::RgbaImage::from_raw(COVER_EXPORT_PX, COVER_EXPORT_PX, rgba).unwrap();
+            image::DynamicImage::ImageRgba8(image).to_rgb8().write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let unmarked = encode(render_cover_rgba("dusk", "Road Trip", COVER_EXPORT_PX).unwrap());
+        assert_eq!(drawn_cover(&unmarked, "Road Trip"), Some(DrawnCover { style: "dusk", titled: false }));
+        let photo = encode((0..COVER_EXPORT_PX * COVER_EXPORT_PX).flat_map(|i| [(i % 251) as u8, (i / 997 % 256) as u8, 60, 255]).collect());
+        assert_eq!(drawn_cover(&photo, "Road Trip"), None);
     }
 
     #[test]

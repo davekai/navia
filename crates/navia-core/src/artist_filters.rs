@@ -9,33 +9,25 @@ use serde::Deserialize;
 use crate::album_filters::album_genres;
 use crate::client::models::{ArtistRef, lenient_vec};
 use crate::client::{Album, Artist};
-use crate::song_filters::{ADDED, DAY_MS, FilterId, FilterKind, FilterOption, FilterSource, FilterSpec, FilterState, FilterValue, MatchContext, OptionLabel, PLAYS, list, n_};
+use crate::song_filters::{
+    ADDED, FilterId, FilterKind, FilterOption, FilterSource, FilterSpec, FilterState, FilterValue, LAST_PLAYED, MatchContext, Name, PLAYS, QUALITY, QuickRange, added_fits, counted, decades, fixed, list, n_, played_fits,
+    range_fits, tier_of, tiers_fit,
+};
 
 /// Every Artists filter, in chip order: the main set, then More Filters.
-pub const ARTIST_FILTERS: [FilterSpec; 7] = [
+pub const ARTIST_FILTERS: [FilterSpec; 9] = [
     list(FilterId::Genre, n_("Genre"), true, false, Some(n_("Find Genres"))),
     FilterSpec { id: FilterId::Favorite, label: n_("Favorites"), main: true, kind: FilterKind::Toggle },
     list(FilterId::Plays, n_("Plays"), true, true, None),
     FilterSpec { id: FilterId::Downloaded, label: n_("Downloaded"), main: true, kind: FilterKind::Toggle },
-    list(FilterId::Albums, n_("Albums"), false, false, None),
+    FilterSpec { id: FilterId::Year, label: n_("Year"), main: false, kind: FilterKind::Range { digits: 4 } },
     list(FilterId::Added, n_("Date Added"), false, true, None),
+    list(FilterId::LastPlayed, n_("Last Played"), false, true, None),
+    list(FilterId::Quality, n_("Quality"), false, false, None),
     list(FilterId::Role, n_("Role"), false, true, None),
 ];
 
-/// "1" is a number, not text to translate.
-const ALBUMS: [(&str, &str); 3] = [("1", "1"), ("few", n_("2 to 5")), ("many", n_("6 or More"))];
 const ROLES: [(&str, &str); 2] = [("albumartist", n_("Album Artist")), ("appears", n_("Appears On"))];
-
-fn album_range(key: &str) -> Option<(u32, u32)> {
-    match key {
-        "1" => Some((1, 1)),
-        "few" => Some((2, 5)),
-        "many" => Some((6, u32::MAX)),
-        _ => None,
-    }
-}
-
-type Name = u32;
 
 /// What the filters read about one artist.
 #[derive(Clone, Debug, Default)]
@@ -51,6 +43,12 @@ struct Facts {
     songs: u32,
     /// When their first album reached the server.
     first_added_ms: Option<u64>,
+    /// when a song of theirs was last played.
+    played_ms: Option<u64>,
+    /// the years of the albums they're credited on.
+    years: Box<[i32]>,
+    /// one bit for each quality among their songs.
+    tiers: u8,
     /// Whether they have any OpenSubsonic roles, and whether "albumartist" is one.
     has_roles: bool,
     album_artist: bool,
@@ -67,6 +65,11 @@ pub struct SongCredits {
     #[serde(deserialize_with = "lenient_vec")]
     pub album_artists: Vec<ArtistRef>,
     pub play_count: Option<i64>,
+    pub played: Option<String>,
+    pub suffix: Option<String>,
+    pub bit_rate: Option<i32>,
+    pub bit_depth: Option<i32>,
+    pub sampling_rate: Option<i32>,
 }
 
 /// An album as the index reads it.
@@ -74,6 +77,7 @@ pub struct SongCredits {
 struct AlbumFacts {
     genres: Vec<Name>,
     added_ms: Option<u64>,
+    year: Option<i32>,
     /// Its album artists (artist indexes).
     artists: Vec<u32>,
 }
@@ -149,7 +153,7 @@ impl ArtistFilterBuilder {
         for &artist in &artists {
             self.artist_albums[artist as usize].push(at);
         }
-        self.albums.insert(a.id.clone(), AlbumFacts { genres, added_ms: a.created.as_deref().and_then(crate::queue_sync::parse_iso8601_ms), artists });
+        self.albums.insert(a.id.clone(), AlbumFacts { genres, added_ms: a.created.as_deref().and_then(crate::queue_sync::parse_iso8601_ms), year: a.year.filter(|&y| y > 0), artists });
     }
 
     pub fn add_song(&mut self, rowid: u32, s: &SongCredits) {
@@ -174,9 +178,14 @@ impl ArtistFilterBuilder {
         }
         let album = s.album_id.as_deref().filter(|id| self.albums.contains_key(*id)).map(|id| self.album_index(id));
         let plays = s.play_count.unwrap_or(0).max(0);
+        let played = s.played.as_deref().and_then(crate::queue_sync::parse_iso8601_ms);
+        let tier = tier_of(s.suffix.as_deref(), s.bit_rate, s.bit_depth, s.sampling_rate);
         for &i in &credited {
-            self.index.artists[i as usize].plays += plays;
-            self.index.artists[i as usize].songs += 1;
+            let facts = &mut self.index.artists[i as usize];
+            facts.plays += plays;
+            facts.songs += 1;
+            facts.played_ms = facts.played_ms.max(played);
+            facts.tiers |= tier;
             if let Some(album) = album {
                 self.artist_albums[i as usize].push(album);
             }
@@ -189,6 +198,7 @@ impl ArtistFilterBuilder {
             albums.sort_unstable();
             albums.dedup();
             let mut genres: Vec<Name> = Vec::new();
+            let mut years: Vec<i32> = Vec::new();
             let mut first: Option<u64> = None;
             for &a in &albums {
                 let Some(facts) = self.albums.get(&self.album_list[a as usize]) else { continue };
@@ -197,6 +207,7 @@ impl ArtistFilterBuilder {
                         genres.push(g);
                     }
                 }
+                years.extend(facts.year.filter(|y| !years.contains(y)));
                 if let Some(at) = facts.added_ms {
                     first = Some(first.map_or(at, |f| f.min(at)));
                 }
@@ -205,6 +216,7 @@ impl ArtistFilterBuilder {
             f.albums = albums.len() as u32;
             f.genres = genres;
             f.first_added_ms = first;
+            f.years = years.into_boxed_slice();
         }
         self.index
     }
@@ -244,8 +256,10 @@ impl ArtistFilterIndex {
         let any = |f: &dyn Fn(&Facts) -> bool| self.artists.iter().any(f);
         match id {
             FilterId::Genre => any(&|a| !a.genres.is_empty()),
-            FilterId::Albums => any(&|a| a.albums > 0),
             FilterId::Added => any(&|a| a.first_added_ms.is_some()),
+            FilterId::Year => any(&|a| !a.years.is_empty()),
+            FilterId::LastPlayed => any(&|a| a.played_ms.is_some()),
+            FilterId::Quality => any(&|a| a.tiers != 0),
             FilterId::Role => any(&|a| a.has_roles),
             FilterId::Favorite => !self.favorites_off && !self.artists.is_empty(),
             FilterId::Plays | FilterId::Downloaded => !self.artists.is_empty(),
@@ -261,34 +275,20 @@ impl ArtistFilterIndex {
     /// A list filter's choices with their artist counts. Genres are sorted by count, and fixed choices keep their order
     /// with empty ones left out.
     pub fn options(&self, id: FilterId, now_ms: u64) -> Vec<FilterOption> {
-        let fixed = |list: &[(&'static str, &'static str)]| -> Vec<FilterOption> {
-            list.iter()
-                .map(|&(value, label)| {
-                    let count = self.artists.iter().filter(|a| fits(a, id, value, now_ms)).count() as u32;
-                    let label = if id == FilterId::Albums && value == "1" { OptionLabel::Text(label.to_owned()) } else { OptionLabel::Key(label) };
-                    FilterOption { value: value.to_owned(), label, count }
-                })
-                .filter(|o| o.count > 0)
-                .collect()
-        };
+        let fixed = |list| fixed(list, |value| self.artists.iter().filter(|a| fits(a, id, value, now_ms)).count());
         match id {
-            FilterId::Genre => {
-                let mut n: HashMap<Name, u32> = HashMap::new();
-                for a in &self.artists {
-                    for &g in &a.genres {
-                        *n.entry(g).or_default() += 1;
-                    }
-                }
-                let mut all: Vec<(Name, u32)> = n.into_iter().collect();
-                all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| self.names[a.0 as usize].to_lowercase().cmp(&self.names[b.0 as usize].to_lowercase())));
-                all.into_iter().map(|(g, count)| FilterOption { value: self.names[g as usize].clone(), label: OptionLabel::Text(self.names[g as usize].clone()), count }).collect()
-            }
+            FilterId::Genre => counted(&self.names, self.artists.iter().flat_map(|a| a.genres.iter().copied())),
             FilterId::Plays => fixed(&PLAYS),
-            FilterId::Albums => fixed(&ALBUMS),
             FilterId::Added => fixed(&ADDED),
+            FilterId::LastPlayed => fixed(&LAST_PLAYED),
+            FilterId::Quality => fixed(&QUALITY),
             FilterId::Role => fixed(&ROLES),
             _ => Vec::new(),
         }
+    }
+
+    pub fn quick_ranges(&self, id: FilterId) -> Vec<QuickRange> {
+        if id == FilterId::Year { decades(self.artists.iter().flat_map(|a| a.years.iter().copied())) } else { Vec::new() }
     }
 
     /// Ids of the artists every set filter fits. `ctx.downloaded` holds downloaded songs' row ids.
@@ -303,7 +303,8 @@ impl ArtistFilterIndex {
                     (FilterId::Downloaded, _) => with_downloads.contains(&(*i as u32)),
                     (FilterId::Genre, FilterValue::List(v)) => a.genres.iter().any(|&g| v.iter().any(|x| *x == self.names[g as usize])),
                     (_, FilterValue::List(v)) => v.iter().any(|choice| fits(a, id, choice, ctx.now_ms)),
-                    _ => true,
+                    (_, FilterValue::Range { from, to }) => range_fits(id, from, to, &a.years),
+                    (_, FilterValue::On) => true,
                 })
             })
             .map(|(_, a)| a.id.clone())
@@ -315,11 +316,9 @@ impl ArtistFilterIndex {
 fn fits(a: &Facts, id: FilterId, value: &str, now_ms: u64) -> bool {
     match id {
         FilterId::Plays => (value == "never") == (a.plays <= 0),
-        FilterId::Albums => album_range(value).is_some_and(|(lo, hi)| a.albums >= lo && a.albums <= hi),
-        FilterId::Added => {
-            let days: u64 = value.parse().unwrap_or(0);
-            a.first_added_ms.is_some_and(|at| now_ms.saturating_sub(at) <= days * DAY_MS)
-        }
+        FilterId::Added => added_fits(a.first_added_ms, value, now_ms),
+        FilterId::LastPlayed => played_fits(a.played_ms, value, now_ms),
+        FilterId::Quality => tiers_fit(a.tiers, value),
         FilterId::Role => a.has_roles && a.album_artist == (value == "albumartist"),
         _ => false,
     }
@@ -331,6 +330,9 @@ impl FilterSource for ArtistFilterIndex {
     }
     fn options(&self, id: FilterId, now_ms: u64) -> Vec<FilterOption> {
         ArtistFilterIndex::options(self, id, now_ms)
+    }
+    fn quick_ranges(&self, id: FilterId) -> Vec<QuickRange> {
+        ArtistFilterIndex::quick_ranges(self, id)
     }
 }
 
@@ -371,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn genres_albums_and_plays_come_from_credits() {
+    fn genres_plays_and_dates_come_from_credits() {
         let index = index();
         let none = HashSet::new();
         let ctx = MatchContext { downloaded: &none, now_ms: crate::queue_sync::parse_iso8601_ms("2026-01-10T00:00:00Z").unwrap() };
@@ -382,15 +384,37 @@ mod tests {
         let mut s = FilterState::default();
         s.toggle_choice(FilterId::Plays, "played");
         assert_eq!(ids(index.matching(&s, &ctx)), ["a"]);
-        let mut s = FilterState::default();
-        s.toggle_choice(FilterId::Albums, "few");
-        assert_eq!(ids(index.matching(&s, &ctx)), ["a"]);
-        s.toggle_choice(FilterId::Albums, "1");
-        assert_eq!(ids(index.matching(&s, &ctx)), ["a", "b"]);
         // a's oldest album is from 2020, b's only one is from 2026.
         let mut s = FilterState::default();
         s.toggle_choice(FilterId::Added, "30");
         assert_eq!(ids(index.matching(&s, &ctx)), ["b"]);
+    }
+
+    #[test]
+    fn years_last_played_and_quality_come_from_credits() {
+        let mut b = ArtistFilterBuilder::default();
+        b.add_artist(&artist("a", &["albumartist"], false));
+        b.add_artist(&artist("b", &["artist"], false));
+        for (id, year) in [("x", 1984), ("y", 2011)] {
+            b.add_album(&Album { year: Some(year), ..album(id, "a", &[], "2026-01-01T00:00:00Z") });
+        }
+        let played = |album: &str, artists: &[&str], at: &str, suffix: &str| SongCredits { played: Some(at.into()), suffix: Some(suffix.into()), ..song(album, artists, 1) };
+        b.add_song(1, &played("x", &["a"], "2024-01-01T00:00:00Z", "mp3"));
+        b.add_song(2, &played("y", &["a", "b"], "2026-01-01T00:00:00Z", "flac"));
+        let index = b.finish();
+        let none = HashSet::new();
+        let ctx = MatchContext { downloaded: &none, now_ms: crate::queue_sync::parse_iso8601_ms("2026-01-10T00:00:00Z").unwrap() };
+        let found = |id: FilterId, value: FilterValue| {
+            let mut s = FilterState::default();
+            s.set(id, Some(value));
+            ids(index.matching(&s, &ctx))
+        };
+        assert_eq!(found(FilterId::Year, FilterValue::Range { from: "1980".into(), to: "1989".into() }), ["a"], "b is only on the album from 2011");
+        assert_eq!(index.quick_ranges(FilterId::Year).iter().map(|q| q.label.as_str()).collect::<Vec<_>>(), ["2010s", "1980s"]);
+        assert_eq!(found(FilterId::LastPlayed, FilterValue::List(vec!["30".into()])), ["a", "b"]);
+        assert!(found(FilterId::LastPlayed, FilterValue::List(vec!["-365".into()])).is_empty(), "the newest play counts");
+        assert_eq!(found(FilterId::Quality, FilterValue::List(vec!["lossy".into()])), ["a"]);
+        assert_eq!(found(FilterId::Quality, FilterValue::List(vec!["lossless".into()])), ["a", "b"]);
     }
 
     #[test]
@@ -417,7 +441,7 @@ mod tests {
         let mut s = FilterState::default();
         s.toggle_choice(FilterId::Role, "appears");
         assert_eq!(ids(index.matching(&s, &ctx)), ["b"], "c has no roles, so neither choice fits it");
-        assert_eq!(index.available(), [FilterId::Genre, FilterId::Favorite, FilterId::Plays, FilterId::Downloaded, FilterId::Albums, FilterId::Added, FilterId::Role]);
+        assert_eq!(index.available(), [FilterId::Genre, FilterId::Favorite, FilterId::Plays, FilterId::Downloaded, FilterId::Added, FilterId::Role]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Artist Radio from Deezer with the server's radio as fallback and padding, against fakes of both.
+//! Artist Radio from Deezer with the server's radio as fallback, against fakes of both.
 
 mod common;
 
@@ -93,20 +93,25 @@ fn ids(radio: &navia_core::artist_radio::ArtistRadio) -> Vec<&str> {
     radio.songs.iter().map(|s| s.id.as_str()).collect()
 }
 
+/// the server's songs are all in, whatever of the artist's own the short station was filled with.
+fn has_the_servers(radio: &navia_core::artist_radio::ArtistRadio) {
+    assert!(["srv1", "alpha", "srv2"].iter().all(|id| ids(radio).contains(id)), "{:?}", ids(radio));
+}
+
 async fn deezer_paths(deezer: &MockServer) -> Vec<String> {
     deezer.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect()
 }
 
 #[tokio::test]
-async fn deezer_songs_come_first_matched_by_name_and_isrc_then_the_server_fills_in() {
+async fn a_short_deezer_station_is_filled_by_the_server_only_in_the_server_mode() {
     let s = setup().await;
-    // The Server Autoplay mode keeps this order, and the Navia mode spaces it below.
+    // the Server mode keeps this order, and the Navia mode spaces it below.
     navia_core::engine::set_mode(&s.library, navia_core::engine::AutoplayMode::Server).unwrap();
     let deezer = fast(&s.deezer);
     let radio = artist_radio(&s.server.read_only_client(), &s.library, &deezer, SEED, "Seed Band").await;
 
     // Each Deezer track matches its own way, Zeta is too far off in length and the stranger isn't in
-    // the library. Then comes the server's radio without its Alpha.
+    // the library. The server's radio follows without its Alpha.
     assert_eq!(ids(&radio), ["alpha", "beta", "gamma", "delta", "eps-long", "srv1", "srv2"]);
     assert_eq!(radio.from_deezer, 5);
     let DeezerUse::Used(used) = &radio.deezer else { panic!("{:?}", radio.deezer) };
@@ -125,13 +130,26 @@ async fn deezer_songs_come_first_matched_by_name_and_isrc_then_the_server_fills_
         assert!(!query.contains("tester") && !query.contains("127.0.0.1"), "{query}");
         assert!(request.headers.get("authorization").is_none() && request.headers.get("cookie").is_none());
     }
-    assert!(s.server.calls("getSimilarSongs2") == 1);
-    assert!(radio.songs.len() <= RADIO_LEN);
+    assert_eq!(s.server.calls("getSimilarSongs2"), 1);
 
-    // The Navia mode gives the same songs, spaced by artist and album.
+    // the Navia mode spaces it by artist and album, adds the artist's own Zeta and doesn't ask the server.
     navia_core::engine::set_mode(&s.library, navia_core::engine::AutoplayMode::Navia).unwrap();
     let spaced = artist_radio(&s.server.read_only_client(), &s.library, &deezer, SEED, "Seed Band").await;
-    assert_eq!(ids(&spaced), ["alpha", "gamma", "srv1", "eps-long", "delta", "srv2", "beta"]);
+    assert_eq!(ids(&spaced), ["alpha", "gamma", "beta", "delta", "eps-long", "zeta"]);
+    assert_eq!(s.server.calls("getSimilarSongs2"), 1);
+}
+
+#[tokio::test]
+async fn a_station_with_every_song_filtered_out_comes_from_the_server() {
+    let s = setup().await;
+    for song in ["alpha", "beta", "gamma", "delta", "eps-long"] {
+        s.library.dont_recommend(navia_core::library::not_recommended::NotRecommendedKind::Song, song).unwrap();
+    }
+    let radio = artist_radio(&s.server.read_only_client(), &s.library, &fast(&s.deezer), SEED, "Seed Band").await;
+    assert!(matches!(&radio.deezer, DeezerUse::Used(used) if used.songs.len() == 5));
+    let songs = ids(&radio);
+    assert!(songs.contains(&"srv1") && songs.contains(&"srv2") && !songs.contains(&"alpha"), "{songs:?}");
+    assert_eq!((radio.from_deezer, s.server.calls("getSimilarSongs2")), (0, 1));
 }
 
 #[tokio::test]
@@ -174,7 +192,7 @@ async fn a_failing_deezer_leaves_the_server_radio() {
     Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&s.deezer).await;
     let radio = artist_radio(&s.server.read_only_client(), &s.library, &fast(&s.deezer), SEED, "Seed Band").await;
     assert_eq!(radio.deezer, DeezerUse::Failed(DeezerError::Http(500)));
-    assert_eq!(ids(&radio), ["srv1", "alpha", "srv2"]);
+    has_the_servers(&radio);
     assert_eq!(radio.from_deezer, 0);
 }
 
@@ -185,7 +203,7 @@ async fn an_unreachable_deezer_leaves_the_server_radio() {
     let deezer = Deezer::new("http://127.0.0.1:9").with_timing(Duration::from_millis(1), Duration::from_secs(5));
     let radio = artist_radio(&s.server.read_only_client(), &s.library, &deezer, SEED, "Seed Band").await;
     assert!(matches!(radio.deezer, DeezerUse::Failed(DeezerError::Connection(_))), "{:?}", radio.deezer);
-    assert_eq!(ids(&radio), ["srv1", "alpha", "srv2"]);
+    has_the_servers(&radio);
 }
 
 #[tokio::test]
@@ -198,7 +216,7 @@ async fn a_slow_deezer_times_out_quickly() {
     let radio = artist_radio(&s.server.read_only_client(), &s.library, &deezer, SEED, "Seed Band").await;
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     assert_eq!(radio.deezer, DeezerUse::Failed(DeezerError::Timeout));
-    assert_eq!(ids(&radio), ["srv1", "alpha", "srv2"]);
+    has_the_servers(&radio);
 }
 
 #[tokio::test]
@@ -213,7 +231,7 @@ async fn the_quota_backs_off_without_asking_again() {
     let client = s.server.read_only_client();
     let first = artist_radio(&client, &s.library, &deezer, SEED, "Seed Band").await;
     assert_eq!(first.deezer, DeezerUse::Failed(DeezerError::Quota));
-    assert_eq!(ids(&first), ["srv1", "alpha", "srv2"]);
+    has_the_servers(&first);
     let second = artist_radio(&client, &s.library, &deezer, SEED, "Other Act").await;
     assert_eq!(second.deezer, DeezerUse::Failed(DeezerError::BackingOff));
     assert_eq!(deezer_paths(&s.deezer).await.len(), 1, "no request while backing off");
@@ -227,25 +245,42 @@ async fn an_artist_deezer_doesnt_know_leaves_the_server_radio() {
     let DeezerUse::Used(used) = &radio.deezer else { panic!("{:?}", radio.deezer) };
     assert!(!used.found_artist);
     assert_eq!(radio.from_deezer, 0);
-    assert_eq!(ids(&radio), ["srv1", "alpha", "srv2"]);
+    has_the_servers(&radio);
     assert!(!deezer_paths(&s.deezer).await.iter().any(|p| p.contains("/radio")));
 }
 
 #[tokio::test]
-async fn of_two_deezer_artists_with_the_name_the_one_the_library_has_wins() {
+async fn of_two_deezer_artists_with_the_name_the_one_with_the_librarys_isrc_wins_else_the_most_followed() {
     let s = setup().await;
     s.deezer.reset().await;
-    // Two "Seed Band"s, and the more popular one isn't the library's.
     Mock::given(method("GET")).and(path("/search/artist")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
         {"id": 50, "name": "Seed Band", "nb_fan": 9000},
-        {"id": 1, "name": "Seed Band", "nb_fan": 10}
+        {"id": 1, "name": "Seed Band", "nb_fan": 10},
+        {"id": 60, "name": "The Seed Band", "nb_fan": 90000}
     ]}))).mount(&s.deezer).await;
-    Mock::given(method("GET")).and(path("/artist/50/top")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [track(1, "Unknown Hit", "Seed Band", "X", 200)]}))).mount(&s.deezer).await;
-    Mock::given(method("GET")).and(path("/artist/1/top")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [track(9001, "Alpha", "Seed Band", "First", 201)]}))).mount(&s.deezer).await;
+    for id in [1, 50] {
+        Mock::given(method("GET")).and(path(format!("/artist/{id}/radio"))).respond_with(ResponseTemplate::new(200).set_body_json(radio_tracks())).mount(&s.deezer).await;
+    }
+    Mock::given(method("GET")).and(path("/track/isrc:USSEED000001")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 9001, "artist": {"id": 1, "name": "Seed Band"}}))).mount(&s.deezer).await;
+    let asked_radio = |paths: Vec<String>| {
+        let mut radios: Vec<String> = paths.into_iter().filter(|p| p.ends_with("/radio")).collect();
+        radios.dedup();
+        radios
+    };
+    artist_radio(&s.server.read_only_client(), &s.library, &fast(&s.deezer), SEED, "Seed Band").await;
+    assert_eq!(asked_radio(deezer_paths(&s.deezer).await), ["/artist/50/radio"], "the most followed, never \"The Seed Band\"");
+
+    let c = rusqlite::Connection::open(s.library.path()).unwrap();
+    c.execute("UPDATE song SET data = json_set(data, '$.isrc', json('[\"USSEED000001\"]')) WHERE id = 'alpha'", []).unwrap();
+    drop(c);
+    s.deezer.reset().await;
+    Mock::given(method("GET")).and(path("/search/artist")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": 50, "name": "Seed Band", "nb_fan": 9000}]}))).mount(&s.deezer).await;
+    Mock::given(method("GET")).and(path("/track/isrc:USSEED000001")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 9001, "artist": {"id": 1, "name": "Seed Band"}}))).mount(&s.deezer).await;
     Mock::given(method("GET")).and(path("/artist/1/radio")).respond_with(ResponseTemplate::new(200).set_body_json(radio_tracks())).mount(&s.deezer).await;
-    let radio = artist_radio(&s.server.read_only_client(), &s.library, &fast(&s.deezer), SEED, "Seed Band").await;
+    let fresh = fast(&s.deezer);
+    let radio = artist_radio(&s.server.read_only_client(), &s.library, &fresh, SEED, "Seed Band").await;
     assert!(radio.from_deezer >= 4, "{:?}", ids(&radio));
-    assert!(!deezer_paths(&s.deezer).await.iter().any(|p| p == "/artist/50/radio"));
+    assert_eq!(asked_radio(deezer_paths(&s.deezer).await), ["/artist/1/radio"], "the library's own recording says which");
 }
 
 #[tokio::test]

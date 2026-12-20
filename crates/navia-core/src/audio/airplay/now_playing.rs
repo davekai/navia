@@ -29,16 +29,6 @@ impl NowPlayingSource for ClientNowPlaying {
 
     fn artwork(&self, cover_id: &str) -> Option<Vec<u8>> {
         let handle = tokio::runtime::Handle::try_current().ok()?;
-        let url = self.client.cover_art_url(cover_id, Some(800)).ok()?;
-        handle.block_on(async {
-            let resp = self.client.fetch_file(self.client.fetch(&url).await.ok()?).await.ok()?.error_for_status().ok()?;
-            let content_type = crate::client::content_type(resp.headers());
-            let bytes = resp.bytes().await.ok()?;
-            if content_type.contains("json") {
-                self.client.error_document("getCoverArt", &content_type, &bytes);
-                return None;
-            }
-            Some(bytes.to_vec())
-        })
+        handle.block_on(self.client.cover_art_bytes(cover_id, Some(800))).ok()
     }
 }

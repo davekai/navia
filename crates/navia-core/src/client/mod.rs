@@ -3,12 +3,14 @@
 //! Reads share one path with limited retries. Writes go through another that checks
 //! [`WritePolicy`] first, so a [`WritePolicy::ReadOnly`] client can't change the server.
 
+pub mod account_id;
 mod auth;
 pub mod events;
 mod form;
 mod login;
 pub mod models;
 pub mod native;
+pub(crate) mod new_ids;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,19 +82,14 @@ pub const APP_DISPLAY_NAME: &str = "Navia";
 /// MPRIS's DesktopEntry. `APP_ID` in packaging/app.env must match; build-release.sh checks.
 pub const APP_ID: &str = "com.davekai.Navia";
 
-/// A client name without the listen-along marks Navia appends while sharing.
-fn bare_client_name(name: &str) -> &str {
-    name.trim_end_matches(crate::listen_along::MARKS).trim()
-}
-
-/// Whether a client name is Navia's, in any casing and with or without the listen-along marks.
+/// whether a client name is Navia's, in any casing.
 pub fn is_navia_client(name: &str) -> bool {
-    bare_client_name(name).eq_ignore_ascii_case(CLIENT_NAME)
+    name.trim().eq_ignore_ascii_case(CLIENT_NAME)
 }
 
-/// A client name for display: "Navia" for any form of Navia's own, others without the mark.
+/// a client name for display: "Navia" for any form of Navia's own.
 pub fn client_display_name(name: &str) -> String {
-    if is_navia_client(name) { APP_DISPLAY_NAME.to_string() } else { bare_client_name(name).to_string() }
+    if is_navia_client(name) { APP_DISPLAY_NAME.to_string() } else { name.trim().to_string() }
 }
 
 static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -115,6 +112,17 @@ pub const fn platform_name() -> &'static str {
     } else {
         "Unix"
     }
+}
+
+/// a client for one kind of request, with the app's user agent and kept-alive connections.
+pub(crate) fn http_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    keep_alive(reqwest::Client::builder()).timeout(timeout).user_agent(user_agent()).build()
+}
+
+/// a client for a public service (Deezer, Apple Music's catalog), with the app's user agent and no login. build it at first use,
+/// so the app's version is set by then (`set_app_version`).
+pub(crate) fn public_http(connect_timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder().user_agent(user_agent()).connect_timeout(connect_timeout).build().unwrap_or_default()
 }
 
 /// The User-Agent for every request, such as "Navia/0.1.0 (Linux)". Navidrome keys players on
@@ -216,12 +224,14 @@ struct Inner {
     config: ClientConfig,
     /// Starts from `ClientConfig::write_policy` and can change while the app runs.
     writes_allowed: AtomicBool,
-    /// Whether playback reports go out under the share-marked client name.
+    /// whether playback reports say that this Navia shares.
     sharing: AtomicBool,
     /// While sharing, whether listeners may control this player.
     control: AtomicBool,
     following: AtomicBool,
     queued: AtomicBool,
+    /// how listen-along hears about changes and carries its flags, shared by every copy.
+    listen: Arc<crate::listen_channel::ListenChannel>,
     /// Navidrome's native API session, kept so pages that read it don't log in on every visit,
     /// and shared with the copies made by [`Client::copy_with_policy`].
     native: Arc<native::NativeShared>,
@@ -230,11 +240,17 @@ struct Inner {
     public_config: std::sync::Mutex<Option<Option<Arc<Value>>>>,
     offline: OfflineSwitch,
     form: FormPost,
+    ids: new_ids::ServerIds,
 }
 
 impl Client {
     pub fn new(config: ClientConfig) -> Result<Self> {
-        Self::with_native(config, Default::default(), OfflineSwitch::default(), None)
+        Self::with_native(config, Default::default(), OfflineSwitch::default(), None, Default::default(), Default::default())
+    }
+
+    /// a client for the same login that goes on with this one's native session, so it doesn't log in again.
+    pub fn continued(&self, config: ClientConfig) -> Result<Self> {
+        Self::with_native(config, self.inner.native.clone(), OfflineSwitch::default(), None, Default::default(), Default::default())
     }
 
     /// a copy for the same account with its own write policy and playback marks, sharing this
@@ -242,17 +258,17 @@ impl Client {
     pub fn copy_with_policy(&self, policy: WritePolicy) -> Result<Self> {
         let mut config = self.config().clone();
         config.write_policy = policy;
-        Self::with_native(config, self.inner.native.clone(), self.inner.offline.clone(), Some(self.inner.form.clone()))
+        Self::with_native(config, self.inner.native.clone(), self.inner.offline.clone(), Some(self.inner.form.clone()), self.inner.listen.clone(), self.inner.ids.clone())
     }
 
-    fn with_native(config: ClientConfig, native: Arc<native::NativeShared>, offline: OfflineSwitch, form: Option<FormPost>) -> Result<Self> {
+    fn with_native(config: ClientConfig, native: Arc<native::NativeShared>, offline: OfflineSwitch, form: Option<FormPost>, listen: Arc<crate::listen_channel::ListenChannel>, ids: new_ids::ServerIds) -> Result<Self> {
         let http = keep_alive(reqwest::Client::builder()).timeout(config.timeout).user_agent(user_agent()).build()?;
         let mut base = config.base_url.trim_end_matches('/').to_string();
         base.push_str("/rest/");
         let rest_base = Url::parse(&base).map_err(|e| Error::InvalidUrl(e.to_string()))?;
         let writes_allowed = AtomicBool::new(config.write_policy == WritePolicy::Allowed);
         let form = form.unwrap_or_else(|| FormPost::new(rest_base.to_string(), offline.clone()));
-        Ok(Self { inner: Arc::new(Inner { http, rest_base, config, writes_allowed, sharing: AtomicBool::new(false), control: AtomicBool::new(false), following: AtomicBool::new(false), queued: AtomicBool::new(false), native, public_config: Default::default(), offline, form }) })
+        Ok(Self { inner: Arc::new(Inner { http, rest_base, config, writes_allowed, sharing: AtomicBool::new(false), control: AtomicBool::new(false), following: AtomicBool::new(false), queued: AtomicBool::new(false), listen, native, public_config: Default::default(), offline, form, ids }) })
     }
 
     /// turns the offline switch on or off for this client and every copy of it.
@@ -328,8 +344,7 @@ impl Client {
         self.inner.writes_allowed.store(policy == WritePolicy::Allowed, Ordering::Release);
     }
 
-    /// Marks playback reports as shared, for every copy of this client. Only the client name
-    /// changes, the reports go out either way.
+    /// whether the rate playback reports carry says that this Navia shares. the reports go out either way.
     pub fn set_sharing(&self, on: bool) {
         self.inner.sharing.store(on, Ordering::Release);
     }
@@ -339,42 +354,31 @@ impl Client {
     }
 
     /// "Let listeners control playback", whether this player follows someone now, and whether it
-    /// has a song queued for the listening session: the reports' client name says so to the other
-    /// side (only while sharing).
-    pub fn set_listen_marks(&self, control: bool, following: bool, queued: bool) {
+    /// has a song queued for the listening session: the reports' rate says so to the other side,
+    /// only while sharing.
+    pub fn set_listen_flags(&self, control: bool, following: bool, queued: bool) {
         self.inner.control.store(control, Ordering::Release);
         self.inner.following.store(following, Ordering::Release);
         self.inner.queued.store(queued, Ordering::Release);
     }
 
-    /// The client name playback reports carry, with the listen-along marks that apply.
-    pub fn report_client_name(&self) -> String {
-        use crate::listen_along::{CONTROL_MARK, FOLLOW_MARK, QUEUE_MARK, SHARE_MARK};
-        let mut name = self.inner.config.client_name.clone();
-        if self.sharing() {
-            name.push(SHARE_MARK);
-            if self.inner.control.load(Ordering::Acquire) {
-                name.push(CONTROL_MARK);
-            }
-            if self.inner.following.load(Ordering::Acquire) {
-                name.push(FOLLOW_MARK);
-            }
-            if self.inner.queued.load(Ordering::Acquire) {
-                name.push(QUEUE_MARK);
-            }
-        }
-        name
+    pub fn listen_channel(&self) -> &Arc<crate::listen_channel::ListenChannel> {
+        &self.inner.listen
+    }
+
+    fn listen_flags(&self) -> crate::listen_channel::Flags {
+        crate::listen_channel::Flags { control: self.inner.control.load(Ordering::Acquire), following: self.inner.following.load(Ordering::Acquire), queued: self.inner.queued.load(Ordering::Acquire) }
+    }
+
+    /// the `playbackRate` reports carry: the flags while sharing, else a plain 1.
+    pub fn report_rate(&self) -> f64 {
+        if self.sharing() { crate::listen_channel::pack_rate(1.0, self.listen_flags()) } else { 1.0 }
     }
 
     /// full URL for an endpoint with every parameter, credentials included, in the query. never
     /// log it. requests Navia sends go through [`FormPost`]; only a URL handed to something
     /// outside Navia is fetched as it is.
     fn endpoint_url(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Url> {
-        self.endpoint_url_as(endpoint, params, &self.inner.config.client_name)
-    }
-
-    /// [`Self::endpoint_url`] with another client name (`c`).
-    fn endpoint_url_as(&self, endpoint: &str, params: &[(&str, String)], client_name: &str) -> Result<Url> {
         self.inner.offline.check()?;
         self.inner.form.check_login(endpoint)?;
         let cfg = &self.inner.config;
@@ -390,26 +394,22 @@ impl Client {
             q.append_pair("t", &token);
             q.append_pair("s", &salt);
             q.append_pair("v", API_VERSION);
-            q.append_pair("c", client_name);
+            q.append_pair("c", &cfg.client_name);
             q.append_pair("f", "json");
             for (k, v) in params {
-                q.append_pair(k, v);
+                q.append_pair(k, &self.inner.ids.outgoing(k, v));
             }
         }
         Ok(url)
     }
 
     async fn request(&self, endpoint: &'static str, params: &[(&str, String)]) -> Result<Value> {
-        self.request_as(endpoint, params, &self.inner.config.client_name).await
-    }
-
-    async fn request_as(&self, endpoint: &'static str, params: &[(&str, String)], client_name: &str) -> Result<Value> {
-        self.request_marked(endpoint, params, client_name, false).await
+        self.request_marked(endpoint, params, false).await
     }
 
     /// `own`: a change of this client's, which the server then leaves out of the live events it sends back here.
-    async fn request_marked(&self, endpoint: &'static str, params: &[(&str, String)], client_name: &str, own: bool) -> Result<Value> {
-        let url = self.endpoint_url_as(endpoint, params, client_name)?;
+    async fn request_marked(&self, endpoint: &'static str, params: &[(&str, String)], own: bool) -> Result<Value> {
+        let url = self.endpoint_url(endpoint, params)?;
         let mut request = self.fetch(url.as_str()).await?;
         if own {
             request = request.header(events::CLIENT_ID_HEADER, events::instance_id());
@@ -424,8 +424,15 @@ impl Client {
             parse_envelope(endpoint, &body)
         }
         .await;
-        self.inner.form.settle(login::Verdict::of(&result));
+        self.heard(&result);
         result
+    }
+
+    fn heard(&self, answer: &Result<Value>) {
+        self.inner.form.settle(login::Verdict::of(answer));
+        if let Ok(answer) = answer {
+            self.inner.ids.heard(answer);
+        }
     }
 
     /// A read. Retries transient failures with a short backoff.
@@ -451,15 +458,7 @@ impl Client {
         if self.write_policy() == WritePolicy::ReadOnly {
             return Err(Error::WritesDisabled { endpoint: endpoint.to_string() });
         }
-        self.request_marked(endpoint, params, &self.inner.config.client_name, true).await
-    }
-
-    /// A playback report: a write under [`Self::report_client_name`].
-    async fn write_report(&self, endpoint: &'static str, params: &[(&str, String)]) -> Result<Value> {
-        if self.write_policy() == WritePolicy::ReadOnly {
-            return Err(Error::WritesDisabled { endpoint: endpoint.to_string() });
-        }
-        self.request_as(endpoint, params, &self.report_client_name()).await
+        self.request_marked(endpoint, params, true).await
     }
 
     /// A write sent as a POST form, for parameter lists too long for a URL. Auth stays in the URL.
@@ -473,7 +472,7 @@ impl Client {
         let body = {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in params {
-                form.append_pair(k, v);
+                form.append_pair(k, &self.inner.ids.outgoing(k, v));
             }
             form.finish()
         };
@@ -488,7 +487,7 @@ impl Client {
             parse_envelope(endpoint, &bytes)
         }
         .await;
-        self.inner.form.settle(login::Verdict::of(&result));
+        self.heard(&result);
         result
     }
 
@@ -917,6 +916,22 @@ impl Client {
         Ok(self.endpoint_url("getCoverArt", &params)?.to_string())
     }
 
+    /// a cover's bytes as the server sends them, `None` size for the original.
+    pub(crate) async fn cover_art_bytes(&self, cover_art_id: &str, size: Option<u32>) -> Result<Vec<u8>> {
+        let url = self.cover_art_url(cover_art_id, size)?;
+        let reply = self.fetch_file(self.fetch(&url).await?).await?;
+        let status = reply.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus { status: status.as_u16(), endpoint: "getCoverArt".to_string() });
+        }
+        let content_type = form::content_type(reply.headers());
+        let bytes = reply.bytes().await?;
+        if content_type.contains("json") {
+            return Err(self.error_document("getCoverArt", &content_type, &bytes).unwrap_or_else(|| Error::HttpStatus { status: status.as_u16(), endpoint: "getCoverArt".to_string() }));
+        }
+        Ok(bytes.to_vec())
+    }
+
     /// `getTranscodeDecision` URL (POST, extension `transcoding`).
     pub fn transcode_decision_url(&self, id: &str) -> Result<String> {
         Ok(self.endpoint_url("getTranscodeDecision", &[("mediaId", id.to_string()), ("mediaType", "song".to_string())])?.to_string())
@@ -956,8 +971,7 @@ impl Client {
         if let Some(t) = time_ms {
             params.push(("time", t.to_string()));
         }
-        // A now-playing report carries the share mark while sharing.
-        if submission { self.write("scrobble", &params).await } else { self.write_report("scrobble", &params).await }.map(|_| ())
+        self.write("scrobble", &params).await.map(|_| ())
     }
 
     /// `star`: add to the signed-in user's favorites.
@@ -1058,23 +1072,26 @@ impl Client {
     /// `reportPlayback` for the server's now-playing view. Always sent with `ignoreScrobble=true`
     /// because plays are counted through `scrobble`.
     pub async fn report_playback(&self, id: &str, state: PlaybackState, position_ms: u64) -> Result<()> {
-        self.report_playback_as(&self.report_client_name(), id, state, position_ms).await
-    }
-
-    /// [`Self::report_playback`] under a given client name: an earlier one, to end its session.
-    pub async fn report_playback_as(&self, client_name: &str, id: &str, state: PlaybackState, position_ms: u64) -> Result<()> {
+        let rate = self.report_rate();
         let params = [
             ("mediaId", id.to_string()),
             ("mediaType", "song".to_string()),
             ("positionMs", position_ms.to_string()),
             ("state", state.as_str().to_string()),
-            ("playbackRate", "1.0".to_string()),
+            ("playbackRate", crate::listen_channel::rate_text(rate)),
             ("ignoreScrobble", "true".to_string()),
         ];
         if self.write_policy() == WritePolicy::ReadOnly {
             return Err(Error::WritesDisabled { endpoint: "reportPlayback".to_string() });
         }
-        self.request_as("reportPlayback", &params, client_name).await.map(|_| ())
+        let listen = &self.inner.listen;
+        listen.report_sent();
+        if let Err(e) = self.request("reportPlayback", &params).await {
+            listen.report_failed();
+            return Err(e);
+        }
+        listen.note_report(rate, state);
+        Ok(())
     }
 }
 
@@ -1128,13 +1145,12 @@ pub(crate) fn server_info(response: &Value) -> ServerInfo {
 #[cfg(test)]
 mod display_name_tests {
     use super::{CLIENT_NAME, client_display_name, is_navia_client, user_agent};
-    use crate::listen_along::{CONTROL_MARK, FOLLOW_MARK, SHARE_MARK};
 
-    /// "Navia" and "navia", in any casing and with any marks, are Navia. Look-alikes aren't.
+    /// "Navia" and "navia", in any casing, are Navia. look-alikes aren't.
     #[test]
     fn navia_is_recognized_in_any_casing() {
         assert_eq!(CLIENT_NAME, "Navia");
-        for name in ["Navia", "navia", "NAVIA", " Navia ", "navia\u{200B}", &format!("Navia{SHARE_MARK}{CONTROL_MARK}{FOLLOW_MARK}"), &format!("navia{SHARE_MARK}{FOLLOW_MARK}")] {
+        for name in ["Navia", "navia", "NAVIA", " Navia "] {
             assert!(is_navia_client(name), "{name:?}");
             assert_eq!(client_display_name(name), "Navia");
         }
@@ -1153,10 +1169,8 @@ mod display_name_tests {
     #[test]
     fn navia_reads_as_navia() {
         assert_eq!(client_display_name("navia"), "Navia");
-        assert_eq!(client_display_name("NAVIA\u{200B}"), "Navia");
         assert_eq!(client_display_name(" Navia "), "Navia");
         assert_eq!(client_display_name("other-client"), "other-client");
-        assert_eq!(client_display_name("Phone\u{200B}"), "Phone");
         assert_eq!(client_display_name("navia-fork"), "navia-fork");
         assert_eq!(client_display_name(""), "");
     }

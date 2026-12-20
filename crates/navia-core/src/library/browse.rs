@@ -5,11 +5,10 @@ use rusqlite::params_from_iter;
 use rusqlite::types::Value;
 
 use super::{Library, PERFORMER_SQL};
-use super::rows::SongOrder;
 use super::text::fts_query;
 use crate::client::{Album, Artist};
 use crate::error::{Error, Result};
-use crate::song_filters::{FilterId, FilterState, FilterValue};
+use crate::song_filters::FilterState;
 
 /// The order of an album list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +34,7 @@ impl AlbumOrder {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlbumList {
     pub rowids: Vec<u32>,
+    pub ids: Vec<String>,
     pub total_songs: u64,
 }
 
@@ -57,83 +57,38 @@ pub struct GenreCount {
     pub songs: u64,
 }
 
-const GENRE_MATCH_SONG: &str = "(json_extract(s.data, '$.genre') = ? OR EXISTS (SELECT 1 FROM json_each(s.data, '$.genres') g WHERE json_extract(g.value, '$.name') = ?))";
-const GENRE_MATCH_ALBUM: &str = "(json_extract(a.data, '$.genre') = ? OR EXISTS (SELECT 1 FROM json_each(a.data, '$.genres') g WHERE json_extract(g.value, '$.name') = ?))";
-
 fn parse<T: serde::de::DeserializeOwned>(data: &str) -> Result<T> {
     serde_json::from_str(data).map_err(|e| Error::Sync(e.to_string()))
 }
 
 impl Library {
-    /// Song row ids in order, narrowed by a search string, a genre or favorites when given.
-    pub fn song_order_filtered(&self, order: SongOrder, query: Option<&str>, genre: Option<&str>, starred_only: bool) -> Result<Vec<u32>> {
-        let fts = query.filter(|q| !q.trim().is_empty()).and_then(fts_query);
-        let genre = genre.filter(|g| !g.is_empty());
-        let mut sql = String::from("SELECT s.rowid FROM ");
-        let mut values: Vec<Value> = Vec::new();
-        sql.push_str(if fts.is_some() { "fts_song f JOIN song s ON s.rowid = f.rowid WHERE fts_song MATCH ?" } else { "song s WHERE 1" });
-        if let Some(fts) = &fts {
-            values.push(Value::Text(fts.clone()));
-        }
-        if let Some(genre) = genre {
-            sql.push_str(" AND ");
-            sql.push_str(GENRE_MATCH_SONG);
-            values.push(Value::Text(genre.to_string()));
-            values.push(Value::Text(genre.to_string()));
-        }
-        if starred_only {
-            sql.push_str(" AND s.starred IS NOT NULL");
-        }
-        sql.push_str(" ORDER BY ");
-        sql.push_str(order.clause());
-        self.read(|c| {
-            let mut st = c.prepare_cached(&sql)?;
-            let rows = st.query_map(params_from_iter(values.iter()), |r| r.get::<_, i64>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row? as u32);
-            }
-            Ok(out)
-        })
-    }
 
     pub fn album_order(&self, order: AlbumOrder, query: Option<&str>, filters: &FilterState, artist_id: Option<&str>) -> Result<AlbumList> {
         let fts = query.filter(|q| !q.trim().is_empty()).and_then(fts_query);
-        let genres: Vec<&String> = match filters.get(FilterId::Genre) {
-            Some(FilterValue::List(picked)) => picked.iter().filter(|g| !g.is_empty()).collect(),
-            _ => Vec::new(),
-        };
-        let mut sql = String::from("SELECT a.rowid, coalesce(json_extract(a.data, '$.songCount'), 0) FROM ");
+        let keep = if filters.is_empty() { None } else { Some(self.albums_fitting(filters, crate::lanyard::now_ms())?) };
+        let mut sql = String::from("SELECT a.rowid, coalesce(json_extract(a.data, '$.songCount'), 0), a.id FROM ");
         let mut values: Vec<Value> = Vec::new();
         sql.push_str(if fts.is_some() { "fts_album f JOIN album a ON a.rowid = f.rowid WHERE fts_album MATCH ?" } else { "album a WHERE 1" });
         if let Some(fts) = &fts {
             values.push(Value::Text(fts.clone()));
         }
-        if !genres.is_empty() {
-            sql.push_str(" AND (");
-            sql.push_str(&vec![GENRE_MATCH_ALBUM; genres.len()].join(" OR "));
-            sql.push(')');
-            for genre in genres {
-                values.push(Value::Text(genre.clone()));
-                values.push(Value::Text(genre.clone()));
-            }
-        }
         if let Some(artist) = artist_id {
             sql.push_str(" AND a.artist_id = ?");
             values.push(Value::Text(artist.to_string()));
-        }
-        if filters.is_set(FilterId::Favorite) {
-            sql.push_str(" AND a.starred IS NOT NULL");
         }
         sql.push_str(" ORDER BY ");
         sql.push_str(order.clause());
         self.read(|c| {
             let mut st = c.prepare_cached(&sql)?;
-            let rows = st.query_map(params_from_iter(values.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            let rows = st.query_map(params_from_iter(values.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
             let mut out = AlbumList::default();
             for row in rows {
-                let (rowid, songs) = row?;
+                let (rowid, songs, id) = row?;
+                if keep.as_ref().is_some_and(|keep| !keep.contains(&(rowid as u32))) {
+                    continue;
+                }
                 out.rowids.push(rowid as u32);
+                out.ids.push(id);
                 out.total_songs += songs.max(0) as u64;
             }
             Ok(out)
@@ -208,20 +163,6 @@ impl Library {
         })
     }
 
-    /// Albums played at least `min_plays` times but not since `played_before` (ISO 8601), the
-    /// longest forgotten first.
-    pub fn forgotten_albums(&self, min_plays: u32, played_before: &str, limit: u32) -> Result<Vec<Album>> {
-        self.read(|c| {
-            let mut st = c.prepare_cached("SELECT data FROM album WHERE play_count >= ?1 AND played IS NOT NULL AND played < ?2 ORDER BY played LIMIT ?3")?;
-            let rows = st.query_map(rusqlite::params![min_plays, played_before, limit], |r| r.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(parse(&row?)?);
-            }
-            Ok(out)
-        })
-    }
-
     /// The least-played albums of the artists played most lately. Unplayed artists never count
     /// as top artists.
     pub fn deep_cuts(&self, top_artists: u32, limit: u32) -> Result<Vec<Album>> {
@@ -277,6 +218,7 @@ mod tests {
     use super::*;
     use crate::client::{MusicFolder, NamedRef, Song};
     use crate::library::{LibraryConfig, StarTable};
+    use crate::song_filters::{FilterId, FilterValue};
 
     fn album(id: &str, name: &str, artist: &str, plays: i64, created: &str) -> Album {
         Album { id: id.into(), name: name.into(), artist: Some(artist.into()), artist_id: Some(artist.to_lowercase()), song_count: Some(10), play_count: Some(plays), created: Some(created.into()), genres: vec![NamedRef { name: "Rock".into() }], ..Default::default() }
@@ -338,10 +280,25 @@ mod tests {
     }
 
     #[test]
+    fn album_order_follows_songs_and_downloads() {
+        let (_d, lib) = setup();
+        let ids = |filters: &FilterState| lib.album_order(AlbumOrder::Name, None, filters, None).unwrap().ids;
+        let mut downloaded = none();
+        downloaded.set(FilterId::Downloaded, Some(FilterValue::On));
+        assert!(ids(&downloaded).is_empty());
+        lib.download_record_as("s2", "s2.flac", 1, None).unwrap();
+        assert_eq!(ids(&downloaded), ["a"]);
+        let cur = lib.begin_sync("1", None, false).unwrap();
+        lib.apply_songs("1", &cur, 1, &[Song { id: "s4".into(), title: "Four".into(), album_id: Some("b".into()), suffix: Some("mp3".into()), ..Default::default() }]).unwrap();
+        let mut lossy = none();
+        lossy.toggle_choice(FilterId::Quality, "lossy");
+        assert_eq!(ids(&lossy), ["b"], "read from the songs, which the page's own index hasn't done yet");
+    }
+
+    #[test]
     fn genre_counts_and_order() {
         let (_d, lib) = setup();
         assert_eq!(lib.genre_counts().unwrap(), vec![GenreCount { name: "Rock".into(), songs: 2 }, GenreCount { name: "Jazz".into(), songs: 1 }]);
-        assert_eq!(lib.song_order_filtered(SongOrder::Title, None, Some("Rock"), false).unwrap().len(), 2);
     }
 
     #[test]

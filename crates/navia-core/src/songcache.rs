@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -87,7 +87,7 @@ pub enum StoreOutcome {
     Failed(String),
 }
 
-type SpaceProbe = Box<dyn Fn(&Path) -> Option<(u64, u64)> + Send + Sync>;
+pub(crate) type SpaceProbe = Box<dyn Fn(&Path) -> Option<(u64, u64)> + Send + Sync>;
 
 /// The cache for one account.
 pub struct SongCache {
@@ -111,9 +111,7 @@ impl std::fmt::Debug for SongCache {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
+use crate::dates::now_ms;
 
 fn mtime_ns(meta: &fs::Metadata) -> i64 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64)
@@ -586,7 +584,7 @@ fn check_audio(path: &Path, entry: &NewEntry) -> std::result::Result<(), String>
 
 /// Free and total bytes on the disk holding `path`.
 #[cfg(unix)]
-fn disk_space(path: &Path) -> Option<(u64, u64)> {
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` only writes into the struct it's given, and the path is NUL-terminated.
@@ -598,9 +596,20 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
     Some((stat.f_bavail as u64 * unit, stat.f_blocks as u64 * unit))
 }
 
+/// free and total bytes on the disk holding `path`.
+#[cfg(windows)]
+pub(crate) fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: the path is NUL-terminated and the call only writes the two counters it's given.
+    unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(windows::core::PCWSTR(wide.as_ptr()), Some(&raw mut free), Some(&raw mut total), None) }.ok()?;
+    Some((free, total))
+}
+
 /// Not measured here. A full disk shows up as a failed write, which pauses caching the same way.
-#[cfg(not(unix))]
-fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -709,7 +718,7 @@ mod tests {
         fs::write(&flipped, data).unwrap();
         // Same length, new content. The write moved its time, so the content is checked.
         let f = fs::File::options().write(true).open(&flipped).unwrap();
-        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         assert!(cache.lookup("cut", Quality::Original, 0).is_none());
         assert!(cache.lookup("flipped", Quality::Original, 0).is_none());
         assert!(!cut.exists() && !flipped.exists());

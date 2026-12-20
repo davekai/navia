@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use super::SourceTrack;
 use super::version::{Cut, Version};
 use crate::client::Song;
-use crate::lanyard::matching::{album_key, bare_title, key, names};
+use crate::lanyard::matching::{album_key, bare_title, key, names, song_artists};
 use crate::library::Library;
 
 /// seconds: the window every match must fit, a percentage of long songs.
@@ -41,7 +41,6 @@ const SAME_ALBUM_S: f64 = 2.0;
 const SEARCH_LIMIT: u32 = 60;
 /// candidates offered for an unsure match.
 pub const CANDIDATES: usize = 3;
-const VARIOUS_ARTISTS: &str = "various artists";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Confidence {
@@ -124,18 +123,6 @@ impl Wanted {
 }
 
 /// a library song's artists, first credited first.
-fn song_artists(song: &Song) -> Vec<String> {
-    let mut out: Vec<String> = song.artists.iter().map(|a| key(&a.name)).filter(|a| !a.is_empty()).collect();
-    for credit in [song.display_artist.as_deref(), song.artist.as_deref()].into_iter().flatten() {
-        for n in names(credit) {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-    }
-    out
-}
-
 fn window(d: f64, seconds: f64, share: f64) -> f64 {
     seconds.max(d * share)
 }
@@ -219,7 +206,7 @@ impl Albums {
             return *known;
         }
         let found = db.album(id).ok().flatten().is_some_and(|a| {
-            a.is_compilation == Some(true) || a.release_types.iter().any(|t| t.eq_ignore_ascii_case("compilation")) || a.artist.as_deref().is_some_and(|ar| key(ar) == VARIOUS_ARTISTS)
+            a.is_compilation == Some(true) || a.release_types.iter().any(|t| t.eq_ignore_ascii_case("compilation")) || a.artist.as_deref().is_some_and(crate::library::discography::is_various_artists)
         });
         self.compilation.insert(id.to_string(), found);
         found

@@ -19,6 +19,8 @@ pub struct BaseEntry {
     pub isrc: Option<String>,
     /// a dimmed row removed in Navia, to be removed on the source at the next sync.
     pub hidden: bool,
+    /// the server hid the song at the last sync, as its file was missing.
+    pub away: bool,
 }
 
 impl BaseEntry {
@@ -72,7 +74,7 @@ pub fn set_two_way(db: &Library, playlist_id: &str, on: bool) -> crate::Result<(
 
 pub fn base(db: &Library, playlist_id: &str) -> Vec<BaseEntry> {
     db.read(|c| {
-        let mut st = c.prepare_cached("SELECT remote_id, song_id, title, artists, album, duration_ms, isrc, hidden FROM playlist_sync_base WHERE playlist_id = ?1 ORDER BY position")?;
+        let mut st = c.prepare_cached("SELECT remote_id, song_id, title, artists, album, duration_ms, isrc, hidden, away FROM playlist_sync_base WHERE playlist_id = ?1 ORDER BY position")?;
         let rows = st.query_map([playlist_id], |r| {
             let artists: String = r.get(3)?;
             Ok(BaseEntry {
@@ -84,6 +86,7 @@ pub fn base(db: &Library, playlist_id: &str) -> Vec<BaseEntry> {
                 duration_ms: r.get(5)?,
                 isrc: r.get(6)?,
                 hidden: r.get(7)?,
+                away: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -96,10 +99,10 @@ pub fn base(db: &Library, playlist_id: &str) -> Vec<BaseEntry> {
 pub fn store_base(db: &Library, playlist_id: &str, entries: &[BaseEntry]) -> crate::Result<()> {
     db.write_quiet(|tx| {
         tx.execute("DELETE FROM playlist_sync_base WHERE playlist_id = ?1", [playlist_id])?;
-        let mut st = tx.prepare_cached("INSERT INTO playlist_sync_base(playlist_id, position, remote_id, song_id, title, artists, album, duration_ms, isrc, hidden) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
+        let mut st = tx.prepare_cached("INSERT INTO playlist_sync_base(playlist_id, position, remote_id, song_id, title, artists, album, duration_ms, isrc, hidden, away) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?;
         for (i, e) in entries.iter().enumerate() {
             let artists = e.artists.join(&ARTIST_SEP.to_string());
-            st.execute(params![playlist_id, i as i64, e.remote_id, e.song_id, e.title, artists, e.album, e.duration_ms, e.isrc, e.hidden])?;
+            st.execute(params![playlist_id, i as i64, e.remote_id, e.song_id, e.title, artists, e.album, e.duration_ms, e.isrc, e.hidden, e.away])?;
         }
         Ok(())
     })
@@ -128,6 +131,11 @@ pub enum Row {
 /// the playlist's songs on the server with the base's dimmed rows put back in place: each goes
 /// after the nearest entry before it in the base that's still there, else at the top.
 pub fn rows(base: &[BaseEntry], songs: &[String]) -> Vec<Row> {
+    rows_with(base, songs, |_| false)
+}
+
+/// [`rows`], where songs of the base that `stays` names are put back in place too when the list lacks them.
+pub fn rows_with(base: &[BaseEntry], songs: &[String], stays: impl Fn(&BaseEntry) -> bool) -> Vec<Row> {
     let mut out: Vec<Row> = songs.iter().cloned().map(Row::Song).collect();
     // which copy of a song each base entry is, to find it among the server's songs.
     let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -138,6 +146,10 @@ pub fn rows(base: &[BaseEntry], songs: &[String]) -> Vec<Row> {
                 let copy = seen.entry(id).or_default();
                 *copy += 1;
                 if let Some((at, _)) = out.iter().enumerate().filter(|(_, r)| matches!(r, Row::Song(s) if s == id)).nth(*copy - 1) {
+                    last = Some(at);
+                } else if stays(e) {
+                    let at = last.map_or(0, |i| i + 1);
+                    out.insert(at, Row::Song(id.clone()));
                     last = Some(at);
                 }
             }

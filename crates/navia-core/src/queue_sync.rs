@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::capabilities::ServerFeatures;
+use crate::client::account_id::canonical;
 use crate::client::{Client, Song};
 use crate::error::{Error, Result};
 use crate::library::Library;
@@ -49,11 +50,12 @@ impl QueueState {
     }
 }
 
+/// the same for a queue whose songs got new ids.
 fn fingerprint(ids: &[String], index: usize) -> String {
     let mut text = index.to_string();
     for id in ids {
         text.push('\n');
-        text.push_str(id);
+        text.push_str(&canonical(id));
     }
     format!("{:x}", md5::compute(text.as_bytes()))
 }
@@ -102,8 +104,11 @@ struct Inner {
     reporter: Arc<PlayReporter>,
     features: Mutex<Option<ServerFeatures>>,
     pending: Mutex<Option<QueueState>>,
-    /// The fingerprint last stored as this device's queue, so the database isn't written for every position.
-    noted: Mutex<Option<String>>,
+    /// when this device's queue last changed and its fingerprint, as stored, so the database isn't written for every position.
+    noted: Mutex<Option<(u64, String)>>,
+    /// one write of `noted` at a time, and whether one is on its way.
+    noting: Mutex<()>,
+    note_waits: AtomicBool,
     sent: Mutex<Option<Sent>>,
     /// The rows last looked up by [`QueueSync::note_rows`], with their song ids.
     rows: Mutex<(Vec<u32>, Vec<Option<String>>)>,
@@ -126,7 +131,7 @@ pub struct QueueSync {
 impl QueueSync {
     /// `runtime` runs the delayed saves.
     pub fn new(client: Client, library: Library, reporter: Arc<PlayReporter>, runtime: tokio::runtime::Handle) -> Self {
-        let noted = library.meta(META_LOCAL).ok().flatten().and_then(|v| v.split_once(' ').map(|(_, fp)| fp.to_string()));
+        let noted = library.meta(META_LOCAL).ok().flatten().and_then(|v| v.split_once(' ').map(|(at, fp)| (at.parse().unwrap_or(0), fp.to_string())));
         Self {
             inner: Arc::new(Inner {
                 client,
@@ -135,6 +140,8 @@ impl QueueSync {
                 features: Mutex::new(None),
                 pending: Mutex::new(None),
                 noted: Mutex::new(noted),
+                noting: Mutex::new(()),
+                note_waits: AtomicBool::new(false),
                 sent: Mutex::new(None),
                 rows: Mutex::default(),
                 held: AtomicBool::new(true),
@@ -157,6 +164,7 @@ impl QueueSync {
 
     /// Notes a change to the queue, song or position. Song changes save a few seconds later.
     /// A position change alone waits for [`Self::flush`].
+    /// the window's thread calls it and never waits for the library.
     pub fn note(&self, state: QueueState) {
         if state.song_ids.is_empty() {
             return;
@@ -164,11 +172,12 @@ impl QueueSync {
         let fp = state.fingerprint();
         {
             let mut noted = self.inner.noted.lock().unwrap();
-            if noted.as_deref() != Some(fp.as_str()) {
+            if noted.as_ref().is_none_or(|(_, known)| *known != fp) {
                 // The first queue ever noted has no known time, so a server queue isn't hidden by it.
                 let at = if noted.is_none() { 0 } else { now_ms() };
-                let _ = self.inner.library.set_meta(META_LOCAL, Some(&format!("{at} {fp}")));
-                *noted = Some(fp.clone());
+                *noted = Some((at, fp.clone()));
+                drop(noted);
+                self.keep_noted();
             }
         }
         {
@@ -228,6 +237,8 @@ impl QueueSync {
         let Some(state) = self.inner.pending.lock().unwrap().clone() else { return Ok(()) };
         let fp = state.fingerprint();
         self.note_listening(&fp, state.position_ms);
+        let this = self.clone();
+        let _ = tokio::task::spawn_blocking(move || this.write_noted()).await;
         if self.inner.held.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -301,7 +312,7 @@ impl QueueSync {
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         let fp = fingerprint(&ids, index);
         let lib = &self.inner.library;
-        let (local_ms, local_fp) = match lib.meta(META_LOCAL)?.and_then(|v| v.split_once(' ').map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.to_string()))) {
+        let (local_ms, local_fp) = match self.inner.noted.lock().unwrap().clone() {
             Some((ms, fp)) => (ms, Some(fp)),
             None => (0, None),
         };
@@ -333,11 +344,28 @@ impl QueueSync {
         }
     }
 
+    fn keep_noted(&self) {
+        if !self.inner.note_waits.swap(true, Ordering::AcqRel) {
+            let this = self.clone();
+            self.inner.runtime.spawn_blocking(move || this.write_noted());
+        }
+    }
+
+    fn write_noted(&self) {
+        let _one = self.inner.noting.lock().unwrap();
+        self.inner.note_waits.store(false, Ordering::Release);
+        let noted = self.inner.noted.lock().unwrap().clone();
+        if let Some((at, fp)) = noted {
+            let _ = self.inner.library.set_meta(META_LOCAL, Some(&format!("{at} {fp}")));
+        }
+    }
+
     /// Listening to this device's queue makes it the newest session and the listener's choice over any offer.
     fn note_listening(&self, fp: &str, position_ms: u64) {
         let moved = self.inner.launch.lock().unwrap().as_ref().is_some_and(|(first, at)| first == fp && at.abs_diff(position_ms) > LISTENED_MS);
         if moved {
-            let _ = self.inner.library.set_meta(META_LOCAL, Some(&format!("{} {fp}", now_ms())));
+            *self.inner.noted.lock().unwrap() = Some((now_ms(), fp.to_string()));
+            self.keep_noted();
             *self.inner.launch.lock().unwrap() = Some((fp.to_string(), position_ms));
             self.release();
         }
@@ -354,44 +382,9 @@ fn window<T>(ids: &[T], index: usize, max: usize) -> (&[T], usize) {
     (&ids[start..start + max], index - start)
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
+use crate::lanyard::now_ms;
 
-/// Parses an RFC 3339 timestamp as Unix ms.
-/// `None` for anything else and for Go's zero time, which Navidrome sends for an empty queue.
-pub fn parse_iso8601_ms(text: &str) -> Option<u64> {
-    let t = text.trim();
-    let num = |s: &str| s.parse::<i64>().ok();
-    let (date, rest) = t.split_once('T')?;
-    let mut d = date.split('-');
-    let (y, mo, da) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
-    if y < 1970 {
-        return None;
-    }
-    let (clock, offset_s) = if let Some(c) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
-        (c, 0)
-    } else {
-        let at = rest.rfind(['+', '-'])?;
-        let (c, off) = rest.split_at(at);
-        let sign = if off.starts_with('-') { -1 } else { 1 };
-        let (oh, om) = off[1..].split_once(':').unwrap_or((&off[1..3.min(off.len())], off.get(3..).unwrap_or("0")));
-        (c, sign * (num(oh)? * 3600 + num(om).unwrap_or(0) * 60))
-    };
-    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut h = hms.split(':');
-    let (hh, mm, ss) = (num(h.next()?)?, num(h.next()?)?, num(h.next().unwrap_or("0"))?);
-    let ms = frac.chars().chain("000".chars()).take(3).collect::<String>().parse::<i64>().unwrap_or(0);
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let (yy, m) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let doy = (153 * m + 2) / 5 + da - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss - offset_s;
-    u64::try_from(secs * 1000 + ms).ok()
-}
+pub use crate::dates::parse_iso8601_ms;
 
 #[cfg(test)]
 mod tests {

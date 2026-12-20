@@ -16,10 +16,12 @@ use reqwest::blocking::Client as BlockingClient;
 use reqwest::header::CONTENT_TYPE;
 
 use crate::audio::Decoder;
+use crate::client::account_id::renewed;
 use crate::client::{Client, StreamOptions};
 use crate::error::{Error, Result};
 use crate::library::Library;
 use crate::library::collections::{CollectionKind, CollectionSongs, SyncedCollection};
+use crate::library::whereabouts::{Presence, whereabouts};
 use crate::quality::{Codec, Plan, Quality, QualityControl, Route, plan};
 use crate::songcache::SongCache;
 
@@ -215,7 +217,9 @@ impl Inner {
     }
 
     fn local_path(&self, id: &str) -> Option<PathBuf> {
-        self.library.download_path(id).ok().flatten().map(|relative| self.resolve(&relative)).filter(|p| p.is_file())
+        let by = |id: &str| self.library.download_path(id).ok().flatten().map(|relative| self.resolve(&relative)).filter(|p| p.is_file());
+        // a queued song can still have the id it had before its server gave it a new one.
+        by(id).or_else(|| by(&renewed(id)?))
     }
 
     fn cancel(&self, ids: &[String]) {
@@ -292,36 +296,50 @@ impl Inner {
     }
 
     /// Brings every kept collection in step with the library, queuing missing songs and releasing ones that left.
-    /// A collection that's gone from the library is turned off.
-    fn reconcile(&self, manual_for: Option<(CollectionKind, &str)>, retry_failed: bool) -> Result<()> {
+    /// A collection that's gone from the library is turned off. only songs `left` names are released, as a song may be
+    /// missing from the library or a list only until the server finds its file again. answers the others that left.
+    fn reconcile(&self, manual_for: Option<(CollectionKind, &str)>, retry_failed: bool, left: &HashSet<String>) -> Result<Vec<String>> {
         let _pass = self.reconcile_lock.lock().expect("reconcile");
         if retry_failed {
             self.state.lock().expect("download state").failed.clear();
         }
         let collections = self.library.synced_collections()?;
         let mut released = Vec::new();
+        let mut unsure = Vec::new();
         let mut changed: Vec<(CollectionKind, String)> = Vec::new();
         let mut wanted = Vec::new();
         let mut waiting: Vec<(CollectionKind, String)> = Vec::new();
         // Oldest first, so the first collection turned on downloads first.
         for c in collections.iter().rev() {
+            let old = self.library.collection_members(c.kind, &c.id)?;
             let songs = match self.library.collection_songs(c.kind, &c.id)? {
                 CollectionSongs::Gone => {
-                    released.extend(self.library.remove_synced_collection(c.kind, &c.id)?);
-                    changed.push((c.kind, c.id.clone()));
+                    let (gone, kept): (Vec<String>, Vec<String>) = old.into_iter().partition(|s| left.contains(s));
+                    if kept.is_empty() {
+                        self.library.remove_synced_collection(c.kind, &c.id)?;
+                    } else if !gone.is_empty() {
+                        self.library.set_collection_members(c.kind, &c.id, &kept)?;
+                    }
+                    if kept.is_empty() || !gone.is_empty() {
+                        changed.push((c.kind, c.id.clone()));
+                    }
+                    released.extend(gone);
+                    unsure.extend(kept);
                     continue;
                 }
                 // A playlist not fetched yet keeps what it held until its songs are known.
                 CollectionSongs::Unknown { .. } => continue,
                 CollectionSongs::Known(songs) => songs,
             };
-            let old: HashSet<String> = self.library.collection_members(c.kind, &c.id)?.into_iter().collect();
             let new: HashSet<&String> = songs.iter().collect();
-            if old.len() != new.len() || old.iter().any(|s| !new.contains(s)) {
-                released.extend(old.iter().filter(|s| !new.contains(s)).cloned());
-                self.library.set_collection_members(c.kind, &c.id, &songs)?;
+            let (gone, kept): (Vec<String>, Vec<String>) = old.iter().filter(|s| !new.contains(s)).cloned().partition(|s| left.contains(s));
+            if !gone.is_empty() || old.len() != new.len() + kept.len() {
+                let members: Vec<String> = songs.iter().chain(&kept).cloned().collect();
+                self.library.set_collection_members(c.kind, &c.id, &members)?;
                 changed.push((c.kind, c.id.clone()));
             }
+            released.extend(gone);
+            unsure.extend(kept);
             let on_device = self.library.downloaded_among(&songs)?;
             let manual = manual_for.is_some_and(|(kind, id)| kind == c.kind && id == c.id);
             let missing: Vec<(String, bool)> = songs.into_iter().filter(|s| !on_device.contains_key(s)).map(|s| (s, manual)).collect();
@@ -346,7 +364,30 @@ impl Inner {
         for (kind, id) in changed {
             self.emit_collection(kind, &id);
         }
+        Ok(unsure)
+    }
+
+    /// [`Self::reconcile`], leaving what the server has to be asked about to the collections' thread.
+    fn reconcile_now(&self, manual_for: Option<(CollectionKind, &str)>, retry_failed: bool) -> Result<()> {
+        if !self.reconcile(manual_for, retry_failed, &HashSet::new())?.is_empty() {
+            self.schedule(|p| p.reconcile = true);
+        }
         Ok(())
+    }
+
+    /// which of these songs the server still has, so somebody took them off their list. blocks on the network.
+    fn still_there(&self, songs: Vec<String>) -> HashSet<String> {
+        let ask = || -> Result<HashMap<String, Presence>> {
+            // connections of its own, as they end with this thread's runtime.
+            let client = self.client.copy_with_policy(crate::client::WritePolicy::ReadOnly)?;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
+            Ok(runtime.block_on(whereabouts(&client, &self.library, songs)))
+        };
+        let places = ask().unwrap_or_else(|e| {
+            tracing::warn!("asking the server about songs that left a download failed: {e}");
+            HashMap::new()
+        });
+        places.into_iter().filter(|(_, p)| matches!(p, Presence::Here { .. })).map(|(id, _)| id).collect()
     }
 
     /// After a song finished or failed, marks the collections it completes and tells the apps.
@@ -387,9 +428,22 @@ impl DownloadManager {
         if legacy.is_dir() {
             let _ = fs::remove_dir_all(legacy);
         }
-        for (id, relative, _) in library.downloads()? {
-            if !dir.join(&relative).is_file() {
-                library.download_forget(&id)?;
+        let records = library.downloads()?;
+        let by_id: HashMap<&str, (&String, u64)> = records.iter().map(|(id, relative, size)| (id.as_str(), (relative, *size))).collect();
+        for (id, relative, _) in &records {
+            if !dir.join(relative).is_file() {
+                library.download_forget(id)?;
+            } else if let Some(new) = renewed(id)
+                && let Some((kept, size)) = by_id.get(new.as_str())
+                && *kept != relative
+                && fs::metadata(dir.join(kept)).is_ok_and(|m| m.len() == *size)
+            {
+                // the song was downloaded again under the new id its server gave it.
+                if library.is_single_download(id)? {
+                    library.download_set_single(std::slice::from_ref(&new), true)?;
+                }
+                let _ = fs::remove_file(dir.join(relative));
+                library.download_forget(id)?;
             }
         }
         let http = crate::client::keep_alive_blocking(BlockingClient::builder()).no_gzip().user_agent(crate::client::user_agent()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
@@ -590,11 +644,6 @@ impl DownloadManager {
         self.inner.library.is_single_download(id).unwrap_or(false)
     }
 
-    /// Whether a song is on the device or on its way, through a kept collection or on its own.
-    pub fn is_held(&self, id: &str) -> bool {
-        self.inner.library.is_song_held(id).unwrap_or(false)
-    }
-
     /// Ids waiting or being fetched.
     pub fn in_progress(&self) -> Vec<String> {
         let state = self.inner.state.lock().expect("download state");
@@ -620,7 +669,7 @@ impl DownloadManager {
     /// A playlist whose songs aren't stored yet waits until [`Library::collection_needs_fetch`] is satisfied.
     pub fn collection_download_on(&self, kind: CollectionKind, id: &str) -> Result<()> {
         let added = self.inner.library.add_synced_collection(kind, id)?;
-        self.inner.reconcile(Some((kind, id)), false)?;
+        self.inner.reconcile_now(Some((kind, id)), false)?;
         if added {
             self.inner.emit_collection(kind, id);
         }
@@ -727,7 +776,7 @@ impl DownloadManager {
 
     /// Brings every kept collection in step now and retries failed songs. Apps call it for a manual retry.
     pub fn sync_collections(&self) -> Result<()> {
-        self.inner.reconcile(None, true)
+        self.inner.reconcile_now(None, true)
     }
 
     /// Sets whether the server can be reached. Automatic downloads wait while it's false.
@@ -805,10 +854,14 @@ fn run_collections(weak: Weak<Inner>) {
                 }
             }
         };
-        if work.reconcile
-            && let Err(e) = inner.reconcile(None, work.retry_failed)
-        {
-            tracing::warn!("keeping downloaded playlists and albums in step failed: {e}");
+        if work.reconcile {
+            let done = inner.reconcile(None, work.retry_failed, &HashSet::new()).and_then(|unsure| {
+                let left = if unsure.is_empty() { HashSet::new() } else { inner.still_there(unsure) };
+                if left.is_empty() { Ok(()) } else { inner.reconcile(None, false, &left).map(drop) }
+            });
+            if let Err(e) = done {
+                tracing::warn!("keeping downloaded playlists and albums in step failed: {e}");
+            }
         }
         if work.announce {
             for c in inner.library.synced_collections().unwrap_or_default() {

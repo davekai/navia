@@ -32,9 +32,6 @@ impl Capability {
     fn unknown(evidence: impl Into<String>) -> Self {
         Self { support: Support::Unknown, evidence: evidence.into() }
     }
-    pub fn is_available(&self) -> bool {
-        self.support == Support::Available
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

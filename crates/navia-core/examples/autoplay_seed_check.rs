@@ -1,5 +1,5 @@
 //! Checks Autoplay's Navia mode against pass criteria on seeds chosen by rule, with and
-//! without Deezer. Read-only on the server, with answers cached in `<answers.json>`.
+//! without Spotify and Deezer. read-only on the server, with answers cached in `<answers.json>`.
 //! It changes the Deezer setting in the database, so pass a copy. `NAVIA_DEEZER=0|1` runs one setting.
 //!
 //! `NAVIDROME_URL=... NAVIDROME_USER=... NAVIDROME_PASSWORD=... cargo run -p navia-core --example
@@ -7,9 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use navia_core::autoplay::{Answers, Autoplay, Taken, main_artist, radio_songs};
+use navia_core::autoplay::{Answers, Autoplay, Externals, Taken, main_artist, neighbor_answer, radio_songs};
 use navia_core::client::{Client, ClientConfig, Credentials, Song, WritePolicy};
-use navia_core::deezer::{self, Deezer};
+use navia_core::deezer;
 use navia_core::engine::{self, AutoplayMode, plan};
 use navia_core::library::{Library, LibraryConfig};
 use navia_core::play_queue::PlayQueue;
@@ -35,34 +35,21 @@ impl Ctx {
         self.cache[id].iter().take(plan::SIMILAR_ASK as usize).cloned().collect()
     }
 
-    fn deezer(&self, anchors: &[Song]) -> Option<engine::deezer_src::DeezerAnswers> {
+    fn deezer(&self, anchors: &[Song]) -> Option<plan::Neighbors> {
         if !deezer::gate(&self.db).is_open() {
             return None;
         }
-        let db = &self.db;
-        Some(self.rt.block_on(async {
-            let dz = Deezer::shared();
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-            let mut found = engine::deezer_src::seed_sources(db, dz, anchors).await;
-            let mut names: Vec<String> = anchors.iter().map(|s| main_artist(s).to_string()).collect();
-            for (a, _) in plan::neighbors(Some(db), anchors, Some(&found)).into_iter().take(engine::deezer_src::TOP_ARTISTS) {
-                if let Some(a) = db.artist(&a).ok().flatten() {
-                    names.push(a.name);
-                }
-            }
-            found.popular = engine::deezer_src::top_places(db, dz, &names, deadline).await;
-            found
-        }))
+        Some(self.rt.block_on(neighbor_answer(&self.db, &Externals::shared(), anchors, std::sync::Arc::new(|_| true))))
     }
 
     /// Gives an Autoplay its context's answers, as the app's fetch does.
     fn answer(&mut self, a: &mut Autoplay) {
-        while let Some(seeds) = a.wanted_fetch() {
-            a.begin_fetch(&seeds);
+        while let Some(ask) = a.next_ask(None, &[]) {
+            let seeds = ask.seeds.clone();
             let anchors: Vec<Song> = seeds.iter().filter_map(|id| self.db.song(id).ok().flatten()).collect();
             let similar = seeds.iter().map(|s| self.similar(s)).collect();
             let found = self.deezer(&anchors);
-            a.finish_answers(seeds, Answers { similar, deezer: found, ..Default::default() });
+            a.finish_answers(ask, Answers { similar, neighbors: found, ..Default::default() });
         }
     }
 }
@@ -110,13 +97,10 @@ fn pick_seeds(ctx: &mut Ctx, given: &[String]) -> Vec<(String, String)> {
     out
 }
 
-fn neighborhood(db: &Library, seed: &Song, similar: &[Song], found: Option<&engine::deezer_src::DeezerAnswers>) -> HashSet<String> {
+fn neighborhood(db: &Library, seed: &Song, similar: &[Song], found: Option<&plan::Neighbors>) -> HashSet<String> {
     let mut artists: HashSet<String> = similar.iter().map(artist_key).collect();
     artists.insert(artist_key(seed));
-    if let Some(f) = found {
-        artists.extend(f.radio.iter().flat_map(|(_, songs)| songs.iter().map(artist_key)));
-    }
-    artists.extend(plan::neighbors(Some(db), std::slice::from_ref(seed), found).into_iter().map(|(a, _)| a));
+    artists.extend(plan::neighbors(Some(db), std::slice::from_ref(seed), found, found.is_some()).into_iter().map(|(a, _)| a));
     artists
 }
 
@@ -157,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new(cfg)?;
     let db = Library::open(&LibraryConfig { path: path.into() })?;
     engine::set_mode(&db, AutoplayMode::Navia)?;
+    engine::spotify_src::allow();
     let cache: HashMap<String, Vec<Song>> = std::fs::read(&cache_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut ctx = Ctx { client, db: db.clone(), cache, cache_path, rt: tokio::runtime::Runtime::new()? };
     let seeds = pick_seeds(&mut ctx, &args[3..]);
@@ -188,8 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let whole: HashSet<String> = alone.songs(&queue, 100_000).into_iter().map(|s| s.id).collect();
             let anchors = [seed.clone()];
             let sims = [similar.clone()];
-            let none = HashSet::new();
-            let inputs = plan::Inputs { anchors: &anchors, similar: &sims, deezer: found.as_ref(), listenbrainz: &[], spotify: &[], recent: &none, fatigue: &Default::default(), day: 0 };
+            let inputs = plan::Inputs { anchors: &anchors, similar: &sims, neighbors: found.as_ref(), spotify: &[], previous: &[], outside: found.is_some(), turn: 0, earlier: None };
             let tiers: HashMap<String, (plan::Source, f32)> = plan::candidates(Some(&db), &inputs, &|_, _| false).into_iter().map(|p| (p.song.id.clone(), (p.tier, p.related))).collect();
             let why_line = |s: &Song| format!("{} {:?} {:.2}", line(s), tiers.get(&s.id).map(|t| t.0), tiers.get(&s.id).map_or(0.0, |t| t.1));
             // After an unrelated session of 5 much-played songs.

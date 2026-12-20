@@ -1,7 +1,8 @@
 //! The local play log: one `play_event` row per play, with how much was heard, how it ended,
 //! who chose it and its session. Nothing here is sent to the server.
 //!
-//! A row left open when the app quit counts for nothing. Plays heard while listening along are
+//! a row left open when the app quit counts for nothing. the next play closes it, or carries it on
+//! when the same song comes back with the restored queue. plays heard while listening along are
 //! kept as [`Origin::Along`] and say nothing about the listener's own taste.
 
 use std::collections::HashSet;
@@ -47,7 +48,7 @@ impl Ended {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "finished" => Some(Ended::Finished),
             "skipped" => Some(Ended::Skipped),
@@ -99,9 +100,14 @@ impl PlayEvent {
         heard && matches!(self.ended, Some(Ended::Finished | Ended::Replaced))
     }
 
-    /// Skipped with Next before [`EARLY_SKIP_MS`].
+    /// skipped with Next before [`EARLY_SKIP_MS`], or an Autoplay pick [replaced early](Self::replaced_early).
     pub fn early_skip(&self) -> bool {
-        self.ended == Some(Ended::Skipped) && self.heard_ms.unwrap_or(0) < EARLY_SKIP_MS
+        self.ended == Some(Ended::Skipped) && self.heard_ms.unwrap_or(0) < EARLY_SKIP_MS || self.replaced_early()
+    }
+
+    /// an Autoplay pick heard for a moment, under [`EARLY_SKIP_MS`], before the listener started something else.
+    pub fn replaced_early(&self) -> bool {
+        replaced_early(self.origin, self.ended, self.heard_ms)
     }
 
     /// Skipped with Next after [`EARLY_SKIP_MS`]. Barely counts.
@@ -114,15 +120,42 @@ impl PlayEvent {
     }
 }
 
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+fn replaced_early(origin: Origin, ended: Option<Ended>, heard_ms: Option<u64>) -> bool {
+    matches!(origin, Origin::Autoplay(_)) && ended == Some(Ended::Replaced) && heard_ms.is_some_and(|h| h > 0 && h < EARLY_SKIP_MS)
 }
 
-/// The session for a play starting at `now`. A new one unless something played within
+/// what a play adds to the running counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counted {
+    Completed,
+    EarlySkip,
+    LateSkip,
+}
+
+/// `None` for a play that counts for nothing: one along with someone, cut short by another start, or never ended.
+pub(crate) fn counted(origin: Origin, ended: Option<Ended>, heard_ms: Option<u64>) -> Option<Counted> {
+    if origin == Origin::Along {
+        return None;
+    }
+    match ended? {
+        Ended::Finished => Some(Counted::Completed),
+        Ended::Skipped if heard_ms.unwrap_or(0) < EARLY_SKIP_MS => Some(Counted::EarlySkip),
+        Ended::Skipped => Some(Counted::LateSkip),
+        Ended::Replaced => replaced_early(origin, ended, heard_ms).then_some(Counted::EarlySkip),
+    }
+}
+
+pub use crate::dates::now_ms;
+
+/// when a play was last heard: a finished one at its end, a cut one after what was heard, so a long pause before
+/// Next doesn't carry the session on. a row left open counts from its start.
+const LAST_HEARD: &str = "CASE WHEN ended = 'finished' THEN coalesce(ended_ms, started_ms) ELSE started_ms + coalesce(heard_ms, 0) END";
+
+/// the session for a play starting at `now`: a new one unless something in the rows before `before` was heard within
 /// [`SESSION_GAP_MS`].
-fn session_at(c: &rusqlite::Connection, now: i64) -> rusqlite::Result<i64> {
+fn session_at(c: &rusqlite::Connection, now: i64, before: i64) -> rusqlite::Result<i64> {
     let last: Option<(i64, i64)> = c
-        .query_row("SELECT session, max(started_ms, coalesce(ended_ms, started_ms + coalesce(duration_ms, 0))) FROM play_event ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(&format!("SELECT session, {LAST_HEARD} FROM play_event WHERE id < ?1 ORDER BY id DESC LIMIT 1"), [before], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(match last {
         Some((session, last_ms)) if now - last_ms <= SESSION_GAP_MS => session,
@@ -135,7 +168,7 @@ fn session_at(c: &rusqlite::Connection, now: i64) -> rusqlite::Result<i64> {
 pub fn current_session(db: &Library, now: i64) -> Option<i64> {
     db.read(|c| {
         let last: Option<(i64, i64)> = c
-            .query_row("SELECT session, max(started_ms, coalesce(ended_ms, started_ms + coalesce(duration_ms, 0))) FROM play_event ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(&format!("SELECT session, CASE WHEN ended IS NULL THEN started_ms + coalesce(duration_ms, 0) ELSE {LAST_HEARD} END FROM play_event ORDER BY id DESC LIMIT 1"), [], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(last.filter(|(_, at)| now - at <= SESSION_GAP_MS).map(|(s, _)| s))
     })
@@ -143,8 +176,11 @@ pub fn current_session(db: &Library, now: i64) -> Option<i64> {
     .flatten()
 }
 
-/// Writes the start of a play and returns its row.
+/// writes the start of a play and returns its row. a row left open when the app quit is closed with nothing heard,
+/// or carried on when it's the newest and the same song, as when a restored queue plays it again. a carried on row
+/// keeps Autoplay as its origin.
 pub fn record_start(db: &Library, song_id: &str, duration_ms: Option<u64>, origin: Origin, now: i64) -> crate::Result<i64> {
+    let song_id = &*db.id_now(song_id);
     let artist_id = db.song(song_id).ok().flatten().map(|s| crate::recommend::artist_key(&s));
     let (origin_text, mode) = match origin {
         Origin::User => ("user", None),
@@ -152,7 +188,19 @@ pub fn record_start(db: &Library, song_id: &str, duration_ms: Option<u64>, origi
         Origin::Along => ("along", None),
     };
     db.write_quiet(|tx| {
-        let session = session_at(tx, now)?;
+        let newest: Option<(i64, String, Option<String>)> = tx.query_row("SELECT id, song_id, ended FROM play_event ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let close = "UPDATE play_event SET ended = 'replaced', heard_ms = NULL, ended_ms = NULL WHERE ended IS NULL AND id <> ?1";
+        if let Some((row, _, _)) = newest.filter(|(_, song, ended)| ended.is_none() && song == song_id) {
+            tx.execute(close, [row])?;
+            let session = session_at(tx, now, row)?;
+            tx.execute(
+                "UPDATE play_event SET session = ?2, started_ms = ?3, duration_ms = ?4, origin = CASE WHEN ?5 = 'user' THEN origin ELSE ?5 END, mode = CASE WHEN ?5 = 'user' THEN mode ELSE ?6 END WHERE id = ?1",
+                params![row, session, now, duration_ms.map(|d| d as i64), origin_text, mode],
+            )?;
+            return Ok(row);
+        }
+        tx.execute(close, [0])?;
+        let session = session_at(tx, now, i64::MAX)?;
         tx.execute(
             "INSERT INTO play_event(song_id, artist_id, session, started_ms, duration_ms, origin, mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![song_id, artist_id, session, now, duration_ms.map(|d| d as i64), origin_text, mode],
@@ -173,13 +221,10 @@ pub fn record_end(db: &Library, row: i64, heard_ms: u64, ended: Ended, along: bo
             tx.execute("UPDATE play_event SET origin='along', mode=NULL WHERE id=?1", [row])?;
             return Ok(());
         }
-        let (song, artist): (String, Option<String>) = tx.query_row("SELECT song_id, artist_id FROM play_event WHERE id=?1", [row], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let early = ended == Ended::Skipped && heard_ms < EARLY_SKIP_MS;
-        let late = ended == Ended::Skipped && !early;
-        let done = ended == Ended::Finished;
-        if !(done || early || late) {
-            return Ok(());
-        }
+        let (song, artist, origin): (String, Option<String>, String) = tx.query_row("SELECT song_id, artist_id, origin FROM play_event WHERE id=?1", [row], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let picked = if origin == "autoplay" { Origin::Autoplay(AutoplayMode::Navia) } else { Origin::User };
+        let Some(what) = counted(picked, Some(ended), Some(heard_ms)) else { return Ok(()) };
+        let (done, early, late) = (what == Counted::Completed, what == Counted::EarlySkip, what == Counted::LateSkip);
         tx.execute(
             "INSERT INTO song_stat(song_id, completions, early_skips, late_skips, last_completed_ms, last_early_skip_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(song_id) DO UPDATE SET completions = completions + excluded.completions, early_skips = early_skips + excluded.early_skips,
@@ -239,6 +284,10 @@ pub fn events_from_row(db: &Library, first_id: i64) -> crate::Result<Vec<PlayEve
     })
 }
 
+fn last_event(db: &Library) -> Option<PlayEvent> {
+    db.read(|c| Ok(c.query_row(&format!("SELECT {EVENT_COLUMNS} FROM play_event ORDER BY id DESC LIMIT 1"), [], event_from_row).optional()?)).ok().flatten()
+}
+
 pub fn last_row(db: &Library) -> i64 {
     db.read(|c| Ok(c.query_row("SELECT coalesce(max(id), 0) FROM play_event", [], |r| r.get(0))?)).unwrap_or(0)
 }
@@ -254,7 +303,7 @@ pub fn refresh_seeds_from(events: &[PlayEvent], playing: Option<&str>, limit: us
         if out.len() >= limit {
             break;
         }
-        if e.origin != Origin::Along && e.heard() && !out.contains(&e.song_id) {
+        if e.origin == Origin::User && e.heard() && !out.contains(&e.song_id) {
             out.push(e.song_id.clone());
         }
     }
@@ -351,7 +400,7 @@ pub fn artist_stat(db: &Library, artist_id: &str) -> SongStat {
 }
 
 enum Note {
-    Started { song_id: String, duration_ms: Option<u64> },
+    Started { song_id: String, duration_ms: Option<u64>, queued: bool },
     Ended { song_id: String, heard_ms: u64, end: PlayEnd, following: bool },
 }
 
@@ -361,7 +410,7 @@ pub fn attach_play_log(player: &Player, db: Library) {
     let (tx, rx) = mpsc::channel::<Note>();
     player.add_listener(move |event: &PlayerEvent| {
         let note = match event {
-            PlayerEvent::TrackChanged { item, .. } if item.duration_ms.is_some() => Note::Started { song_id: item.id.clone(), duration_ms: item.duration_ms },
+            PlayerEvent::TrackChanged { item, .. } if item.duration_ms.is_some() => Note::Started { song_id: item.id.clone(), duration_ms: item.duration_ms, queued: item.queued },
             PlayerEvent::PlayEnded { item, heard_ms, end, following } => Note::Ended { song_id: item.id.clone(), heard_ms: *heard_ms, end: *end, following: *following },
             _ => return,
         };
@@ -382,26 +431,31 @@ struct Recorder {
     db: Library,
     /// The row of the song playing, and its id.
     open: Option<(i64, String)>,
-    /// Who chose the playing song, and whether the listener started it.
-    open_origin: Option<(Origin, bool)>,
     /// How the last play ended, and when (for [`super::fatigue::explicit_start`]).
     last_end: Option<(Ended, i64)>,
 }
 
 impl Recorder {
     fn new(db: Library) -> Self {
-        Self { db, open: None, open_origin: None, last_end: None }
+        Self { db, open: None, last_end: None }
     }
 
     fn note(&mut self, note: Note, now: i64) {
         match note {
-            Note::Started { song_id, duration_ms } => {
+            Note::Started { song_id, duration_ms, queued } => {
                 // The same song continuing while its queue is rebuilt is the same play.
                 if self.open.as_ref().is_some_and(|(_, id)| *id == song_id) {
                     return;
                 }
-                let origin = self.db.engine_shared().take_offered(&song_id).map_or(Origin::User, Origin::Autoplay);
-                self.open_origin = Some((origin, super::fatigue::explicit_start(self.last_end, now)));
+                let explicit = super::fatigue::explicit_start(self.last_end, now);
+                let origin = match self.db.engine_shared().take_offered(&song_id) {
+                    Some(mode) => Origin::Autoplay(mode),
+                    None if !explicit && !queued => {
+                        let previous = last_event(&self.db);
+                        super::offers::restored_pick(&self.db, &song_id, previous.as_ref(), now).map_or(Origin::User, Origin::Autoplay)
+                    }
+                    None => Origin::User,
+                };
                 match record_start(&self.db, &song_id, duration_ms, origin, now) {
                     Ok(row) => self.open = Some((row, song_id)),
                     Err(e) => {
@@ -416,14 +470,6 @@ impl Recorder {
                 let Some((row, id)) = self.open.take() else { return };
                 if id != song_id {
                     return;
-                }
-                // Counts Autoplay picks skipped early in a row. Anything else the listener does ends the run.
-                if let Some((origin, explicit)) = self.open_origin.take()
-                    && !following
-                {
-                    let artist = self.db.song(&id).ok().flatten().map(|s| crate::recommend::artist_key(&s)).unwrap_or_default();
-                    let picked_skip = origin == Origin::Autoplay(AutoplayMode::Navia) && !explicit && ended == Ended::Skipped && heard_ms < EARLY_SKIP_MS;
-                    self.db.engine_shared().note_play_end(picked_skip.then_some(artist.as_str()));
                 }
                 if let Err(e) = record_end(&self.db, row, heard_ms, end.into(), following, now) {
                     tracing::warn!("play log: {e}");
@@ -445,7 +491,7 @@ mod tests {
     }
 
     fn play(r: &mut Recorder, id: &str, at: i64, heard_ms: u64, end: PlayEnd) {
-        r.note(Note::Started { song_id: id.into(), duration_ms: Some(200_000) }, at);
+        r.note(Note::Started { song_id: id.into(), duration_ms: Some(200_000), queued: false }, at);
         r.note(Note::Ended { song_id: id.into(), heard_ms, end, following: false }, at + heard_ms as i64);
     }
 
@@ -460,7 +506,7 @@ mod tests {
         play(&mut r, "c", t + 210_000, 60_000, PlayEnd::Skipped);
         play(&mut r, "auto", t + 270_000, 5_000, PlayEnd::Replaced);
         // A song still playing when the app quits stays open.
-        r.note(Note::Started { song_id: "d".into(), duration_ms: Some(200_000) }, t + 280_000);
+        r.note(Note::Started { song_id: "d".into(), duration_ms: Some(200_000), queued: false }, t + 280_000);
         let events = events_since(&lib, 0).unwrap();
         let summary: Vec<(&str, Option<Ended>, Origin)> = events.iter().map(|e| (e.song_id.as_str(), e.ended, e.origin)).collect();
         assert_eq!(summary, [
@@ -475,39 +521,10 @@ mod tests {
         assert_eq!(song_stat(&lib, "a"), SongStat { completions: 1, early_skips: 0, late_skips: 0 });
         assert_eq!(song_stat(&lib, "b"), SongStat { completions: 0, early_skips: 1, late_skips: 0 });
         assert_eq!(song_stat(&lib, "c"), SongStat { completions: 0, early_skips: 0, late_skips: 1 });
-        assert_eq!(song_stat(&lib, "auto"), SongStat::default(), "replaced counts for nothing");
+        assert_eq!(song_stat(&lib, "auto"), SongStat { completions: 0, early_skips: 1, late_skips: 0 }, "Autoplay's pick cut short by another start");
+        assert!(events[3].early_skip() && !events[1].replaced_early());
         // Autoplay's offer is used once.
         assert_eq!(lib.engine_shared().take_offered("auto"), None);
-    }
-
-    #[test]
-    fn autoplays_picks_skipped_early_in_a_row_hold_their_artists_back() {
-        use crate::client::{ArtistRef, MusicFolder, Song};
-        let dir = tempfile::tempdir().unwrap();
-        let lib = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();
-        lib.replace_libraries(&[MusicFolder { id: "1".into(), name: "L".into() }]).unwrap();
-        let songs: Vec<Song> = ["p1", "p2", "p3", "p4", "mine"].iter().map(|id| Song { id: (*id).into(), title: (*id).into(), artists: vec![ArtistRef { id: format!("ar-{id}"), name: (*id).into() }], ..Default::default() }).collect();
-        let cursor = lib.begin_sync("1", None, false).unwrap();
-        lib.apply_songs("1", &cursor, songs.len() as u32, &songs).unwrap();
-        let shared = lib.engine_shared();
-        shared.set_current(&["anchor".to_string()]);
-        lib.engine_shared().note_offered(["p1", "p2", "p3", "p4"].into_iter(), AutoplayMode::Navia);
-        let mut r = Recorder::new(lib.clone());
-        let t = now_ms() - 3_000_000;
-        play(&mut r, "mine", t, 200_000, PlayEnd::Finished);
-        play(&mut r, "p1", t + 200_000, 5_000, PlayEnd::Skipped);
-        play(&mut r, "mine", t + 205_000, 200_000, PlayEnd::Finished);
-        play(&mut r, "p2", t + 405_000, 5_000, PlayEnd::Skipped);
-        assert!(shared.held_artists().is_empty(), "a song listened to in between ends the run");
-        // p3 was picked by the listener and then skipped, so the run starts again at p4.
-        play(&mut r, "mine", t + 410_000, 4_000, PlayEnd::Replaced);
-        play(&mut r, "p3", t + 414_500, 4_000, PlayEnd::Skipped);
-        assert!(shared.held_artists().is_empty());
-        play(&mut r, "p4", t + 420_000, 6_000, PlayEnd::Skipped);
-        assert!(shared.held_artists().is_empty());
-        lib.engine_shared().note_offered(["p1"].into_iter(), AutoplayMode::Navia);
-        play(&mut r, "p1", t + 427_000, 3_000, PlayEnd::Skipped);
-        assert_eq!(shared.held_artists(), HashSet::from(["ar-p4".to_string(), "ar-p1".to_string()]));
     }
 
     #[test]
@@ -515,12 +532,48 @@ mod tests {
         let (_dir, lib) = library();
         let mut r = Recorder::new(lib.clone());
         let t = 1_000_000_000_000;
-        r.note(Note::Started { song_id: "a".into(), duration_ms: Some(200_000) }, t);
-        r.note(Note::Started { song_id: "a".into(), duration_ms: Some(200_000) }, t + 50_000);
+        r.note(Note::Started { song_id: "a".into(), duration_ms: Some(200_000), queued: false }, t);
+        r.note(Note::Started { song_id: "a".into(), duration_ms: Some(200_000), queued: false }, t + 50_000);
         r.note(Note::Ended { song_id: "a".into(), heard_ms: 200_000, end: PlayEnd::Finished, following: false }, t + 200_000);
         play(&mut r, "a", t + 200_000, 200_000, PlayEnd::Finished);
         assert_eq!(events_since(&lib, 0).unwrap().len(), 2);
         assert_eq!(song_stat(&lib, "a").completions, 2);
+    }
+
+    #[test]
+    fn a_row_left_open_at_quit_is_closed_or_carried_on_with_its_origin() {
+        let (_dir, lib) = library();
+        let t = 1_000_000_000_000;
+        lib.engine_shared().note_offered(["pick"].into_iter(), AutoplayMode::Navia);
+        let mut r = Recorder::new(lib.clone());
+        play(&mut r, "mine", t, 200_000, PlayEnd::Finished);
+        // Autoplay's pick plays when the app quits, and the next launch restores it
+        r.note(Note::Started { song_id: "pick".into(), duration_ms: Some(200_000), queued: false }, t + 200_000);
+        let mut r = Recorder::new(lib.clone());
+        r.note(Note::Started { song_id: "pick".into(), duration_ms: Some(200_000), queued: false }, t + 3_600_000);
+        let events = events_since(&lib, 0).unwrap();
+        assert_eq!(events.len(), 2, "one play, carried on");
+        assert_eq!(events[1].origin, Origin::Autoplay(AutoplayMode::Navia), "still Autoplay's after the relaunch");
+        assert_eq!((events[1].started_ms, events[1].session), (t + 3_600_000, 2), "it starts again in a new session");
+        // quit again, and the next launch starts something else: the open row closes with nothing heard
+        let mut r = Recorder::new(lib.clone());
+        r.note(Note::Started { song_id: "other".into(), duration_ms: Some(200_000), queued: false }, t + 7_200_000);
+        let events = events_since(&lib, 0).unwrap();
+        assert_eq!((events[1].ended, events[1].heard_ms), (Some(Ended::Replaced), None));
+        assert!(!events[1].early_skip() && !events[1].heard(), "an unknown end counts for nothing");
+    }
+
+    #[test]
+    fn a_long_pause_before_next_starts_a_new_session() {
+        let (_dir, lib) = library();
+        let mut r = Recorder::new(lib.clone());
+        let t = 1_000_000_000_000;
+        // 40 s heard, then paused for an hour before Next
+        r.note(Note::Started { song_id: "a".into(), duration_ms: Some(200_000), queued: false }, t);
+        r.note(Note::Ended { song_id: "a".into(), heard_ms: 40_000, end: PlayEnd::Skipped, following: false }, t + 3_640_000);
+        play(&mut r, "b", t + 3_640_000, 200_000, PlayEnd::Finished);
+        let sessions: Vec<i64> = events_since(&lib, 0).unwrap().iter().map(|e| e.session).collect();
+        assert_eq!(sessions, [1, 2]);
     }
 
     #[test]
@@ -564,7 +617,7 @@ mod tests {
         let mut r = Recorder::new(lib.clone());
         let t = now_ms() - 3_000_000;
         let along = |r: &mut Recorder, id: &str, at: i64, heard: u64, end: PlayEnd| {
-            r.note(Note::Started { song_id: id.into(), duration_ms: Some(200_000) }, at);
+            r.note(Note::Started { song_id: id.into(), duration_ms: Some(200_000), queued: false }, at);
             r.note(Note::Ended { song_id: id.into(), heard_ms: heard, end, following: true }, at + heard as i64);
         };
         play(&mut r, "mine", t, 200_000, PlayEnd::Finished);

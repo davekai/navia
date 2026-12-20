@@ -11,6 +11,8 @@ pub const ARTIST_ANCHOR: f32 = 0.4;
 pub const NEAR: f32 = 3.0;
 pub const HALF_LIFE_SECS: f64 = 45.0 * 86_400.0;
 pub const KEEP: usize = 60;
+/// a server play this close to an Autoplay start logged here is that pick, not the listener's choice.
+pub const PICK_MATCH_SECS: i64 = 120;
 
 #[derive(Clone)]
 struct Play {
@@ -40,8 +42,13 @@ impl History {
 
     fn rows(db: &Library, after: Option<i64>) -> crate::Result<Vec<Row>> {
         db.read(|c| {
-            let mut st = c.prepare_cached("SELECT p.song_id, coalesce(s.artist_id, ''), s.title, p.played_at FROM recent_play p JOIN song s ON s.id = p.song_id WHERE p.id > ?1 ORDER BY p.played_at, p.id")?;
-            let rows = st.query_map([after.unwrap_or(i64::MIN)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Autoplay's own picks would make it confirm itself
+            let mut st = c.prepare_cached(
+                "SELECT p.song_id, coalesce(s.artist_id, ''), s.title, p.played_at FROM recent_play p JOIN song s ON s.id = p.song_id WHERE p.id > ?1
+                 AND NOT EXISTS (SELECT 1 FROM play_event e WHERE e.song_id = p.song_id AND e.origin = 'autoplay' AND e.started_ms BETWEEN (p.played_at - ?2) * 1000 AND (p.played_at + ?2) * 1000)
+                 ORDER BY p.played_at, p.id",
+            )?;
+            let rows = st.query_map(rusqlite::params![after.unwrap_or(i64::MIN), PICK_MATCH_SECS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
     }
@@ -195,6 +202,18 @@ mod tests {
         lib.replace_recent_plays(&plays).unwrap();
         let got = History::of(&lib).around(&songs[0], NOW);
         assert_eq!(got, ["near", "old"], "the artist's song anchors at 0.4, a year-old play of the seed itself counts less");
+    }
+
+    #[test]
+    fn autoplays_own_picks_are_no_evidence() {
+        use crate::engine::AutoplayMode;
+        use crate::engine::playlog::{Ended, Origin, record_end, record_start};
+        let songs = vec![song("seed", "S"), song("mine", "M"), song("pick", "P")];
+        let (_d, lib) = library(&songs);
+        let row = record_start(&lib, "pick", Some(200_000), Origin::Autoplay(AutoplayMode::Navia), (NOW + 400) * 1000).unwrap();
+        record_end(&lib, row, 200_000, Ended::Finished, false, (NOW + 600) * 1000).unwrap();
+        lib.replace_recent_plays(&session(&["seed", "mine", "pick"], NOW, 200, 1)).unwrap();
+        assert_eq!(History::of(&lib).around(&songs[0], NOW + 600), ["mine"]);
     }
 
     #[test]

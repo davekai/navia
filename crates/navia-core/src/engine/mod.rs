@@ -1,13 +1,14 @@
 //! Navia's own Autoplay engine. The "Server" mode lives in `crate::autoplay` instead.
 //!
 //! A context starts when the listener starts a song, list or radio. Nothing is offered until its
-//! answers are in. Then the plan is sealed and only walked, never reordered or refilled.
+//! answers are in. then the plan is sealed and only walked, never reordered. when it runs low and the source has other
+//! songs, they join its end.
 
 pub mod deezer_src;
 pub mod eval;
 pub mod fatigue;
 pub mod junk;
-pub mod lb_src;
+pub mod offers;
 pub mod plan;
 pub mod playlog;
 pub mod sequence;
@@ -18,8 +19,6 @@ pub mod together;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use self::deezer_src::DeezerAnswers;
 
 use crate::client::Song;
 use crate::library::Library;
@@ -76,10 +75,8 @@ pub(crate) fn migrate_mode(db: &Library) -> crate::Result<()> {
         return Ok(());
     }
     db.write_quiet(|tx| {
-        let set = "INSERT INTO meta(key, value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-        tx.execute(set, [MODE_KEY, AutoplayMode::Navia.as_str()])?;
-        tx.execute(set, [MODE_MIGRATION_KEY, MODE_MIGRATION])?;
-        Ok(())
+        crate::library::put_meta(tx, MODE_KEY, Some(AutoplayMode::Navia.as_str()))?;
+        crate::library::put_meta(tx, MODE_MIGRATION_KEY, Some(MODE_MIGRATION))
     })
 }
 
@@ -122,10 +119,8 @@ const OFFER_KEEP: Duration = Duration::from_secs(6 * 3600);
 #[derive(Default)]
 pub struct Shared {
     offered: Mutex<HashMap<String, (AutoplayMode, Instant)>>,
-    /// The current context's anchors. A fetch for older ones skips Deezer.
+    /// the current context's anchors. a fetch for older ones asks nothing outside.
     current: Mutex<Vec<String>>,
-    /// Autoplay's picks skipped early in a row in this context, and the artists held back for it.
-    skips: Mutex<SkipRun>,
     /// the server's cleaned similar songs per anchor for this session (`server_src`), oldest first.
     cleaned: Mutex<Vec<(String, Vec<Song>)>>,
     together: Mutex<Option<(together::Mark, std::sync::Arc<together::History>)>>,
@@ -133,43 +128,9 @@ pub struct Shared {
     pub(crate) smart_recent: Mutex<std::collections::VecDeque<String>>,
 }
 
-/// After [`SKIP_RUN`] early skips of Autoplay's picks in a row, their artists are held back for
-/// the rest of the context.
-#[derive(Default)]
-struct SkipRun {
-    run: Vec<String>,
-    held: HashSet<String>,
-}
-
-/// Early skips of Autoplay's picks in a row that hold their artists back.
-pub const SKIP_RUN: usize = 2;
-
 impl Shared {
-    /// Sets the current context's anchors. A new context forgets the last one's skips.
     pub fn set_current(&self, anchors: &[String]) {
         *self.current.lock().expect("current") = anchors.to_vec();
-        *self.skips.lock().expect("skips") = SkipRun::default();
-    }
-
-    /// Notes the end of a play. `Some(artist)` for an Autoplay pick skipped early, `None` for
-    /// anything else, which ends the run.
-    pub fn note_play_end(&self, picked_skip: Option<&str>) {
-        let mut s = self.skips.lock().expect("skips");
-        match picked_skip {
-            Some(artist) => {
-                s.run.push(artist.to_string());
-                if s.run.len() >= SKIP_RUN {
-                    let run = s.run.clone();
-                    s.held.extend(run.into_iter().filter(|a| !a.is_empty()));
-                }
-            }
-            None => s.run.clear(),
-        }
-    }
-
-    /// The artists held back for the rest of this context.
-    pub fn held_artists(&self) -> HashSet<String> {
-        self.skips.lock().expect("skips").held.clone()
     }
 
     /// Whether these are still the Autoplay context's anchors.
@@ -221,6 +182,11 @@ impl Shared {
         }
     }
 
+    /// whether Autoplay offered this song lately, without forgetting it.
+    pub fn was_offered(&self, id: &str) -> bool {
+        self.offered.lock().expect("offered").get(id).is_some_and(|(_, at)| at.elapsed() < OFFER_KEEP)
+    }
+
     /// Whether a song that just started was Autoplay's, and in which mode. Forgets it after.
     pub fn take_offered(&self, id: &str) -> Option<AutoplayMode> {
         let mut offered = self.offered.lock().expect("offered");
@@ -229,11 +195,12 @@ impl Shared {
     }
 }
 
-/// Deezer and ListenBrainz are asked only once the context has played this long, so quick changes
-/// ask nothing.
-pub const EXTERNAL_DEBOUNCE: Duration = Duration::from_secs(10);
-/// how long their part may take before the plan is sealed without the rest.
+/// Spotify and Deezer are asked only once a song has played this long, so quick skips ask nothing.
+pub const SETTLE: Duration = Duration::from_secs(2);
+/// how long the neighbor artists may take before the plan is sealed with what came.
 pub const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(6);
+/// how long the server's similar songs may take. some servers look each one up on other services first.
+pub const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// A started list's last songs that anchor its context.
 pub const ANCHORS: usize = 3;
 
@@ -251,42 +218,38 @@ pub struct Navia {
     anchors: Vec<String>,
     /// The server's similar songs per anchor, kept for the session.
     similar: HashMap<String, Vec<Song>>,
-    /// Deezer's answer once the ask finished. `Some(None)` when it's off or timed out.
-    deezer: Option<Option<DeezerAnswers>>,
-    /// ListenBrainz's similar recordings per anchor as library songs, with Deezer's answer.
-    listenbrainz: Vec<(String, Vec<Song>)>,
+    /// the outside services' answer once the ask finished. `Some(None)` when they're off.
+    neighbors: Option<Option<plan::Neighbors>>,
     spotify: Vec<Song>,
+    previous: Vec<Song>,
+    outside: bool,
     asking: Option<Vec<String>>,
-    plan: Option<Plan>,
-    /// Artists held back after early skips, as applied to the plan.
-    held: HashSet<String>,
-    /// Songs before this place have been offered. Only the rest may move.
-    shown_upto: usize,
+    plan: Option<Vec<Row>>,
+    /// rows before this place were offered and never move.
+    offered_upto: usize,
+    /// whether asking again brings other songs.
+    goes_on: bool,
+    /// the last ask read all it may and still found too few.
+    spent: bool,
+    /// the last offer came up short of what was wanted.
+    low: bool,
+    /// ...or not all of it was new songs that fit.
+    thin: bool,
+    /// an answer that came while the plan stood, its songs not added yet.
+    more: bool,
+    /// asking again brought nothing new.
+    dry: bool,
+    /// what's known holds no further songs.
+    all_in: bool,
+    /// the plan came back from an earlier launch, so nothing around its anchors is known yet.
+    resumed: bool,
 }
 
-/// How far a held-back artist's song moves down the part of the plan not yet offered.
-pub const HELD_DEFER: usize = 10;
-
-/// Moves `held` artists' songs in `songs[from..]` [`HELD_DEFER`] places later, keeping the rest
-/// in order.
-pub fn defer_held(songs: &mut [Song], from: usize, held: &HashSet<String>) {
-    if held.is_empty() || from >= songs.len() {
-        return;
-    }
-    let tail = &mut songs[from..];
-    let mut keyed: Vec<(usize, bool, Song)> = tail.iter().enumerate().map(|(i, s)| {
-        let down = held.contains(&crate::recommend::artist_key(s));
-        (if down { i + HELD_DEFER } else { i }, down, s.clone())
-    }).collect();
-    keyed.sort_by_key(|k| (k.0, k.1));
-    for (slot, (_, _, song)) in tail.iter_mut().zip(keyed) {
-        *slot = song;
-    }
-}
-
-#[derive(Debug)]
-struct Plan {
-    songs: Vec<Song>,
+#[derive(Clone, Debug)]
+struct Row {
+    song: Song,
+    /// it fits and wasn't suggested before.
+    new: bool,
 }
 
 /// What Autoplay must not offer: songs heard, removed or queued, by id or version, and junk.
@@ -294,6 +257,10 @@ pub struct Skip<'a> {
     pub ids: Vec<&'a HashSet<String>>,
     pub versions: Vec<&'a HashSet<String>>,
     pub junk: junk::Filter,
+    /// what Autoplay suggested before (`plan::Inputs::earlier`), asked only when a plan is worked out.
+    pub earlier: Option<&'a dyn Fn() -> HashMap<String, usize>>,
+    /// breaks ties in a new plan (`plan::Inputs::turn`).
+    pub turn: u64,
 }
 
 impl Skip<'_> {
@@ -311,13 +278,21 @@ impl Navia {
         }
         self.context += 1;
         self.anchors = anchors;
-        self.deezer = None;
-        self.listenbrainz.clear();
+        self.neighbors = None;
         self.spotify.clear();
+        self.previous.clear();
+        self.outside = false;
         self.asking = None;
         self.plan = None;
-        self.held.clear();
-        self.shown_upto = 0;
+        self.offered_upto = 0;
+        self.goes_on = false;
+        self.spent = false;
+        self.low = false;
+        self.thin = false;
+        self.more = false;
+        self.dry = false;
+        self.all_in = false;
+        self.resumed = false;
         if let Some(db) = db {
             db.engine_shared().set_current(&self.anchors);
         }
@@ -332,6 +307,20 @@ impl Navia {
         self.set_context(db, anchors)
     }
 
+    /// a context with the rows it offered when the app quit, in their places.
+    pub fn resume(&mut self, db: Option<&Library>, anchors: Vec<String>, rows: Vec<Song>, goes_on: bool) {
+        self.restart(db, anchors);
+        self.similar.extend(self.anchors.iter().map(|a| (a.clone(), Vec::new())));
+        self.neighbors = Some(None);
+        self.offered_upto = rows.len();
+        self.plan = Some(rows.into_iter().map(|song| Row { song, new: true }).collect());
+        (self.goes_on, self.resumed) = (goes_on, true);
+    }
+
+    pub fn goes_on(&self) -> bool {
+        self.goes_on
+    }
+
     pub fn context_id(&self) -> u64 {
         self.context
     }
@@ -341,16 +330,21 @@ impl Navia {
         &self.anchors
     }
 
-    /// The anchors to ask about, if answers are missing and no ask is pending.
+    /// the anchors to ask about when answers are missing or the plan runs low, and no ask is pending.
     pub fn wanted_fetch(&self) -> Option<Vec<String>> {
-        if self.anchors.is_empty() || self.asking.as_ref() == Some(&self.anchors) || self.done() {
+        if self.anchors.is_empty() || self.asking.as_ref() == Some(&self.anchors) || self.done() && !self.runs_low() {
             return None;
         }
         Some(self.anchors.clone())
     }
 
-    fn done(&self) -> bool {
-        self.deezer.is_some() && self.anchors.iter().all(|a| self.similar.contains_key(a))
+    fn runs_low(&self) -> bool {
+        !self.more && !self.dry && (self.low && (self.goes_on || self.resumed) || self.thin && self.goes_on && !self.spent)
+    }
+
+    /// whether the context's answers are in.
+    pub fn done(&self) -> bool {
+        self.neighbors.is_some() && self.anchors.iter().all(|a| self.similar.contains_key(a))
     }
 
     pub fn begin_fetch(&mut self, seeds: &[String]) {
@@ -359,7 +353,7 @@ impl Navia {
 
     /// What an ask for `seeds` brought. The server's answers are kept for later contexts; for
     /// this context's anchors it completes the context, so the next [`Navia::songs`] seals the
-    /// plan. Answers for an older context only fill the cache.
+    /// plan, or adds to it when it stands. answers for an older context only fill the cache.
     pub fn finish(&mut self, seeds: Vec<String>, answers: crate::autoplay::Answers) {
         if self.asking.as_ref() == Some(&seeds) {
             self.asking = None;
@@ -367,11 +361,19 @@ impl Navia {
         for (seed, songs) in seeds.iter().zip(answers.similar) {
             self.similar.insert(seed.clone(), songs);
         }
-        if seeds == self.anchors && self.deezer.is_none() {
-            self.deezer = Some(answers.deezer);
-            self.listenbrainz = answers.listenbrainz;
-            self.spotify = answers.spotify;
+        if seeds != self.anchors || self.neighbors.is_some() && !self.runs_low() {
+            return;
         }
+        self.more = self.plan.is_some();
+        self.neighbors = Some(answers.neighbors);
+        // what was named before stays known behind the new songs.
+        for (known, fresh) in [(&mut self.spotify, answers.spotify), (&mut self.previous, answers.previous)] {
+            let ids: HashSet<String> = fresh.iter().map(|s| s.id.clone()).collect();
+            known.retain(|s| !ids.contains(&s.id));
+            known.splice(0..0, fresh);
+        }
+        self.outside = answers.outside;
+        (self.goes_on, self.spent, self.resumed) = (answers.goes_on, answers.spent, false);
     }
 
     pub fn fetching(&self) -> bool {
@@ -379,8 +381,8 @@ impl Navia {
     }
 
     /// The plan as it stands.
-    pub fn planned(&self) -> &[Song] {
-        self.plan.as_ref().map_or(&[], |p| p.songs.as_slice())
+    pub fn planned(&self) -> impl Iterator<Item = &Song> {
+        self.plan.iter().flatten().map(|r| &r.song)
     }
 
     /// Whether the plan is sealed.
@@ -394,50 +396,51 @@ impl Navia {
         if self.anchors.is_empty() || !self.done() {
             return Vec::new();
         }
-        let held = db.map(|db| db.engine_shared().held_artists()).unwrap_or_default();
-        if self.plan.is_none() {
-            let mut songs = self.build(db, queue, skip);
-            // Nothing of a new plan was offered, so held-back artists move down all of it.
-            defer_held(&mut songs, 0, &held);
-            self.plan = Some(Plan { songs });
-            self.shown_upto = 0;
-            self.held = held;
-        } else if held != self.held {
-            // Two early skips in a row. Only what hasn't been offered yet moves.
-            if let Some(plan) = self.plan.as_mut() {
-                defer_held(&mut plan.songs, self.shown_upto, &held);
+        let mut plan = match self.plan.take() {
+            None => self.build(db, queue, skip, &[]),
+            Some(mut plan) if std::mem::take(&mut self.more) => {
+                // the new songs go before what wasn't offered yet, unless that's new too.
+                let waiting = plan.split_off(self.offered_upto.min(plan.len()));
+                plan.extend(waiting.into_iter().filter(|r| r.new));
+                let added = self.build(db, queue, skip, &plan);
+                self.dry = !added.iter().any(|r| r.new);
+                self.all_in = false;
+                plan.extend(added);
+                plan
             }
-            self.held = held;
-        }
-        let plan = self.plan.as_ref().expect("plan");
+            Some(plan) => plan,
+        };
         let no = db.map(|db| db.not_recommended_filter()).unwrap_or_default();
-        let mut out = Vec::new();
-        for (i, s) in plan.songs.iter().enumerate() {
-            if out.len() >= limit {
-                break;
-            }
-            if !skip.skips(s, &crate::autoplay::song_version(s)) && !queue.contains(&s.id) && !no.blocks(s) {
-                out.push(s.clone());
-                self.shown_upto = self.shown_upto.max(i + 1);
-            }
+        let free = |r: &Row| !skip.skips(&r.song, &crate::autoplay::song_version(&r.song)) && !queue.contains(&r.song.id) && !no.blocks(&r.song);
+        let walk = |plan: &[Row]| -> Vec<usize> { (0..plan.len()).filter(|i| free(&plan[*i])).take(limit).collect() };
+        let mut at = walk(&plan);
+        self.low = at.len() < limit;
+        self.thin = plan.iter().filter(|r| r.new && free(r)).take(limit).count() < limit;
+        // nothing to ask for that would fill it, so what's known does.
+        if skip.earlier.is_some() && self.low && !self.all_in && self.asking.is_none() && !self.runs_low() {
+            let added = self.build(db, queue, skip, &plan);
+            self.all_in = added.is_empty();
+            plan.extend(added);
+            at = walk(&plan);
+            self.low = at.len() < limit;
         }
+        self.offered_upto = self.offered_upto.max(at.last().map_or(0, |i| i + 1));
+        let out = at.into_iter().map(|i| plan[i].song.clone()).collect();
+        self.plan = Some(plan);
         out
     }
 
-    fn build(&self, db: Option<&Library>, queue: &[String], skip: &Skip) -> Vec<Song> {
+    /// the songs for a new plan, or the ones to add after `standing`.
+    fn build(&self, db: Option<&Library>, queue: &[String], skip: &Skip, standing: &[Row]) -> Vec<Row> {
         let anchors: Vec<Song> = self.anchors.iter().map(|id| db.and_then(|db| db.song(id).ok().flatten()).unwrap_or_else(|| Song { id: id.clone(), ..Default::default() })).collect();
         let similar: Vec<Vec<Song>> = self.anchors.iter().filter_map(|a| self.similar.get(a).cloned()).collect();
-        let day = playlog::now_ms().div_euclid(86_400_000);
-        let lead = self.anchors[0].as_str();
-        let recent = db.map(|db| recent_offers(db, lead, day)).unwrap_or_default();
-        let fatigue = db.map(|db| fatigue::multipliers(db, playlog::now_ms())).unwrap_or_default();
-        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: self.deezer.as_ref().and_then(Option::as_ref), listenbrainz: &self.listenbrainz, spotify: &self.spotify, recent: &recent, fatigue: &fatigue, day };
-        let history = history(db, queue);
-        let songs: Vec<Song> = plan::build(db, &inputs, &|s, v| skip.skips(s, v) || queue.contains(&s.id), &history).into_iter().map(|p| p.song).collect();
-        if let Some(db) = db {
-            note_offers(db, lead, day, &songs);
-        }
-        songs
+        let earlier = skip.earlier.map(|earlier| earlier());
+        let inputs = plan::Inputs { anchors: &anchors, similar: &similar, neighbors: self.neighbors.as_ref().and_then(Option::as_ref), spotify: &self.spotify, previous: &self.previous, outside: self.outside, turn: skip.turn, earlier: earlier.as_ref() };
+        let history = if standing.is_empty() { history(db, queue) } else { standing[standing.len().saturating_sub(sequence::SPREAD_WINDOW)..].iter().map(|r| sequence::Item::of(&r.song)).collect() };
+        let have: HashSet<&str> = standing.iter().map(|r| r.song.id.as_str()).chain(queue.iter().map(String::as_str)).collect();
+        let versions: HashSet<String> = standing.iter().map(|r| crate::autoplay::song_version(&r.song)).collect();
+        let picks = plan::build(db, &inputs, &|s, v| skip.skips(s, v) || have.contains(s.id.as_str()) || versions.contains(v), &history);
+        picks.into_iter().map(|p| Row { new: matches!(p.step, sequence::Step::Fits | sequence::Step::Overplayed), song: p.song }).collect()
     }
 
     pub fn clear(&mut self) {
@@ -446,72 +449,19 @@ impl Navia {
 }
 
 /// A list built around `anchors`, such as a For You mix, using the Navia plan without the
-/// anchors themselves. Unlike Autoplay's plan it isn't noted as an offer and ignores held-back
-/// artists.
+/// anchors themselves. unlike Autoplay's plan it isn't noted as an offer.
 pub fn list_from(db: Option<&Library>, anchors: &[Song], answers: crate::autoplay::Answers, limit: usize) -> Vec<Song> {
     if anchors.is_empty() {
         return Vec::new();
     }
-    let now = playlog::now_ms();
-    let day = now.div_euclid(86_400_000);
-    let fatigue = db.map(|db| fatigue::multipliers(db, now)).unwrap_or_default();
-    let recent = HashSet::new();
-    let inputs = plan::Inputs { anchors, similar: &answers.similar, deezer: answers.deezer.as_ref(), listenbrainz: &answers.listenbrainz, spotify: &answers.spotify, recent: &recent, fatigue: &fatigue, day };
+    // the app's own lists keep their order through the day they're made for.
+    let turn = playlog::now_ms().div_euclid(86_400_000) as u64;
+    let inputs = plan::Inputs { anchors, similar: &answers.similar, neighbors: answers.neighbors.as_ref(), spotify: &answers.spotify, previous: &answers.previous, outside: answers.outside, turn, earlier: None };
     let ids: HashSet<&str> = anchors.iter().map(|a| a.id.as_str()).collect();
     let versions: HashSet<String> = anchors.iter().map(crate::autoplay::song_version).collect();
     let junk = junk::Filter::after(anchors);
     let skip = |s: &Song, v: &str| ids.contains(s.id.as_str()) || versions.contains(v) || junk.leaves_out(s);
     plan::build(db, &inputs, &skip, &[]).into_iter().take(limit).map(|p| p.song).collect()
-}
-
-/// How many of a sealed plan's songs are remembered as offered for an anchor.
-const RECENT_KEEP: usize = 50;
-/// How many anchors' offers are remembered.
-const RECENT_ANCHORS: usize = 300;
-const RECENT_KEY: &str = "autoplay_recent";
-
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct Offered {
-    day: i64,
-    ids: Vec<String>,
-    /// What was offered on the most recent earlier day.
-    before: Vec<String>,
-    used: i64,
-}
-
-fn read_recent(db: &Library) -> HashMap<String, Offered> {
-    db.meta(RECENT_KEY).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-/// Songs offered for this anchor on an earlier day.
-fn recent_offers(db: &Library, anchor: &str, day: i64) -> HashSet<String> {
-    let all = read_recent(db);
-    let Some(o) = all.get(anchor) else { return HashSet::new() };
-    let ids = if o.day == day { &o.before } else { &o.ids };
-    ids.iter().cloned().collect()
-}
-
-/// Remembers what a sealed plan offers for this anchor today.
-fn note_offers(db: &Library, anchor: &str, day: i64, songs: &[Song]) {
-    let mut all = read_recent(db);
-    let ids: Vec<String> = songs.iter().take(RECENT_KEEP).map(|s| s.id.clone()).collect();
-    let entry = all.entry(anchor.to_string()).or_default();
-    if entry.day != day {
-        entry.before = std::mem::take(&mut entry.ids);
-        entry.day = day;
-    }
-    entry.ids = ids;
-    entry.used = playlog::now_ms();
-    if all.len() > RECENT_ANCHORS {
-        let mut by_use: Vec<(String, i64)> = all.iter().map(|(k, v)| (k.clone(), v.used)).collect();
-        by_use.sort_by_key(|e| e.1);
-        for (k, _) in by_use.into_iter().take(all.len() - RECENT_ANCHORS) {
-            all.remove(&k);
-        }
-    }
-    if let Ok(text) = serde_json::to_string(&all) {
-        let _ = db.set_meta(RECENT_KEY, Some(&text));
-    }
 }
 
 /// The last `n` songs of `queue`, oldest first, from the library.
@@ -530,7 +480,6 @@ mod tests {
     use super::playlog::{Ended, Origin, now_ms, record_end, record_start};
     use super::*;
     use crate::client::ArtistRef;
-    use crate::recommend::artist_key;
 
     fn song(id: &str, artist: &str) -> Song {
         Song { id: id.into(), title: id.into(), artist: Some(artist.into()), artists: vec![ArtistRef { id: format!("ar-{artist}"), name: artist.into() }], album_id: Some(format!("al-{id}")), ..Default::default() }
@@ -576,7 +525,7 @@ mod tests {
     }
 
     fn nothing() -> Skip<'static> {
-        Skip { ids: Vec::new(), versions: Vec::new(), junk: junk::Filter::default() }
+        Skip { ids: Vec::new(), versions: Vec::new(), junk: junk::Filter::default(), earlier: None, turn: 0 }
     }
 
     fn ids(songs: &[Song]) -> Vec<String> {
@@ -584,70 +533,79 @@ mod tests {
     }
 
     #[test]
-    fn early_skips_in_a_row_move_only_what_hasnt_been_offered() {
+    fn a_song_heard_skipped_or_shown_keeps_its_place_in_the_next_plan() {
         let (_d, db) = library();
-        let mut n = sealed(&db, "anchor");
-        let shown = n.songs(Some(&db), &[], &nothing(), 10);
-        assert!(n.sealed() && shown.len() == 10);
-        let before = ids(n.planned());
-        // One skip, then a song listened to, is no run.
-        let shared = db.engine_shared();
-        shared.note_play_end(Some(&artist_key(&shown[0])));
-        shared.note_play_end(None);
-        shared.note_play_end(Some(&artist_key(&shown[1])));
-        assert!(shared.held_artists().is_empty());
-        assert_eq!(ids(&n.songs(Some(&db), &[], &nothing(), 10)), ids(&shown));
-        // Two in a row hold both artists back, but rows already offered stay.
-        shared.note_play_end(Some(&artist_key(&shown[2])));
-        let held = shared.held_artists();
-        assert_eq!(held.len(), 2);
-        assert_eq!(ids(&n.songs(Some(&db), &[], &nothing(), 10)), ids(&shown), "shown rows never move");
-        let after = ids(n.planned());
-        assert_eq!(after[..10], before[..10]);
-        let mut sorted_a = after.clone();
-        let mut sorted_b = before.clone();
-        sorted_a.sort();
-        sorted_b.sort();
-        assert_eq!(sorted_a, sorted_b, "nothing dropped: held back, not banned");
-        let plan = n.planned().to_vec();
-        for (i, s) in plan.iter().enumerate().skip(10) {
-            let old = before.iter().position(|id| *id == s.id).unwrap();
-            if held.contains(&artist_key(s)) {
-                assert!(i >= old, "{} moved up", s.id);
-            }
+        let before = ids(&sealed(&db, "anchor").songs(Some(&db), &[], &nothing(), 60));
+        let now = now_ms();
+        for (i, id) in before.iter().take(6).enumerate() {
+            let at = now - 600_000 + i as i64 * 10_000;
+            let row = record_start(&db, id, Some(200_000), if i % 2 == 0 { Origin::User } else { Origin::Autoplay(AutoplayMode::Navia) }, at).unwrap();
+            let (heard, ended) = if i < 3 { (200_000, Ended::Finished) } else { (4_000, Ended::Skipped) };
+            record_end(&db, row, heard, ended, false, at + 9_000).unwrap();
         }
-        let first_held = plan.iter().skip(10).position(|s| held.contains(&artist_key(s))).unwrap() + 10;
-        let was = before.iter().skip(10).position(|id| plan.iter().any(|s| s.id == *id && held.contains(&artist_key(s)))).unwrap() + 10;
-        assert!(first_held > was, "the first held-back song after the shown rows moved down ({was} → {first_held})");
-        // A new context forgets them.
-        n.set_context(Some(&db), vec!["other".into()]);
-        assert!(db.engine_shared().held_artists().is_empty());
+        let shown: Vec<offers::Suggested> = before.iter().map(|id| offers::Suggested { song_id: id.clone(), track: None }).collect();
+        offers::note_shown(&db, "anchor", AutoplayMode::Navia, &shown, now);
+        offers::note_passed(&db, &before[..10], now);
+        assert_eq!(ids(&sealed(&db, "anchor").songs(Some(&db), &[], &nothing(), 60)), before);
+    }
+
+    /// what was suggested before, the longest ago first.
+    fn before(songs: &[&str]) -> HashMap<String, usize> {
+        songs.iter().enumerate().map(|(i, id)| (crate::autoplay::song_version(&song(id, &format!("A{}", id[1..].parse::<usize>().unwrap() % 12))), i)).collect()
     }
 
     #[test]
-    fn a_song_skipped_lately_moves_down_but_stays_and_finishing_it_brings_it_back() {
+    fn what_wasnt_suggested_comes_first_then_the_earlier_ones_longest_ago_first() {
         let (_d, db) = library();
-        let top = sealed(&db, "anchor").songs(Some(&db), &[], &nothing(), 60);
-        let target = top[0].id.clone();
-        let place = |db: &Library| ids(&sealed(db, "anchor").songs(Some(db), &[], &nothing(), 60)).iter().position(|id| *id == target);
-        assert_eq!(place(&db), Some(0));
-        // Reached by advancing and skipped early on three separate days.
-        let now = now_ms();
-        for d in (1..=3).rev() {
-            let at = now - d * 86_400_000;
-            let before = record_start(&db, "prev", Some(200_000), Origin::User, at - 200_000).unwrap();
-            record_end(&db, before, 200_000, Ended::Finished, false, at).unwrap();
-            let row = record_start(&db, &target, Some(200_000), Origin::Autoplay(AutoplayMode::Navia), at).unwrap();
-            record_end(&db, row, 4_000, Ended::Skipped, false, at + 4_000).unwrap();
-        }
-        let tired = place(&db).expect("never left out");
-        assert!(tired > 0, "moved down");
-        // Still not past clearly less related songs. The server's 25th stays after it.
-        assert!(tired < ids(&sealed(&db, "anchor").songs(Some(&db), &[], &nothing(), 60)).iter().position(|id| id == "s25").unwrap());
-        // Listened through today, so back at the top.
-        let row = record_start(&db, &target, Some(200_000), Origin::User, now - 300_000).unwrap();
-        record_end(&db, row, 200_000, Ended::Finished, false, now - 100_000).unwrap();
-        assert_eq!(place(&db), Some(0));
+        let offer = |earlier: HashMap<String, usize>| ids(&sealed(&db, "anchor").songs(Some(&db), &[], &Skip { earlier: Some(&|| earlier.clone()), ..nothing() }, 25));
+        // the 60 songs of the answer fit. with 35 suggested, the 25 others fill the list
+        let most: Vec<String> = (0..35).map(|i| format!("s{i}")).collect();
+        let list = offer(before(&most.iter().map(String::as_str).collect::<Vec<_>>()));
+        assert!(list.len() == 25 && list.iter().all(|id| !most.contains(id)), "{list:?}");
+        // with 55 suggested the other 5 lead, and the rest come back in the order they were suggested
+        let nearly: Vec<String> = (0..55).rev().map(|i| format!("s{i}")).collect();
+        let list = offer(before(&nearly.iter().map(String::as_str).collect::<Vec<_>>()));
+        assert_eq!(list.len(), 25);
+        assert!(list[..5].iter().all(|id| !nearly.contains(id)) && list[5..].iter().all(|id| nearly.contains(id)), "{list:?}");
+        assert_eq!(list[5..17], nearly[..12], "the longest ago first");
+        // all suggested: still a whole list at once
+        let all: Vec<String> = (0..60).map(|i| format!("s{i}")).collect();
+        let list = offer(before(&all.iter().map(String::as_str).collect::<Vec<_>>()));
+        assert_eq!(list[..12], all[..12]);
+        assert_eq!(list.len(), 25);
+    }
+
+    #[test]
+    fn a_plan_that_runs_low_is_carried_on_and_never_reordered() {
+        let (_d, db) = library();
+        let mut n = Navia::default();
+        n.set_context(Some(&db), vec!["anchor".into()]);
+        let ask = |n: &mut Navia, songs: Vec<Song>| {
+            let seeds = n.wanted_fetch().expect("an ask");
+            n.begin_fetch(&seeds);
+            assert_eq!(n.wanted_fetch(), None, "one ask at a time");
+            n.finish(seeds, crate::autoplay::Answers { similar: vec![songs], goes_on: true, ..Default::default() });
+        };
+        let batch = |from: usize, to: usize| (from..to).map(|i| song(&format!("s{i}"), &format!("A{i}"))).collect::<Vec<_>>();
+        ask(&mut n, batch(0, 30));
+        let first = ids(&n.songs(Some(&db), &[], &nothing(), 25));
+        assert_eq!((first.len(), n.wanted_fetch()), (25, None), "enough left, nothing asked");
+        let heard: HashSet<String> = first[..10].iter().cloned().collect();
+        let walked = Skip { ids: vec![&heard], ..nothing() };
+        let left = ids(&n.songs(Some(&db), &[], &walked, 25));
+        assert_eq!(left.len(), 20);
+        assert!(n.done(), "the rows stay up while more is asked");
+        ask(&mut n, batch(20, 60));
+        let longer = ids(&n.songs(Some(&db), &[], &walked, 25));
+        assert_eq!((&longer[..20], longer.len()), (&left[..], 25), "the new songs join the end");
+        assert_eq!(longer.iter().collect::<HashSet<_>>().len(), 25);
+        // an ask that brings nothing new isn't repeated
+        let heard: HashSet<String> = n.planned().take(50).map(|s| s.id.clone()).collect();
+        let walked = Skip { ids: vec![&heard], ..nothing() };
+        n.songs(Some(&db), &[], &walked, 25);
+        ask(&mut n, batch(0, 60));
+        n.songs(Some(&db), &[], &walked, 25);
+        assert_eq!(n.wanted_fetch(), None);
     }
 
     #[test]

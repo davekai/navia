@@ -4,6 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::Say;
+use crate::song_filters::n_;
 use super::fields::{SORT_RANDOM, direction_label, field_by_id, field_name, op_label, op_name};
 use super::rules::{EditorState, group_of, number_text, parse_sort, ready_rows, to_criteria};
 
@@ -93,7 +94,7 @@ fn leaf_text(op: &str, field: &str, value: &Value, say: Say) -> Option<String> {
         ("year", "gt") => Some(say.trf("from after {year}", &[("year", &text)])),
         ("year", "lt") => Some(say.trf("from before {year}", &[("year", &text)])),
         ("year", "is") => Some(say.trf("from {year}", &[("year", &text)])),
-        ("year", "inTheRange") => range("from {from} to {to}"),
+        ("year", "inTheRange") => range(n_("from {from} to {to}")),
         ("artist", "is") => Some(say.trf("by {artist}", &[("artist", &text)])),
         ("artist", "isNot") => Some(say.trf("not by {artist}", &[("artist", &text)])),
         ("genre", "is") => Some(say.trf("in the genre {genre}", &[("genre", &text)])),

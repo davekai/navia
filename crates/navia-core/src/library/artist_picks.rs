@@ -21,7 +21,8 @@ pub const FORCE_ENV: &str = "NAVIA_FORCE_ARTIST_PICKS";
 const DAY: i64 = 86_400;
 const META_PICKS: &str = "artist_picks";
 const META_LATER: &str = "artist_picks_later";
-const NOT_PERFORMERS: [&str; 2] = ["various artists", "[unknown artist]"];
+/// the server's stand-in for a missing artist.
+const UNKNOWN_ARTIST: &str = "[unknown artist]";
 
 #[derive(Default, Deserialize, Serialize)]
 struct Stored {
@@ -147,7 +148,7 @@ impl Library {
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let (rowid, id, name): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                if NOT_PERFORMERS.contains(&name.trim().to_lowercase().as_str()) {
+                if crate::library::discography::is_various_artists(&name) || name.trim().eq_ignore_ascii_case(UNKNOWN_ARTIST) {
                     continue;
                 }
                 let (n, genre, _) = songs.remove(&id).unwrap_or_default();
@@ -200,7 +201,7 @@ pub fn offer_order(artists: Vec<Offered>, fans: &dyn Fn(&Offered) -> Option<u64>
         buckets[i].push(a);
     }
     for bucket in &mut buckets {
-        bucket.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.rowid.cmp(&b.rowid)));
+        bucket.sort_by(|a, b| b.size.cmp(&a.size).then(crate::library::text::sort_key(&a.name).cmp(&crate::library::text::sort_key(&b.name))).then(a.rowid.cmp(&b.rowid)));
         let head = bucket.len().min(RANKED_PER_GENRE);
         let known: Option<Vec<u64>> = bucket[..head].iter().map(fans).collect();
         if let Some(known) = known {
@@ -258,7 +259,7 @@ pub async fn warm_artist_offer(library: &Library, deezer: &Deezer) -> bool {
 }
 
 fn biggest(mut list: Vec<Offered>) -> Vec<Offered> {
-    list.sort_by(|a, b| b.size.cmp(&a.size).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.rowid.cmp(&b.rowid)));
+    list.sort_by(|a, b| b.size.cmp(&a.size).then(crate::library::text::sort_key(&a.name).cmp(&crate::library::text::sort_key(&b.name))).then(a.rowid.cmp(&b.rowid)));
     list.truncate(RANKED_PER_GENRE);
     list
 }

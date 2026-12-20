@@ -2,27 +2,20 @@
 
 mod common;
 
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use common::spotify::Kept;
+use common::spotify::anonymous_reader;
 use common::{FakeServer, FakeSong, State, song};
 use navia_core::autoplay::Externals;
 use navia_core::deezer::{self, Deezer};
-use navia_core::engine::spotify_src;
 use navia_core::library::essentials::top_songs_with;
 use navia_core::library::sync::{SyncOptions, Syncer};
 use navia_core::library::{Library, LibraryConfig};
-use navia_core::listenbrainz::ListenBrainz;
-use navia_core::playlist_import::spotify_library::SpotifyLibrary;
-use navia_core::spotify_connect::SpotifyAccount;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DAY: i64 = 20_400;
-
-static NO_LISTENBRAINZ: LazyLock<ListenBrainz> = LazyLock::new(|| ListenBrainz::new("http://127.0.0.1:9"));
 
 fn band_song(id: &str, title: &str, album: &str) -> FakeSong {
     let mut s = song(id, title, "Band", album, "1");
@@ -56,12 +49,11 @@ async fn requests(mock: &MockServer, part: &str) -> usize {
 }
 
 #[tokio::test]
-async fn spotify_first_then_topped_up_from_deezer_and_the_server_and_a_changed_setting_asks_again() {
+async fn spotify_first_then_topped_up_from_deezer_and_the_server_only_with_the_switch_off() {
     let (_dir, server, library) = library_of(vec![band_song("alpha", "Alpha", "Band LP"), band_song("beta", "Beta", "Band LP"), band_song("gamma", "Gamma", "Band LP"), band_song("delta", "Delta", "Band LP")]).await;
     server_top(&server, &["alpha", "beta"]).await;
 
     let spotify = MockServer::start().await;
-    Mock::given(method("POST")).and(path("/api/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "a", "expires_in": 3600}))).mount(&spotify).await;
     Mock::given(method("GET")).and(path("/pathfinder/v1/query")).and(query_param("operationName", "searchDesktop"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"searchV2": {"artists": {"items": [{"data": {"uri": "spotify:artist:band", "profile": {"name": "Band"}}}]}}}})))
         .mount(&spotify).await;
@@ -70,8 +62,7 @@ async fn spotify_first_then_topped_up_from_deezer_and_the_server_and_a_changed_s
     Mock::given(method("GET")).and(path("/pathfinder/v1/query")).and(query_param("operationName", "queryArtistOverview"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"artistUnion": {"discography": {"topTracks": {"items": [top_track("s1", "Alpha"), top_track("s2", "Not Here")]}}}}})))
         .mount(&spotify).await;
-    let account = Arc::new(SpotifyAccount::new(&spotify.uri(), Some(Arc::new(Kept(Some("r".into())))), "a"));
-    let reader = Arc::new(SpotifyLibrary::new(account, &spotify.uri(), &spotify.uri(), Some(library.clone())));
+    let reader = anonymous_reader(&spotify, &library).await;
 
     let dz = MockServer::start().await;
     let track = |id: u64, title: &str| json!({"id": id, "title": title, "duration": 200, "artist": {"id": 1, "name": "Band"}, "album": {"title": "Band LP"}});
@@ -79,21 +70,19 @@ async fn spotify_first_then_topped_up_from_deezer_and_the_server_and_a_changed_s
     Mock::given(method("GET")).and(path("/artist/1/top")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [track(3, "Gamma"), track(4, "Delta"), track(2, "Beta")]}))).mount(&dz).await;
     let deezer = Deezer::new(dz.uri()).with_timing(Duration::from_millis(1), Duration::from_secs(5));
     deezer::set_setting(&library, Some(true)).unwrap();
-    let ext = Externals { deezer: &deezer, listenbrainz: &NO_LISTENBRAINZ, spotify: Some(reader) };
+    let ext = Externals { deezer: &deezer, spotify: Some(reader) };
     let client = server.read_only_client();
     let top = || top_songs_with(&client, &library, &ext, "ar-Band", "Band", false, DAY);
 
-    assert_eq!(top().await.unwrap(), ["alpha", "gamma", "delta", "beta"], "Spotify's first, topped up from Deezer, then the server");
+    assert_eq!(top().await.unwrap(), ["alpha", "gamma", "delta", "beta"], "Spotify's first, topped up from Deezer");
     let asked_all = || async { (requests(&spotify, "queryArtistOverview").await, requests(&dz, "/top").await, requests(&server.server, "getTopSongs").await) };
-    assert_eq!(asked_all().await, (1, 1, 1));
+    assert_eq!(asked_all().await, (1, 1, 0), "the server isn't asked while the others answer");
     top().await.unwrap();
-    assert_eq!(asked_all().await, (1, 1, 1), "kept for the day");
+    assert_eq!(asked_all().await, (1, 1, 0), "kept for the day");
 
-    spotify_src::set_setting(&library, Some(false)).unwrap();
-    assert_eq!(top().await.unwrap(), ["gamma", "delta", "beta", "alpha"], "asked again without Spotify");
     deezer::set_setting(&library, Some(false)).unwrap();
-    assert_eq!(top().await.unwrap(), ["alpha", "beta"], "the server alone");
-    assert_eq!(asked_all().await, (1, 1, 3));
+    assert_eq!(top().await.unwrap(), ["alpha", "beta"], "the server alone with recommendations from outside off");
+    assert_eq!(asked_all().await, (1, 1, 1));
 }
 
 #[tokio::test]
@@ -110,7 +99,7 @@ async fn the_regular_version_wins_over_demos_and_takes() {
     .await;
     server_top(&server, &["chain-demo", "dreams-take", "gyow-early", "springs-demo", "dreams"]).await;
     let deezer = Deezer::new("http://127.0.0.1:9");
-    let ext = Externals { deezer: &deezer, listenbrainz: &NO_LISTENBRAINZ, spotify: None };
+    let ext = Externals { deezer: &deezer, spotify: None };
     let ids = top_songs_with(&server.read_only_client(), &library, &ext, "ar-Band", "Band", false, DAY).await.unwrap();
     assert_eq!(ids, ["chain", "dreams", "gyow", "springs-demo"], "a demo without a regular version stays");
 }

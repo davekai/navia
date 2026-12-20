@@ -61,6 +61,12 @@ impl Default for StreamConfig {
     }
 }
 
+/// a chunk aims for this much transfer, so seeks stay responsive on slow links.
+const CHUNK_TRANSFER_S: f64 = 2.0;
+/// and for at least this many times a request's wait for its first byte, so on a high-latency
+/// link the waits between chunks stay a small share of the time and the feed keeps ahead.
+const CHUNK_PER_WAIT: f64 = 8.0;
+
 /// How long a stream waits between tries once the server is unreachable. Doubles up to the max.
 pub const RETRY_MIN: Duration = Duration::from_millis(500);
 pub const RETRY_MAX: Duration = Duration::from_secs(15);
@@ -73,9 +79,16 @@ pub struct NetworkStatus {
     waiting: AtomicUsize,
     retry_generation: AtomicU64,
     message: Mutex<String>,
+    /// how long readers have waited for bytes not yet fetched, in microseconds.
+    starved_us: AtomicU64,
 }
 
 impl NetworkStatus {
+    /// how long the decoder has waited for the server's bytes so far, in milliseconds.
+    pub fn starved_ms(&self) -> u64 {
+        self.starved_us.load(Ordering::Acquire) / 1000
+    }
+
     pub fn waiting(&self) -> bool {
         self.waiting.load(Ordering::Acquire) > 0
     }
@@ -228,6 +241,7 @@ struct Shared {
     last_modified: Option<String>,
     /// What to do with the bytes once they're all here.
     sink: Mutex<SinkSlot>,
+    status: Arc<NetworkStatus>,
 }
 
 /// Measurement of one stream's network use.
@@ -304,6 +318,7 @@ impl HttpStream {
             content_type: content_type_kept,
             last_modified,
             sink: Mutex::new(SinkSlot::default()),
+            status: fetcher.status.clone(),
         });
         let (worker_shared, fetcher, url_owned) = (shared.clone(), fetcher.clone(), url);
         thread::Builder::new()
@@ -635,6 +650,8 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
     let mut failures = 0u32;
     let mut delay = RETRY_MIN;
     let mut chunk = cfg.initial_chunk;
+    // smoothed wait from asking for a range to its first byte, in seconds
+    let mut wait_s = 0.0f64;
     let mut first = Some(first);
     loop {
         // The first response, for the file's head, was already requested in `open`.
@@ -650,7 +667,11 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
                 Work::Canceled => return,
             };
             let end = gap_end.min(gap + chunk);
+            let asked = Instant::now();
             let result = fetcher.send(&fetcher.ranged, &url, format!("bytes={gap}-{}", end - 1)).map_err(|e| e.to_string());
+            if result.is_ok() {
+                wait_s = if wait_s == 0.0 { asked.elapsed().as_secs_f64() } else { wait_s * 0.7 + asked.elapsed().as_secs_f64() * 0.3 };
+            }
             shared.state.lock().expect("stream state").requests += 1;
             (gap, end, fill, result)
         };
@@ -676,11 +697,11 @@ fn worker(shared: Arc<Shared>, fetcher: HttpFetcher, url: String, first: Respons
                 delay = RETRY_MIN;
                 if finished {
                     failures = 0;
-                    // Aim for about two seconds of transfer so seeks stay responsive on slow links.
                     let elapsed = started.elapsed().as_secs_f64();
                     let moved = position - start;
+                    let transfer = CHUNK_TRANSFER_S.max(wait_s * CHUNK_PER_WAIT);
                     chunk = if elapsed > 0.02 {
-                        ((moved as f64 / elapsed * 2.0) as u64).clamp(cfg.initial_chunk, cfg.max_chunk)
+                        ((moved as f64 / elapsed * transfer) as u64).clamp(cfg.initial_chunk, cfg.max_chunk)
                     } else {
                         (chunk * 2).min(cfg.max_chunk)
                     };
@@ -776,8 +797,10 @@ impl Read for HttpReader {
                 st.interrupted = false;
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "interrupted"));
             }
+            let waited = Instant::now();
             let (next, _) = self.stream.shared.cond.wait_timeout(st, Duration::from_millis(200)).expect("stream state");
             st = next;
+            self.stream.shared.status.starved_us.fetch_add(waited.elapsed().as_micros() as u64, Ordering::AcqRel);
         }
     }
 }

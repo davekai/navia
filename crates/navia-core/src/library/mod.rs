@@ -12,9 +12,11 @@ pub mod essentials;
 mod downloads;
 mod extras;
 pub use extras::StarTable;
+pub(crate) use extras::iso8601_ms;
 pub mod genres;
 pub mod info;
 pub mod inspired;
+pub mod new_ids;
 pub mod new_releases;
 pub mod not_recommended;
 pub mod recent;
@@ -27,10 +29,11 @@ pub mod sync;
 mod server_events;
 pub mod taste;
 pub mod top;
+pub(crate) mod whereabouts;
 pub mod home;
 pub mod text;
 
-pub use rows::SongOrder;
+pub use rows::{SongColumn, SongOrder};
 pub use search::SearchKind;
 
 use std::path::{Path, PathBuf};
@@ -40,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 
-use crate::client::{Album, Artist, Credentials, MusicFolder, Playlist, Song};
+use crate::client::account_id::renewed;
+use crate::client::{Album, Artist, MusicFolder, Playlist, Song};
 use crate::error::{Error, Result};
 
 use search::{album_fields, song_fields};
@@ -67,17 +71,6 @@ const META_SHRINK_HELD: &str = "shrink_held";
 #[derive(Clone, Debug)]
 pub struct LibraryConfig {
     pub path: PathBuf,
-}
-
-impl LibraryConfig {
-    /// The normal per-user data directory, one database per server and account so people sharing
-    /// a computer never see each other's plays or favorites.
-    pub fn default_for(credentials: &Credentials, server_url: &str) -> Result<Self> {
-        let dirs = directories::ProjectDirs::from("", "", "Navia").ok_or(Error::NoDataDirectory)?;
-        let name = format!("{}.sqlite", credentials.account_key(server_url));
-        // Local, not roaming, so %LOCALAPPDATA% on Windows.
-        Ok(Self { path: dirs.data_local_dir().join("libraries").join(name) })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +119,8 @@ struct Inner {
     path: PathBuf,
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
+    /// the window's thread reads here while both readers are in a long query, so it never waits for one. opened when first needed.
+    window_reader: Mutex<Option<Connection>>,
     /// Only one sync may run at a time.
     sync_gate: tokio::sync::Mutex<()>,
     /// only one build of For You's mixes, and one change check, at a time; a second caller waits.
@@ -144,6 +139,9 @@ struct Inner {
     home: home::HomeState,
     /// Called after a write that can change which songs a playlist or album holds.
     contents_hooks: Mutex<Vec<ContentsHook>>,
+    ids_hooks: Mutex<Vec<ContentsHook>>,
+    /// the server is asked about its ids once, whoever reads it first.
+    ids_gate: tokio::sync::Mutex<()>,
     /// The Autoplay engine's in-memory state shared by every holder of this library.
     engine: crate::engine::Shared,
     not_recommended: Mutex<Option<Arc<not_recommended::NotRecommended>>>,
@@ -152,17 +150,31 @@ struct Inner {
     roundup_today: Mutex<Option<(i32, u32, u32)>>,
     /// see [`Library::matched_since_open`].
     matched: AtomicBool,
+    absent: Mutex<whereabouts::Absent>,
 }
 
 type ContentsHook = Box<dyn Fn() + Send + Sync>;
 
-const READERS: usize = 3;
+/// beside the writer and the window's own.
+const READERS: usize = 2;
+/// each connection's page cache, in KiB (SQLite's default is 2,000). the system's file cache holds the rest.
+const CACHE_KIB: i64 = 1024;
 
-fn configure(conn: &Connection) -> Result<()> {
+fn on_window_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::pthread_main_np() } != 0;
+    #[cfg(not(target_os = "macos"))]
+    return std::thread::current().name() == Some("main");
+}
+
+/// every connection to a library: its settings, and the functions its orders use.
+pub(crate) fn configure(conn: &Connection) -> Result<()> {
+    schema::register_functions(conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(())
 }
 
@@ -196,6 +208,7 @@ impl Library {
                 path: config.path.clone(),
                 writer: Mutex::new(writer),
                 readers,
+                window_reader: Mutex::new(None),
                 sync_gate: tokio::sync::Mutex::new(()),
                 for_you_gate: tokio::sync::Mutex::new(()),
                 mixes_wake: tokio::sync::Notify::new(),
@@ -208,25 +221,48 @@ impl Library {
                 artist_offer: Mutex::new(None),
                 home: home::HomeState::default(),
                 contents_hooks: Mutex::new(Vec::new()),
+                ids_hooks: Mutex::new(Vec::new()),
+                ids_gate: tokio::sync::Mutex::new(()),
                 engine: Default::default(),
                 not_recommended: Mutex::new(None),
                 search,
                 roundup_today: Mutex::new(None),
                 matched: AtomicBool::new(false),
+                absent: Default::default(),
             }),
         };
         // One-time setting changes, each run once per library.
         if let Err(e) = crate::engine::migrate_mode(&lib) {
             tracing::warn!("autoplay mode migration: {e}");
         }
-        // Build the search index off the caller's thread, so the first search is instant.
-        let warm = lib.clone();
+        Ok(lib)
+    }
+
+    /// builds the search index off the caller's thread, so a search about to start doesn't wait for it.
+    pub fn warm_search(&self) {
+        let warm = self.clone();
         let _ = std::thread::Builder::new().name("navia-search-index".into()).spawn(move || {
             if let Err(e) = warm.inner.search.warm(&warm.inner.path) {
                 tracing::warn!("search index: {e}");
             }
         });
-        Ok(lib)
+    }
+
+    /// the app was put away: the search and filter indexes go until next used, and every connection hands its page
+    /// cache back.
+    pub fn release_hidden(&self) {
+        self.inner.search.release();
+        self.release_filter_indexes();
+        let shrink = |c: &Connection| {
+            let _ = c.execute_batch("PRAGMA shrink_memory");
+        };
+        shrink(&self.inner.writer.lock().expect("library writer poisoned"));
+        for reader in &self.inner.readers {
+            shrink(&reader.lock().expect("library reader poisoned"));
+        }
+        if let Ok(mut own) = self.inner.window_reader.try_lock() {
+            *own = None;
+        }
     }
 
     /// The Autoplay engine's in-memory state for this library.
@@ -281,12 +317,26 @@ impl Library {
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read_from(on_window_thread(), f)
+    }
+
+    fn read_from<T>(&self, window: bool, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         for reader in &self.inner.readers {
             match reader.try_lock() {
                 Ok(conn) => return f(&conn),
                 Err(std::sync::TryLockError::Poisoned(_)) => panic!("library reader poisoned"),
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
+        }
+        if window
+            && let Ok(mut own) = self.inner.window_reader.try_lock()
+        {
+            if own.is_none() {
+                let conn = Connection::open(&self.inner.path)?;
+                configure(&conn)?;
+                *own = Some(conn);
+            }
+            return f(own.as_ref().expect("opened above"));
         }
         let conn = self.inner.readers[0].lock().expect("library reader poisoned");
         f(&conn)
@@ -312,8 +362,13 @@ impl Library {
         })
     }
 
+    /// also by the id it had before its server gave it a new one, as a song held in memory still has that.
     pub fn song(&self, id: &str) -> Result<Option<Song>> {
-        self.read(|c| fetch_data(c, "SELECT data FROM song WHERE id = ?1", [id]))
+        let by = |id: &str| self.read(|c| fetch_data(c, "SELECT data FROM song WHERE id = ?1", [id]));
+        match (by(id)?, renewed(id)) {
+            (None, Some(new)) => by(&new),
+            (found, _) => Ok(found),
+        }
     }
 
     pub fn album(&self, id: &str) -> Result<Option<Album>> {
@@ -607,17 +662,24 @@ impl Library {
     }
 
     pub(crate) fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
-        self.write(|tx| {
-            match value {
-                Some(v) => tx.execute("INSERT INTO meta(key, value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, v])?,
-                None => tx.execute("DELETE FROM meta WHERE key=?1", [key])?,
-            };
-            Ok(())
-        })
+        self.write(|tx| put_meta(tx, key, value))
     }
 
     pub(crate) fn meta(&self, key: &str) -> Result<Option<String>> {
         self.read(|c| Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?))
+    }
+
+    /// the library and the playlists were each read in full at least once.
+    pub fn fully_synced(&self) -> bool {
+        self.synced_once() && self.playlists_known()
+    }
+
+    pub(crate) fn song_ids(&self) -> Result<std::collections::HashSet<String>> {
+        self.read(|c| Ok(c.prepare("SELECT id FROM song")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
+    }
+
+    pub(crate) fn playlist_ids(&self) -> Result<std::collections::HashSet<String>> {
+        self.read(|c| Ok(c.prepare("SELECT id FROM playlist")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
     }
 
     /// the local copy matched the server since it opened, and no check since failed on the login.
@@ -666,11 +728,23 @@ impl Library {
     }
 }
 
+/// the one way into `meta`. a key must be named in [`crate::settings_transfer::registry`], as a setting for the settings
+/// file or as internal.
+pub(crate) fn put_meta(tx: &Transaction, key: &str, value: Option<&str>) -> Result<()> {
+    #[cfg(any(test, debug_assertions))]
+    assert!(crate::settings_transfer::registry::meta_known(key), "name the meta key {key} in settings_transfer/registry.rs");
+    match value {
+        Some(v) => tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, v])?,
+        None => tx.execute("DELETE FROM meta WHERE key = ?1", [key])?,
+    };
+    Ok(())
+}
+
 /// insert or update one artist and link it to the library at this generation.
 fn upsert_artist(tx: &Transaction, library_id: &str, generation: i64, a: &Artist) -> Result<()> {
     let data = serde_json::to_string(a).map_err(|e| Error::Sync(e.to_string()))?;
     let hash = format!("{:x}", md5::compute(&data));
-    let sort = a.sort_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| a.name.to_lowercase());
+    let sort = text::sort_key(a.sort_name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&a.name));
     let existing: Option<(i64, String)> = tx
         .prepare_cached("SELECT rowid, content_hash FROM artist WHERE id = ?1")?
         .query_row([&a.id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -701,7 +775,7 @@ fn upsert_artist(tx: &Transaction, library_id: &str, generation: i64, a: &Artist
 fn upsert_album(tx: &Transaction, library_id: &str, generation: i64, a: &Album) -> Result<()> {
     let data = serde_json::to_string(a).map_err(|e| Error::Sync(e.to_string()))?;
     let hash = format!("{:x}", md5::compute(&data));
-    let sort = a.sort_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| a.name.to_lowercase());
+    let sort = text::sort_key(a.sort_name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&a.name));
     let existing: Option<(i64, String)> = tx
         .prepare_cached("SELECT rowid, content_hash FROM album WHERE id = ?1")?
         .query_row([&a.id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -736,7 +810,9 @@ fn upsert_album(tx: &Transaction, library_id: &str, generation: i64, a: &Album) 
 fn upsert_song(tx: &Transaction, library_id: &str, generation: i64, s: &Song) -> Result<()> {
     let data = serde_json::to_string(s).map_err(|e| Error::Sync(e.to_string()))?;
     let hash = format!("{:x}", md5::compute(&data));
-    let sort = s.sort_name.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| s.title.to_lowercase());
+    let sort = text::sort_key(s.sort_name.as_deref().filter(|v| !v.is_empty()).unwrap_or(&s.title));
+    let artist_key = text::sort_key(s.display_artist.as_deref().or(s.artist.as_deref()).unwrap_or_default());
+    let album_key = text::sort_key(s.album.as_deref().unwrap_or_default());
     let existing: Option<(i64, String)> = tx
         .prepare_cached("SELECT rowid, content_hash FROM song WHERE id = ?1")?
         .query_row([&s.id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -750,15 +826,15 @@ fn upsert_song(tx: &Transaction, library_id: &str, generation: i64, s: &Song) ->
             tx.prepare_cached("UPDATE song SET generation=?2, library_id=?3 WHERE rowid=?1")?.execute(params![rowid, generation, library_id])?;
         }
         Some((rowid, _)) => {
-            tx.prepare_cached("UPDATE song SET library_id=?2, title=?3, sort_name=?4, album_id=?5, artist_id=?6, track=?7, disc=?8, year=?9, duration=?10, created=?11, play_count=?12, played=?13, starred=?14, generation=?15, content_hash=?16, data=?17 WHERE rowid=?1")?
-                .execute(params![rowid, library_id, s.title, sort, s.album_id, s.artist_id, s.track, s.disc_number, s.year, s.duration, s.created, s.play_count.unwrap_or(0), s.played, s.starred, generation, hash, data])?;
+            tx.prepare_cached("UPDATE song SET library_id=?2, title=?3, sort_name=?4, album_id=?5, artist_id=?6, track=?7, disc=?8, year=?9, duration=?10, created=?11, play_count=?12, played=?13, starred=?14, generation=?15, content_hash=?16, data=?17, artist_key=?18, album_key=?19 WHERE rowid=?1")?
+                .execute(params![rowid, library_id, s.title, sort, s.album_id, s.artist_id, s.track, s.disc_number, s.year, s.duration, s.created, s.play_count.unwrap_or(0), s.played, s.starred, generation, hash, data, artist_key, album_key])?;
             tx.prepare_cached("DELETE FROM fts_song WHERE rowid=?1")?.execute([rowid])?;
             let (t, ar, al, aa) = index_text(s);
             tx.prepare_cached("INSERT INTO fts_song(rowid, title, artist, album, album_artist) VALUES (?1,?2,?3,?4,?5)")?.execute(params![rowid, t, ar, al, aa])?;
         }
         None => {
-            tx.prepare_cached("INSERT INTO song(id, library_id, title, sort_name, album_id, artist_id, track, disc, year, duration, created, play_count, played, starred, generation, content_hash, data) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?
-                .execute(params![s.id, library_id, s.title, sort, s.album_id, s.artist_id, s.track, s.disc_number, s.year, s.duration, s.created, s.play_count.unwrap_or(0), s.played, s.starred, generation, hash, data])?;
+            tx.prepare_cached("INSERT INTO song(id, library_id, title, sort_name, album_id, artist_id, track, disc, year, duration, created, play_count, played, starred, generation, content_hash, data, artist_key, album_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)")?
+                .execute(params![s.id, library_id, s.title, sort, s.album_id, s.artist_id, s.track, s.disc_number, s.year, s.duration, s.created, s.play_count.unwrap_or(0), s.played, s.starred, generation, hash, data, artist_key, album_key])?;
             let rowid = tx.last_insert_rowid();
             let (t, ar, al, aa) = index_text(s);
             tx.prepare_cached("INSERT INTO fts_song(rowid, title, artist, album, album_artist) VALUES (?1,?2,?3,?4,?5)")?.execute(params![rowid, t, ar, al, aa])?;
@@ -855,7 +931,7 @@ fn shrink_hold_at(tx: &Transaction, library_id: &str, shrinks: &[String], marker
         }
         None => {
             let value = serde_json::to_string(&ShrinkHeld { at: now, marker: marker.map(str::to_string) }).unwrap_or_default();
-            tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+            put_meta(tx, &key, Some(&value))?;
         }
     }
     Ok(Some(format!("{} would be removed; kept until the server scans again", shrinks.join(", "))))
@@ -930,6 +1006,24 @@ fn library_params(libraries: Option<&[String]>) -> Vec<rusqlite::types::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_never_waits_behind_long_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&LibraryConfig { path: dir.path().join("l.sqlite") }).unwrap();
+        let count = |c: &Connection| Ok(c.query_row("SELECT count(*) FROM song", [], |r| r.get::<_, i64>(0))?);
+        let busy: Vec<_> = lib.inner.readers.iter().map(|r| r.lock().unwrap()).collect();
+        assert_eq!(lib.read_from(true, count).unwrap(), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = lib.clone();
+        let waiting = std::thread::spawn(move || tx.send(other.read_from(false, count).unwrap()).unwrap());
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "other threads wait their turn");
+        drop(busy);
+        assert_eq!(rx.recv().unwrap(), 0);
+        waiting.join().unwrap();
+        lib.release_hidden();
+        assert!(lib.inner.window_reader.lock().unwrap().is_none());
+    }
 
     #[test]
     fn a_mass_shrink_is_a_fifth_or_a_thousand_or_everything() {
@@ -1047,6 +1141,20 @@ mod tests {
     }
 
     #[test]
+    fn search_sees_changes_made_while_its_index_was_released() {
+        let (_d, lib) = temp_library();
+        let cur = cursor(&lib, "1");
+        lib.apply_songs("1", &cur, 1, &[song("a", "Old Name", "X", "Y")]).unwrap();
+        assert_eq!(lib.search("old", 10, None).unwrap().songs.len(), 1);
+        lib.release_hidden();
+        lib.apply_songs("1", &cur, 1, &[song("a", "New Name", "X", "Y"), song("b", "Other Name", "X", "Y")]).unwrap();
+        assert_eq!(lib.search("old", 10, None).unwrap().songs.len(), 0);
+        assert_eq!(lib.search("name", 10, None).unwrap().songs.len(), 2);
+        lib.apply_songs("1", &cur, 1, &[song("b", "Third Title", "X", "Y")]).unwrap();
+        assert_eq!(lib.search("third", 10, None).unwrap().songs.len(), 1);
+    }
+
+    #[test]
     fn library_filter_limits_results() {
         let (_d, lib) = temp_library();
         lib.replace_libraries(&[
@@ -1114,5 +1222,22 @@ mod tests {
         let album = lib.album_songs("al-Alb").unwrap();
         assert_eq!(album.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
         assert_eq!(lib.list_songs(SongSort::Title, 0, 10, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_table_sorts_by_sort_name_keeps_track_order_both_ways_and_unknown_songs_last() {
+        let (_d, lib) = temp_library();
+        let cur = cursor(&lib, "1");
+        let mut songs = vec![song("1", "b two", "A", "Alb"), song("2", "A one", "A", "Alb"), song("3", "Zed", "The Band", "Other")];
+        for (i, s) in songs.iter_mut().enumerate() {
+            s.track = Some((i + 1) as _);
+        }
+        lib.apply_songs("1", &cur, 3, &songs).unwrap();
+        let ids: Vec<String> = ["3", "missing", "1", "2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(lib.sort_song_ids(&ids, SongColumn::Title, true).unwrap(), [3, 2, 0, 1]);
+        assert_eq!(lib.sort_song_ids(&ids, SongColumn::Album, false).unwrap(), [0, 2, 3, 1]);
+        assert_eq!(lib.sort_song_ids(&ids, SongColumn::Album, true).unwrap(), [2, 3, 0, 1]);
+        let rowids = lib.song_rowids(&["1".to_string(), "2".to_string(), "3".to_string()]).unwrap();
+        assert_eq!(lib.sort_song_rows(&rowids, SongColumn::Title, false).unwrap(), [2, 0, 1]);
     }
 }

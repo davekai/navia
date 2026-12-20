@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::lanyard::matching::key;
+use crate::lanyard::matching::{bare_title, credit_names, key};
 
 /// what makes another recording: both sides must carry the same tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,6 +61,10 @@ const EDITION: &[&str] = &[
     "from", "soundtrack", "ost", "motion", "picture", "series", "re", "recorded", "rerecorded", "hd", "hq", "single", "lp", "ep", "special", "collectors",
     "legacy", "reissue", "edit", "in", "and", "remix", "remixed",
 ];
+/// a note on an album with one of these names an edition, whatever else it says ("Super Deluxe", "International Edition").
+const ALBUM_EDITION: &[&str] = &["deluxe", "edition", "expanded", "anniversary", "remaster", "remastered", "reissue"];
+/// words two spellings of one edition differ by.
+const EDITION_FILLER: &[&str] = &["edition", "version", "the", "explicit", "clean", "remaster", "remastered"];
 const RATING_WORDS: &[&str] = &["clean", "explicit", "censored", "dirty", "uncensored"];
 const EXTENDED_WORDS: &[&str] = &["extended", "12", "12inch", "long", "full", "club", "maxi"];
 const REMIX_WORDS: &[&str] = &["remix", "remixed", "rework", "rmx", "bootleg", "vip", "flip", "dub", "mashup"];
@@ -83,11 +87,8 @@ fn has_phrase(words: &[&str], phrase: &[&str]) -> bool {
 fn guests(inner: &str) -> Vec<String> {
     let lower = inner.trim().to_lowercase();
     let Some(rest) = ["feat. ", "feat ", "ft. ", "ft ", "featuring ", "with "].iter().find_map(|p| lower.strip_prefix(p)) else { return Vec::new() };
-    let mut parts = vec![rest.to_string()];
-    for sep in [" & ", " and ", ", ", " x ", " / "] {
-        parts = parts.into_iter().flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>()).collect();
-    }
-    parts.iter().map(|p| key(p)).filter(|p| !p.is_empty()).collect()
+    // after "feat." an "and" joins guests too.
+    credit_names(rest).into_iter().flat_map(|n| n.split(" and ")).map(key).filter(|p| !p.is_empty()).collect()
 }
 
 /// what one decoration is.
@@ -97,7 +98,7 @@ enum Note {
     Keep,
 }
 
-fn note(inner: &str) -> Note {
+fn note(inner: &str, album: bool) -> Note {
     let lower = inner.trim().to_lowercase();
     if CREDITS.iter().any(|c| lower.starts_with(&format!("{c} ")) || lower.starts_with(&format!("{c}. "))) {
         return Note::Drop;
@@ -158,7 +159,7 @@ fn note(inner: &str) -> Note {
         return Note::Mark { tags, remixers, cut };
     }
     let edition = |w: &&str| EDITION.contains(w) || is_year(w) || is_ordinal(w);
-    if lower.starts_with("from ") || words.iter().all(edition) {
+    if lower.starts_with("from ") || words.iter().all(edition) || (album && any(ALBUM_EDITION)) {
         return Note::Drop;
     }
     Note::Keep
@@ -166,6 +167,14 @@ fn note(inner: &str) -> Note {
 
 impl Version {
     pub fn parse(title: &str) -> Self {
+        Self::read(title, false)
+    }
+
+    pub fn parse_album(title: &str) -> Self {
+        Self::read(title, true)
+    }
+
+    fn read(title: &str, album: bool) -> Self {
         let mut out = Version::default();
         let mut t = title.trim().to_string();
         loop {
@@ -185,7 +194,7 @@ impl Version {
                 _ => break,
             };
             out.guests.extend(guests(&inner));
-            match note(&inner) {
+            match note(&inner, album) {
                 Note::Keep => break,
                 Note::Drop => {}
                 Note::Mark { tags, remixers, cut } => {
@@ -213,9 +222,7 @@ impl Version {
         if out.core.is_empty() {
             out.core = key(title);
         }
-        let lower = title.to_lowercase();
-        let cut = ["(", "[", " - ", " – ", " — ", " feat. ", " feat ", " ft. ", " featuring "].iter().filter_map(|m| lower.find(m)).filter(|at| *at > 0).min().unwrap_or(title.len());
-        out.bare = if title.is_char_boundary(cut) { key(&title[..cut]) } else { out.core.clone() };
+        out.bare = key(bare_title(title));
         if out.bare.is_empty() {
             out.bare = out.core.clone();
         }
@@ -234,6 +241,15 @@ impl Version {
     pub fn same_recording(&self, other: &Version) -> bool {
         self.tags == other.tags && (self.remixers.is_empty() || other.remixers.is_empty() || self.remixers == other.remixers)
     }
+}
+
+/// how far apart two names of one album are in the edition they name: 0 for "(Super Deluxe)" and "(Super Deluxe Edition)".
+pub fn edition_distance(a: &str, b: &str) -> usize {
+    let words = |album: &str| -> BTreeSet<String> {
+        let title = Version::parse_album(album).core.split(' ').count();
+        key(album).split(' ').skip(title).filter(|w| !EDITION_FILLER.contains(w) && !is_year(w)).map(str::to_string).collect()
+    };
+    words(a).symmetric_difference(&words(b)).count()
 }
 
 /// tags an album name gives its songs. a word "live" alone isn't enough ("Live Through This").
@@ -284,6 +300,19 @@ mod tests {
         assert_eq!(Version::parse("Beyoncé").core, "beyonce");
         assert_eq!(Version::parse("(I Can't Get No) Satisfaction").core, "i cant get no satisfaction");
         assert_eq!(Version::parse("Song (Live) [2011 Remaster]").core, "song");
+    }
+
+    #[test]
+    fn an_albums_edition_comes_off_however_its_worded() {
+        for t in ["Album (Super Deluxe)", "Album (Super Deluxe Edition)", "Album (International Edition)", "Album [Limited Edition] (2011 Remaster)", "Album (deluxe, Mastered for Phones)"] {
+            assert_eq!(Version::parse_album(t).core, "album", "{t}");
+        }
+        assert_eq!(Version::parse_album("Album (Somebody's Version) [Deluxe]").core, "album somebodys version", "a new recording, not an edition");
+        assert_eq!(Version::parse_album("Album (Part 2)").core, "album part 2");
+        assert_eq!(edition_distance("Album (Super Deluxe)", "Album (Super Deluxe Edition)"), 0);
+        assert_eq!(edition_distance("Album (Super Deluxe)", "Album (Deluxe Edition)"), 1);
+        assert_eq!(edition_distance("The Album (Super Deluxe)", "The Album"), 2);
+        assert_eq!(edition_distance("Album", "Album (2011 Remaster)"), 0, "closer to the plain album than its deluxe edition");
     }
 
     #[test]

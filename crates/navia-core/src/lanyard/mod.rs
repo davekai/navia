@@ -246,6 +246,7 @@ impl FriendNow {
             state: Some(SessionState::Playing),
             position_ms: Some(track.position_ms(now_ms)),
             minutes_ago: 0,
+            rate: None,
         })
     }
 }
@@ -259,7 +260,7 @@ pub fn initials(name: &str) -> String {
 
 /// The current time in Unix milliseconds.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    crate::dates::now_ms().max(0) as u64
 }
 
 /// Closer to the end than this, a song the friend is finishing isn't started again here.
@@ -294,6 +295,9 @@ pub fn friend_step(followed: &Followed, friends: &[FriendNow], local: &Local, no
     let same = entry.song.id == local.song_id;
     let ending = track.duration_ms().is_some_and(|d| at + ENDING.as_millis() as u64 >= d);
     if same && ending {
+        return keep();
+    }
+    if same && local.playing && local.settling {
         return keep();
     }
     let drift_ms = local.position_ms as i64 - at as i64;
@@ -357,7 +361,7 @@ mod tests {
         assert_eq!(friend_of(&friend_player(ID)), Some(ID));
         assert!(is_loopback("http://127.0.0.1:4001") && is_loopback("http://localhost:1") && is_loopback("http://[::1]:2"));
         assert!(!is_loopback(PUBLIC_ADDRESS));
-        assert_eq!(friend_of("navia\u{200B}"), None);
+        assert_eq!(friend_of("Navia"), None);
     }
 
     #[test]

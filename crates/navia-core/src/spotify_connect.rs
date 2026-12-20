@@ -354,7 +354,7 @@ impl SpotifyAccount {
 }
 
 pub(crate) fn retry_after_secs(response: &reqwest::Response) -> u64 {
-    response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(60)
+    crate::client::native::retry_after(response).map_or(60, |d| d.as_secs())
 }
 
 #[cfg(test)]

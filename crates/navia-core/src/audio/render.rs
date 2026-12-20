@@ -65,6 +65,10 @@ pub struct RenderShared {
     /// Silence frames written while waiting for that reopen.
     pub drain_frames: AtomicU64,
     pub queue_ended: AtomicBool,
+    /// on while the player tells its listeners that the queue ran out by itself.
+    pub ran_out: AtomicBool,
+    /// the queue is held after the current song.
+    pub held: AtomicBool,
     /// Asks the output to wait for a cushion before playing again after an outage.
     pub rebuffer_request: AtomicBool,
     /// Where a pending load or seek will start, shown until its first audio arrives.
@@ -108,6 +112,8 @@ impl RenderShared {
             rate_request: AtomicU32::new(0),
             drain_frames: AtomicU64::new(0),
             queue_ended: AtomicBool::new(false),
+            ran_out: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             rebuffer_request: AtomicBool::new(false),
             held_position: AtomicU64::new(NO_HELD_POSITION),
             output_latency: AtomicU64::new(0),
@@ -213,6 +219,8 @@ impl RenderCore {
     pub fn set_stream_rate(&mut self, rate: u32) {
         self.stream_rate = rate;
         self.waiting = false;
+        // a song's rate read before the first open is met by it, and must not reopen the device later
+        let _ = self.shared.rate_request.compare_exchange(rate, 0, Ordering::AcqRel, Ordering::Acquire);
         self.sync_eq();
         self.eq.configure(rate);
     }
@@ -650,5 +658,21 @@ mod latency_tests {
         core.render(&mut block);
         assert_eq!(shared.track_token.load(Ordering::Acquire), 1);
         assert_eq!(shared.discontinuity.load(Ordering::Acquire), before + 1);
+    }
+
+    /// the first song's rate, read before any device is open, asks for that rate. the open
+    /// that follows meets it, so the device isn't closed and opened again at the same rate.
+    #[test]
+    fn opening_at_the_asked_rate_meets_the_ask() {
+        let (_ring, cons) = HeapRb::<f32>::new(1024).split();
+        let (mut markers, mcons) = HeapRb::<Marker>::new(16).split();
+        let (mut core, shared) = RenderCore::new(cons, mcons);
+        let _ = markers.try_push(Marker { frame: 0, epoch: 0, kind: MarkerKind::RateChange { rate: 44_100 } });
+        core.render_markers_only(&mut []);
+        assert_eq!(shared.rate_request.load(Ordering::Acquire), 44_100);
+        core.set_stream_rate(48_000);
+        assert_eq!(shared.rate_request.load(Ordering::Acquire), 44_100, "another rate still needs a reopen");
+        core.set_stream_rate(44_100);
+        assert_eq!(shared.rate_request.load(Ordering::Acquire), 0);
     }
 }

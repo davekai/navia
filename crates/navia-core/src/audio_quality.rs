@@ -32,8 +32,12 @@ fn positive(v: Option<i32>) -> Option<u32> {
 impl FileFacts {
     /// `None` when the server didn't say what kind of file it is.
     pub fn from_song(song: &Song) -> Option<FileFacts> {
-        let suffix = song.suffix.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_string();
-        Some(FileFacts { suffix, kbps: positive(song.bit_rate), bit_depth: positive(song.bit_depth), sample_rate: positive(song.sampling_rate), channels: positive(song.channel_count) })
+        Some(FileFacts { channels: positive(song.channel_count), ..Self::from_fields(song.suffix.as_deref(), song.bit_rate, song.bit_depth, song.sampling_rate)? })
+    }
+
+    pub(crate) fn from_fields(suffix: Option<&str>, bit_rate: Option<i32>, bit_depth: Option<i32>, sampling_rate: Option<i32>) -> Option<FileFacts> {
+        let suffix = suffix.map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        Some(FileFacts { suffix, kbps: positive(bit_rate), bit_depth: positive(bit_depth), sample_rate: positive(sampling_rate), channels: None })
     }
 
     /// The format's short name. Above 500 kbps an M4A must be ALAC, since AAC tops out well below that.

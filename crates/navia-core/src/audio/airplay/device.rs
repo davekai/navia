@@ -73,8 +73,9 @@ impl AirPlayDevice {
         if !features.supports_audio() {
             return None;
         }
-        let flags = txt.get("flags").or_else(|| txt.get("sf")).and_then(|v| parse_hex(v)).unwrap_or(0) as u32;
-        let support = support_for(&features, flags, txt);
+        // the TXT record is read once, by the airplay crate: `pw` as true or 1, `flags` as 0x hex or decimal.
+        let flags = raw.status_flags as u32;
+        let support = support_for(&features, flags, raw.requires_password, txt);
         Some(Self {
             id: raw.id.to_mac_string(),
             name: name.to_string(),
@@ -95,14 +96,8 @@ impl AirPlayDevice {
     }
 }
 
-fn parse_hex(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
-    u64::from_str_radix(v, 16).ok()
-}
-
 /// Picks the path the way Apple senders and pyatv do from the same bits.
-fn support_for(features: &Features, flags: u32, txt: &HashMap<String, String>) -> Support {
+fn support_for(features: &Features, flags: u32, password: bool, txt: &HashMap<String, String>) -> Support {
     // AirPlay 2 receivers advertise unified media control or CoreUtils pairing. The rest are AirPlay 1 only.
     let airplay2 = features.supports_unified_media_control() || features.supports_transient_pairing();
     if !airplay2 {
@@ -112,7 +107,7 @@ fn support_for(features: &Features, flags: u32, txt: &HashMap<String, String>) -
     if txt.get("acl").map(String::as_str) == Some("1") || txt.get("act").map(String::as_str) == Some("2") {
         return Support::Restricted;
     }
-    if txt.get("pw").is_some_and(|v| v.eq_ignore_ascii_case("true")) || flags & FLAG_PASSWORD != 0 {
+    if password || flags & FLAG_PASSWORD != 0 {
         return Support::NeedsPassword;
     }
     // NTP works on receivers that also offer PTP, so a PTP bit alone doesn't rule one out.
@@ -152,6 +147,9 @@ mod tests {
         let mut t = txt(&base);
         t.insert("pw".into(), "true".into());
         assert_eq!(AirPlayDevice::from_txt("A", &t, vec![], 7000).unwrap().support, Support::NeedsPassword);
+        let mut t = txt(&base);
+        t.insert("pw".into(), "1".into());
+        assert_eq!(AirPlayDevice::from_txt("A1", &t, vec![], 7000).unwrap().support, Support::NeedsPassword, "pw=1 asks for a password too");
         let mut t = txt(&base);
         t.insert("acl".into(), "1".into());
         assert_eq!(AirPlayDevice::from_txt("B", &t, vec![], 7000).unwrap().support, Support::Restricted);

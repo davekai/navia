@@ -11,21 +11,6 @@ use super::SpotifyTrack;
 /// How many same-titled songs are compared at most, most played first.
 const CANDIDATES: u32 = 200;
 
-/// Prefixes of a credit decoration, like "(feat. X)" or " - ft. X".
-const CREDIT_PREFIXES: &[&str] = &["feat. ", "feat ", "ft. ", "ft ", "featuring ", "with "];
-/// Words that make a different recording. Both sides must agree on them.
-const RECORDING: &[&str] = &["live", "acoustic", "instrumental", "karaoke", "acapella", "cappella", "unplugged", "demo"];
-/// Words that make a remix. Whatever else is in the note names the remixer.
-const REMIX: &[&str] = &["remix", "remixed", "rework", "bootleg", "vip", "flip"];
-/// Words of an edition note that leaves the recording as it is.
-const EDITION: &[&str] = &[
-    "remaster", "remastered", "version", "edit", "radio", "single", "album", "mono", "stereo", "deluxe", "explicit", "clean", "bonus",
-    "track", "anniversary", "expanded", "edition", "original", "mix", "extended", "digital", "master", "mastered", "the", "a", "of", "from",
-    "soundtrack", "remasterizado", "remasterisé", "remasterisee", "remasterizada",
-];
-/// Words in a "mix" note that don't name a remixer.
-const PLAIN_MIX: &[&str] = &["original", "extended", "radio", "club", "album", "single", "mix", "edit", "version", "the"];
-
 /// A title or name for comparing, normalized with "&" as "and", no punctuation and no leading "the".
 pub fn key(text: &str) -> String {
     let spaced = text.replace('&', " and ").replace(['’', '\''], "");
@@ -39,114 +24,8 @@ pub fn key(text: &str) -> String {
     words.join(" ")
 }
 
-/// A title taken apart.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Title {
-    /// The title without credits and edition notes, as [`key`].
-    core: String,
-    /// What makes it a different recording, sorted, from [`RECORDING`] words and "remix".
-    markers: Vec<&'static str>,
-    /// Remixers named, as [`key`].
-    remixers: Vec<String>,
-}
-
-/// What one decoration is.
-enum Note {
-    /// Feature credits or an edition note, not part of the title.
-    Drop,
-    /// A different recording.
-    Recording(Vec<&'static str>, Vec<String>),
-    /// Part of the title, like "(Part 2)".
-    Keep,
-}
-
-fn note(inner: &str) -> Note {
-    let lower = inner.trim().to_lowercase();
-    if CREDIT_PREFIXES.iter().any(|p| lower.starts_with(p)) || lower.starts_with("from ") {
-        return Note::Drop;
-    }
-    let words: Vec<String> = key(inner).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
-    if words.is_empty() {
-        return Note::Drop;
-    }
-    let is_year = |w: &str| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit());
-    let mut markers: Vec<&'static str> = RECORDING.iter().copied().filter(|m| words.iter().any(|w| w == m)).collect();
-    let remix = words.iter().any(|w| REMIX.contains(&w.as_str()));
-    let named_mix = words.iter().any(|w| w == "mix") && words.iter().any(|w| !PLAIN_MIX.contains(&w.as_str()) && !is_year(w));
-    let mut remixers = Vec::new();
-    if remix || named_mix {
-        markers.push("remix");
-        let name: Vec<&str> = words.iter().map(String::as_str).filter(|w| !REMIX.contains(w) && !PLAIN_MIX.contains(w) && !is_year(w)).collect();
-        if !name.is_empty() {
-            remixers.push(name.join(" "));
-        }
-    }
-    if !markers.is_empty() {
-        return Note::Recording(markers, remixers);
-    }
-    // "25th Anniversary Edition".
-    let is_ordinal = |w: &str| w.is_ascii() && w.len() > 2 && w[..w.len() - 2].bytes().all(|b| b.is_ascii_digit()) && ["st", "nd", "rd", "th"].contains(&&w[w.len() - 2..]);
-    if words.iter().all(|w| EDITION.contains(&w.as_str()) || is_year(w) || is_ordinal(w)) && words.iter().any(|w| !matches!(w.as_str(), "the" | "a" | "of")) {
-        return Note::Drop;
-    }
-    Note::Keep
-}
-
-impl Title {
-    fn parse(title: &str) -> Self {
-        let mut out = Title::default();
-        let mut t = title.trim().to_string();
-        // Notes come off the end one at a time, either a trailing bracket or a " - " suffix.
-        loop {
-            let before = t.len();
-            let bracket = t.chars().last().filter(|c| matches!(c, ')' | ']')).and_then(|close| t.rfind(if close == ')' { '(' } else { '[' })).filter(|at| *at > 0);
-            let dash = || [" - ", " – ", " — "].iter().filter_map(|d| t.rfind(d).map(|at| (at, d.len()))).max().filter(|(at, _)| *at > 0);
-            let (at, inner) = match (bracket, dash()) {
-                (Some(at), _) => (at, &t[at + 1..t.len() - 1]),
-                (None, Some((at, len))) => (at, &t[at + len..]),
-                (None, None) => break,
-            };
-            match note(inner) {
-                Note::Keep => break,
-                Note::Drop => {}
-                Note::Recording(m, r) => {
-                    out.markers.extend(m);
-                    out.remixers.extend(r);
-                }
-            }
-            t.truncate(at);
-            t = t.trim_end().to_string();
-            if t.len() == before || t.is_empty() {
-                break;
-            }
-        }
-        // An unbracketed "Song feat. X".
-        let lower = t.to_lowercase();
-        if let Some(at) = [" feat. ", " feat ", " ft. ", " featuring "].iter().filter_map(|p| lower.find(p)).filter(|at| *at > 0).min()
-            && t.is_char_boundary(at)
-        {
-            t.truncate(at);
-        }
-        out.core = key(&t);
-        if out.core.is_empty() {
-            out.core = key(title);
-        }
-        out.markers.sort_unstable();
-        out.markers.dedup();
-        out.remixers.sort();
-        out.remixers.dedup();
-        out
-    }
-
-    /// Adds "live" when the album is a live album, since live songs are often tagged without the note.
-    fn with_album(mut self, album: &str) -> Self {
-        if key(album).split(' ').any(|w| w == "live") && !self.markers.contains(&"live") {
-            self.markers.push("live");
-            self.markers.sort_unstable();
-        }
-        self
-    }
-}
+/// a title taken apart, by the import's parser.
+type Title = crate::playlist_import::version::Version;
 
 fn album_title(album: &str) -> Title {
     let mut a = album.trim().to_string();
@@ -155,7 +34,7 @@ fn album_title(album: &str) -> Title {
             a.truncate(a.len() - suffix.len());
         }
     }
-    Title::parse(&a)
+    Title::parse_album(&a)
 }
 
 pub fn album_key(album: &str) -> String {
@@ -164,7 +43,7 @@ pub fn album_key(album: &str) -> String {
 
 pub fn same_album(a: &str, b: &str) -> bool {
     let (a, b) = (album_title(a), album_title(b));
-    !a.core.is_empty() && a == b
+    !a.core.is_empty() && a.core == b.core && a.tags == b.tags && a.remixers == b.remixers
 }
 
 /// a song title for comparing: feature credits and edition notes off, as [`key`].
@@ -172,24 +51,45 @@ pub fn title_key(title: &str) -> String {
     Title::parse(title).core
 }
 
-/// Splits a credit into names: "A feat. B", "A & B", "A, B", "A; B", Navidrome's "A • B".
-pub fn names(credit: &str) -> Vec<String> {
-    let mut parts = vec![credit.to_string()];
-    for sep in [" • ", " · ", " feat. ", " feat ", " ft. ", " featuring ", " & ", " x ", " + ", ", ", "; ", ";", " / "] {
-        parts = parts.into_iter().flat_map(|p| p.to_lowercase().split(sep).map(str::to_string).collect::<Vec<_>>()).collect();
+/// what separates artists in a credit, matched without regard to case: "A feat. B", "A & B", "A with B", "A, B",
+/// Navidrome's "A • B". " and " isn't one, since it's part of names like "Simon and Garfunkel".
+pub const ARTIST_SEPARATORS: &[&str] = &[" • ", " · ", " feat. ", " feat ", " ft. ", " ft ", " featuring ", " with ", " & ", " x ", " + ", ", ", "; ", ";", " / "];
+
+/// a credit cut into its pieces in order: each name (true) and each separator between them (false), as written.
+pub fn credit_pieces(credit: &str) -> Vec<(&str, bool)> {
+    // ASCII lowercasing keeps every byte offset, and the separators' own letters are ASCII.
+    let lower = credit.to_ascii_lowercase();
+    let mut cuts: Vec<(usize, usize)> = ARTIST_SEPARATORS.iter().flat_map(|sep| lower.match_indices(sep).map(|(at, s)| (at, at + s.len()))).collect();
+    cuts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (start, end) in cuts {
+        if start < from || start == 0 {
+            continue;
+        }
+        out.push((&credit[from..start], true));
+        out.push((&credit[start..end], false));
+        from = end;
     }
-    parts.iter().map(|p| key(p)).filter(|p| !p.is_empty()).collect()
+    out.push((&credit[from..], true));
+    out.retain(|(piece, name)| !name || !piece.trim().is_empty());
+    out
 }
 
-/// separators after a credit's first artist, matched in ASCII lowercase.
-const CREDIT_SEPARATORS: &[&str] = &[" feat. ", " feat ", " ft. ", " ft ", " featuring ", " with ", " & ", " x ", " • ", " · ", ", ", "; ", " / "];
+/// a credit's artists as written: "A feat. B & C" gives "A", "B" and "C".
+pub fn credit_names(credit: &str) -> Vec<&str> {
+    credit_pieces(credit).into_iter().filter(|(_, name)| *name).map(|(piece, _)| piece.trim()).collect()
+}
 
-/// the first credited artist of a credit: "A feat. B", "A ft. B", "A with B", "A & B" and "A x B"
-/// give "A". for a retry after the whole credit found nothing.
+/// a credit's artists as [`key`]s.
+pub fn names(credit: &str) -> Vec<String> {
+    credit_names(credit).into_iter().map(key).filter(|n| !n.is_empty()).collect()
+}
+
+/// the first credited artist: "A feat. B", "A with B" and "A & B" give "A". for a retry after the whole credit found
+/// nothing.
 pub fn first_credited(credit: &str) -> &str {
-    let lower = credit.to_ascii_lowercase();
-    let cut = CREDIT_SEPARATORS.iter().filter_map(|sep| lower.find(sep)).filter(|at| *at > 0).min().unwrap_or(credit.len());
-    credit[..cut].trim()
+    credit_names(credit).first().copied().unwrap_or(credit.trim())
 }
 
 /// a title without any bracketed or dashed suffix and without an unbracketed feature credit:
@@ -201,8 +101,8 @@ pub fn bare_title(title: &str) -> &str {
     title[..cut].trim()
 }
 
-/// A library song's artists, first credited first.
-fn song_artists(song: &Song) -> Vec<String> {
+/// a song's artists as keys: its credited artists, then every name in its credits.
+pub(crate) fn song_artists(song: &Song) -> Vec<String> {
     let mut out: Vec<String> = song.artists.iter().map(|a| key(&a.name)).filter(|a| !a.is_empty()).collect();
     for credit in [song.display_artist.as_deref(), song.artist.as_deref()].into_iter().flatten() {
         for n in names(credit) {
@@ -264,10 +164,7 @@ impl Wanted {
             }
         } else {
             let title = Title::parse(&song.title).with_album(album);
-            if title.core != self.title.core || title.markers != self.title.markers {
-                return None;
-            }
-            if !self.title.remixers.is_empty() && !title.remixers.is_empty() && self.title.remixers != title.remixers {
+            if title.core != self.title.core || !title.same_recording(&self.title) {
                 return None;
             }
         }
@@ -387,11 +284,13 @@ mod tests {
         assert_eq!(Title::parse("Song (Part 2)").core, "song part 2");
         assert_eq!(Title::parse("Don’t Stop Me Now").core, Title::parse("Dont Stop Me Now").core);
         assert_eq!(Title::parse("Rock & Roll").core, "rock and roll");
+        use crate::playlist_import::version::Tag;
         let live = Title::parse("Song - Live at Wembley 1986");
-        assert_eq!((live.core.as_str(), live.markers.clone()), ("song", vec!["live"]));
+        assert_eq!((live.core.as_str(), live.tags.iter().copied().collect::<Vec<_>>()), ("song", vec![Tag::Live]));
         let remix = Title::parse("Song - Kygo Remix");
-        assert_eq!((remix.markers.clone(), remix.remixers.clone()), (vec!["remix"], vec!["kygo".to_string()]));
-        assert_eq!(Title::parse("Song (Original Mix)").markers, Vec::<&str>::new());
+        assert_eq!((remix.tags.iter().copied().collect::<Vec<_>>(), remix.remixers.clone()), (vec![Tag::Remix], vec!["kygo".to_string()]));
+        assert!(Title::parse("Song (Original Mix)").tags.is_empty());
+        assert!(Title::parse("Song").with_album("Live Through This").tags.is_empty(), "a word live in the album isn't a live album");
         assert_eq!(Title::parse("Beyoncé").core, "beyonce");
     }
 
@@ -445,6 +344,9 @@ mod tests {
         assert_eq!(first_credited("Marshmello x Khalid"), "Marshmello");
         assert_eq!(first_credited("Dr. Dre Ft. Snoop Dogg"), "Dr. Dre");
         assert_eq!(first_credited("Oasis"), "Oasis");
+        assert_eq!(names("Meduza with Goodboys • Becky Hill"), ["meduza", "goodboys", "becky hill"]);
+        assert_eq!(names("Simon and Garfunkel"), ["simon and garfunkel"]);
+        assert_eq!(credit_pieces("A & B"), [("A", true), (" & ", false), ("B", true)]);
         assert_eq!(bare_title("Shakermaker (Remastered)"), "Shakermaker");
         assert_eq!(bare_title("Song - 2011 Remaster"), "Song");
         assert_eq!(bare_title("Song (Live)"), "Song");

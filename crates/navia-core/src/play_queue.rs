@@ -106,6 +106,9 @@ pub struct PlayQueue<T> {
     /// That's why Autoplay's own songs can't start a context.
     #[serde(default)]
     context: u64,
+    /// the context the queue was started with, kept while it gets new ones.
+    #[serde(default)]
+    id: u64,
     next_id: u64,
     #[serde(default = "default_window")]
     window: usize,
@@ -146,9 +149,17 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         Self::with_window(WINDOW, FEED_AHEAD)
     }
 
+    /// every song the queue names, in no order. for giving songs another id: what plays and what comes next stay.
+    pub fn each_song(&mut self, mut on: impl FnMut(&mut T)) {
+        self.entries.iter_mut().for_each(|e| on(&mut e.song));
+        self.list.iter_mut().for_each(|(_, song)| on(song));
+        self.picks.iter_mut().for_each(|p| on(&mut p.song));
+        self.offered.iter_mut().for_each(on);
+    }
+
     /// A queue holding `window` list songs in the player, feeding more when fewer than `feed_ahead` are left.
     pub fn with_window(window: usize, feed_ahead: usize) -> Self {
-        Self { entries: Vec::new(), pos: 0, list: Vec::new(), play: Vec::new(), fed: 0, shuffle: false, mixing: false, last_list: None, context: queue_order::random_seed(), next_id: 0, window: window.max(2), feed_ahead, smart: false, picks: Vec::new(), offered: Vec::new(), smart_gen: 0, smart_asking: None, smart_dry: None, revision: 0 }
+        Self { entries: Vec::new(), pos: 0, list: Vec::new(), play: Vec::new(), fed: 0, shuffle: false, mixing: false, last_list: None, context: queue_order::random_seed(), id: 0, next_id: 0, window: window.max(2), feed_ahead, smart: false, picks: Vec::new(), offered: Vec::new(), smart_gen: 0, smart_asking: None, smart_dry: None, revision: 0 }
     }
 
     /// A queue known only as it stands, such as an old session or another device's queue.
@@ -262,6 +273,11 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
     /// The context the listener started. Autoplay plans once per context.
     pub fn context(&self) -> u64 {
         self.context
+    }
+
+    /// changes only when the listener starts something, so clearing, shuffling or adding to it keeps it.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// The songs Autoplay's context is anchored on, oldest first.
@@ -398,6 +414,7 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
         let at = self.pos + 1;
         self.entries.splice(at..at, kept);
         self.new_context();
+        self.id = self.context;
         self.changed();
         vec![Edit::SetQueue { items: Self::items(&self.entries), start: self.pos }]
     }
@@ -874,10 +891,9 @@ impl<T: Clone + Eq + std::hash::Hash> PlayQueue<T> {
     }
 
     fn smart_gap(&self, k: u64) -> usize {
-        let mut z = (self.play.first().copied().unwrap_or(0) ^ 0x5bd1_e995_9e37_79b9).wrapping_add(k.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        SMART_EVERY - 1 + ((z ^ (z >> 31)) % 3) as usize
+        use crate::queue_order::{SPLITMIX_STEP, splitmix};
+        let state = (self.play.first().copied().unwrap_or(0) ^ 0x5bd1_e995_9e37_79b9).wrapping_add(k.wrapping_add(1).wrapping_mul(SPLITMIX_STEP));
+        SMART_EVERY - 1 + (splitmix(state) % 3) as usize
     }
 
     fn smart_free(&self, want: usize) -> Vec<usize> {
@@ -1264,11 +1280,8 @@ mod tests {
         }
 
         fn rand(&mut self, n: usize) -> usize {
-            self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            ((z ^ (z >> 31)) % n.max(1) as u64) as usize
+            self.rng = self.rng.wrapping_add(crate::queue_order::SPLITMIX_STEP);
+            (crate::queue_order::splitmix(self.rng) % n.max(1) as u64) as usize
         }
 
         fn songs(&mut self, n: usize) -> Vec<u32> {

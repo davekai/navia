@@ -286,12 +286,105 @@ fn migrations() -> Vec<String> {
     CREATE TRIGGER liked_unstarred_drop AFTER UPDATE OF starred ON song
         WHEN OLD.starred IS NULL AND NEW.starred IS NOT NULL
         BEGIN DELETE FROM liked_unstarred WHERE song_id = NEW.id; END;".to_string(),
-    "DROP TRIGGER IF EXISTS liked_unstarred_add;".to_string()]
+    "DROP TRIGGER IF EXISTS liked_unstarred_add;".to_string(),
+    // the version key now folds accents, "&" and a leading "the", and reads the main artist out of a joined credit, so
+    // hidden songs are keyed again from what was stored and stay hidden.
+    "UPDATE not_recommended SET version = navia_version_key(name, artist) WHERE kind = 'song';".to_string(),
+    // names sort with their numbers by value ("Track 2" before "Track 10"): every sort name becomes a natural key.
+    "UPDATE artist SET sort_name = navia_sort_key(sort_name);
+    UPDATE album SET sort_name = navia_sort_key(sort_name);
+    UPDATE song SET sort_name = navia_sort_key(sort_name);
+    UPDATE playlist SET sort_name = navia_sort_key(name);
+    DROP INDEX IF EXISTS idx_song_artist_name;
+    DROP INDEX IF EXISTS idx_song_album_name;".to_string(),
+    // Apple Music's art for library artists and albums (`apple_music::art`): the match and the art's addresses as JSON,
+    // with when they were last asked for.
+    "CREATE TABLE apple_art (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        checked_ms INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (kind, id)
+    ) WITHOUT ROWID;".to_string(),
+    // what's kept of Autoplay's offers across launches (`engine::offers`): the songs they showed, and the rows the
+    // listener passed over. it replaces the per-anchor list kept in `meta`.
+    "CREATE TABLE autoplay_shown (
+        song_id TEXT PRIMARY KEY,
+        lead TEXT NOT NULL,
+        shown_ms INTEGER NOT NULL,
+        mode TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_autoplay_shown_at ON autoplay_shown(shown_ms);
+    CREATE TABLE autoplay_passed (song_id TEXT NOT NULL, at_ms INTEGER NOT NULL);
+    CREATE INDEX idx_autoplay_passed_at ON autoplay_passed(at_ms);
+    DELETE FROM meta WHERE key = 'autoplay_recent';".to_string(),
+    // the songs Autoplay suggested become a list of the last 200 in the order they were, with their Spotify ids.
+    "ALTER TABLE autoplay_shown ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE autoplay_shown ADD COLUMN track TEXT;
+    UPDATE autoplay_shown SET place = (SELECT count(*) FROM autoplay_shown b WHERE (b.shown_ms, b.song_id) <= (autoplay_shown.shown_ms, autoplay_shown.song_id));
+    DELETE FROM autoplay_shown WHERE place <= (SELECT max(place) FROM autoplay_shown) - 200;
+    DROP INDEX idx_autoplay_shown_at;
+    CREATE INDEX idx_autoplay_shown_place ON autoplay_shown(place);".to_string(),
+    // the artist and album orders' keys, in columns of their own: an index that calls a function of ours keeps 0.4.1 from
+    // writing any song, when someone goes back to it. the triggers note the names it writes, for [`key_older_names`].
+    format!("DROP INDEX IF EXISTS idx_song_artist_name;
+    DROP INDEX IF EXISTS idx_song_album_name;
+    ALTER TABLE song ADD COLUMN artist_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE song ADD COLUMN album_key TEXT NOT NULL DEFAULT '';
+    UPDATE song SET {SONG_KEYS};
+    CREATE INDEX idx_song_artist_key ON song(artist_key, sort_name);
+    CREATE INDEX idx_song_album_key ON song(album_key, album_id, disc, track);
+    {}", older_name_triggers()),
+    // a song of a two-way playlist whose file was missing on the server at the last sync.
+    "ALTER TABLE playlist_sync_base ADD COLUMN away INTEGER NOT NULL DEFAULT 0;".to_string(),
+    // without it every look at the favorites reads the whole song table.
+    "CREATE INDEX idx_song_starred ON song(starred DESC, rowid) WHERE starred IS NOT NULL;".to_string()]
+}
+
+const SONG_KEYS: &str = "artist_key = navia_sort_key(coalesce(json_extract(data, '$.displayArtist'), json_extract(data, '$.artist'), '')), album_key = navia_sort_key(coalesce(json_extract(data, '$.album'), ''))";
+const NAMED: [&str; 4] = ["artist", "album", "song", "playlist"];
+/// every sort key has this character and no plain name does.
+const PLAIN_NAME: &str = "instr(sort_name, char(1)) = 0";
+pub(crate) const OLDER_NAMES: &str = "older_names";
+
+fn older_name_triggers() -> String {
+    let note = format!("BEGIN INSERT INTO meta(key, value) SELECT '{OLDER_NAMES}', '1' WHERE NOT EXISTS (SELECT 1 FROM meta WHERE key = '{OLDER_NAMES}'); END;");
+    NAMED
+        .iter()
+        .flat_map(|table| [("add", "INSERT"), ("change", "UPDATE OF sort_name")].map(|(name, on)| format!("CREATE TRIGGER {table}_plain_name_{name} AFTER {on} ON {table} WHEN instr(NEW.sort_name, char(1)) = 0 {note}")))
+        .collect()
+}
+
+/// gives what an older version wrote here since its sort keys, and its hidden songs their version key.
+fn key_older_names(conn: &mut Connection) -> Result<()> {
+    conn.execute("UPDATE not_recommended SET version = navia_version_key(name, artist) WHERE kind = 'song' AND version <> navia_version_key(name, artist)", [])?;
+    if !conn.query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1)", [OLDER_NAMES], |r| r.get(0))? {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute(&format!("UPDATE song SET {SONG_KEYS} WHERE {PLAIN_NAME}"), [])?;
+    for table in NAMED {
+        tx.execute(&format!("UPDATE {table} SET sort_name = navia_sort_key(sort_name) WHERE {PLAIN_NAME}"), [])?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = ?1", [OLDER_NAMES])?;
+    Ok(tx.commit()?)
+}
+
+/// the functions migrations and orders use: `navia_sort_key` (the natural name key), `navia_version_key` (a song's
+/// version key) and `navia_new_id` (the id an older one became, or null). no index or trigger may call them: an older version has neither and couldn't write its library.
+pub(crate) fn register_functions(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("navia_sort_key", 1, flags, |ctx| Ok(super::text::sort_key(&ctx.get::<Option<String>>(0)?.unwrap_or_default())))?;
+    conn.create_scalar_function("navia_version_key", 2, flags, |ctx| Ok(crate::autoplay::version_key(&ctx.get::<String>(0)?, &ctx.get::<String>(1)?)))?;
+    conn.create_scalar_function("navia_new_id", 1, flags, |ctx| Ok(ctx.get_raw(0).as_str_or_null()?.and_then(crate::client::account_id::renewed)))?;
+    Ok(())
 }
 
 /// Apply any migrations that haven't run. Each runs in its own transaction with its version
 /// bump, so an interrupted upgrade leaves a clean earlier version.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
+    register_functions(conn)?;
     let applied: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, sql) in migrations().iter().enumerate().skip(applied as usize) {
         let tx = conn.transaction()?;
@@ -299,7 +392,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
-    Ok(())
+    key_older_names(conn)
 }
 
 #[cfg(test)]
@@ -353,5 +446,73 @@ mod tests {
             let base: i64 = conn.query_row("SELECT count(*) FROM playlist_sync_base", [], |r| r.get(0)).unwrap();
             assert_eq!(base, 1);
         }
+    }
+
+    #[test]
+    fn stored_names_sort_with_their_numbers_by_value() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        let all = migrations();
+        let before = all.iter().position(|m| m.contains("SET sort_name = navia_sort_key(sort_name)")).unwrap();
+        for sql in &all[..before] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", before as i64).unwrap();
+        for (id, name) in [("a", "Vol. 10"), ("b", "Vol. 9"), ("c", "vol. 09")] {
+            conn.execute("INSERT INTO artist (id, name, sort_name, content_hash, data) VALUES (?1, ?2, lower(?2), '', '{}')", [id, name]).unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let order: Vec<String> = conn.prepare("SELECT name FROM artist ORDER BY sort_name").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(order, ["vol. 09", "Vol. 9", "Vol. 10"]);
+    }
+
+    #[test]
+    fn an_older_version_can_write_here_and_its_names_are_keyed_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn).unwrap();
+        let noted = |c: &Connection| c.query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'older_names')", [], |r| r.get::<_, bool>(0)).unwrap();
+        conn.execute_batch("INSERT INTO library VALUES ('l', 'l'); INSERT INTO song(id, library_id, title, sort_name, generation, content_hash, data) VALUES ('s0', 'l', 'x', 'x' || char(1) || 'x', 0, '', '{}')").unwrap();
+        assert!(!noted(&conn), "names with their keys are no older version's");
+
+        // what 0.4.1 runs, without any function of ours.
+        let older = Connection::open(&path).unwrap();
+        for (id, title, artist, album) in [("s1", "track 10", "Zed 10", "B"), ("s2", "track 9", "Zed 9", "A"), ("s3", "gone", "Y", "Y")] {
+            let data = serde_json::json!({ "id": id, "title": title, "artist": artist, "album": album }).to_string();
+            older.execute("INSERT INTO song(id, library_id, title, sort_name, generation, content_hash, data) VALUES (?1, 'l', ?2, ?2, 0, '', ?3)", [id, title, &data]).unwrap();
+        }
+        older.execute("UPDATE song SET title = 'track 11', sort_name = 'track 11', data = json_set(data, '$.title', 'track 11') WHERE id = 's1'", []).unwrap();
+        older.execute("DELETE FROM song WHERE id = 's3'", []).unwrap();
+        older.execute_batch("INSERT INTO artist(id, name, sort_name, content_hash, data) VALUES ('a', 'Vol. 2', 'vol. 2', '', '{}'); INSERT INTO playlist(id, name, sort_name, data) VALUES ('p', 'Mix 2', 'mix 2', '{}'); INSERT INTO not_recommended(kind, id, name, artist, version, added_at) VALUES ('song', 's1', 'Halo', 'Beyoncé', 'halo|beyoncé', 1)").unwrap();
+        assert!(noted(&older));
+
+        migrate(&mut conn).unwrap();
+        let list = |sql: &str| conn.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>();
+        assert_eq!(list("SELECT id FROM song WHERE id <> 's0' ORDER BY sort_name"), ["s2", "s1"]);
+        assert_eq!(list("SELECT id FROM song WHERE id <> 's0' ORDER BY artist_key, sort_name"), ["s2", "s1"]);
+        assert_eq!(list("SELECT id FROM song WHERE id <> 's0' ORDER BY album_key"), ["s2", "s1"]);
+        let key = |text: &str| super::super::text::sort_key(text);
+        assert_eq!((list("SELECT sort_name FROM artist"), list("SELECT sort_name FROM playlist")), (vec![key("Vol. 2")], vec![key("Mix 2")]));
+        assert_eq!(list("SELECT version FROM not_recommended"), [crate::autoplay::version_key("Halo", "Beyoncé")]);
+        assert!(!noted(&conn));
+    }
+
+    #[test]
+    fn hidden_songs_are_keyed_again_and_stay_hidden() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn).unwrap();
+        let all = migrations();
+        let before = all.iter().position(|m| m.contains("navia_version_key(name, artist)")).unwrap();
+        for sql in &all[..before] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", before as i64).unwrap();
+        conn.execute_batch("INSERT INTO not_recommended(kind, id, name, artist, version, added_at) VALUES ('song', 's1', 'Halo (Live)', 'Beyoncé feat. Jay-Z', 'halo|beyoncé feat. jay-z', 1), ('artist', 'a1', 'X', '', '', 2)").unwrap();
+        migrate(&mut conn).unwrap();
+        let version: String = conn.query_row("SELECT version FROM not_recommended WHERE id = 's1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, crate::autoplay::version_key("Halo", "Beyonce"));
+        let artist: String = conn.query_row("SELECT version FROM not_recommended WHERE id = 'a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(artist, "");
     }
 }

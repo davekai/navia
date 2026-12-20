@@ -38,8 +38,10 @@ use crate::reporting::PlayReporter;
 const STAR_BATCH: usize = 100;
 const META_LAST_MARKER: &str = "last_scan_marker";
 const META_LAST_COMPLETED: &str = "last_completed_at";
-const META_NEEDS_RECONCILE: &str = "needs_reconcile";
+pub(super) const META_NEEDS_RECONCILE: &str = "needs_reconcile";
 const META_LAST_FULL: &str = "last_full_sync_at";
+/// the playlists were listed and stored at least once.
+const META_PLAYLISTS_SYNCED: &str = "playlists_synced";
 /// how long refreshes may read only what changed before one walks every song again.
 pub const FULL_SYNC_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// the same while song updates are read too, so only what neither signal shows waits this long.
@@ -52,6 +54,16 @@ const META_SONG_UPDATES_OK: &str = "song_updates_ok";
 const SONG_UPDATES_MAX: usize = 5000;
 /// How long a sync waits for the server's library totals before it starts without them.
 const TOTALS_WAIT: Duration = Duration::from_secs(5);
+
+impl Library {
+    pub(crate) fn synced_once(&self) -> bool {
+        self.meta(META_LAST_COMPLETED).is_ok_and(|m| m.is_some())
+    }
+
+    pub(crate) fn playlists_known(&self) -> bool {
+        self.meta(META_PLAYLISTS_SYNCED).is_ok_and(|m| m.is_some())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPhase {
@@ -357,15 +369,27 @@ pub struct Syncer {
     client: Client,
     library: Library,
     options: SyncOptions,
+    cover_writer: Option<Client>,
 }
 
 impl Syncer {
     pub fn new(client: Client, library: Library, options: SyncOptions) -> Self {
-        Self { client, library, options }
+        Self { client, library, options, cover_writer: None }
+    }
+
+    /// lets a playlist sync draw a ready-made cover again with `writer` when it finds the playlist renamed elsewhere.
+    pub fn with_cover_writer(mut self, writer: Client) -> Self {
+        self.cover_writer = Some(writer);
+        self
     }
 
     pub(crate) fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// after a read of the server and before its answer changes anything here ([`super::new_ids`]).
+    async fn follow_ids(&self) -> Result<()> {
+        super::new_ids::follow(&self.client, &self.library).await
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
@@ -393,6 +417,7 @@ impl Syncer {
             }
             Err(_) => None,
         };
+        self.follow_ids().await?;
         if status.as_ref().is_some_and(|s| s.scanning) {
             return Ok(RefreshOutcome::ServerScanning);
         }
@@ -518,6 +543,7 @@ impl Syncer {
         let start_status = self.client.scan_status().await.ok();
         let marker = start_status.as_ref().and_then(|s| s.last_scan.clone());
         let scanning = start_status.as_ref().is_none_or(|s| s.scanning);
+        self.follow_ids().await?;
 
         {
             let f = folders.clone();
@@ -578,6 +604,7 @@ impl Syncer {
         let start_status = self.client.scan_status().await.ok();
         let marker = start_status.as_ref().and_then(|s| s.last_scan.clone());
         let scanning = start_status.as_ref().is_none_or(|s| s.scanning);
+        self.follow_ids().await?;
         {
             let f = folders.clone();
             self.library.blocking(move |l| l.replace_libraries(&f)).await?;
@@ -727,6 +754,7 @@ impl Syncer {
 
         let as_begun = SyncCursor { generation, active: true, phase: SyncPhase::Done, offset: 0, scan_marker: marker.map(str::to_string), hold_removal: scanning };
         let end_status = self.client.scan_status().await.ok();
+        self.follow_ids().await?;
         let hold = removal_hold(&as_begun, end_status.as_ref());
         let finish = {
             let id = folder.id.clone();
@@ -807,6 +835,7 @@ impl Syncer {
 
         // Compare the scan state now against when this generation began.
         let end_status = self.client.scan_status().await.ok();
+        self.follow_ids().await?;
         let hold = removal_hold(&cursor, end_status.as_ref());
         let finish = {
             let id = folder.id.clone();
@@ -1057,7 +1086,11 @@ impl Syncer {
     }
 
     async fn sync_playlist_list(&self, list: Vec<crate::client::models::Playlist>, listed: usize, report: &(dyn Fn(usize) + Send + Sync)) -> Result<PlaylistSync> {
+        self.follow_ids().await?;
+        let version = self.client.server_version();
         let (mut refetched, mut updated) = (0, 0);
+        let mut renamed = Vec::new();
+        let me = self.client.credentials().username().to_string();
         // Kept (downloaded) playlists need their songs even when they're smart or another
         // user's, so the downloads can follow them.
         let kept: std::collections::HashSet<String> = self
@@ -1074,10 +1107,14 @@ impl Syncer {
             }
             let id = item.id.clone();
             let marker = self.library.blocking({ let id = id.clone(); move |l| l.playlist_marker(&id) }).await?;
-            let (mut current, mut same_cover) = (false, false);
-            if let Some((changed, count, cover)) = marker {
+            let (mut current, mut same_header) = (false, false);
+            if let Some((changed, count, cover, name)) = marker {
                 current = changed == item.changed && count == item.song_count.unwrap_or(count);
-                same_cover = cover == item.cover_art;
+                let same_name = name.is_none_or(|name| name == item.name);
+                same_header = cover == item.cover_art && same_name;
+                if !same_name && item.is_owned(&me, None) {
+                    renamed.push(id.clone());
+                }
             }
             if kept.contains(&id) {
                 let smart = item.valid_until.is_some();
@@ -1096,7 +1133,7 @@ impl Syncer {
             if current {
                 // A regenerated cover gets a new id without moving `changed`. Only the list entry
                 // holds the id, so the songs needn't be fetched again.
-                if !same_cover {
+                if !same_header {
                     let header = item.clone();
                     self.library.blocking(move |l| l.store_playlist_header(&header)).await?;
                     updated += 1;
@@ -1114,6 +1151,19 @@ impl Syncer {
             refetched += 1;
             tokio::time::sleep(FETCH_PAUSE).await;
         }
+        if let Some(writer) = &self.cover_writer {
+            let redraw = Syncer::new(writer.clone(), self.library.clone(), SyncOptions::default());
+            for id in &renamed {
+                match redraw.retitle_cover(id).await {
+                    Ok(true) => updated += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("cover of a renamed playlist: {e}"),
+                }
+            }
+        }
+        if self.client.server_version() != version {
+            return Err(Error::Sync("the server was updated while its playlists were read".into()));
+        }
         let keep: Vec<String> = list.iter().map(|p| p.id.clone()).collect();
         let removed = self.library.blocking(move |l| l.delete_playlists_except(&keep)).await?;
         if refetched > 0 {
@@ -1123,6 +1173,7 @@ impl Syncer {
             let current = self.client.playlists().await?;
             self.library.blocking(move |l| l.set_playlist_markers(&current)).await?;
         }
+        self.library.blocking(|l| if l.playlists_known() { Ok(()) } else { l.set_meta(META_PLAYLISTS_SYNCED, Some("1")) }).await?;
         Ok(PlaylistSync { listed, refetched, updated, removed })
     }
 
@@ -1173,6 +1224,7 @@ impl Syncer {
             let _ = self.library.blocking(move |l| l.store_playlist(&current)).await;
             return Err(PlaylistEditError::Changed);
         }
+        self.refuse_hidden(id, ids.len()).await?;
         let answered = self.client.replace_playlist_songs(id, order).await.map_err(PlaylistEditError::from)?;
         let saved = match answered {
             Some(p) if p.entry.len() == order.len() => p,
@@ -1237,6 +1289,7 @@ impl Syncer {
             let _ = self.library.blocking(move |l| l.store_playlist(&current)).await;
             return Err(PlaylistEditError::Changed);
         }
+        self.refuse_hidden(id, expected.len()).await?;
         if form {
             self.client.update_playlist_songs(id, &[], &indexes, true).await?;
         } else {
@@ -1246,6 +1299,21 @@ impl Syncer {
             }
         }
         self.store_fresh(id).await
+    }
+
+    /// whether a playlist has more songs on the server than the `shown` ones it sends: it leaves out those whose file is
+    /// missing, but counts them, also in the row numbers a removal names.
+    pub(crate) async fn hides_songs(&self, id: &str, shown: usize) -> Result<bool> {
+        let list = self.client.playlists().await?;
+        Ok(list.iter().find(|p| p.id == id).and_then(|p| p.song_count).is_some_and(|all| all > shown as i64))
+    }
+
+    /// taking rows out or moving them waits until the server shows the whole list again, as it would hit other rows.
+    async fn refuse_hidden(&self, id: &str, shown: usize) -> std::result::Result<(), PlaylistEditError> {
+        if self.hides_songs(id, shown).await? {
+            return Err(PlaylistEditError::Failed("the server can't find the files of some songs in it right now".to_string()));
+        }
+        Ok(())
     }
 
     /// The stored header of a playlist this user may change songs in, or why not.
@@ -1283,6 +1351,27 @@ impl Syncer {
         let before = self.stored_cover(id).await;
         self.client.set_playlist_image(id, bytes).await?;
         Ok(self.follow_cover(id, before).await)
+    }
+
+    /// draws the playlist's ready-made cover again with the name it has now, when its image is one drawn with another
+    /// title. a photo or the server's own grid is never touched. true when a new image was sent.
+    pub async fn retitle_cover(&self, id: &str) -> std::result::Result<bool, PlaylistImageError> {
+        if self.client.write_policy() == crate::client::WritePolicy::ReadOnly {
+            return Err(PlaylistImageError::WritesDisabled);
+        }
+        let stored = { let id = id.to_string(); self.library.blocking(move |l| l.playlist_header(&id)).await.ok().flatten() };
+        let Some((name, cover)) = stored.and_then(|p| Some((p.name, p.cover_art.filter(|c| !c.is_empty())?))) else { return Ok(false) };
+        // a drawn cover is exactly this size, which the server sends as uploaded, mark and all.
+        let image = self.client.cover_art_bytes(&cover, Some(crate::covers::COVER_EXPORT_PX)).await.map_err(|e| PlaylistImageError::Connection(e.to_string()))?;
+        let redrawn = tokio::task::spawn_blocking(move || {
+            let drawn = crate::covers::drawn_cover(&image, &name).filter(|d| !d.titled)?;
+            crate::covers::render_cover_png(drawn.style, &name, crate::covers::COVER_EXPORT_PX)
+        })
+        .await
+        .map_err(|e| PlaylistImageError::File(e.to_string()))?;
+        let Some(png) = redrawn else { return Ok(false) };
+        self.set_playlist_image_bytes(id, png).await?;
+        Ok(true)
     }
 
     /// Removes the playlist's uploaded image and picks up the server's own cover in its place.
@@ -1344,7 +1433,7 @@ impl Syncer {
                 return Err(SmartSaveError::NotSmart);
             }
             let me = self.client.credentials().username();
-            let theirs = header.owner.as_deref().is_some_and(|o| !o.is_empty() && !o.eq_ignore_ascii_case(me));
+            let theirs = header.owner.as_deref().is_some_and(|o| !o.is_empty() && !crate::client::same_user(o, me));
             if theirs && admin != Some(true) {
                 return Err(SmartSaveError::NotAllowed);
             }
@@ -1392,6 +1481,7 @@ impl Syncer {
     /// re-evaluated by the server when fetched, so their stored copy can lag behind.
     pub async fn refresh_playlist(&self, id: &str) -> Result<()> {
         let full = self.fetch_playlist(id).await?;
+        self.follow_ids().await?;
         self.library.blocking(move |l| l.store_playlist(&full)).await
     }
 
@@ -1481,6 +1571,7 @@ impl Syncer {
 
     pub async fn refresh_stars(&self) -> Result<()> {
         let starred = self.client.starred2().await?;
+        self.follow_ids().await?;
         self.library.blocking(move |l| l.apply_starred(&starred)).await?;
         Ok(())
     }
@@ -1498,6 +1589,7 @@ impl Syncer {
     /// or two of recently played albums, then one `getAlbum` per album whose plays moved.
     pub async fn refresh_annotations(&self) -> Result<AnnotationRefresh> {
         let starred = self.client.starred2().await?;
+        self.follow_ids().await?;
         let stars = self.library.blocking(move |l| l.apply_starred(&starred)).await?;
         let mut out = AnnotationRefresh { stars_changed: stars.songs + stars.albums + stars.artists, ..Default::default() };
 
@@ -1580,6 +1672,7 @@ impl Syncer {
                 Err(e) => return Err(e),
             }
         }
+        self.follow_ids().await?;
         let fetched = albums.len();
         let applied = self.library.blocking(move |l| l.apply_named(&albums, &songs, &artists)).await?;
         Ok(AnnotationRefresh { stars_changed: applied.stars, songs_changed: applied.plays, albums_scanned: fetched, art_changed: applied.art, ..Default::default() })

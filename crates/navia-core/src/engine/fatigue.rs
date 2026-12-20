@@ -1,9 +1,6 @@
-//! Skip fatigue: a skip means "not now", never "never". Early and late skips fill a leaky bucket
-//! that halves every [`HALF_LIFE_DAYS`]. Finishing or choosing the song clears it at once.
-//! A second bucket counts recent full plays so over-played songs rotate out a little.
-//!
-//! Fatigue only scales the Navia mode's score, by about the tie-break band, so relatedness
-//! still leads. Everything is read from the local play log and nothing is stored.
+//! skip fatigue for the Fewer Repeats shuffle: a song skipped lately waits a little, never for good. early and late
+//! skips fill a leaky bucket that halves every [`HALF_LIFE_DAYS`], and finishing or choosing the song clears it at
+//! once. Autoplay doesn't use it.
 
 use std::collections::HashMap;
 
@@ -11,27 +8,19 @@ use super::playlog::{EARLY_SKIP_MS, Ended, Origin, PlayEvent, events_since};
 use crate::library::Library;
 
 const DAY_MS: f64 = 86_400_000.0;
-/// Both buckets halve in this many days, so a week of skips is mostly gone two weeks later.
+/// the bucket halves in this many days, so a week of skips is mostly gone two weeks later.
 pub const HALF_LIFE_DAYS: f64 = 5.0;
 /// Events older than this weigh under 1% and aren't read.
 pub const WINDOW_DAYS: i64 = 35;
 /// What an early skip adds, and a late one.
 pub const EARLY: f32 = 1.0;
 pub const LATE: f32 = 0.2;
+/// what an Autoplay row adds when the listener passes over it: jumps past it to a later one, or removes it.
+pub const PASSED: f32 = 0.5;
 /// Skips this close together count once, as one occasion.
 pub const SPELL_MS: i64 = 12 * 3600 * 1000;
 /// The most skip fatigue a song holds, however often it was skipped.
 pub const CAP: f32 = 3.0;
-/// What a song at the cap loses, as a fraction of its score.
-pub const SKIP_DROP: f32 = 0.25;
-/// Recent full plays above this start to count, fully at [`OVERPLAY_FULL`], where the song
-/// loses [`OVERPLAY_DROP`].
-pub const OVERPLAY_FROM: f32 = 3.0;
-pub const OVERPLAY_FULL: f32 = 8.0;
-pub const OVERPLAY_DROP: f32 = 0.12;
-/// The lowest combined multiplier. A little beyond the tie-break band (`plan::BAND`), never
-/// enough to put a clearly less related song first.
-pub const FLOOR: f32 = 0.75;
 /// The most recency fatigue Fewer Repeats gets from skips. A song heard this session is 1.
 pub const RECENCY_MAX: f32 = 0.4;
 /// A song starting within this of the previous one being replaced was started by the listener.
@@ -43,20 +32,10 @@ pub const EXPLICIT_GAP_MS: i64 = 15_000;
 pub struct Fatigue {
     /// Skip fatigue, 0 to [`CAP`].
     pub skips: f32,
-    /// Recent listened-through plays, decayed.
-    pub plays: f32,
 }
 
 impl Fatigue {
-    /// What the song's score is multiplied by: 1 when fresh, never below [`FLOOR`].
-    pub fn multiplier(&self) -> f32 {
-        let skip = 1.0 - SKIP_DROP * (self.skips / CAP).clamp(0.0, 1.0);
-        let over = 1.0 - OVERPLAY_DROP * ((self.plays - OVERPLAY_FROM) / (OVERPLAY_FULL - OVERPLAY_FROM)).clamp(0.0, 1.0);
-        (skip * over).max(FLOOR)
-    }
-
-    /// Fewer Repeats' recency from skip fatigue, 0 to [`RECENCY_MAX`]. Over-play is already in
-    /// the server's last-played date.
+    /// Fewer Repeats' recency from skip fatigue, 0 to [`RECENCY_MAX`].
     pub fn recency(&self) -> f32 {
         RECENCY_MAX * (self.skips / CAP).clamp(0.0, 1.0)
     }
@@ -78,8 +57,6 @@ struct Bucket {
     skips_at: i64,
     /// The spell under way: when it started and what it has added.
     spell: Option<(i64, f32)>,
-    plays: f32,
-    plays_at: i64,
 }
 
 impl Bucket {
@@ -104,21 +81,21 @@ impl Bucket {
         self.spell = None;
     }
 
-    fn play(&mut self, at: i64) {
-        self.plays = self.plays * decay(self.plays_at, at) + 1.0;
-        self.plays_at = at;
-    }
-
     fn now(&self, now: i64) -> Fatigue {
-        Fatigue { skips: self.skips * decay(self.skips_at, now), plays: self.plays * decay(self.plays_at, now) }
+        Fatigue { skips: self.skips * decay(self.skips_at, now) }
     }
 }
 
-/// Each song's fatigue at `now` from the play log, oldest first. Songs with none are left out.
-pub fn from_events(events: &[PlayEvent], now: i64) -> HashMap<String, Fatigue> {
+/// each song's fatigue at `now` from the play log and the Autoplay rows passed over (song, when), both oldest
+/// first. songs with none are left out.
+pub fn from_events(events: &[PlayEvent], passed: &[(String, i64)], now: i64) -> HashMap<String, Fatigue> {
     let mut buckets: HashMap<&str, Bucket> = HashMap::new();
     let mut previous: Option<(Ended, i64)> = None;
+    let mut passes = passed.iter().filter(|(_, at)| *at <= now).peekable();
     for e in events {
+        while let Some((id, at)) = passes.next_if(|(_, at)| *at < e.started_ms) {
+            buckets.entry(id.as_str()).or_default().skip(PASSED, *at);
+        }
         let explicit = explicit_start(previous, e.started_ms);
         previous = e.ended.zip(e.ended_ms);
         if e.origin == Origin::Along || e.started_ms > now {
@@ -126,28 +103,22 @@ pub fn from_events(events: &[PlayEvent], now: i64) -> HashMap<String, Fatigue> {
         }
         let b = buckets.entry(e.song_id.as_str()).or_default();
         let end = e.ended_ms.unwrap_or(e.started_ms);
-        if explicit {
+        if explicit || e.listened_through() {
             b.clear();
-        }
-        if e.listened_through() {
-            b.clear();
-            b.play(end);
-        } else if !explicit && e.ended == Some(Ended::Skipped) {
+        } else if e.ended == Some(Ended::Skipped) || e.replaced_early() {
             b.skip(if e.heard_ms.unwrap_or(0) < EARLY_SKIP_MS { EARLY } else { LATE }, end);
         }
     }
-    buckets.into_iter().map(|(id, b)| (id.to_string(), b.now(now))).filter(|(_, f)| f.skips > 1e-3 || f.plays > 1e-3).collect()
+    for (id, at) in passes {
+        buckets.entry(id.as_str()).or_default().skip(PASSED, *at);
+    }
+    buckets.into_iter().map(|(id, b)| (id.to_string(), b.now(now))).filter(|(_, f)| f.skips > 1e-3).collect()
 }
 
 /// Each song's fatigue now, from the last [`WINDOW_DAYS`] of the play log.
 pub fn load(db: &Library, now: i64) -> HashMap<String, Fatigue> {
     let since = now - WINDOW_DAYS * DAY_MS as i64;
-    from_events(&events_since(db, since).unwrap_or_default(), now)
-}
-
-/// [`load`] as score multipliers, only for songs under 1.
-pub fn multipliers(db: &Library, now: i64) -> HashMap<String, f32> {
-    load(db, now).into_iter().map(|(id, f)| (id, f.multiplier())).filter(|(_, m)| *m < 1.0).collect()
+    from_events(&events_since(db, since).unwrap_or_default(), &super::offers::passed_since(db, since), now)
 }
 
 #[cfg(test)]
@@ -187,7 +158,7 @@ mod tests {
         }
 
         fn at(&self, id: &str, now: i64) -> Fatigue {
-            from_events(&self.0, now).get(id).copied().unwrap_or_default()
+            from_events(&self.0, &[], now).get(id).copied().unwrap_or_default()
         }
     }
 
@@ -197,11 +168,9 @@ mod tests {
         log.skip("s", T0, 5_000);
         let f0 = log.at("s", T0 + 10_000);
         assert!((f0.skips - EARLY).abs() < 1e-3);
-        let m0 = f0.multiplier();
-        assert!(m0 < 1.0 && m0 > 0.9, "one skip is a nudge: {m0}");
         let half = log.at("s", T0 + (HALF_LIFE_DAYS * DAY as f64) as i64);
         assert!((half.skips - EARLY / 2.0).abs() < 0.01, "{half:?}");
-        assert!(log.at("s", T0 + 30 * DAY).multiplier() > 0.995, "a month on it's gone");
+        assert!(log.at("s", T0 + 30 * DAY).skips < 0.02, "a month on it's gone");
     }
 
     #[test]
@@ -221,6 +190,23 @@ mod tests {
     }
 
     #[test]
+    fn autoplays_pick_cut_short_by_another_start_is_an_early_skip_and_a_row_passed_over_half_of_one() {
+        let pick = Origin::Autoplay(super::super::AutoplayMode::Navia);
+        let mut log = Log::new();
+        log.add("mine", T0, 200_000, Ended::Finished, Origin::User).add("cut", T0 + 200_000, 8_000, Ended::Replaced, pick).add("next", T0 + 209_000, 200_000, Ended::Finished, Origin::User);
+        assert!((log.at("cut", T0 + DAY).skips - EARLY * decay(T0 + 208_000, T0 + DAY)).abs() < 1e-3);
+        // the listener's own song replaced the same way is a change of mind, not a skip
+        log.add("own", T0 + 2 * DAY, 8_000, Ended::Replaced, Origin::User);
+        assert_eq!(log.at("own", T0 + 2 * DAY + 10_000), Fatigue::default());
+        let passed = [("row".to_string(), T0 + 3 * DAY)];
+        let f = from_events(&log.0, &passed, T0 + 3 * DAY + 1_000);
+        assert!((f["row"].skips - PASSED).abs() < 1e-3, "{:?}", f["row"]);
+        // heard through later, it's cleared like any skip
+        log.add("row", T0 + 4 * DAY, 200_000, Ended::Finished, Origin::User);
+        assert!(!from_events(&log.0, &passed, T0 + 4 * DAY + 300_000).contains_key("row"));
+    }
+
+    #[test]
     fn skips_on_separate_days_build_up_to_the_cap_and_one_day_counts_once() {
         let mut log = Log::new();
         for k in 0..4 {
@@ -234,10 +220,9 @@ mod tests {
         }
         let f = log.at("daily", T0 + 9 * DAY + 10_000);
         assert!(f.skips > 2.5 && f.skips <= CAP, "{f:?}");
-        assert!(f.multiplier() >= FLOOR && f.multiplier() < 0.8);
-        // Never a ban. Three weeks after the last skip it's back.
-        assert!(log.at("daily", T0 + 23 * DAY).multiplier() > 0.95);
-        assert!(log.at("daily", T0 + 30 * DAY).multiplier() > 0.98);
+        assert!(f.recency() <= RECENCY_MAX && f.recency() > 0.8 * RECENCY_MAX);
+        // three weeks after the last skip it's back.
+        assert!(log.at("daily", T0 + 30 * DAY).recency() < 0.1 * RECENCY_MAX);
     }
 
     #[test]
@@ -252,31 +237,6 @@ mod tests {
         // Started from Search and skipped late in the same play. The pick itself still clears it.
         log.add("other", T0 + 4 * DAY, 10_000, Ended::Replaced, Origin::User).add("s", T0 + 4 * DAY + 11_000, 40_000, Ended::Replaced, Origin::User);
         assert_eq!(log.at("s", T0 + 4 * DAY + 60_000).skips, 0.0, "picked");
-    }
-
-    #[test]
-    fn over_play_rotates_a_little_and_recovers() {
-        let mut log = Log::new();
-        for k in 0..10 {
-            log.add("hit", T0 + k * DAY / 2, 200_000, Ended::Finished, Origin::User);
-        }
-        let now = T0 + 5 * DAY;
-        let f = log.at("hit", now);
-        assert!(f.plays > OVERPLAY_FROM && f.skips == 0.0, "{f:?}");
-        let m = f.multiplier();
-        assert!((1.0 - OVERPLAY_DROP..1.0).contains(&m), "{m}");
-        assert!(log.at("hit", now + 14 * DAY).multiplier() == 1.0, "two weeks off and it's back");
-        // A few plays are just liking it.
-        let mut log = Log::new();
-        log.add("liked", T0, 200_000, Ended::Finished, Origin::User).add("liked", T0 + DAY, 200_000, Ended::Finished, Origin::User);
-        assert_eq!(log.at("liked", T0 + DAY + 300_000).multiplier(), 1.0);
-    }
-
-    #[test]
-    fn the_floor_holds_with_both() {
-        let f = Fatigue { skips: CAP, plays: 50.0 };
-        assert_eq!(f.multiplier(), FLOOR);
-        assert!((Fatigue { skips: CAP, plays: 0.0 }.recency() - RECENCY_MAX).abs() < 1e-6);
     }
 
     #[test]

@@ -276,6 +276,27 @@ async fn an_artist_page_asks_again_after_an_empty_answer_and_keeps_a_full_one() 
 }
 
 #[tokio::test]
+async fn a_page_opened_while_its_prefetch_runs_waits_for_that_answer() {
+    let s = setup().await;
+    let day = navia_core::library::taste::local_day(navia_core::library::taste::now_unix());
+    let prefetch = Arc::new(essentials::TopPrefetch::default());
+    let running = tokio::spawn({
+        let (prefetch, client, library) = (Arc::clone(&prefetch), s.server.client(), s.library.clone());
+        async move { prefetch.want(client, library, "ar-A".into(), false).await }
+    });
+    while s.top.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let ids = essentials::top_songs(&s.server.client(), &s.library, "ar-A", "A", false, day).await.unwrap();
+    running.await.unwrap();
+    assert_eq!(ids.len(), 10);
+    assert_eq!(s.top.lock().unwrap().len(), 1, "the page took the prefetch's answer");
+    assert_eq!(s.library.kept_top_songs("ar-A", day).unwrap(), Some(ids), "kept in the database");
+    prefetch.want(s.server.client(), s.library.clone(), "ar-A".into(), false).await;
+    assert_eq!(s.top.lock().unwrap().len(), 1, "a kept answer isn't asked again");
+}
+
+#[tokio::test]
 async fn a_change_check_with_nothing_changed_asks_little_and_finds_nothing() {
     let s = setup().await;
     {

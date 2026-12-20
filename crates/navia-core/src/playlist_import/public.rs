@@ -132,7 +132,7 @@ pub fn kept_search(query: &str, pages: usize) -> Option<Found> {
 }
 
 /// drops every kept answer, at a sign-in or sign-out, so no account sees another's.
-pub(crate) fn forget() {
+pub fn forget() {
     *SEARCHES.lock().expect("public playlists") = None;
     *OPENED.lock().expect("public playlists") = None;
 }

@@ -430,6 +430,18 @@ fn read_mono(decoder: &mut Decoder, out: &mut Vec<f32>, limit: usize) -> Result<
     Ok(())
 }
 
+/// adds the rest of the song to `out`, which keeps its last `window` samples and never much more than twice that.
+fn read_last(decoder: &mut Decoder, out: &mut Vec<f32>, window: usize) -> Result<()> {
+    let mut block = Vec::new();
+    while decoder.next_block(&mut block)? {
+        out.extend(block.chunks_exact(OUTPUT_CHANNELS).map(|f| (f[0] + f[1]) * 0.5));
+        if out.len() > window * 2 {
+            out.drain(..out.len() - window);
+        }
+    }
+    Ok(())
+}
+
 /// decode only the first and last [`EDGE_WINDOW_MS`] of a song and measure them. gain from
 /// leveling isn't applied: these are the song's own levels.
 pub fn analyze(opener: &dyn TrackOpener, duration_ms: Option<u64>) -> Result<Edges> {
@@ -448,11 +460,11 @@ pub fn analyze(opener: &dyn TrackOpener, duration_ms: Option<u64>) -> Result<Edg
             } else {
                 decoder = opener.open(at)?.0;
             }
-            read_mono(&mut decoder, &mut tail, usize::MAX)?;
+            read_last(&mut decoder, &mut tail, window)?;
         }
         None => {
             tail.extend_from_slice(&head);
-            read_mono(&mut decoder, &mut tail, usize::MAX)?;
+            read_last(&mut decoder, &mut tail, window)?;
         }
     }
     head.truncate(window);

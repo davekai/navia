@@ -75,6 +75,7 @@ async fn listen(syncer: &Syncer, tx: mpsc::UnboundedSender<Parts>) {
             }
         };
         tracing::info!("live events: connected");
+        let _open = OpenStream::new(client.listen_channel());
         let opened = Instant::now();
         let mut scanning = false;
         let mut owed: Option<Instant> = None;
@@ -100,6 +101,7 @@ async fn listen(syncer: &Syncer, tx: mpsc::UnboundedSender<Parts>) {
                         }
                     }
                 },
+                Ok(Some(ServerEvent::NowPlayingCount { .. })) => client.listen_channel().ring(),
                 Ok(Some(event)) => {
                     let parts = parts_for(&event, &mut scanning);
                     if parts.any() && tx.send(parts).is_err() {
@@ -111,6 +113,7 @@ async fn listen(syncer: &Syncer, tx: mpsc::UnboundedSender<Parts>) {
             }
         };
         missed = true;
+        drop(_open);
         if opened.elapsed() >= HEALTHY_AFTER || client.is_offline() {
             retry = RETRY_FIRST;
         }
@@ -121,6 +124,22 @@ async fn listen(syncer: &Syncer, tx: mpsc::UnboundedSender<Parts>) {
         tracing::info!("live events: {end}, reconnecting in {} s", retry.as_secs());
         tokio::time::sleep(retry).await;
         retry = (retry * 2).min(RETRY_CAP);
+    }
+}
+
+/// marks the stream open for listen-along while it lives, also when the task is dropped mid-stream.
+struct OpenStream<'a>(&'a crate::listen_channel::ListenChannel);
+
+impl<'a> OpenStream<'a> {
+    fn new(channel: &'a crate::listen_channel::ListenChannel) -> Self {
+        channel.set_connected(true);
+        Self(channel)
+    }
+}
+
+impl Drop for OpenStream<'_> {
+    fn drop(&mut self) {
+        self.0.set_connected(false);
     }
 }
 

@@ -1,5 +1,6 @@
 //! The equalizer, measured against the cookbook formulas and ffmpeg's own biquads, plus bypass,
-//! smoothing, limiter and stereo stages through the real engine. Nothing here produces sound.
+//! smoothing, limiter, stereo stages, the compressor and the reverb through the real engine.
+//! nothing here produces sound.
 
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use navia_core::audio::capture;
 use navia_core::audio::engine::{EngineConfig, OutputMode, spawn};
+use navia_core::audio::effects::{CompressorPreset, ReverbPreset, ReverbSettings};
 use navia_core::audio::processing::{EqBand, EqSettings, Equalizer, FilterShape};
 
 const RATES: [u32; 4] = [44_100, 48_000, 96_000, 192_000];
@@ -377,4 +379,250 @@ fn write_wav(path: &Path, pcm: &[f32], rate: u32) {
     f.extend_from_slice(&(data.len() as u32).to_le_bytes());
     f.extend_from_slice(&data);
     std::fs::write(path, f).unwrap();
+}
+
+/// repeatable white noise in -1..1.
+fn noise(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed;
+    move || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+}
+
+fn rms_db(samples: &[f32]) -> f64 {
+    let sum: f64 = samples.iter().map(|s| f64::from(*s).powi(2)).sum();
+    10.0 * (sum / samples.len() as f64).log10()
+}
+
+fn reverb(preset: ReverbPreset, mix: f32) -> Option<ReverbSettings> {
+    Some(ReverbSettings { preset, mix })
+}
+
+#[test]
+fn effects_off_are_bit_exact_and_settle_back_to_bit_exact_after_use() {
+    let src = sine(997.0, 48_000, 48_000, 0.9);
+    // a reverb at mix 0 is off.
+    let mut idle = settled(&EqSettings { reverb: reverb(ReverbPreset::Hall, 0.0), ..Default::default() }, 48_000);
+    assert!(idle.is_bypassed());
+    let out = run(&mut idle, src.clone());
+    assert!(out.iter().zip(&src).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+    for rev in ReverbPreset::ALL {
+        let mut eq = settled(&EqSettings { compressor: Some(CompressorPreset::Night), reverb: reverb(rev, 1.0), ..Default::default() }, 48_000);
+        let mut played = sine(440.0, 48_000, 48_000, 0.5);
+        eq.process(&mut played);
+        assert!(!eq.is_bypassed());
+        eq.set_settings(None);
+        // the tail rings out, then the chain hands the samples through untouched.
+        let tail = sine(440.0, 48_000, 48_000 * 8, 0.5);
+        let mut rest = tail.clone();
+        for chunk in rest.chunks_mut(1024) {
+            eq.process(chunk);
+        }
+        assert!(eq.is_bypassed(), "{rev:?}: never settled back to bypass");
+        let exact_from = rest.len() - 48_000;
+        assert!(rest[exact_from..].iter().zip(&tail[exact_from..]).all(|(a, b)| a.to_bits() == b.to_bits()), "{rev:?}: not bit-exact after settling");
+    }
+}
+
+#[test]
+fn hot_material_never_clips_through_any_preset() {
+    // full-scale noise with a hard-clipped bass line, plus a +9 dB boost and the limiter switched off:
+    // the effects keep the ceiling on their own.
+    let rate = 48_000u32;
+    let mut rnd = noise(7);
+    let hot: Vec<f32> = (0..rate as usize * 4)
+        .flat_map(|n| {
+            let bass = (TAU * 55.0 * n as f64 / f64::from(rate)).sin().signum() * 0.6;
+            let v = (bass + 0.6 * rnd()).clamp(-1.0, 1.0) as f32;
+            [v, -v]
+        })
+        .collect();
+    let boost = vec![band(FilterShape::LowShelf, 120.0, 9.0, 0.7)];
+    let mut cases: Vec<EqSettings> = Vec::new();
+    for c in CompressorPreset::ALL {
+        cases.push(EqSettings { bands: boost.clone(), compressor: Some(c), ..Default::default() });
+    }
+    for r in ReverbPreset::ALL {
+        cases.push(EqSettings { bands: boost.clone(), reverb: reverb(r, 1.0), ..Default::default() });
+        cases.push(EqSettings { bands: boost.clone(), compressor: Some(CompressorPreset::Night), reverb: reverb(r, 1.0), ..Default::default() });
+    }
+    for settings in cases {
+        let mut eq = settled(&settings, rate);
+        let out = run(&mut eq, hot.clone());
+        let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!(out.iter().all(|s| s.is_finite()), "{settings:?}");
+        assert!(peak <= 1.0, "{:?} {:?}: peak {peak}", settings.compressor, settings.reverb);
+    }
+}
+
+#[test]
+fn compressor_presets_follow_their_curves_at_every_rate() {
+    for rate in [44_100u32, 96_000, 192_000] {
+        for preset in CompressorPreset::ALL {
+            let curve = preset.curve();
+            let mut last_out = f64::MIN;
+            for level in [-60.0, -45.0, -35.0, -28.0, -20.0, -12.0, -6.0, -3.0] {
+                // a sine's RMS sits 3 dB under its peak.
+                let amp = 10f64.powf((level + 3.0103) / 20.0);
+                let mut eq = settled(&EqSettings { compressor: Some(preset), ..Default::default() }, rate);
+                let out = run(&mut eq, sine(1000.0, rate, rate as usize * 5, amp));
+                let measured = db(tone_amp(&out, rate, 1000.0, rate as usize * 4) / amp) + level;
+                let expected = curve.output_db(level);
+                assert!((measured - expected).abs() < 0.3, "{preset:?} at {rate}: {level} dB in, {measured:.2} out, curve says {expected:.2}");
+                assert!(measured > last_out, "{preset:?}: louder in must stay louder out");
+                last_out = measured;
+            }
+        }
+    }
+}
+
+/// how much a steady 1 kHz tone's level swings, in dB, over 10 ms windows.
+fn tone_swing(samples: &[f32], rate: u32) -> f64 {
+    let window = rate as usize / 100 * 2;
+    let levels: Vec<f64> = samples.chunks_exact(window).map(|w| db(tone_amp(w, rate, 1000.0, 0))).collect();
+    levels.iter().fold(f64::MIN, |m, v| m.max(*v)) - levels.iter().fold(f64::MAX, |m, v| m.min(*v))
+}
+
+#[test]
+fn compressor_rides_a_kick_drum_without_pumping() {
+    let rate = 48_000u32;
+    // a steady tone at -20 dB RMS, and every half second a loud 50 Hz kick for 120 ms.
+    let mix = |burst_freq: f64| -> Vec<f32> {
+        (0..rate as usize * 6)
+            .flat_map(|n| {
+                let t = n as f64 / f64::from(rate);
+                let tone = 0.141 * (TAU * 1000.0 * t).sin();
+                let in_burst = (t % 0.5) < 0.12;
+                let burst = if in_burst { 0.6 * (TAU * burst_freq * t).sin() } else { 0.0 };
+                let v = (tone + burst) as f32;
+                [v, v]
+            })
+            .collect()
+    };
+    for preset in CompressorPreset::ALL {
+        let mut eq = settled(&EqSettings { compressor: Some(preset), ..Default::default() }, rate);
+        let out = run(&mut eq, mix(50.0));
+        let kick = tone_swing(&out[rate as usize * 2 * 3..], rate);
+        assert!(kick < 1.5, "{preset:?}: the tone swings {kick:.2} dB with each kick");
+        // control: the same bursts in the midrange must move the tone, or the measure proves nothing.
+        let mut eq = settled(&EqSettings { compressor: Some(preset), ..Default::default() }, rate);
+        let out = run(&mut eq, mix(2500.0));
+        let mid = tone_swing(&out[rate as usize * 2 * 3..], rate);
+        assert!(mid > kick + 1.5, "{preset:?}: midrange bursts {mid:.2} dB vs kick {kick:.2} dB");
+        eprintln!("{preset:?}: tone swing {kick:.2} dB under kicks, {mid:.2} dB under midrange bursts");
+    }
+}
+
+/// the 1 kHz band of repeatable noise, through an RBJ band-pass.
+fn band_noise(rate: u32, frames: usize, amp: f64) -> Vec<f32> {
+    let w0 = TAU * 1000.0 / f64::from(rate);
+    let alpha = w0.sin() / 2.0;
+    let a0 = 1.0 + alpha;
+    let (b0, b2, a1, a2) = (alpha / a0, -alpha / a0, -2.0 * w0.cos() / a0, (1.0 - alpha) / a0);
+    let mut rnd = noise(3);
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+    (0..frames)
+        .flat_map(|_| {
+            let x = rnd();
+            let y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2;
+            (x2, x1, y2, y1) = (x1, x, y1, y);
+            let v = (amp * 4.0 * y) as f32;
+            [v, v]
+        })
+        .collect()
+}
+
+/// time to fall 60 dB, from a line fitted to the 10 ms energy windows between 5 and 25 dB down.
+fn decay_time(tail: &[f32], rate: u32) -> f64 {
+    let window = rate as usize / 100;
+    let levels: Vec<f64> = tail.chunks_exact(window * 2).map(rms_db).collect();
+    let start = levels[0];
+    let points: Vec<(f64, f64)> = levels.iter().enumerate().skip_while(|(_, l)| **l > start - 5.0).take_while(|(_, l)| **l > start - 25.0).map(|(i, l)| (i as f64 * 0.01, *l)).collect();
+    let n = points.len() as f64;
+    let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+    let slope = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / points.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>();
+    -60.0 / slope
+}
+
+#[test]
+fn reverb_presets_keep_the_level_and_decay_alike_at_every_rate() {
+    for preset in ReverbPreset::ALL {
+        let space = preset.space();
+        let mut times = Vec::new();
+        for rate in [44_100u32, 96_000, 192_000] {
+            let burst = rate as usize * 2;
+            let mut src = band_noise(rate, burst, 0.25);
+            src.extend(std::iter::repeat_n(0.0, rate as usize * 6 * 2));
+            let mut eq = settled(&EqSettings { reverb: reverb(preset, 1.0), ..Default::default() }, rate);
+            let out = run(&mut eq, src.clone());
+            // at full mix the reverb is as loud as the direct sound, at equal power.
+            let level = rms_db(&out[rate as usize * 2..burst * 2]) - rms_db(&src[rate as usize * 2..burst * 2]);
+            assert!(level.abs() < 2.0, "{preset:?} at {rate}: {level:.2} dB against the dry signal");
+            let time = decay_time(&out[burst * 2 + rate as usize / 10 * 2..], rate);
+            assert!(time > space.high_decay_s * 0.9 && time < space.decay_s * 1.15, "{preset:?} at {rate}: decays in {time:.2} s, set to {} s", space.decay_s);
+            eprintln!("{preset:?} at {rate}: level {level:+.2} dB, 1 kHz decay {time:.2} s");
+            times.push(time);
+        }
+        let (lo, hi) = (times.iter().cloned().fold(f64::MAX, f64::min), times.iter().cloned().fold(0.0, f64::max));
+        assert!(hi / lo < 1.1, "{preset:?}: decay differs by rate: {times:?}");
+    }
+}
+
+#[test]
+fn a_bad_sample_does_not_break_the_effects() {
+    let rate = 48_000u32;
+    let settings = EqSettings { compressor: Some(CompressorPreset::Medium), reverb: reverb(ReverbPreset::Hall, 0.5), ..Default::default() };
+    let mut eq = settled(&settings, rate);
+    let mut warm = sine(1000.0, rate, rate as usize, 0.3);
+    eq.process(&mut warm);
+    let mut bad = sine(1000.0, rate, 256, 0.3);
+    bad[10] = f32::NAN;
+    bad[11] = f32::INFINITY;
+    eq.process(&mut bad);
+    let mut after = sine(1000.0, rate, rate as usize * 6, 0.3);
+    for chunk in after.chunks_mut(512) {
+        eq.process(chunk);
+    }
+    let last = &after[after.len() - rate as usize * 2..];
+    assert!(last.iter().all(|s| s.is_finite()), "the effects stayed broken");
+    let mut fresh = settled(&settings, rate);
+    let reference = run(&mut fresh, sine(1000.0, rate, rate as usize * 6, 0.3));
+    let (got, want) = (rms_db(last), rms_db(&reference[reference.len() - rate as usize * 2..]));
+    assert!((got - want).abs() < 1.0, "level after the bad sample {got:.2} dB, normally {want:.2} dB");
+}
+
+#[test]
+fn effects_follow_a_rate_change_through_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rate_a, rate_b) = (44_100u32, 96_000u32);
+    // each track: a second of tone, then a second of silence for the tail.
+    let track = |rate: u32| {
+        let mut t = sine(1000.0, rate, rate as usize, 0.2);
+        t.extend(std::iter::repeat_n(0.0, rate as usize * 2));
+        t
+    };
+    let (pa, pb) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+    write_wav(&pa, &track(rate_a), rate_a);
+    write_wav(&pb, &track(rate_b), rate_b);
+    let settings = EqSettings { compressor: Some(CompressorPreset::Night), reverb: reverb(ReverbPreset::Room, 0.5), ..Default::default() };
+    let output = spawn(vec![pa, pb], EngineConfig::new(OutputMode::FollowTrack));
+    output.shared().set_eq(Some(&settings));
+    let c = capture::run(output);
+    let cut = rate_a as usize * 2;
+    assert_eq!(c.samples.len() / 2, cut + rate_b as usize * 2, "no frames gained or lost");
+    assert!(c.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    // each track sounds as the chain does when run on its own at that track's rate.
+    for (part, rate) in [(&c.samples[..cut * 2], rate_a), (&c.samples[cut * 2..], rate_b)] {
+        let r = rate as usize;
+        let mut alone = settled(&settings, rate);
+        let reference = run(&mut alone, track(rate));
+        for (name, from, to) in [("tone", r / 2, r), ("tail", r + r / 10, r + r / 2)] {
+            let (got, want) = (rms_db(&part[from * 2..to * 2]), rms_db(&reference[from * 2..to * 2]));
+            assert!((got - want).abs() < 0.5, "at {rate}, {name}: {got:.2} dB, on its own {want:.2} dB");
+        }
+        let tail = rms_db(&part[(r + r / 10) * 2..(r + r / 2) * 2]);
+        assert!(tail > rms_db(&part[r / 2 * 2..r * 2]) - 40.0, "at {rate}: no reverb tail after the tone");
+    }
 }

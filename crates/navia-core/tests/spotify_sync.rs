@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+use common::audio::{synth, wav_bytes};
 use common::{FakeServer, FakeSong, State, song};
 use futures_util::{SinkExt, StreamExt};
 use navia_core::audio::airplay::SecretStore;
@@ -270,6 +271,54 @@ async fn two_way_sync_round_trip() {
     assert_eq!(plan.to_spotify.removed, 3, "{plan:?}");
     assert_eq!(ids(&remote), ["sTake"]);
     assert_eq!(playlist_songs(&db, &id), ["ah1", "lo1"]);
+}
+
+/// a server playlist of these songs, two-way with a Spotify one of `remote`, where the library has Take On Me on two albums.
+async fn with_two_versions(songs: &[&str], remote: &Remote) -> (FakeServer, tempfile::TempDir, Library, Syncer, MockServer, SpotifyLibrary, String) {
+    let (server, dir, db, syncer) = library().await;
+    {
+        let mut st = server.state.lock().unwrap();
+        st.songs.push(FakeSong { extra: json!({"duration": 225}), ..song("ah2", "Take On Me", "a-ha", "Greatest Hits", "1") });
+        st.last_scan = Some("2026-01-02T00:00:00Z".into());
+    }
+    syncer.full_sync(&|_| {}).await.unwrap();
+    let sp = spotify(remote.clone()).await;
+    let lib = account(&sp, &db);
+    let songs: Vec<String> = songs.iter().map(|s| s.to_string()).collect();
+    let id = syncer.create_playlist_with("Road", &songs, true).await.unwrap().unwrap();
+    let source = SourcePlaylist { service: Service::Spotify, id: "sp1".into(), title: "Road".into(), creator: "Me".into(), description: String::new(), total: 1, picture: None, owner_picture: None, tracks: Vec::new(), truncated: false, shortfall: None };
+    sources::record(&db, &Record { playlist_id: &id, source: &source, owner_picture: None, profile_id: None, sync: true }).unwrap();
+    two_way::set_two_way(&db, &id, true).unwrap();
+    (server, dir, db, syncer, sp, lib, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_versions_of_a_song_both_stay_whichever_comes_first() {
+    for songs in [["ah1", "ah2"], ["ah2", "ah1"]] {
+        let remote = held(&["sTake"]);
+        let (_server, _dir, db, syncer, _sp, lib, id) = with_two_versions(&songs, &remote).await;
+        for _ in 0..2 {
+            let plan = spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, &id, true, |_| {}).await.unwrap();
+            assert!(plan.changes_nothing() && plan.navia_only == 1, "{plan:?}");
+            assert_eq!((playlist_songs(&db, &id), ids(&remote)), (songs.map(String::from).to_vec(), vec!["sTake".to_string()]));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_version_joins_the_first_or_takes_its_place_once_that_is_removed() {
+    let remote = held(&["sTake"]);
+    let (_server, _dir, db, syncer, _sp, lib, id) = with_two_versions(&["ah1"], &remote).await;
+    let sync = || async { spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, &id, true, |_| {}).await.unwrap() };
+    sync().await;
+    let first = playlist_songs(&db, &id).remove(0);
+    let second = if first == "ah1" { "ah2" } else { "ah1" };
+    syncer.add_to_playlist(&id, &[second.into()], true).await.unwrap();
+    sync().await;
+    assert_eq!((playlist_songs(&db, &id), ids(&remote)), (vec![first.clone(), second.into()], vec!["sTake".to_string()]));
+    syncer.remove_from_playlist(&id, &playlist_songs(&db, &id), &[0], true).await.unwrap();
+    sync().await;
+    assert_eq!(playlist_songs(&db, &id), [second]);
 }
 
 async fn imported(keep: Keep) -> (FakeServer, tempfile::TempDir, Library, Syncer, Remote, MockServer, Arc<SpotifyLibrary>, String) {
@@ -558,6 +607,146 @@ async fn favorites_missing_here_never_unlike_on_spotify() {
     assert_eq!(likes(), ["sDreams", "sChain", "sTake"]);
 }
 
+/// a two-way playlist of the four favorites beside [`two_way_likes`].
+async fn two_way_list(server: &FakeServer, db: &Library, syncer: &Syncer, remote: &Remote, lib: &SpotifyLibrary) -> String {
+    let songs: Vec<String> = ["fm1", "fm3", "t1", "ah1"].map(String::from).into();
+    let id = syncer.create_playlist_with("Road", &songs, true).await.unwrap().unwrap();
+    server.state.lock().unwrap().canned.insert("getPlaylists".into(), json!({"playlists": {"playlist": [{"id": id, "name": "Road", "owner": "tester", "readonly": false, "songCount": 4, "changed": "2026-01-01T00:00:00Z"}]}}));
+    {
+        let mut held = remote.lock().unwrap();
+        held.list = ["sDreams", "sChain", "sAfrica", "sTake"].iter().enumerate().map(|(i, t)| (format!("u{}", i + 1), t.to_string())).collect();
+        held.next = 4;
+    }
+    let source = SourcePlaylist { service: Service::Spotify, id: "sp1".into(), title: "Road".into(), creator: "Me".into(), description: String::new(), total: 4, picture: None, owner_picture: None, tracks: Vec::new(), truncated: false, shortfall: None };
+    sources::record(db, &Record { playlist_id: &id, source: &source, owner_picture: None, profile_id: None, sync: true }).unwrap();
+    two_way::set_two_way(db, &id, true).unwrap();
+    let plan = spotify_sync::sync(syncer, db, &no_deezer(), lib, &id, true, |_| {}).await.unwrap();
+    assert!(plan.changes_nothing(), "{plan:?}");
+    id
+}
+
+/// every row the server keeps of a playlist, also the ones it doesn't show.
+fn server_rows(server: &FakeServer, id: &str) -> Vec<String> {
+    server.state.lock().unwrap().canned[&format!("getPlaylist:{id}")]["playlist"]["entry"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// another app takes a song off a playlist.
+fn drop_row(st: &mut State, id: &str, song: &str) {
+    let rows = st.canned.get_mut(&format!("getPlaylist:{id}")).unwrap()["playlist"]["entry"].as_array_mut().unwrap();
+    rows.retain(|e| e["id"] != song);
+    let left = rows.len();
+    st.canned.get_mut("getPlaylists").unwrap()["playlists"]["playlist"][0]["songCount"] = json!(left);
+}
+
+fn scanned(server: &FakeServer, at: &str, missing: &[&str]) {
+    let mut st = server.state.lock().unwrap();
+    st.missing = missing.iter().map(|s| s.to_string()).collect();
+    st.last_scan = Some(at.into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_whose_files_are_missing_on_the_server_are_away_not_removed() {
+    for library_first in [false, true] {
+        let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+        let id = two_way_list(&server, &db, &syncer, &remote, &lib).await;
+        let deezer = no_deezer();
+        let likes = || remote.lock().unwrap().likes.clone();
+        let all = ["sDreams", "sChain", "sAfrica", "sTake"];
+
+        scanned(&server, "2026-02-01T00:00:00Z", &["fm1", "fm3"]);
+        if library_first {
+            syncer.check_for_changes(&|_| {}).await.unwrap();
+        }
+        for pass in [Pass::Local, Pass::Full] {
+            let r = liked_sync::merge(&syncer, &db, &deezer, &lib, pass).await.unwrap();
+            assert_eq!(r, LikedReport::default());
+            let plan = spotify_sync::sync(&syncer, &db, &deezer, &lib, &id, true, |_| {}).await.unwrap();
+            assert!(plan.changes_nothing() && plan.remote_calls == 0, "{plan:?}");
+        }
+        assert_eq!((likes(), ids(&remote)), (all.map(String::from).to_vec(), all.map(String::from).to_vec()));
+
+        // meanwhile another app takes Africa off both, and on Spotify two likes and two songs go.
+        {
+            let mut st = server.state.lock().unwrap();
+            let stars = st.starred_songs.as_mut().unwrap();
+            stars.retain(|s| s != "t1");
+            stars.push("lo1".into());
+            drop_row(&mut st, &id, "t1");
+            let mut held = remote.lock().unwrap();
+            held.likes.retain(|l| l != "sDreams" && l != "sTake");
+            held.list.retain(|(_, l)| l != "sDreams" && l != "sTake");
+        }
+        liked_sync::merge(&syncer, &db, &deezer, &lib, Pass::Full).await.unwrap();
+        spotify_sync::sync(&syncer, &db, &deezer, &lib, &id, true, |_| {}).await.unwrap();
+        assert_eq!((likes(), ids(&remote)), (vec!["sChain".to_string()], vec!["sChain".to_string()]));
+        assert_eq!(server_rows(&server, &id), ["fm1", "fm3", "ah1"], "no row goes while the server hides some");
+        let shown = playlist_songs(&db, &id);
+        assert!(syncer.remove_from_playlist(&id, &shown, &[0], true).await.is_err(), "not from a page either");
+        assert!(server.state.lock().unwrap().playlist_updates.iter().all(|u| u.3.is_empty()));
+        syncer.add_to_playlist(&id, &["lo1".into()], true).await.unwrap();
+        // the same recording from another album comes in while the paired one is away.
+        {
+            let mut st = server.state.lock().unwrap();
+            let mut again = st.songs.iter().find(|s| s.id == "fm3").cloned().unwrap();
+            (again.id, again.album, again.album_id) = ("fm3b".into(), "Hits".into(), "al-Hits".into());
+            st.songs.push(again);
+            st.last_scan = Some("2026-02-02T00:00:00Z".into());
+        }
+        syncer.check_for_changes(&|_| {}).await.unwrap();
+        syncer.add_to_playlist(&id, &["fm3b".into()], true).await.unwrap();
+        spotify_sync::sync(&syncer, &db, &deezer, &lib, &id, true, |_| {}).await.unwrap();
+        assert_eq!(ids(&remote), ["sChain"], "another version doesn't take its place");
+
+        scanned(&server, "2026-03-01T00:00:00Z", &[]);
+        syncer.check_for_changes(&|_| {}).await.unwrap();
+        for pass in [Pass::Local, Pass::Full] {
+            liked_sync::merge(&syncer, &db, &deezer, &lib, pass).await.unwrap();
+            spotify_sync::sync(&syncer, &db, &deezer, &lib, &id, true, |_| {}).await.unwrap();
+        }
+        assert_eq!((likes(), ids(&remote)), (vec!["sChain".to_string()], vec!["sChain".to_string()]), "nothing is liked or added again");
+        assert_eq!(server_rows(&server, &id), ["fm3", "lo1", "fm3b"], "what Spotify took off goes now");
+        assert_eq!(server.state.lock().unwrap().starred_songs.clone().unwrap(), ["fm3", "lo1"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_the_server_lost_while_its_song_was_missing_is_put_back() {
+    let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+    let id = two_way_list(&server, &db, &syncer, &remote, &lib).await;
+    scanned(&server, "2026-02-01T00:00:00Z", &["fm1"]);
+    let sync = || async { spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, &id, true, |_| {}).await.unwrap() };
+    sync().await;
+    // an older server drops the rows it hides when another app edits the list.
+    drop_row(&mut server.state.lock().unwrap(), &id, "fm1");
+    sync().await;
+    scanned(&server, "2026-03-01T00:00:00Z", &[]);
+    syncer.check_for_changes(&|_| {}).await.unwrap();
+    sync().await;
+    assert_eq!(server_rows(&server, &id), ["fm1", "fm3", "t1", "ah1"]);
+    assert_eq!(ids(&remote), ["sDreams", "sChain", "sAfrica", "sTake"]);
+    assert!(sync().await.changes_nothing());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_removed_while_the_server_cant_say_where_a_song_is() {
+    let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
+    let id = two_way_list(&server, &db, &syncer, &remote, &lib).await;
+    {
+        let mut st = server.state.lock().unwrap();
+        st.starred_songs.as_mut().unwrap().retain(|s| s != "t1");
+        drop_row(&mut st, &id, "t1");
+        st.scanning = true;
+    }
+    for removed in [false, true] {
+        server.state.lock().unwrap().scanning = !removed;
+        liked_sync::merge(&syncer, &db, &no_deezer(), &lib, Pass::Local).await.unwrap();
+        spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, &id, true, |_| {}).await.unwrap();
+        let has = |list: Vec<String>| list.iter().any(|t| t == "sAfrica");
+        let likes = remote.lock().unwrap().likes.clone();
+        assert_eq!((has(likes), has(ids(&remote))), (!removed, !removed));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_short_likes_read_unstars_nothing() {
     let (server, _dir, db, syncer, remote, _sp, lib) = two_way_likes().await;
@@ -610,4 +799,138 @@ async fn an_unsure_library_sends_nothing_and_the_unlike_waits() {
     let r = liked_sync::merge(&fresh, &reopened, &deezer, &lib, Pass::Local).await.unwrap();
     assert_eq!(r.unliked, 1, "{r:?}");
     assert_eq!(likes(), ["sDreams", "sChain", "sTake"]);
+}
+
+/// ids a real Navidrome 0.63 gave, all but one of which 0.64 writes anew.
+const OLD_IDS: [(&str, &str); 5] = [("fm1", "9autKHvHixDoYnIUmua4Kl"), ("fm3", "dp7BT6uagNNv7OcM1j2ZBo"), ("t1", "iCIca9SyYVLYYNck70VGOC"), ("ah1", "h4toCvNGdfNhZGuzPvl1Hb"), ("lo1", "0gj1msrscfvzTPuZlIZ1b8")];
+const OLD_LIST: &str = "H4fCEhVOirufMKQJUrtTTz";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Library,
+    Full,
+    Playlists,
+    Stars,
+    Check,
+    TwoWay,
+    Liked,
+    Download,
+}
+
+/// the server updates to 0.64 while Navia is closed, with a two-way playlist that is also downloaded, two-way and downloaded
+/// Liked Songs and a single download. whatever asks the server first at the next start, nothing is taken away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_update_that_writes_every_id_anew_removes_nothing() {
+    use First::*;
+    for first in [Library, Full, Playlists, Stars, Check, TwoWay, Liked, Download] {
+        updated_between_two_starts(first).await;
+    }
+}
+
+async fn updated_between_two_starts(first: First) {
+    use navia_core::downloads::{DownloadManager, DownloadRequest};
+    use navia_core::library::collections::{CollectionKind, LIKED_ID};
+    let old = |name: &str| OLD_IDS.iter().find(|(n, _)| *n == name).unwrap().1.to_string();
+    let now = |name: &str| navia_core::client::account_id::canonical(&old(name));
+    let list = navia_core::client::account_id::canonical(OLD_LIST);
+
+    let mut songs = library_songs();
+    songs.iter_mut().for_each(|s| s.id = old(&s.id));
+    let header = json!({"id": OLD_LIST, "name": "Road", "owner": "tester", "readonly": false, "songCount": 3, "changed": "2026-01-01T00:00:00Z"});
+    let mut whole = header.clone();
+    whole["entry"] = json!(["fm1", "t1", "ah1"].map(|s| json!({"id": old(s), "title": s})));
+    let state = State {
+        folders: vec![("1".into(), "Music".into())],
+        open_subsonic: true,
+        last_scan: Some("2026-01-01T00:00:00Z".into()),
+        version: Some("0.63.2".into()),
+        stream: songs.iter().enumerate().map(|(i, s)| (s.id.clone(), wav_bytes(&synth(4_800, 48_000, i as f64 / 10.0), 48_000))).collect(),
+        starred_songs: Some(vec![old("lo1"), old("fm1"), old("fm3"), old("ah1")]),
+        canned: [("getPlaylists".to_string(), json!({"playlists": {"playlist": [header]}})), (format!("getPlaylist:{OLD_LIST}"), json!({"playlist": whole}))].into(),
+        songs,
+        ..Default::default()
+    };
+    let server = FakeServer::start(state).await;
+    let remote = held(&["sDreams", "sAfrica", "sTake"]);
+    remote.lock().unwrap().likes = ["sDreams", "sChain", "sTake"].map(String::from).to_vec();
+    let sp = spotify(remote.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(dir.path().join("downloads")).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|f| format!("{:x}", md5::compute(std::fs::read(f.path()).unwrap()))).collect();
+        all.sort();
+        all
+    };
+    let open = || {
+        let db = Library::open(&LibraryConfig { path: dir.path().join("l.sqlite") }).unwrap();
+        let downloads = DownloadManager::new(db.clone(), server.client(), dir.path().join("downloads")).unwrap();
+        (Syncer::new(server.client(), db.clone(), SyncOptions::default()), account(&sp, &db), db, downloads)
+    };
+
+    {
+        let (syncer, lib, db, downloads) = open();
+        syncer.full_sync(&|_| {}).await.unwrap();
+        syncer.sync_playlists().await.unwrap();
+        syncer.refresh_stars().await.unwrap();
+        let source = SourcePlaylist { service: Service::Spotify, id: "sp1".into(), title: "Road".into(), creator: "Me".into(), description: String::new(), total: 3, picture: None, owner_picture: None, tracks: Vec::new(), truncated: false, shortfall: None };
+        sources::record(&db, &Record { playlist_id: OLD_LIST, source: &source, owner_picture: None, profile_id: None, sync: true }).unwrap();
+        two_way::set_two_way(&db, OLD_LIST, true).unwrap();
+        spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, OLD_LIST, true, |_| {}).await.unwrap();
+        liked_sync::set_mode(&db, LikedMode::TwoWay).unwrap();
+        liked_sync::merge(&syncer, &db, &no_deezer(), &lib, Pass::Full).await.unwrap();
+        assert_eq!((ids(&remote).len(), remote.lock().unwrap().likes.len(), two_way::base(&db, OLD_LIST).len()), (3, 3, 3));
+        downloads.collection_download_on(CollectionKind::Playlist, OLD_LIST).unwrap();
+        downloads.collection_download_on(CollectionKind::Liked, LIKED_ID).unwrap();
+        downloads.enqueue(vec![DownloadRequest { id: old("t1"), suffix: None, size: None }]);
+        for _ in 0..500 {
+            if db.downloads().unwrap().len() == 5 && downloads.in_progress().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(files().len(), 5);
+    }
+    let before = files();
+    let edits = |s: &FakeServer| { let st = s.state.lock().unwrap(); (st.playlist_saves.len(), st.playlist_updates.len(), st.starred_songs.clone().unwrap().len()) };
+    let server_before = edits(&server);
+    server.state.lock().unwrap().update_ids();
+
+    let (syncer, lib, db, downloads) = open();
+    let removed = Arc::new(AtomicUsize::new(0));
+    downloads.add_listener({
+        let removed = removed.clone();
+        move |e| if matches!(e, navia_core::downloads::DownloadEvent::Removed { .. }) { removed.fetch_add(1, Ordering::SeqCst); }
+    });
+    for step in [first, First::Check, First::TwoWay, First::Liked, First::Stars, First::Playlists, First::Full, First::Download, First::TwoWay, First::Liked] {
+        match step {
+            First::Library => drop(syncer.refresh(false, &|_| {}).await),
+            First::Full => drop(syncer.full_sync(&|_| {}).await),
+            First::Playlists => drop(syncer.sync_playlists().await),
+            First::Stars => drop(syncer.refresh_stars().await),
+            First::Check => drop(syncer.check_for_changes(&|_| {}).await),
+            // at the start the app still has the playlist under the id it had.
+            First::TwoWay => {
+                let id = if db.playlist(&list).unwrap().is_some() { &*list } else { OLD_LIST };
+                drop(spotify_sync::sync(&syncer, &db, &no_deezer(), &lib, id, true, |_| {}).await);
+            }
+            First::Liked => drop(liked_sync::merge(&syncer, &db, &no_deezer(), &lib, Pass::Full).await),
+            First::Download => {}
+        }
+        downloads.sync_collections().unwrap();
+        assert_eq!(files(), before, "{first:?} first, at {step:?}: the files stay, each once");
+        assert_eq!(ids(&remote), ["sDreams", "sAfrica", "sTake"], "{first:?} first, at {step:?}: Spotify's playlist");
+        let mut likes = remote.lock().unwrap().likes.clone();
+        likes.sort();
+        assert_eq!(likes, ["sChain", "sDreams", "sTake"], "{first:?} first, at {step:?}: Spotify's likes");
+        assert_eq!(edits(&server), server_before, "{first:?} first, at {step:?}: the server's playlist and stars");
+    }
+    assert_eq!(removed.load(Ordering::SeqCst), 0, "{first:?}");
+    assert_eq!(playlist_songs(&db, &list), ["fm1", "t1", "ah1"].map(now));
+    for s in ["fm1", "fm3", "t1", "ah1", "lo1"] {
+        assert!(downloads.local_path(&now(s)).is_some(), "{first:?}: {s} plays from the device");
+    }
+    assert!(downloads.is_single_download(&now("t1")));
+    let on: Vec<_> = downloads.synced_collections().unwrap().into_iter().map(|c| c.id).collect();
+    assert!(on.contains(&list) && on.contains(&LIKED_ID.to_string()) && on.len() == 2, "{first:?}: {on:?}");
+    let base = two_way::base(&db, &list);
+    assert_eq!(base.iter().map(|e| (e.remote_id.as_deref(), e.song_id.clone())).collect::<Vec<_>>(), [(Some("sDreams"), Some(now("fm1"))), (Some("sAfrica"), Some(now("t1"))), (Some("sTake"), Some(now("ah1")))]);
 }

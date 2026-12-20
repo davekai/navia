@@ -2,7 +2,8 @@
 //! was in its top 20. Server answers are cached in a JSON file so reruns ask nothing again.
 //!
 //! Plays and last-played dates are cleared from the answers so held-out sessions don't leak into
-//! the ranking. With `deezer` last, it turns Deezer on in the database, so pass a copy.
+//! the ranking. with `deezer` last, it turns recommendations from Spotify and Deezer on in the database, so pass a
+//! copy.
 //!
 //! `NAVIDROME_URL=... NAVIDROME_USER=... NAVIDROME_PASSWORD=... cargo run -p navia-core --example
 //! autoplay_replay -- <copy of library.sqlite> <answers.json> [sessions] [deezer]`
@@ -12,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use navia_core::client::{Client, ClientConfig, Credentials, Song, WritePolicy};
 use navia_core::engine::eval::{Moment, TOP, replay};
 use navia_core::engine::playlog::{Ended, Origin, PlayEvent, SESSION_GAP_MS};
-use navia_core::engine::{deezer_src, junk, plan, sequence};
+use navia_core::autoplay::{Externals, neighbor_answer};
+use navia_core::engine::{junk, plan, sequence};
 use navia_core::library::{Library, LibraryConfig};
 
 /// The most seed songs asked of the server in one run.
@@ -39,7 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("the Deezer gate is closed".into());
         }
     }
-    let dz = navia_core::deezer::Deezer::shared();
+    navia_core::engine::spotify_src::allow();
+    let ext = Externals::shared();
     let clean = |mut s: Song| {
         s.played = None;
         s.play_count = None;
@@ -86,21 +89,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(anchor) = db.song(anchor_id).ok().flatten() else { return Vec::new() };
             // No knowledge of later plays.
             let similar: Vec<Vec<Song>> = vec![answers.get(anchor_id).map(|a| a.iter().take(plan::SIMILAR_ASK as usize).cloned().map(clean).collect()).unwrap_or_default()];
-            let found = with_deezer.then(|| {
-                let seeds = vec![anchor.clone()];
-                let mut found = rt.block_on(deezer_src::seed_sources(&db, dz, &seeds));
-                let names = vec![navia_core::autoplay::main_artist(&anchor).to_string()];
-                found.popular = rt.block_on(deezer_src::top_places(&db, dz, &names, tokio::time::Instant::now() + std::time::Duration::from_secs(6)));
-                found
-            });
+            let found = with_deezer.then(|| rt.block_on(neighbor_answer(&db, &ext, std::slice::from_ref(&anchor), std::sync::Arc::new(|_| true))));
             let heard: HashSet<&str> = m.before.iter().map(|e| e.song_id.as_str()).collect();
             let before: Vec<Song> = m.before.iter().rev().take(10).rev().filter_map(|e| db.song(&e.song_id).ok().flatten()).collect();
             let filter = junk::Filter::after(&before[before.len().saturating_sub(3)..]);
             let history: Vec<sequence::Item> = before.iter().map(sequence::Item::of).collect();
             let anchors = [anchor];
-            let recent = HashSet::new();
-            let day = m.before.last().map_or(0, |e| e.started_ms.div_euclid(86_400_000));
-            let inputs = plan::Inputs { anchors: &anchors, similar: &similar, deezer: found.as_ref(), listenbrainz: &[], spotify: &[], recent: &recent, fatigue: &Default::default(), day };
+            let inputs = plan::Inputs { anchors: &anchors, similar: &similar, neighbors: found.as_ref(), spotify: &[], previous: &[], outside: found.is_some(), turn: 0, earlier: None };
             let picks = plan::build(Some(&db), &inputs, &|s, _| heard.contains(s.id.as_str()) || filter.leaves_out(s), &history);
             picks.into_iter().take(TOP).map(|p| p.song.id).collect()
         });

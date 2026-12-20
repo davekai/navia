@@ -42,9 +42,6 @@ pub enum Error {
     #[error("local database task failed: {0}")]
     DatabaseTask(String),
 
-    #[error("no per-user data directory is available on this system")]
-    NoDataDirectory,
-
     #[error("sync stopped: {0}")]
     Sync(String),
 

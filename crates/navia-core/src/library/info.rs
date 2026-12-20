@@ -193,7 +193,7 @@ fn names(list: &[crate::client::ArtistRef]) -> Vec<CreditName> {
     list.iter().filter(|a| !a.name.is_empty()).map(|a| CreditName { name: a.name.clone(), artist_id: Some(a.id.clone()).filter(|i| !i.is_empty()), sub_role: None }).collect()
 }
 
-fn json_err(e: serde_json::Error) -> Error {
+pub(super) fn json_err(e: serde_json::Error) -> Error {
     Error::Sync(e.to_string())
 }
 
@@ -292,7 +292,7 @@ impl AlbumInfo {
 
 impl PlaylistInfo {
     /// From a playlist's JSON. `size` is the library's sum over its stored songs.
-    pub fn from_json(v: &Value, size: Option<u64>) -> Result<PlaylistInfo> {
+    pub fn from_json(v: &Value, size: Option<u64>, me: &str) -> Result<PlaylistInfo> {
         let p: Playlist = serde_json::from_value(v.clone()).map_err(json_err)?;
         Ok(PlaylistInfo {
             owner: p.owner.clone().filter(|x| !x.is_empty()),
@@ -304,7 +304,7 @@ impl PlaylistInfo {
             duration_s: p.duration.filter(|d| *d > 0).map(|d| d as u64),
             size,
             readonly: p.readonly,
-            smart: p.valid_until.is_some(),
+            smart: p.is_smart(me),
             valid_until: p.valid_until.clone().filter(|x| !x.is_empty()),
             id: p.id,
             name: p.name,
@@ -368,8 +368,8 @@ impl Library {
         })
     }
 
-    /// A playlist's Get Info, with its size from its stored songs.
-    pub fn playlist_info(&self, id: &str) -> Result<Option<PlaylistInfo>> {
+    /// a playlist's Get Info, with its size from its stored songs. `me` is who is signed in.
+    pub fn playlist_info(&self, id: &str, me: &str) -> Result<Option<PlaylistInfo>> {
         self.read(|c| {
             let data: Option<String> = c.query_row("SELECT data FROM playlist WHERE id = ?1", [id], |r| r.get(0)).optional()?;
             let Some(data) = data else { return Ok(None) };
@@ -378,7 +378,7 @@ impl Library {
                 [id],
                 |r| r.get(0),
             )?;
-            Ok(Some(PlaylistInfo::from_json(&parse(&data)?, size.filter(|n| *n > 0).map(|n| n as u64))?))
+            Ok(Some(PlaylistInfo::from_json(&parse(&data)?, size.filter(|n| *n > 0).map(|n| n as u64), me)?))
         })
     }
 
@@ -495,11 +495,15 @@ mod tests {
         assert_eq!((plain.song_count, plain.duration_s, plain.size, plain.disc_count), (Some(3), Some(600), None, None), "totals from the library");
         assert!(plain.record_labels.is_empty() && plain.release_date.is_none() && plain.is_compilation.is_none());
 
-        let smart = PlaylistInfo::from_json(&json!({"id": "p1", "name": "Liked", "owner": "me", "public": false, "songCount": 3, "duration": 600, "created": "2025-01-01T00:00:00Z", "changed": "2026-11-11T00:00:00Z", "readonly": true, "validUntil": "2026-11-11T00:00:05Z", "comment": ""}), Some(1234)).unwrap();
+        let smart = PlaylistInfo::from_json(&json!({"id": "p1", "name": "Liked", "owner": "me", "public": false, "songCount": 3, "duration": 600, "created": "2025-01-01T00:00:00Z", "changed": "2026-11-11T00:00:00Z", "readonly": true, "validUntil": "2026-11-11T00:00:05Z", "comment": ""}), Some(1234), "me").unwrap();
         assert!(smart.smart && smart.readonly == Some(true) && smart.comment.is_none());
         assert_eq!((smart.valid_until.as_deref(), smart.size, smart.song_count), (Some("2026-11-11T00:00:05Z"), Some(1234), Some(3)));
-        let regular = PlaylistInfo::from_json(&json!({"id": "p2", "name": "Mix"}), None).unwrap();
+        let regular = PlaylistInfo::from_json(&json!({"id": "p2", "name": "Mix"}), None, "me").unwrap();
         assert!(!regular.smart && regular.owner.is_none() && regular.public.is_none());
+        let unevaluated = PlaylistInfo::from_json(&json!({"id": "p3", "name": "Top", "owner": "Me", "readonly": true}), None, "me").unwrap();
+        assert!(unevaluated.smart, "read-only to its own owner");
+        let theirs = PlaylistInfo::from_json(&json!({"id": "p4", "name": "Shared", "owner": "them", "readonly": true}), None, "me").unwrap();
+        assert!(!theirs.smart);
 
         let artist = ArtistInfo::from_json(&json!({"id": "ar1", "name": "Frank Ocean", "albumCount": 3, "musicBrainzId": "art-mbid", "roles": ["producer", "artist", "composer"]}), 40, 99).unwrap();
         assert_eq!(artist.roles, ["artist", "composer", "producer"]);
@@ -535,6 +539,6 @@ mod tests {
         assert_eq!(a.size, Some(48_213_456 + 3000), "sizes summed from the stored songs");
         let r = lib.artist_info("ar1").unwrap().unwrap();
         assert_eq!((r.song_count, r.play_count), (2, 7), "songs on their albums count");
-        assert!(lib.song_info("nope").unwrap().is_none() && lib.playlist_info("nope").unwrap().is_none());
+        assert!(lib.song_info("nope").unwrap().is_none() && lib.playlist_info("nope", "me").unwrap().is_none());
     }
 }

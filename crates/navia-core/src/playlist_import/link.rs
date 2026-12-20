@@ -15,6 +15,19 @@ pub enum Link {
     Short { service: Service, url: url::Url },
 }
 
+impl Link {
+    pub fn service(&self) -> Service {
+        match self {
+            Link::Playlist { service, .. } | Link::Profile { service, .. } | Link::Short { service, .. } => *service,
+        }
+    }
+
+    /// whether it points at someone's profile rather than a playlist. a short link counts as a playlist until read.
+    pub fn is_profile(&self) -> bool {
+        matches!(self, Link::Profile { .. })
+    }
+}
+
 /// what a link points at once a short link is followed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {

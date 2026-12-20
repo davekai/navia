@@ -15,9 +15,7 @@ use crate::library::sync::{PlaylistEditError, Syncer};
 
 const PROFILE_KEY: &str = "import_linked_profile";
 
-fn now_ms() -> i64 {
-    crate::engine::playlog::now_ms()
-}
+use crate::dates::now_ms;
 
 fn service_key(service: Service) -> &'static str {
     match service {

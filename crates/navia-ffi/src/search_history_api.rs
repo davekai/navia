@@ -2,7 +2,7 @@
 use navia_core::library::search_history::{OpenedItem, OpenedKind};
 
 use crate::core_api::NaviaCore;
-use crate::{AlbumRow, ArtistRow, PlaylistRow, SongRow, album_row, artist_row, playlist_row, song_row};
+use crate::{AlbumRow, ArtistRow, PlaylistRow, SongRow, album_row, artist_row, song_row};
 
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SearchOpenedKind {
@@ -53,7 +53,7 @@ impl NaviaCore {
                     OpenedItem::Artist(a) => SearchOpenedRow::Artist { artist: artist_row(None, a) },
                     OpenedItem::Album(a) => SearchOpenedRow::Album { album: album_row(None, a) },
                     OpenedItem::Song(s) => SearchOpenedRow::Song { song: song_row(None, s) },
-                    OpenedItem::Playlist(p) => SearchOpenedRow::Playlist { playlist: playlist_row(p) },
+                    OpenedItem::Playlist(p) => SearchOpenedRow::Playlist { playlist: self.playlist_row(p) },
                     OpenedItem::Genre(name) => SearchOpenedRow::Genre { name },
                 })
                 .collect(),

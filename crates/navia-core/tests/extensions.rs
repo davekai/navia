@@ -481,12 +481,12 @@ async fn scrobbles(fake: &FakeServer) -> Vec<(String, String)> {
     requests(fake, "scrobble").await.iter().map(|p| (get(p, "submission").unwrap().to_string(), get(p, "c").unwrap().to_string())).collect()
 }
 
-/// "Share what I'm playing" changes only the client name of playback reports, adding a zero-width space.
-/// Turning it on mid-song moves the session to the marked name.
+/// "Share what I'm playing" changes only the rate of playback reports, within the same session and under the
+/// plain client name.
 #[tokio::test]
-async fn sharing_marks_only_playback_reports() {
+async fn sharing_changes_only_the_rate_of_playback_reports() {
     use navia_core::client::CLIENT_NAME;
-    use navia_core::listen_along::SHARE_MARK;
+    use navia_core::listen_channel::{Flags, read_rate};
     use navia_core::reporting::TrackPlay;
     let fake = FakeServer::start(State { open_subsonic: true, extensions: vec![("playbackReport".into(), vec![1])], ..Default::default() }).await;
     let client = fake.client();
@@ -494,22 +494,21 @@ async fn sharing_marks_only_playback_reports() {
     reporter.set_live_reports(true);
     reporter.live_event(LiveEvent::Track(Some("s1".into()))).await;
     reporter.live_event(LiveEvent::Status(PlayerStatus::Playing)).await;
+    reporter.set_listen_flags(true, false, false).await;
     reporter.set_sharing(true).await;
+    reporter.set_sharing(false).await;
     reporter.track_started(TrackPlay { song_id: "s2".into(), duration: std::time::Duration::from_secs(200), started_at_ms: 1_700_000_000_000 }).await;
     reporter.advance(std::time::Duration::from_secs(150)).await;
-    let marked = format!("{CLIENT_NAME}{SHARE_MARK}");
-    let reports: Vec<(String, String)> = requests(&fake, "reportPlayback").await.iter().map(|p| (get(p, "state").unwrap().to_string(), get(p, "c").unwrap().to_string())).collect();
-    // the marked session starts before the plain one stops, so a follower never sees it gone
-    let want = [("starting", CLIENT_NAME), ("playing", CLIENT_NAME), ("starting", marked.as_str()), ("playing", marked.as_str()), ("stopped", CLIENT_NAME)];
-    assert_eq!(reports, want.map(|(a, b)| (a.to_string(), b.to_string())));
-    // the live states say what plays, so only the play itself goes out, unmarked
+    let reports: Vec<(String, Option<Flags>)> = requests(&fake, "reportPlayback")
+        .await
+        .iter()
+        .map(|p| {
+            assert_eq!(get(p, "c"), Some(CLIENT_NAME));
+            (get(p, "state").unwrap().to_string(), read_rate(get(p, "playbackRate").unwrap().parse().unwrap()).1)
+        })
+        .collect();
+    let shared = Some(Flags { control: true, ..Default::default() });
+    // "Let listeners control playback" says nothing until this Navia shares
+    assert_eq!(reports, [("starting", None), ("playing", None), ("playing", shared), ("playing", None)].map(|(s, f)| (s.to_string(), f)));
     assert_eq!(scrobbles(&fake).await, vec![("true".to_string(), CLIENT_NAME.to_string())]);
-    // without live states, the now-playing scrobble is the playback report and carries the mark
-    let legacy = PlayReporter::new(Arc::new(client.clone()));
-    legacy.track_started(TrackPlay { song_id: "s3".into(), duration: std::time::Duration::from_secs(200), started_at_ms: 1_700_000_000_000 }).await;
-    legacy.advance(std::time::Duration::from_secs(1)).await;
-    assert_eq!(scrobbles(&fake).await[1..], [("false".to_string(), marked.clone())]);
-    assert!(client.sharing());
-    client.set_sharing(false);
-    assert_eq!(client.report_client_name(), CLIENT_NAME);
 }

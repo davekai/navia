@@ -9,7 +9,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK"' EXIT
 SLICE=build/NaviaCoreFFI.xcframework/macos-arm64
-mkdir -p build/smoke build/smoke-data
+mkdir -p build/smoke
 nice -n 15 swiftc -swift-version 5 -j2 -I "$SLICE/Headers" -L "$SLICE" -lnavia_ffi_macos \
   -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation -framework Security -framework SystemConfiguration -lc++ \
   build/swift/navia_ffi.swift smoke/main.swift -o build/smoke/smoke

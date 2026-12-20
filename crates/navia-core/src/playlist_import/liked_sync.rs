@@ -2,10 +2,10 @@
 //! favorites (a song unstarred here isn't starred again), two-way, likes and un-likes go both
 //! ways. likes the library lacks are skipped. both sides are compared with what they agreed on at
 //! the last merge, kept in `liked_sync_base`. a song leaves Spotify's Liked Songs only when its
-//! favorite was seen going from liked to not liked here (`liked_unstarred`), never because the
-//! local copy lacks it.
+//! favorite was seen going from liked to not liked here (`liked_unstarred`) and the server still has
+//! the song and says it isn't one, never because the local copy or the server lacks it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
@@ -15,9 +15,10 @@ use super::progress::{self, Running};
 use super::{Confidence, Service, SourceTrack, auto_sync, match_playlist, matcher};
 use crate::deezer::{Deezer, UserAction};
 use crate::library::sync::Syncer;
+use crate::library::whereabouts::{Presence, older_ids, whereabouts};
 use crate::library::{Library, StarTable};
 
-const MODE_KEY: &str = "spotify_liked_mode";
+pub(crate) const MODE_KEY: &str = "spotify_liked_mode";
 /// what [`auto_sync::exclusive`] knows the merge by, so two never overlap.
 pub const LOCK: &str = "spotify:liked";
 /// favorites looked up on Spotify in one merge at most, the rest wait for the next.
@@ -215,8 +216,8 @@ pub async fn merge(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
 
 async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyLibrary, pass: Pass, two_way: bool, running: Option<&Running>) -> Result<LikedReport, LikedError> {
     let mut report = LikedReport::default();
-    let mut pairs: Vec<Pair> = if pass == Pass::Once { Vec::new() } else { base(db) };
-    let known: HashSet<String> = pairs.iter().filter_map(|(r, _)| r.clone()).collect();
+    let agreed = || if pass == Pass::Once { Vec::new() } else { base(db) };
+    let known: HashSet<String> = agreed().into_iter().filter_map(|(r, _)| r).collect();
     if let Pass::Pushed(changes) = &pass
         && changes.iter().all(|(id, removed)| known.contains(id) != *removed)
     {
@@ -224,8 +225,29 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
         return Ok(report);
     }
     syncer.refresh_stars().await?;
+    // read once the server has answered, as that can give every song a new id.
+    let mut pairs = agreed();
     let starred: HashSet<String> = db.starred_ids(StarTable::Song)?.into_iter().collect();
     let removed = if two_way { unstarred(db)? } else { HashSet::new() };
+    // paired songs that aren't favorites now, though nobody may have taken them off.
+    let mut places: HashMap<String, Presence> = HashMap::new();
+    let lost: HashSet<String> = if two_way { pairs.iter().filter_map(|(_, s)| s.clone()).filter(|s| !starred.contains(s)).collect() } else { HashSet::new() };
+    if !lost.is_empty() {
+        let here = db.song_ids()?;
+        places = whereabouts(syncer.client(), db, lost.into_iter().filter(|s| removed.contains(s) || !here.contains(s))).await;
+        let unknown: HashSet<String> = places.iter().filter(|(_, p)| **p == Presence::Unknown).map(|(s, _)| s.clone()).collect();
+        let older = older_ids(&unknown, &here);
+        for (_, song) in &mut pairs {
+            let Some(s) = song.clone().filter(|s| unknown.contains(s)) else { continue };
+            if let Some(old) = older.get(&s) {
+                *song = Some(old.clone());
+            } else if pass == Pass::Full && !here.contains(&s) {
+                // the server has a new id for it, if it has it at all: matched by name below.
+                *song = None;
+            }
+        }
+        pairs.retain(|(r, s)| r.is_some() || s.is_some());
+    }
 
     // Spotify's side: the likes new since the last merge, and the ones gone.
     let (mut fresh, gone): (Vec<SourceTrack>, HashSet<String>) = match &pass {
@@ -293,9 +315,13 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
     if two_way {
         let gone_songs: HashSet<&str> = pairs.iter().filter(|(r, _)| r.as_ref().is_some_and(|r| gone.contains(r))).filter_map(|(_, s)| s.as_deref()).collect();
         let still: HashSet<&str> = pairs.iter().filter(|(r, _)| r.as_ref().is_some_and(|r| !gone.contains(r))).filter_map(|(_, s)| s.as_deref()).collect();
-        unstar = gone_songs.into_iter().filter(|s| !still.contains(s) && starred.contains(*s)).map(str::to_string).collect();
+        unstar = gone_songs.iter().filter(|s| !still.contains(*s) && starred.contains(**s)).map(|s| s.to_string()).collect();
+        let more: Vec<String> = gone_songs.iter().filter(|s| !starred.contains(**s) && !places.contains_key(**s)).map(|s| s.to_string()).collect();
+        places.extend(whereabouts(syncer.client(), db, more).await);
     }
-    pairs.retain(|(r, _)| !r.as_ref().is_some_and(|r| gone.contains(r)));
+    // a like taken back on Spotify while its song is missing here waits, so its favorite goes once the song is back.
+    let waits = |s: &str| two_way && !starred.contains(s) && matches!(places.get(s), None | Some(Presence::Away));
+    pairs.retain(|(r, s)| !r.as_ref().is_some_and(|r| gone.contains(r)) || s.as_deref().is_some_and(waits));
     syncer.set_songs_starred(&unstar, false).await?;
     // un-likes on Spotify aren't removals here.
     forget_unstarred(db, &unstar)?;
@@ -307,13 +333,16 @@ async fn merge_now(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &Spotify
         tracing::info!("Liked Songs: nothing sent to Spotify, {why}");
     }
     if two_way && unsure.is_none() {
-        // only favorites seen going from liked to not liked here leave Liked Songs.
-        let unlike: Vec<String> = pairs.iter().filter(|(r, s)| r.is_some() && s.as_ref().is_some_and(|s| removed.contains(s) && !now_starred.contains(s))).filter_map(|(r, _)| r.clone()).collect();
+        // only favorites seen going from liked to not liked here leave Liked Songs, and only while the server has the song.
+        let taken_off = |s: &String| removed.contains(s) && !now_starred.contains(s) && places.get(s) == Some(&Presence::Here { starred: false });
+        let missing = |s: &String| !now_starred.contains(s) && if removed.contains(s) { matches!(places.get(s), None | Some(Presence::Away)) } else { places.get(s) == Some(&Presence::Away) };
+        let unlike: Vec<String> = pairs.iter().filter(|(r, s)| r.is_some() && s.as_ref().is_some_and(taken_off)).filter_map(|(r, _)| r.clone()).collect();
         lib.unlike(&unlike).await?;
         report.unliked = unlike.len();
-        forget_unstarred(db, &removed.iter().cloned().collect::<Vec<_>>())?;
+        let paired: HashSet<&String> = pairs.iter().filter_map(|(_, s)| s.as_ref()).collect();
+        forget_unstarred(db, &removed.iter().filter(|s| !paired.contains(s) || !missing(s)).cloned().collect::<Vec<_>>())?;
         let unlike: HashSet<String> = unlike.into_iter().collect();
-        pairs.retain(|(r, s)| !(r.as_ref().is_some_and(|r| unlike.contains(r))) && s.as_ref().is_none_or(|s| r.is_some() || now_starred.contains(s)));
+        pairs.retain(|(r, s)| !(r.as_ref().is_some_and(|r| unlike.contains(r))) && s.as_ref().is_none_or(|s| r.is_some() || now_starred.contains(s) || missing(s)));
 
         // favorites new here are found on Spotify and liked there.
         let paired: HashSet<String> = pairs.iter().filter_map(|(_, s)| s.clone()).collect();

@@ -57,6 +57,62 @@ pub fn normalize(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// marks the start of a number in a [`sort_key`], and ends the part compared first. both sort before any text.
+const KEY_NUMBER: char = '\u{2}';
+const KEY_TIE: char = '\u{1}';
+
+/// the key every name sorts by, in memory and in the library's `sort_name` columns: the folded text, with each run of
+/// digits compared by its value (leading zeros ignored), so "Track 2" comes before "Track 10". the folded text itself
+/// breaks ties, so "02" and "2" keep a stable order. keys compare as plain strings.
+pub fn sort_key(text: &str) -> String {
+    let folded = normalize(text);
+    let mut key = String::with_capacity(folded.len() + 8);
+    let mut chars = folded.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !c.is_ascii_digit() {
+            key.push(c);
+            continue;
+        }
+        let mut digits = String::from(c);
+        while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+            digits.push(d);
+            chars.next();
+        }
+        let value = digits.trim_start_matches('0');
+        let value = if value.is_empty() { "0" } else { value };
+        key.push(KEY_NUMBER);
+        // the digit count first, so a longer number sorts after a shorter one.
+        key.push(char::from_u32(0x100 + value.len().min(0xFFFF) as u32).unwrap_or(char::MAX));
+        key.push_str(value);
+    }
+    key.push(KEY_TIE);
+    key.push_str(&folded);
+    key
+}
+
+/// the text typed into a page's search box, folded once and matched as a substring of each row's
+/// fields, so "beyonce" finds "Beyoncé" on every page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Needle(String);
+
+impl Needle {
+    pub fn new(query: &str) -> Self {
+        Self(normalize(query))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn matches(&self, hay: &str) -> bool {
+        self.0.is_empty() || normalize(hay).contains(&self.0)
+    }
+
+    pub fn matches_any<'a>(&self, hays: impl IntoIterator<Item = &'a str>) -> bool {
+        self.0.is_empty() || hays.into_iter().any(|h| normalize(h).contains(&self.0))
+    }
+}
+
 /// Characters dropped inside a word rather than splitting it, so "Don't" is "dont" and
 /// "R.E.M." is "rem".
 fn is_joiner(c: char) -> bool {
@@ -131,9 +187,90 @@ pub fn fts_query(input: &str) -> Option<String> {
     Some(terms.join(" AND "))
 }
 
+pub fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match c {
+            '<' => inside = true,
+            '>' if inside => inside = false,
+            c if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// text with its HTML character references read: named ones, and numeric ones like `&#8217;`.
+pub fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let ch = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// HTML as plain text, as biographies and album notes come: tags dropped, character references read.
+pub fn html_to_text(html: &str) -> String {
+    unescape(&strip_tags(html)).trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_reads_numeric_references_too() {
+        assert_eq!(html_to_text(" <p>Don&#8217;t &amp; <a href=\"x\">won&#x2019;t</a>&nbsp;stop</p> "), "Don\u{2019}t & won\u{2019}t stop");
+    }
+
+    #[test]
+    fn names_sort_with_numbers_by_value() {
+        let mut names = vec!["Track 10", "Vol. 10", "Track 2", "track 02", "Vol. 9", "Track 1", "Track", "Étude 3"];
+        names.sort_by_key(|n| sort_key(n));
+        assert_eq!(names, ["Étude 3", "Track", "Track 1", "track 02", "Track 2", "Track 10", "Vol. 9", "Vol. 10"]);
+        assert!(sort_key("a 007") < sort_key("a 8"), "leading zeros don't count");
+    }
+
+    #[test]
+    fn a_page_search_folds_accents_and_case_on_both_sides() {
+        let needle = Needle::new("  BEYONCE ");
+        assert!(needle.matches("Beyoncé Knowles"));
+        assert!(!needle.matches("Beyond"));
+        assert!(Needle::new("").matches("anything"));
+        assert!(Needle::new("東京").matches("東京タワー"));
+        assert!(Needle::new("guest").matches_any(["Song", "Host feat. Guest"]));
+    }
 
     #[test]
     fn folds_case_and_diacritics() {

@@ -33,9 +33,10 @@ pub enum FilterId {
     Explicit,
     Bpm,
     Rating,
-    /// The Artists page's album count, and album artist or appears on.
-    Albums,
+    /// whether an artist has albums of their own or only appears on others'.
     Role,
+    ReleaseType,
+    RecordLabel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,10 +87,10 @@ pub const FILTERS: [FilterSpec; 16] = [
     list(FilterId::Rating, n_("Rating"), false, true, None),
 ];
 
-/// A filter's spec from the Songs or Artists catalog.
+/// A filter's spec from any page's catalog.
 /// `main` can differ between pages, so read it from the page's own catalog.
 pub fn spec(id: FilterId) -> &'static FilterSpec {
-    FILTERS.iter().chain(crate::artist_filters::ARTIST_FILTERS.iter()).find(|f| f.id == id).expect("every filter is in a catalog")
+    FILTERS.iter().chain(&crate::artist_filters::ARTIST_FILTERS).chain(&crate::album_filters::ALBUM_FILTERS).find(|f| f.id == id).expect("every filter is in a catalog")
 }
 
 /// What a page's filter row reads from its index: available filters, list choices with counts and quick picks.
@@ -253,11 +254,11 @@ pub(crate) const DAY_MS: u64 = 86_400_000;
 
 pub(crate) const PLAYS: [(&str, &str); 2] = [("never", n_("Never Played")), ("played", n_("Played"))];
 pub(crate) const ADDED: [(&str, &str); 4] = [("7", n_("Last 7 Days")), ("30", n_("Last 30 Days")), ("90", n_("Last 3 Months")), ("365", n_("Last Year"))];
-const LAST_PLAYED: [(&str, &str); 3] = [("30", n_("In the Last Month")), ("365", n_("In the Last Year")), ("-365", n_("Not in a Year"))];
-const QUALITY: [(&str, &str); 3] = [("hires", n_("Hi-Res Lossless")), ("lossless", n_("Lossless")), ("lossy", n_("Lossy"))];
+pub(crate) const LAST_PLAYED: [(&str, &str); 3] = [("30", n_("In the Last Month")), ("365", n_("In the Last Year")), ("-365", n_("Not in a Year"))];
+pub(crate) const QUALITY: [(&str, &str); 3] = [("hires", n_("Hi-Res Lossless")), ("lossless", n_("Lossless")), ("lossy", n_("Lossy"))];
 const LENGTH: [(&str, &str); 3] = [("short", n_("Under 3 Minutes")), ("mid", n_("3 to 6 Minutes")), ("long", n_("Over 6 Minutes"))];
 const BITRATE: [(&str, &str); 3] = [("320", n_("320 kbps or More")), ("256", n_("256 kbps or More")), ("128", n_("128 kbps or More"))];
-const EXPLICIT: [(&str, &str); 2] = [("hide", n_("Hide Explicit")), ("only", n_("Only Explicit"))];
+pub(crate) const EXPLICIT: [(&str, &str); 2] = [("hide", n_("Hide Explicit")), ("only", n_("Only Explicit"))];
 /// Five stars is drawn as stars only, so it isn't text to translate.
 const RATING: [(&str, &str); 3] = [("5", "★★★★★"), ("4", n_("★★★★ or More")), ("3", n_("★★★ or More"))];
 
@@ -278,8 +279,72 @@ fn tier_key(t: Tier) -> &'static str {
     }
 }
 
+const TIERS: [Tier; 3] = [Tier::HiRes, Tier::Lossless, Tier::Lossy];
+
+fn tier_bit(t: Tier) -> u8 {
+    1 << TIERS.iter().position(|x| *x == t).expect("every tier is listed")
+}
+
+/// a file's quality as one bit, for what holds songs of several. 0 when the server didn't say what it is.
+pub(crate) fn tier_of(suffix: Option<&str>, bit_rate: Option<i32>, bit_depth: Option<i32>, sampling_rate: Option<i32>) -> u8 {
+    FileFacts::from_fields(suffix, bit_rate, bit_depth, sampling_rate).map_or(0, |f| tier_bit(f.tier()))
+}
+
+pub(crate) fn tiers_fit(tiers: u8, value: &str) -> bool {
+    TIERS.iter().any(|t| tiers & tier_bit(*t) != 0 && tier_key(*t) == value)
+}
+
+pub(crate) fn added_fits(at: Option<u64>, value: &str, now_ms: u64) -> bool {
+    let days: u64 = value.parse().unwrap_or(0);
+    at.is_some_and(|at| now_ms.saturating_sub(at) <= days * DAY_MS)
+}
+
+/// a negative choice fits what was played, but not within that many days.
+pub(crate) fn played_fits(at: Option<u64>, value: &str, now_ms: u64) -> bool {
+    match value.strip_prefix('-') {
+        Some(days) => at.is_some() && !added_fits(at, days, now_ms),
+        None => added_fits(at, value, now_ms),
+    }
+}
+
+/// whether any of `have` is in a typed range. one that isn't finished narrows nothing.
+pub(crate) fn range_fits(id: FilterId, from: &str, to: &str, have: &[i32]) -> bool {
+    let (low, high): (Option<i32>, Option<i32>) = (from.parse().ok(), to.parse().ok());
+    range_problem(id, from, to).is_some() || have.iter().any(|&n| low.is_none_or(|l| n >= l) && high.is_none_or(|h| n <= h))
+}
+
+/// the decades of these years newest first, at most eight.
+/// Years below 1000 are tags that lost their century, so they get no decade.
+pub(crate) fn decades(years: impl Iterator<Item = i32>) -> Vec<QuickRange> {
+    let mut decades: Vec<i32> = years.filter(|&y| y >= 1000).map(|y| y / 10 * 10).collect::<HashSet<_>>().into_iter().collect();
+    decades.sort_unstable_by(|a, b| b.cmp(a));
+    decades.truncate(8);
+    decades.into_iter().map(|d| QuickRange { label: format!("{d}s"), from: d.to_string(), to: (d + 9).to_string() }).collect()
+}
+
+/// names as choices with how often each comes up, most first.
+pub(crate) fn counted(names: &[String], found: impl Iterator<Item = Name>) -> Vec<FilterOption> {
+    let mut n: HashMap<Name, u32> = HashMap::new();
+    for v in found {
+        *n.entry(v).or_default() += 1;
+    }
+    let mut all: Vec<(Name, u32)> = n.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| crate::library::text::sort_key(&names[a.0 as usize]).cmp(&crate::library::text::sort_key(&names[b.0 as usize]))));
+    all.into_iter()
+        .map(|(name, count)| {
+            let text = names[name as usize].clone();
+            FilterOption { value: text.clone(), label: OptionLabel::Text(text), count }
+        })
+        .collect()
+}
+
+/// fixed choices in their order with how many fit each, leaving out those nothing fits.
+pub(crate) fn fixed(list: &[(&'static str, &'static str)], count: impl Fn(&str) -> usize) -> Vec<FilterOption> {
+    list.iter().map(|&(value, label)| FilterOption { value: value.to_owned(), label: OptionLabel::Key(label), count: count(value) as u32 }).filter(|o| o.count > 0).collect()
+}
+
 /// Interned text, since genres, artists and formats repeat across thousands of songs.
-type Name = u32;
+pub(crate) type Name = u32;
 
 /// What the filters read about one song.
 #[derive(Clone, Debug, Default)]
@@ -385,7 +450,7 @@ impl FilterIndex {
             FilterId::Rating => !self.ratings_off && any(&|s| s.rating > 0),
             FilterId::Favorite => !self.favorites_off,
             FilterId::Artist | FilterId::Plays | FilterId::Quality | FilterId::Downloaded | FilterId::Format | FilterId::Length => true,
-            FilterId::Albums | FilterId::Role => false,
+            FilterId::Role | FilterId::ReleaseType | FilterId::RecordLabel => false,
         }
     }
 
@@ -397,21 +462,12 @@ impl FilterIndex {
     /// A list filter's choices with their song counts. Names are sorted by count, and fixed choices keep their order
     /// with empty ones left out.
     pub fn options(&self, id: FilterId, now_ms: u64) -> Vec<FilterOption> {
-        let fixed = |list: &[(&'static str, &'static str)]| -> Vec<FilterOption> {
-            list.iter()
-                .map(|&(value, label)| {
-                    let count = self.songs.iter().filter(|s| self.fits(s, id, value, now_ms)).count() as u32;
-                    let label = if value == "5" && id == FilterId::Rating { OptionLabel::Text(label.to_owned()) } else { OptionLabel::Key(label) };
-                    FilterOption { value: value.to_owned(), label, count }
-                })
-                .filter(|o| o.count > 0)
-                .collect()
-        };
+        let fixed = |list| fixed(list, |value| self.songs.iter().filter(|s| self.fits(s, id, value, now_ms)).count());
         match id {
-            FilterId::Genre => self.counted(|s| s.genres.clone()),
-            FilterId::Artist => self.counted(|s| s.artists.clone()),
-            FilterId::AlbumArtist => self.counted(|s| s.album_artist.into_iter().collect()),
-            FilterId::Format => self.counted(|s| s.format.into_iter().collect()),
+            FilterId::Genre => counted(&self.names, self.songs.iter().flat_map(|s| s.genres.iter().copied())),
+            FilterId::Artist => counted(&self.names, self.songs.iter().flat_map(|s| s.artists.iter().copied())),
+            FilterId::AlbumArtist => counted(&self.names, self.songs.iter().filter_map(|s| s.album_artist)),
+            FilterId::Format => counted(&self.names, self.songs.iter().filter_map(|s| s.format)),
             FilterId::Plays => fixed(&PLAYS),
             FilterId::Added => fixed(&ADDED),
             FilterId::LastPlayed => fixed(&LAST_PLAYED),
@@ -419,38 +475,19 @@ impl FilterIndex {
             FilterId::Length => fixed(&LENGTH),
             FilterId::Bitrate => fixed(&BITRATE),
             FilterId::Explicit => fixed(&EXPLICIT),
-            FilterId::Rating => fixed(&RATING),
-            FilterId::Year | FilterId::Bpm | FilterId::Favorite | FilterId::Downloaded | FilterId::Albums | FilterId::Role => Vec::new(),
-        }
-    }
-
-    fn counted(&self, of: impl Fn(&Facts) -> Vec<Name>) -> Vec<FilterOption> {
-        let mut n: HashMap<Name, u32> = HashMap::new();
-        for s in &self.songs {
-            for v in of(s) {
-                *n.entry(v).or_default() += 1;
+            FilterId::Rating => {
+                let mut stars = fixed(&RATING);
+                for o in stars.iter_mut().filter(|o| o.value == "5") {
+                    o.label = OptionLabel::Text(RATING[0].1.to_owned());
+                }
+                stars
             }
+            FilterId::Year | FilterId::Bpm | FilterId::Favorite | FilterId::Downloaded | FilterId::Role | FilterId::ReleaseType | FilterId::RecordLabel => Vec::new(),
         }
-        let mut all: Vec<(Name, u32)> = n.into_iter().collect();
-        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| self.names[a.0 as usize].to_lowercase().cmp(&self.names[b.0 as usize].to_lowercase())));
-        all.into_iter()
-            .map(|(name, count)| {
-                let text = self.names[name as usize].clone();
-                FilterOption { value: text.clone(), label: OptionLabel::Text(text), count }
-            })
-            .collect()
     }
 
-    /// A range's quick picks, the library's decades newest first, at most eight.
-    /// Years below 1000 are tags that lost their century, so they get no decade.
     pub fn quick_ranges(&self, id: FilterId) -> Vec<QuickRange> {
-        if id != FilterId::Year {
-            return Vec::new();
-        }
-        let mut decades: Vec<i32> = self.songs.iter().filter_map(|s| s.year).filter(|&y| y >= 1000).map(|y| y / 10 * 10).collect::<HashSet<_>>().into_iter().collect();
-        decades.sort_unstable_by(|a, b| b.cmp(a));
-        decades.truncate(8);
-        decades.into_iter().map(|d| QuickRange { label: format!("{d}s"), from: d.to_string(), to: (d + 9).to_string() }).collect()
+        if id == FilterId::Year { decades(self.songs.iter().filter_map(|s| s.year)) } else { Vec::new() }
     }
 
     fn name_in(&self, name: Name, values: &[String]) -> bool {
@@ -460,18 +497,11 @@ impl FilterIndex {
 
     /// Whether a song fits one fixed choice of a list filter.
     fn fits(&self, s: &Facts, id: FilterId, value: &str, now_ms: u64) -> bool {
-        let within = |at: Option<u64>, days: u64| at.is_some_and(|at| now_ms.saturating_sub(at) <= days * DAY_MS);
         let n: i64 = value.parse().unwrap_or(0);
         match id {
             FilterId::Plays => (value == "never") == (s.plays <= 0),
-            FilterId::Added => within(s.added_ms, n.max(0) as u64),
-            FilterId::LastPlayed => {
-                if n > 0 {
-                    within(s.played_ms, n as u64)
-                } else {
-                    s.played_ms.is_some() && !within(s.played_ms, n.unsigned_abs())
-                }
-            }
+            FilterId::Added => added_fits(s.added_ms, value, now_ms),
+            FilterId::LastPlayed => played_fits(s.played_ms, value, now_ms),
             FilterId::Quality => s.tier.is_some_and(|t| tier_key(t) == value),
             FilterId::Length => length_seconds(value).is_some_and(|(a, b)| s.duration >= a && s.duration <= b),
             FilterId::Bitrate => i64::from(s.bitrate) >= n,
@@ -492,18 +522,12 @@ impl FilterIndex {
                 (FilterId::Format, FilterValue::List(v)) => s.format.is_some_and(|f| self.name_in(f, v)),
                 (_, FilterValue::List(v)) => v.iter().any(|choice| self.fits(s, *id, choice, ctx.now_ms)),
                 (_, FilterValue::Range { from, to }) => {
-                    if range_problem(*id, from, to).is_some() {
-                        true
-                    } else {
-                        let have = match id {
-                            FilterId::Year => s.year.map(i64::from),
-                            FilterId::Bpm => (s.bpm > 0).then_some(i64::from(s.bpm)),
-                            _ => None,
-                        };
-                        let from: Option<i64> = from.parse().ok();
-                        let to: Option<i64> = to.parse().ok();
-                        have.is_some_and(|n| from.is_none_or(|f| n >= f) && to.is_none_or(|t| n <= t))
-                    }
+                    let have = match id {
+                        FilterId::Year => s.year,
+                        FilterId::Bpm => Some(s.bpm).filter(|&b| b > 0),
+                        _ => None,
+                    };
+                    range_fits(*id, from, to, have.as_slice())
                 }
                 (_, FilterValue::On) => true,
             };
@@ -590,7 +614,7 @@ fn rule(id: FilterId, value: &FilterValue) -> Option<Value> {
             }
         }
         FilterId::Rating => json!({ "gt": { "rating": n - 1 } }),
-        FilterId::Quality | FilterId::Format | FilterId::Downloaded | FilterId::Albums | FilterId::Role => return None,
+        FilterId::Quality | FilterId::Format | FilterId::Downloaded | FilterId::Role | FilterId::ReleaseType | FilterId::RecordLabel => return None,
     })
 }
 

@@ -21,9 +21,9 @@ base64 = "0.22"
 url = "2"
 tracing = "0.1"
 async-trait = "0.1"
-rusqlite = { version = "=0.41.1", features = ["bundled", "hooks"] }
-directories = "6"
+rusqlite = { version = "=0.41.1", features = ["bundled", "hooks", "functions"] }
 unicode-normalization = "0.1"
+unicode-segmentation = "1"
 symphonia = { version = "=0.6.1", default-features = false, features = ["flac", "mp3", "aac", "alac", "pcm", "isomp4", "wav", "ogg", "mkv", "vorbis", "opt-simd", "id3v2"] }
 rubato = "=5.0.1"
 ringbuf = "=0.6.0"
@@ -32,12 +32,13 @@ opusic-sys = { version = "=0.7.7", default-features = false, optional = true }
 cpal = "=0.18.2"
 navia-aubio = { path = "../navia-aubio" }
 tempfile = "3"
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "qoi"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "qoi", "ico"] }
 fast_image_resize = { version = "=6.1.0", features = ["image"] }
-# The ready-made playlist covers (`covers`): a software canvas and the title's glyph outlines. Both are already in the
-# tree through GPUI.
+# the ready-made playlist covers (`covers`): a software canvas, the title's glyph outlines and the checksum of the
+# chunk that marks them. all are already in the tree, through GPUI and the PNG decoder.
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
+crc32fast = "1"
 # Lanyard's presence socket (Spotify friends). TLS through the same rustls, aws-lc-rs provider and
 # platform verifier that reqwest uses.
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
@@ -61,8 +62,8 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 [target.'cfg(windows)'.dependencies]
 # MMCSS "Audio" on the WASAPI output thread.
 cpal = { version = "=0.18.2", features = ["realtime"] }
-# the output device watch (`IMMNotificationClient`). The versions cpal already builds.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com"] }
+# the output device watch (`IMMNotificationClient`) and free disk space for the caches. the versions cpal already builds.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Time"] }
 windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]

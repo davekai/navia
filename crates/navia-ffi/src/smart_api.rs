@@ -204,12 +204,6 @@ pub fn smart_op_label(op: String) -> String {
     smart::op_label(&op).to_string()
 }
 
-/// The kind of value a field and condition take.
-#[uniffi::export]
-pub fn smart_value_shape(field: String, op: String) -> SmartValueShape {
-    SmartValueShape::of(smart::field_by_id(&field).map_or(smart::Shape::Text, |f| smart::shape_of(f, &op)))
-}
-
 /// The value field's placeholder for a field and condition, as a catalog key.
 #[uniffi::export]
 pub fn smart_value_placeholder(field: String, op: String) -> String {
@@ -435,10 +429,4 @@ impl NaviaSmartEditor {
         }
         eval.finish(&st, max as usize).into()
     }
-}
-
-/// Groups nest at most this deep, counting the top level.
-#[uniffi::export]
-pub fn smart_max_group_depth() -> u32 {
-    smart::MAX_GROUP_DEPTH as u32
 }

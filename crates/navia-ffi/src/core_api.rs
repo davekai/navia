@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use navia_core::accounts;
+use navia_core::apple_music::art::{AppleArtSource, SourceOptions};
 use navia_core::artwork::{ArtworkCache, ArtworkConfig};
 use navia_core::lyrics::{LyricsCache, LyricsKeeper};
 use navia_core::audio::output::{CaptureBackend, CaptureBuffer, CpalBackend, OutputBackend};
@@ -28,7 +30,7 @@ use navia_core::session::attach_reporting;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-use crate::{AlbumRow, ArtistRow, NewReleasesRow, CoverArtRow, NaviaError, NaviaPlayer, OutputPolicy, PlaylistRow, SearchResultsRow, SongRow, album_row, artist_row, playlist_row, song_row};
+use crate::{AlbumRow, ArtistRow, NewReleasesRow, CoverArtRow, NaviaError, NaviaPlayer, OutputPolicy, PhotoFieldRow, PlaylistRow, SearchResultsRow, SongRow, album_row, artist_row, playlist_row, song_row};
 
 /// How often the library, playlists and play counts are refreshed in the background.
 const REFRESH_EVERY: Duration = Duration::from_secs(20 * 60);
@@ -90,18 +92,20 @@ pub struct MoreByRow {
     pub artist: ArtistRow,
     /// The album artist's other albums, newest first.
     pub albums: Vec<AlbumRow>,
-    /// The discography section "See Discography" opens.
-    pub section: ReleaseSection,
 }
 
 /// An artist's albums by section. Empty sections are left out.
 #[derive(uniffi::Record)]
 pub struct DiscographyRow {
     pub sections: Vec<DiscographySectionRow>,
+    /// every album's rowid in one list, newest first.
+    pub newest: Vec<u32>,
     /// Whether the server's list was used rather than the library's songs.
     pub from_server: bool,
     /// Albums the server listed that this device hasn't synced yet.
     pub not_synced: u32,
+    /// the Latest Release's album rowid.
+    pub latest: Option<u32>,
 }
 
 /// `id` can be absent on success if the server didn't say it.
@@ -212,10 +216,33 @@ pub async fn probe_server(address: String, username: String, password: String) -
     connect::probe(&address, &username, &password).await.into()
 }
 
-/// The stable per-server, per-user key that the core's data folder is named after.
+/// the key of the data here that a login uses, which the core's data folder is named after. asks nothing of the server.
 #[uniffi::export]
-pub fn account_key(server_url: String, username: String) -> String {
-    Credentials::new(username, String::new()).account_key(&server_url)
+pub fn account_key(data_dir: Option<String>, server_url: String, username: String) -> String {
+    match data_root(data_dir.as_deref()) {
+        Some(root) => accounts::data_key(&root, &server_url, &username),
+        None => Credentials::new(username, "").account_key(&server_url),
+    }
+}
+
+fn data_root(data_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    match data_dir {
+        Some(dir) => Some(dir.into()),
+        None => directories::ProjectDirs::from("", "", "Navia").map(|d| d.data_dir().to_path_buf()),
+    }
+}
+
+/// a login the server accepted, for [`open_core`].
+#[derive(uniffi::Object)]
+pub struct NaviaSignIn(accounts::SignedIn);
+
+/// before a login that was just accepted is opened: finds the account's data here, also under another address or name.
+/// `None` when that didn't work, and the address and name decide.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn sign_in(data_dir: Option<String>, server_url: String, username: String, password: String) -> Option<Arc<NaviaSignIn>> {
+    let root = data_root(data_dir.as_deref())?;
+    let signed_in = accounts::sign_in(&root, &server_url, &username, &password).await;
+    signed_in.map_err(|e| tracing::warn!("finding this account's data: {e}")).ok().map(|s| Arc::new(NaviaSignIn(s)))
 }
 
 /// The app's release version for the User-Agent, without any "+N" build suffix. Call once at launch, before
@@ -282,6 +309,8 @@ pub struct StorageUsage {
     /// Caching stopped because the disk is nearly full.
     pub song_cache_low_disk: bool,
     pub artwork_bytes: u64,
+    /// Apple Music motion art kept on disk.
+    pub motion_bytes: u64,
     pub lyrics_bytes: u64,
     pub downloads_bytes: u64,
     pub downloaded_songs: u64,
@@ -478,8 +507,9 @@ pub enum SongFilterId {
     Explicit,
     Bpm,
     Rating,
-    Albums,
     Role,
+    ReleaseType,
+    RecordLabel,
 }
 
 macro_rules! filter_ids {
@@ -492,7 +522,7 @@ macro_rules! filter_ids {
         }
     };
 }
-filter_ids!(Genre, Artist, Year, Favorite, Plays, Added, Quality, Downloaded, AlbumArtist, LastPlayed, Format, Bitrate, Length, Explicit, Bpm, Rating, Albums, Role);
+filter_ids!(Genre, Artist, Year, Favorite, Plays, Added, Quality, Downloaded, AlbumArtist, LastPlayed, Format, Bitrate, Length, Explicit, Bpm, Rating, Role, ReleaseType, RecordLabel);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SongFilterKind {
@@ -622,6 +652,10 @@ fn option_rows(options: Vec<navia_core::song_filters::FilterOption>) -> Vec<Song
             SongFilterOptionRow { value: o.value, label, translate, count: o.count }
         })
         .collect()
+}
+
+fn quick_rows(ranges: Vec<navia_core::song_filters::QuickRange>) -> Vec<SongFilterQuickRow> {
+    ranges.into_iter().map(|q| SongFilterQuickRow { label: q.label, from: q.from, to: q.to }).collect()
 }
 
 /// Why a typed range can't be used yet, as an English catalog key, or None.
@@ -826,8 +860,7 @@ pub fn lyric_sung_fraction(line: LyricLineRow, ms: u32) -> Option<f32> {
     if line.words.is_empty() {
         return None;
     }
-    let words = line.words.iter().map(|w| navia_core::lyrics::LyricWord { start: w.start, end: w.end, start_ms: w.start_ms, end_ms: w.end_ms, voice: w.voice }).collect();
-    navia_core::lyrics::LyricLine { start_ms: line.start_ms, text: line.text, end_ms: line.end_ms, words, voice: line.voice, layers: Vec::new() }.sung_fraction(ms)
+    crate::text_api::core_line(line).sung_fraction(ms)
 }
 
 #[uniffi::export]
@@ -873,10 +906,48 @@ pub struct LyricsChange {
     pub lyrics: Option<LyricsRow>,
 }
 
+/// the start of a station's picture key for `cover`: the server's cover for it, else its homepage's icon.
+const STATION_ART: &str = "st-";
+
 #[derive(uniffi::Record)]
 pub struct StationRow {
+    pub id: String,
     pub name: String,
     pub url: String,
+    pub home_page_url: Option<String>,
+    /// the homepage's host without `www.`.
+    pub home_host: Option<String>,
+    /// for `cover`, when the station has a server cover or a homepage to take an icon from.
+    pub art_key: Option<String>,
+}
+
+/// what a live stream's headers said about it. each is absent when not sent.
+#[derive(uniffi::Record)]
+pub struct StreamFactsRow {
+    pub genre: Option<String>,
+    pub format: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// stations grouped for the Radio page (`navia_core::internet_radio::group`).
+#[derive(uniffi::Record)]
+pub struct StationGroupRow {
+    /// the shared name prefix or homepage host. `None` for the stations that share nothing.
+    pub name: Option<String>,
+    pub home_page_url: Option<String>,
+    /// indexes into the stations given.
+    pub members: Vec<u32>,
+    pub short_names: Vec<String>,
+}
+
+/// `names` and `homepages` run in step, one per station.
+#[uniffi::export]
+pub fn station_groups(names: Vec<String>, homepages: Vec<Option<String>>) -> Vec<StationGroupRow> {
+    let list: Vec<(&str, Option<&str>)> = names.iter().enumerate().map(|(i, n)| (n.as_str(), homepages.get(i).and_then(|h| h.as_deref()))).collect();
+    navia_core::internet_radio::group(&list)
+        .into_iter()
+        .map(|g| StationGroupRow { name: g.name, home_page_url: g.home_page_url, members: g.members.into_iter().map(|m| m as u32).collect(), short_names: g.short_names })
+        .collect()
 }
 
 #[derive(uniffi::Record)]
@@ -1038,37 +1109,6 @@ pub struct AccountRow {
     pub admin: Option<bool>,
 }
 
-/// Album notes and biographies come from Last.fm with HTML tags and entities.
-fn plain_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").trim().to_string()
-}
-
-/// An ISO timestamp like `2024-05-01T12:00:00Z` from a Unix time, for comparing with stored `played` stamps.
-fn iso_timestamp(unix_seconds: i64) -> String {
-    let days = unix_seconds.div_euclid(86_400);
-    let secs = unix_seconds.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
-}
-
 fn because_from(db: &navia_core::library::Library, state: navia_core::library::taste::Because) -> Option<BecauseRow> {
     let navia_core::library::taste::Because::Ready { seed, artists } = state else { return None };
     let seed = db.artists_by_rowid(&[seed]).ok()?.into_iter().next().map(|(r, a)| artist_row(Some(r), a))?;
@@ -1083,23 +1123,28 @@ fn to_ranked(r: RankedArtist) -> RankedArtistRow {
 /// Opens the local library at once without the network, so a slow or missing server can't delay the first paint. Start
 /// the network side with [`NaviaCore::start_background`].
 #[uniffi::export]
-pub fn open_core(server_url: String, username: String, password: String, options: CoreOptions) -> Result<Arc<NaviaCore>, NaviaError> {
+pub fn open_core(server_url: String, username: String, password: String, options: CoreOptions, signed_in: Option<Arc<NaviaSignIn>>) -> Result<Arc<NaviaCore>, NaviaError> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("navia-core").enable_time().enable_io().build().map_err(|e| NaviaError::Failed { message: format!("runtime: {e}") })?;
     let credentials = Credentials::new(username, password);
     let mut config = ClientConfig::new(server_url.clone(), credentials.clone());
     config.write_policy = if options.report_plays { WritePolicy::Allowed } else { WritePolicy::ReadOnly };
-    let client = Client::new(config)?;
+    let client = match &signed_in {
+        Some(s) => s.0.client(config)?,
+        None => Client::new(config)?,
+    };
     let writer = client.copy_with_policy(if options.test_run && !options.report_plays { WritePolicy::ReadOnly } else { WritePolicy::Allowed })?;
 
-    let key = credentials.account_key(&server_url);
+    let root = data_root(options.data_dir.as_deref()).ok_or_else(|| NaviaError::Failed { message: "no per-user data directory".into() })?;
+    let key = accounts::data_key(&root, &server_url, credentials.username());
+    let base = root.join(&key);
     let dirs = directories::ProjectDirs::from("", "", "Navia");
-    let base = match &options.data_dir {
-        Some(dir) => std::path::PathBuf::from(dir).join(&key),
-        None => dirs.as_ref().ok_or_else(|| NaviaError::Failed { message: "no per-user data directory".into() })?.data_dir().join(&key),
-    };
     let artwork_dir = match (&options.data_dir, &dirs) {
         (None, Some(d)) => d.cache_dir().join("artwork").join(&key),
         _ => base.join("artwork"),
+    };
+    let motion_dir = match (&options.data_dir, &dirs) {
+        (None, Some(d)) => d.cache_dir().join("motion").join(&key),
+        _ => base.join("motion"),
     };
     let lyrics_dir = match (&options.data_dir, &dirs) {
         (None, Some(d)) => d.cache_dir().join("lyrics").join(&key),
@@ -1107,10 +1152,15 @@ pub fn open_core(server_url: String, username: String, password: String, options
     };
     let lyrics = Arc::new(LyricsCache::new(lyrics_dir, navia_core::lyrics::DEFAULT_MAX_BYTES));
     let db = Library::open(&LibraryConfig { path: base.join("library.sqlite") })?;
+    accounts::opened(&root, &client, &db);
+    // before anything reads this account's settings. a scripted run leaves the real app's import alone.
+    let settings_folder = crate::settings_api::settings_folder(options.data_dir.as_deref()).filter(|_| !options.test_run || options.data_dir.is_some());
+    let imported = settings_folder.as_deref().and_then(|folder| navia_core::settings_transfer::finish(folder, &key, &db, navia_core::dates::now_ms()));
     let artwork = {
         let _guard = rt.enter();
         ArtworkCache::new(client.clone(), ArtworkConfig { dir: artwork_dir, max_bytes: ARTWORK_CACHE_BYTES })?
     };
+    let apple_art = AppleArtSource::new(db.clone(), client.clone(), artwork.clone(), motion_dir, SourceOptions { ask: external_allowed_in(options.test_run), barcodes: !options.test_run })?;
     // A store-backed reporter keeps plays only when reporting is on. It starts private.
     let reporter = Arc::new(PlayReporter::with_store(Arc::new(client.clone()), Arc::new(db.clone())));
     rt.block_on(reporter.set_private(!options.report_plays));
@@ -1131,22 +1181,42 @@ pub fn open_core(server_url: String, username: String, password: String, options
             }
         }
     }));
-    Ok(Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), navidrome: Mutex::new(None), sharing: Mutex::new(None), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping, account_key: key, spotify: Mutex::new(None) }))
+    if external_allowed_in(options.test_run) {
+        navia_core::engine::spotify_src::allow();
+    }
+    let core = Arc::new(NaviaCore { friends, rt: ManuallyDrop::new(rt), client, writer, db, artwork, apple_art, lyrics, lyrics_keeper, downloads, reporter, queue_sync, queue_offer: Mutex::new(None), report_plays: AtomicBool::new(options.report_plays), private_mode: AtomicBool::new(false), test_run: options.test_run, background: Mutex::new(None), background_sync: AtomicBool::new(true), first_sync: Mutex::new(None), mixes_task: Mutex::new(None), listener: Mutex::new(None), features: OnceLock::new(), admin: Mutex::new(None), image_support: Mutex::new(None), navidrome: Mutex::new(None), sharing: Mutex::new(None), stations: Mutex::new(std::collections::HashMap::new()), started: AtomicBool::new(false), login_rejected: AtomicBool::new(false), sync_watch, sync_ping, account_key: key, spotify: Mutex::new(None), settings_folder, imported: Mutex::new(imported) });
+    let open = Arc::downgrade(&core);
+    // pages on screen still have the old ones.
+    core.db.on_new_ids(move || {
+        if let Some(listener) = open.upgrade().and_then(|core| core.listener.lock().unwrap().clone())
+            && let Ok(l) = listener.lock()
+        {
+            l.on_event(CoreEvent::SyncDone);
+        }
+    });
+    Ok(core)
+}
+
+/// test runs ask outside services only with `NAVIA_TEST_EXTERNAL=1`.
+fn external_allowed_in(test_run: bool) -> bool {
+    !test_run || std::env::var_os("NAVIA_TEST_EXTERNAL").is_some_and(|v| v == "1")
 }
 
 #[derive(uniffi::Object)]
 pub struct NaviaCore {
     /// Taken apart in `Drop`, because dropping a runtime normally blocks and panics on one of its own threads.
-    rt: ManuallyDrop<Runtime>,
+    pub(crate) rt: ManuallyDrop<Runtime>,
     pub(crate) client: Client,
     /// For the user's own edits, such as creating a playlist, which don't depend on Scrobble
     /// plays. Read-only in a test run unless it asks for writes (`NAVIA_REPORT_PLAYS=1`).
     pub(crate) writer: Client,
     pub(crate) db: Library,
     artwork: ArtworkCache,
+    /// Apple Music's banners, logos and motion art (`apple_art_api`).
+    pub(crate) apple_art: AppleArtSource,
     lyrics: Arc<LyricsCache>,
     lyrics_keeper: Arc<LyricsKeeper>,
-    downloads: Arc<DownloadManager>,
+    pub(crate) downloads: Arc<DownloadManager>,
     reporter: Arc<PlayReporter>,
     /// The play queue on the server.
     queue_sync: QueueSync,
@@ -1171,6 +1241,8 @@ pub struct NaviaCore {
     navidrome: Mutex<Option<bool>>,
     /// Whether getShares answers, and whether the user may download, since a link can allow downloads.
     sharing: Mutex<Option<SharingRow>>,
+    /// each internet radio station's stream address, server cover and homepage by its id, for its `st-` picture key.
+    stations: Mutex<std::collections::HashMap<String, (String, Option<String>, Option<String>)>>,
     started: AtomicBool,
     /// The server refused the saved login once already (`CoreEvent::LoginRejected`).
     login_rejected: AtomicBool,
@@ -1179,9 +1251,12 @@ pub struct NaviaCore {
     sync_watch: Arc<navia_core::library::sync::SyncWatch>,
     /// Tells the app's listener that the watch changed. Set while background work runs.
     sync_ping: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
-    /// `Credentials::account_key`, which also names the account's data folder.
+    /// `accounts::data_key`, which also names the account's data folder.
     pub(crate) account_key: String,
     pub(crate) spotify: Mutex<Option<crate::spotify_connect_api::SpotifyHere>>,
+    /// where the app keeps its own files. `None` in a scripted run without a folder of its own.
+    pub(crate) settings_folder: Option<std::path::PathBuf>,
+    pub(crate) imported: Mutex<Option<navia_core::settings_transfer::Finished>>,
 }
 
 impl Drop for NaviaCore {
@@ -1193,6 +1268,10 @@ impl Drop for NaviaCore {
 }
 
 impl NaviaCore {
+    pub(crate) fn playlist_row(&self, p: Playlist) -> PlaylistRow {
+        playlist_row(p, self.client.credentials().username(), *self.admin.lock().unwrap())
+    }
+
     fn mix_row(&self, m: navia_core::library::for_you::MixRows) -> MixRow {
         let seed = m.seed.as_deref().and_then(|id| self.db.artist(id).ok().flatten()).map(|a| artist_row(None, a));
         MixRow { id: m.id, is_genre: m.kind == navia_core::library::for_you::MixKind::Genre, name: m.name, songs: self.songs_by_rowid(m.songs), artists: m.artists, seed, cover_album_ids: m.covers }
@@ -1205,7 +1284,7 @@ impl NaviaCore {
             return;
         }
         let _guard = self.rt.enter();
-        let syncer = Syncer::new(self.client.clone(), self.db.clone(), self.sync_options());
+        let syncer = self.syncer();
         let core = Arc::downgrade(self);
         let on_change: OnChange = Arc::new(move |_| {
             let Some(core) = core.upgrade() else { return };
@@ -1216,7 +1295,6 @@ impl NaviaCore {
                 l.on_event(CoreEvent::SyncDone);
             }
         });
-        // live events log in to the native API, which test runs never do.
         let hooks = RefreshHooks { on_change: Some(on_change), live: !self.test_run };
         *self.background.lock().unwrap() = Some(BackgroundRefresh::spawn_hooked(syncer, REFRESH_EVERY, Some(self.reporter.clone()), hooks));
     }
@@ -1235,6 +1313,15 @@ impl NaviaCore {
         });
         let task = self.rt.spawn(navia_core::library::for_you::keep_mixes_fresh(self.client.clone(), self.db.clone(), changed));
         *self.mixes_task.lock().unwrap() = Some(task);
+    }
+
+    /// the connected account Autoplay asks with. none in Private Mode, since an ask names the queue's songs
+    /// under the account.
+    fn autoplay_account(&self) -> Option<Arc<navia_core::playlist_import::spotify_library::SpotifyLibrary>> {
+        if self.private_mode.load(Ordering::SeqCst) || !self.external_allowed() {
+            return None;
+        }
+        self.spotify.lock().unwrap().as_ref().and_then(|here| here.signed_in_library())
     }
 
     /// Whether nothing should be reported right now.
@@ -1277,6 +1364,20 @@ impl NaviaCore {
         Ok(self.writer.clone())
     }
 
+    /// the public address of the station's homepage icon, for Discord. `fetch` looks it up now when it isn't cached.
+    pub(crate) fn station_picture(&self, stream_url: &str, fetch: bool) -> Option<String> {
+        let home = self.stations.lock().unwrap().values().find(|(url, _, _)| url == stream_url).and_then(|(_, _, h)| h.clone())?;
+        if let Some(url) = self.artwork.station_icon_url(&home) {
+            return Some(url);
+        }
+        if !fetch {
+            return None;
+        }
+        let (artwork, page) = (self.artwork.clone(), home.clone());
+        self.rt.block_on(async move { artwork.station_icon(&page).await }).ok()?;
+        self.artwork.station_icon_url(&home)
+    }
+
     fn cover_id(&self, key: &str) -> String {
         // Artist, playlist and direct ids pass through. A bare id is an album's.
         if key.contains('-') && ["ar-", "pl-", "al-", "mf-"].iter().any(|p| key.starts_with(p)) {
@@ -1288,11 +1389,16 @@ impl NaviaCore {
     /// External lookups are off for scripted test runs, because a stale item makes the server
     /// refresh its stored info, unless `NAVIA_TEST_EXTERNAL=1` asks for them.
     pub(crate) fn external_allowed(&self) -> bool {
-        !self.test_run || std::env::var_os("NAVIA_TEST_EXTERNAL").is_some_and(|v| v == "1")
+        external_allowed_in(self.test_run)
     }
 
     /// Fetching play history and library totals logs in to the server, so test runs skip it.
     /// `NAVIA_TEST_SERVER_TOTALS=1` fetches totals, but only against a local stand-in.
+    /// the library syncer, which draws a renamed playlist's ready-made cover again with the user's writer.
+    fn syncer(&self) -> Syncer {
+        Syncer::new(self.client.clone(), self.db.clone(), self.sync_options()).with_cover_writer(self.writer.clone())
+    }
+
     fn sync_options(&self) -> SyncOptions {
         let native = !self.test_run || std::env::var("NAVIA_TEST_SERVER_TOTALS").is_ok_and(|v| v == "1");
         SyncOptions { play_history: !self.test_run, synced_smart: !self.test_run, watch: Some(self.sync_watch.clone()), server_totals: native, song_updates: native, ..Default::default() }
@@ -1306,20 +1412,29 @@ impl NaviaCore {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
+        let listener = Arc::new(Mutex::new(listener));
+        *self.listener.lock().unwrap() = Some(listener.clone());
+        let db = self.db.clone();
+        self.rt.spawn_blocking(move || accounts::bring_over(&db));
         let this = self.clone();
         let task = self.rt.spawn(async move {
+            let tell = |event| {
+                if let Ok(l) = listener.lock() {
+                    l.on_event(event);
+                }
+            };
             match this.client.ping().await {
                 Ok(_) => {
                     this.downloads.set_online(true);
-                    listener.on_event(CoreEvent::Connected { ok: true });
+                    tell(CoreEvent::Connected { ok: true });
                 }
                 Err(e) => {
                     this.downloads.set_online(false);
                     // Only once, so a dismissed sign-in screen stays dismissed when the app retries.
                     if e.is_auth_failure() && !this.login_rejected.swap(true, Ordering::SeqCst) {
-                        listener.on_event(CoreEvent::LoginRejected);
+                        tell(CoreEvent::LoginRejected);
                     }
-                    listener.on_event(CoreEvent::Connected { ok: false });
+                    tell(CoreEvent::Connected { ok: false });
                     return;
                 }
             }
@@ -1339,11 +1454,10 @@ impl NaviaCore {
             }
             this.lyrics_keeper.catch_up(this.features.get().copied(), this.downloads.downloaded_ids().unwrap_or_default());
 
-            let syncer = Syncer::new(this.client.clone(), this.db.clone(), this.sync_options());
+            let syncer = this.syncer();
             let first_run = this.db.counts().map(|c| c.songs == 0).unwrap_or(true);
-            let on_progress = {
+            let hook = {
                 let ping = Arc::new(Mutex::new(std::time::Instant::now()));
-                let listener = Arc::new(Mutex::new(listener));
                 let progress = listener.clone();
                 let tick = ping.clone();
                 let hook = move |_: navia_core::library::sync::SyncProgress| {
@@ -1355,10 +1469,8 @@ impl NaviaCore {
                         }
                     }
                 };
-                (listener, hook)
+                hook
             };
-            let (listener, hook) = on_progress;
-            *this.listener.lock().unwrap() = Some(listener.clone());
             *this.sync_ping.lock().unwrap() = Some(Arc::new({
                 let listener = listener.clone();
                 move || {
@@ -1467,10 +1579,6 @@ impl NaviaCore {
         Some(SyncProgressRow { stage, done: shown.meter.map_or(0, |m| m.done), total: shown.meter.and_then(|m| m.total), fraction: shown.meter.and_then(|m| m.fraction()), first: shown.first })
     }
 
-    pub fn song_order(&self, order: SongOrderBy, query: Option<String>, genre: Option<String>, favorites: bool) -> Vec<u32> {
-        self.db.song_order_filtered(order.into(), query.as_deref(), genre.as_deref(), favorites).unwrap_or_default()
-    }
-
     /// The Songs list narrowed by the search text and the Songs filters.
     pub fn song_order_with_filters(&self, order: SongOrderBy, query: Option<String>, filters: Vec<SongFilterSetting>) -> Vec<u32> {
         self.db.filtered_song_order(order.into(), query.as_deref(), &filter_state(&filters), filters_now_ms()).unwrap_or_default()
@@ -1478,6 +1586,16 @@ impl NaviaCore {
 
     pub fn release_filter_indexes(&self) {
         self.db.release_filter_indexes();
+    }
+
+    /// the app was put away: indexes built for search and filters go, and the database hands back its caches.
+    pub fn release_hidden(&self) {
+        self.db.release_hidden();
+    }
+
+    /// builds the search index ahead of a search, off the caller's thread.
+    pub fn warm_search(&self) {
+        self.db.warm_search();
     }
 
     /// The Songs filters this library has the data for, in chip order.
@@ -1517,14 +1635,25 @@ impl NaviaCore {
         self.db.album_filters().map(|i| i.available().into_iter().map(Into::into).collect()).unwrap_or_default()
     }
 
+    /// `Quality` reads every song the first time, so ask for it off the main thread.
     pub fn album_filter_options(&self, id: SongFilterId) -> Vec<SongFilterOptionRow> {
         let Ok(index) = self.db.album_filters() else { return Vec::new() };
-        option_rows(index.options(id.into()))
+        if matches!(id, SongFilterId::Quality) {
+            let _ = self.db.read_album_qualities(&index);
+        }
+        option_rows(index.options(id.into(), filters_now_ms()))
     }
 
     pub fn song_filter_quick(&self, id: SongFilterId) -> Vec<SongFilterQuickRow> {
-        let Ok(index) = self.db.song_filters() else { return Vec::new() };
-        index.quick_ranges(id.into()).into_iter().map(|q| SongFilterQuickRow { label: q.label, from: q.from, to: q.to }).collect()
+        self.db.song_filters().map(|i| quick_rows(i.quick_ranges(id.into()))).unwrap_or_default()
+    }
+
+    pub fn artist_filter_quick(&self, id: SongFilterId) -> Vec<SongFilterQuickRow> {
+        self.db.artist_filters().map(|i| quick_rows(i.quick_ranges(id.into()))).unwrap_or_default()
+    }
+
+    pub fn album_filter_quick(&self, id: SongFilterId) -> Vec<SongFilterQuickRow> {
+        self.db.album_filters().map(|i| quick_rows(i.quick_ranges(id.into()))).unwrap_or_default()
     }
 
     pub fn songs_by_rowid(&self, rowids: Vec<u32>) -> Vec<SongRow> {
@@ -1533,6 +1662,17 @@ impl NaviaCore {
 
     pub fn song_by_id(&self, id: String) -> Option<SongRow> {
         self.db.song(&id).ok().flatten().map(|s| song_row(None, s))
+    }
+
+    /// the new ids of those here whose server gave them one (`navia_core::library::new_ids`).
+    pub fn new_ids(&self, ids: Vec<String>) -> std::collections::HashMap<String, String> {
+        self.db.new_ids(ids.iter().map(String::as_str)).unwrap_or_default()
+    }
+
+    /// `json` with those new ids in it, nil when it has no old one.
+    pub fn with_new_ids(&self, json: String) -> Option<String> {
+        let mut value = serde_json::from_str(&json).ok()?;
+        self.db.follow_ids_in(&mut value).ok()?.then(|| value.to_string())
     }
 
     pub fn songs_by_id(&self, ids: Vec<String>) -> Vec<SongRow> {
@@ -1634,14 +1774,6 @@ impl NaviaCore {
         });
     }
 
-    pub fn forgotten_albums(&self, min_plays: u32, played_before_unix: i64, limit: u32) -> Vec<AlbumRow> {
-        self.db.forgotten_albums(min_plays, &iso_timestamp(played_before_unix), limit).unwrap_or_default().into_iter().map(|a| album_row(None, a)).collect()
-    }
-
-    pub fn deep_cuts(&self, top_artists: u32, limit: u32) -> Vec<AlbumRow> {
-        self.db.deep_cuts(top_artists, limit).unwrap_or_default().into_iter().map(|a| album_row(None, a)).collect()
-    }
-
     pub fn genres(&self) -> Vec<GenreRow> {
         self.db.genre_counts().unwrap_or_default().into_iter().map(|g| GenreRow { name: g.name, songs: g.songs }).collect()
     }
@@ -1654,7 +1786,7 @@ impl NaviaCore {
     }
 
     pub fn playlists(&self) -> Vec<PlaylistRow> {
-        self.db.playlists().unwrap_or_default().into_iter().map(|p: Playlist| playlist_row(p)).collect()
+        self.db.playlists().unwrap_or_default().into_iter().map(|p: Playlist| self.playlist_row(p)).collect()
     }
 
     pub fn playlist_cover_albums(&self, id: String) -> Vec<String> {
@@ -1671,7 +1803,7 @@ impl NaviaCore {
             artists: r.artists.into_iter().map(|a| artist_row(None, a)).collect(),
             albums: r.albums.into_iter().map(|a| album_row(None, a)).collect(),
             songs: r.songs.into_iter().map(|s| song_row(None, s)).collect(),
-            playlists: r.playlists.into_iter().map(playlist_row).collect(),
+            playlists: r.playlists.into_iter().map(|p| self.playlist_row(p)).collect(),
             best: r.best.map(Into::into),
         }
     }
@@ -1686,6 +1818,10 @@ impl NaviaCore {
 
     pub fn starred_artist_ids(&self) -> Vec<String> {
         self.db.starred_ids(StarTable::Artist).unwrap_or_default()
+    }
+
+    pub fn account_key(&self) -> String {
+        self.account_key.clone()
     }
 
     pub fn username(&self) -> String {
@@ -1708,7 +1844,7 @@ impl NaviaCore {
         self.rt.spawn(async move { reporter.set_private(quiet).await });
     }
 
-    /// "Share what I'm playing", opt-in. Playback reports go out either way, under the marked client name while on.
+    /// "Share what I'm playing", opt-in. playback reports go out either way, and their rate says so while on.
     pub fn set_sharing(&self, on: bool) {
         let reporter = self.reporter.clone();
         self.rt.spawn(async move { reporter.set_sharing(on).await });
@@ -1728,10 +1864,34 @@ impl NaviaCore {
             let text = std::fs::read(path).unwrap_or_default();
             return Ok(navia_core::listen_along::from_json(&text).into_iter().map(|e| self.now_playing_row(e)).collect());
         }
-        let client = self.client.clone();
-        let live = self.features.get().is_some_and(|f| f.playback_report);
-        let entries = self.on_runtime(async move { navia_core::listen_along::fetch(&client, live).await }).await??;
+        let (client, reporter) = (self.client.clone(), self.reporter.clone());
+        // the answer itself tells until the extensions are known
+        let live = self.features.get().is_none_or(|f| f.playback_report);
+        let entries = self
+            .on_runtime(async move { navia_core::listen_along::look(&client, &reporter, live).await })
+            .await??;
         Ok(entries.into_iter().map(|e| self.now_playing_row(e)).collect())
+    }
+
+    /// how many times the server rang for listen-along. [`Self::wait_listen_ring`] waits for the next.
+    pub fn listen_ring_generation(&self) -> u64 {
+        self.client.listen_channel().generation()
+    }
+
+    /// blocks until the ring after `seen`, at most `timeout_ms`, and gives the generation then. call
+    /// it off the main thread.
+    pub fn wait_listen_ring(&self, seen: u64, timeout_ms: u64) -> u64 {
+        self.client.listen_channel().wait(seen, std::time::Duration::from_millis(timeout_ms))
+    }
+
+    /// the least milliseconds between checks a ring asks for. `close`: following someone or hosting with control on.
+    pub fn listen_ring_gap_ms(&self, close: bool) -> u64 {
+        self.client.listen_channel().ring_gap(close).as_millis() as u64
+    }
+
+    /// rings arrive and this Navia's own reports ring back, so polls can slow down.
+    pub fn listen_ring_ok(&self) -> bool {
+        self.client.listen_channel().ring_ok()
     }
 
     /// Listening Now from [`Self::now_playing`]: the other people who share, one row each. Empty unless `active`,
@@ -1843,7 +2003,7 @@ impl NaviaCore {
 
     /// Get Info for a playlist. Smart rules come from `playlist_rules`.
     pub fn playlist_details(&self, id: String) -> Option<PlaylistDetailsRow> {
-        let p = self.db.playlist_info(&id).ok().flatten()?;
+        let p = self.db.playlist_info(&id, self.client.credentials().username()).ok().flatten()?;
         Some(PlaylistDetailsRow { id: p.id, name: p.name, owner: p.owner, public: p.public, comment: p.comment, created: p.created, changed: p.changed, song_count: p.song_count, duration_seconds: p.duration_s, size: p.size, readonly: p.readonly, smart: p.smart, valid_until: p.valid_until })
     }
 
@@ -1892,10 +2052,6 @@ impl NaviaCore {
     /// Every finished download with its real size on disk.
     pub fn downloaded_entries(&self) -> Vec<DownloadedRow> {
         self.downloads.entries().unwrap_or_default().into_iter().map(|(id, bytes)| DownloadedRow { id, bytes }).collect()
-    }
-
-    pub fn downloads_in_progress(&self) -> Vec<String> {
-        self.downloads.in_progress()
     }
 
     pub fn set_download_listener(&self, listener: Box<dyn DownloadListener>) {
@@ -1949,24 +2105,9 @@ impl NaviaCore {
         self.downloads.synced_collections().unwrap_or_default().into_iter().map(|c| SyncedCollectionRow { kind: CollectionKind::from_core(c.kind), id: c.id, since_ms: c.since_ms }).collect()
     }
 
-    /// A kept collection's songs on the device, in its order.
-    pub fn collection_songs_on_device(&self, kind: CollectionKind, id: String) -> Vec<String> {
-        self.downloads.collection_songs_on_device(kind.core(), &id).unwrap_or_default()
-    }
-
     /// Songs downloaded on their own.
     pub fn single_download_ids(&self) -> Vec<String> {
         self.downloads.single_download_ids().unwrap_or_default()
-    }
-
-    pub fn is_single_download(&self, id: String) -> bool {
-        self.downloads.is_single_download(&id)
-    }
-
-    /// Brings kept collections up to date now and retries failed songs. The core already does this after library and
-    /// playlist changes and on reconnect.
-    pub fn sync_collections(&self) {
-        let _ = self.downloads.sync_collections();
     }
 
     /// the Downloads page's Clear All: turns every switch off and deletes every download, but a
@@ -2124,14 +2265,33 @@ impl NaviaCore {
     /// The cover for an album id or an `ar-`/`pl-` id, on disk, at the given size or the original.
     pub async fn cover(&self, key: String, size: Option<u32>) -> Result<CoverArtRow, NaviaError> {
         let artwork = self.artwork.clone();
+        if let Some(id) = key.strip_prefix(STATION_ART) {
+            let (_, cover, home) = self.stations.lock().unwrap().get(id).cloned().unwrap_or_default();
+            let found = self.on_runtime(async move { artwork.station(cover.as_deref(), home.as_deref()).await }).await??;
+            return Ok(CoverArtRow { path: found.path.display().to_string(), width: found.width, height: found.height, tint_rgb: found.tint.to_vec(), placeholder: found.placeholder });
+        }
         let id = self.cover_id(&key);
         let cover = self.on_runtime(async move { artwork.cover(&id, size).await }).await??;
         Ok(CoverArtRow { path: cover.path.display().to_string(), width: cover.width, height: cover.height, tint_rgb: cover.tint.to_vec(), placeholder: cover.placeholder })
     }
 
+    /// the field of colors an artist's photo (`ar-` key) fills its page with. `None` for a placeholder or a station.
+    pub async fn photo_field(&self, key: String) -> Result<Option<PhotoFieldRow>, NaviaError> {
+        if key.starts_with(STATION_ART) {
+            return Ok(None);
+        }
+        let artwork = self.artwork.clone();
+        let id = self.cover_id(&key);
+        let field = self.on_runtime(async move { artwork.photo_field(&id).await }).await??;
+        Ok(field.map(PhotoFieldRow::from))
+    }
+
     /// the cover's frames for display at `size` pixels (longest side), or `None` when it's still.
     /// ask only where art is large (page headers, player, full screen); elsewhere show `cover`.
     pub async fn animated_artwork(&self, key: String, size: u32) -> Result<Option<Arc<NaviaAnimatedArt>>, NaviaError> {
+        if key.starts_with(STATION_ART) {
+            return Ok(None);
+        }
         let artwork = self.artwork.clone();
         let id = self.cover_id(&key);
         let art = self.on_runtime(async move { artwork.animated_artwork(&id, size).await }).await??;
@@ -2140,6 +2300,9 @@ impl NaviaCore {
 
     /// from the cache only: true when the cover plays as an animation, `None` if not known yet.
     pub fn cover_is_animated(&self, key: String) -> Option<bool> {
+        if key.starts_with(STATION_ART) {
+            return Some(false);
+        }
         self.artwork.is_animated(&self.cover_id(&key))
     }
 
@@ -2177,6 +2340,23 @@ impl NaviaCore {
         Ok(self.songs_by_rowid(self.db.top_song_rows(&ids).unwrap_or_default()))
     }
 
+    /// today's top songs as kept, without asking anyone: empty when none were found, nil while they still have to be
+    /// asked (`top_songs`).
+    pub fn top_songs_kept(&self, artist_id: String) -> Option<Vec<SongRow>> {
+        let ids = self.db.kept_top_songs(&artist_id, local_day()).ok().flatten()?;
+        Some(self.songs_by_rowid(self.db.top_song_rows(&ids).unwrap_or_default()))
+    }
+
+    /// asks for an artist's top songs ahead and keeps them for the day, for an artist about to be opened.
+    pub fn top_songs_prefetch(&self, artist_id: String) {
+        if !self.external_allowed() {
+            return;
+        }
+        let (client, db) = (self.client.clone(), self.db.clone());
+        let by_id = self.features.get().is_some_and(|f| f.top_songs_by_id);
+        self.spawn(async move { navia_core::library::essentials::TopPrefetch::shared().want(client, db, artist_id, by_id).await });
+    }
+
     /// home's Essentials from what's stored for today: the artists' ids, best lately first.
     pub fn essential_artists(&self) -> Vec<String> {
         self.db.essentials(local_day()).unwrap_or_default().into_iter().map(|e| e.artist_id).collect()
@@ -2209,7 +2389,7 @@ impl NaviaCore {
     /// anything stored changed, so lists reload as after the background sync; a library sync it
     /// starts shows on the sync meter.
     pub async fn check_for_changes(&self) -> Result<ChangesRow, NaviaError> {
-        let syncer = Syncer::new(self.client.clone(), self.db.clone(), self.sync_options());
+        let syncer = self.syncer();
         let c = self.on_runtime(async move { syncer.check_for_changes(&|_| {}).await }).await??;
         if c.any() {
             let _ = self.db.home_refresh();
@@ -2230,8 +2410,10 @@ impl NaviaCore {
         let found = self.on_runtime(async move { discography::artist_discography(&client, &db, &artist_id, use_server).await }).await??;
         Ok(DiscographyRow {
             sections: found.sections.into_iter().map(|(section, albums)| DiscographySectionRow { section: section.into(), rowids: albums.into_iter().map(|a| a.rowid).collect() }).collect(),
+            newest: found.newest.into_iter().map(|a| a.rowid).collect(),
             from_server: found.source == discography::DiscographySource::Server,
             not_synced: found.not_synced as u32,
+            latest: found.latest.map(|a| a.rowid),
         })
     }
 
@@ -2283,7 +2465,7 @@ impl NaviaCore {
         // One request per artist per day, shared with Similar Artists (`navia_core::similar_artists`).
         let (client, db) = (self.client.clone(), self.db.clone());
         let info = self.on_runtime(async move { navia_core::similar_artists::artist_page_info(&client, &db, &artist_id).await }).await?.unwrap_or_default();
-        Ok(ArtistInfoRow { biography: plain_text(&info.biography.unwrap_or_default()), similar: info.similar_artist.into_iter().map(|a| a.name).collect() })
+        Ok(ArtistInfoRow { biography: navia_core::library::text::html_to_text(&info.biography.unwrap_or_default()), similar: info.similar_artist.into_iter().map(|a| a.name).collect() })
     }
 
     /// The artist page's Similar Artists: the server's similar library artists, with Deezer's merged in when enabled.
@@ -2322,7 +2504,7 @@ impl NaviaCore {
         let rowids: Vec<u32> = found.albums.iter().map(|a| a.rowid).collect();
         let mut by_row: std::collections::HashMap<u32, navia_core::client::Album> = self.db.albums_by_rowid(&rowids).ok()?.into_iter().collect();
         let albums: Vec<AlbumRow> = rowids.into_iter().filter_map(|r| by_row.remove(&r).map(|a| album_row(Some(r), a))).collect();
-        (!albums.is_empty()).then(|| MoreByRow { artist: artist_row(artist_rowid, artist), albums, section: found.section.into() })
+        (!albums.is_empty()).then(|| MoreByRow { artist: artist_row(artist_rowid, artist), albums })
     }
 
     /// Asks the server for today's seeds' similar artists when they aren't stored yet, a few calls a day at most, then
@@ -2382,13 +2564,33 @@ impl NaviaCore {
         }
         let client = self.client.clone();
         let info = self.on_runtime(async move { client.album_info2(&album_id).await }).await?.unwrap_or_default();
-        Ok(plain_text(&info.notes.unwrap_or_default()))
+        Ok(navia_core::library::text::html_to_text(&info.notes.unwrap_or_default()))
+    }
+
+    /// the album's copyright lines, else its record labels, else nothing.
+    pub async fn album_footer(&self, album_id: String) -> Vec<String> {
+        let (client, db) = (self.client.clone(), self.db.clone());
+        let use_server = discography::server_list_allowed(self.test_run);
+        let found = self.on_runtime(async move { navia_core::library::copyright::album_footer(&client, &db, &album_id, use_server).await }).await;
+        found.ok().and_then(Result::ok).flatten().map(|f| f.lines).unwrap_or_default()
     }
 
     pub async fn stations(&self) -> Result<Vec<StationRow>, NaviaError> {
         let client = self.client.clone();
         let list = self.on_runtime(async move { client.internet_radio_stations().await }).await?.unwrap_or_default();
-        Ok(list.into_iter().filter_map(|s| s.stream_url.map(|url| StationRow { name: s.name, url })).collect())
+        let list: Vec<_> = list.into_iter().filter(|s| s.stream_url.as_deref().is_some_and(|u| !u.trim().is_empty())).collect();
+        let known = &mut *self.stations.lock().unwrap();
+        known.clear();
+        Ok(list
+            .into_iter()
+            .map(|s| {
+                let home = s.home_page_url.filter(|h| !h.trim().is_empty());
+                let cover = s.cover_art.filter(|c| !c.is_empty());
+                let art_key = (cover.is_some() || home.is_some()).then(|| format!("{STATION_ART}{}", s.id));
+                known.insert(s.id.clone(), (s.stream_url.clone().unwrap_or_default(), cover, home.clone()));
+                StationRow { id: s.id, name: s.name, url: s.stream_url.unwrap_or_default(), home_host: home.as_deref().and_then(navia_core::internet_radio::host), home_page_url: home, art_key }
+            })
+            .collect())
     }
 
     /// A smart playlist's rules as Navidrome stores them, as JSON text. Empty in test runs because reading them logs
@@ -2441,9 +2643,9 @@ impl NaviaCore {
         self.db.favorites_off()
     }
 
-    /// the server says now playing is off, as last read from it.
+    /// the server says now playing is off, as last read from it, or leaves this Navia's own session out of it.
     pub fn now_playing_off(&self) -> bool {
-        self.db.now_playing_off()
+        self.db.now_playing_off() || self.client.listen_channel().hidden() || self.features.get().is_some_and(|f| !f.playback_report)
     }
 
     /// Whether this server lets the user upload and remove playlist images. False until connected, and on servers
@@ -2465,6 +2667,14 @@ impl NaviaCore {
         let (client, db) = (self.image_client(&id)?, self.db.clone());
         let change = self.on_runtime(async move { Syncer::new(client, db, SyncOptions::default()).remove_playlist_image(&id).await }).await?;
         Ok(image_result(change))
+    }
+
+    /// after a rename here, draws the playlist's ready-made cover again with its new name, when its image is one.
+    /// returns a message when that failed, `None` when it went or there was nothing to draw.
+    pub async fn retitle_playlist_cover(&self, id: String) -> Result<Option<String>, NaviaError> {
+        let (client, db) = (self.image_client(&id)?, self.db.clone());
+        let change = self.on_runtime(async move { Syncer::new(client, db, SyncOptions::default()).retitle_cover(&id).await }).await?;
+        Ok(change.err().map(|problem| problem.to_string()))
     }
 
     /// Changes a playlist's name, description or Public setting. None leaves a field as is, and an empty description
@@ -2512,7 +2722,7 @@ impl NaviaCore {
     }
 
     pub fn playlist_targets(&self) -> Vec<PlaylistRow> {
-        self.db.playlist_targets().unwrap_or_default().into_iter().map(playlist_row).collect()
+        self.db.playlist_targets().unwrap_or_default().into_iter().map(|p| self.playlist_row(p)).collect()
     }
 
     /// Which of `song_ids` the stored playlist already holds, in request order, so an add can warn about duplicates.
@@ -2664,15 +2874,6 @@ impl NaviaCore {
         Ok(())
     }
 
-    pub fn spotify_recommendations(&self) -> bool {
-        navia_core::engine::spotify_src::enabled(&self.db)
-    }
-
-    pub fn set_spotify_recommendations(&self, on: bool) -> Result<(), NaviaError> {
-        navia_core::engine::spotify_src::set_setting(&self.db, Some(on))?;
-        Ok(())
-    }
-
     pub fn autoplay_mode(&self) -> AutoplayModeRow {
         navia_core::engine::mode(&self.db).into()
     }
@@ -2731,18 +2932,20 @@ impl NaviaCore {
             song_cache_limit: cache.as_ref().map_or(0, |c| c.limit()),
             song_cache_low_disk: cache.as_ref().is_some_and(|c| c.low_disk()),
             artwork_bytes: self.artwork.usage(),
+            motion_bytes: self.apple_art.motion_cache().usage(),
             lyrics_bytes: self.lyrics.usage(),
             downloads_bytes: downloads.iter().map(|(_, b)| b).sum(),
             downloaded_songs: downloads.len() as u64,
         }
     }
 
-    /// Clears cached songs, artwork and lyrics. Downloads and the library stay.
+    /// clears cached songs, artwork (motion art included) and lyrics. downloads and the library stay.
     pub fn clear_caches(&self) {
         if let Some(cache) = self.downloads.song_cache() {
             cache.clear();
         }
         self.artwork.clear();
+        self.apple_art.motion_cache().clear();
         self.lyrics.clear();
     }
 
@@ -2869,7 +3072,9 @@ impl NaviaCore {
 impl NaviaAutoplay {
     /// A song started playing.
     pub fn heard(&self, song: AutoplaySong) {
-        self.state.lock().unwrap().heard_taken(song.taken());
+        let mut state = self.state.lock().unwrap();
+        state.set_private(self.core.private_mode.load(Ordering::SeqCst));
+        state.heard_taken(song.taken());
     }
 
     /// The listener took a song out of Autoplay.
@@ -2879,10 +3084,21 @@ impl NaviaAutoplay {
         state.remove(&Song { id: taken.id, title: song.title, artists: vec![navia_core::client::ArtistRef { id: String::new(), name: song.artist }], ..Default::default() });
     }
 
-    /// What the listener started: the queue's context (`NaviaQueue::context`) and its anchor songs, oldest first. Only
-    /// a new context starts a new plan.
-    pub fn set_context(&self, key: u64, anchors: Vec<String>) {
-        self.state.lock().unwrap().set_context(key, anchors.iter().map(String::as_str));
+    /// what the listener started: the queue (`NaviaQueue::id`), its context (`NaviaQueue::context`) and its anchor
+    /// songs, oldest first. only a new context starts a new plan.
+    pub fn set_context(&self, queue: u64, key: u64, anchors: Vec<String>) {
+        let ahead = {
+            let mut state = self.state.lock().unwrap();
+            state.set_context(queue, key, anchors.iter().map(String::as_str));
+            state.prefetch_wanted()
+        };
+        if let Some(seeds) = ahead {
+            let core = self.core.clone();
+            self.core.spawn(async move {
+                let account = core.autoplay_account().is_some();
+                navia_core::autoplay::prefetch(&core.client, &core.db, navia_core::autoplay::Externals::shared(), account, &seeds).await
+            });
+        }
     }
 
     /// Whether the offer is final (`Autoplay::ready`). Until then the queue shows "finding" and nothing is handed over.
@@ -2902,25 +3118,20 @@ impl NaviaAutoplay {
         self.state.lock().unwrap().refreshed_from().map(str::to_string)
     }
 
-    /// `list_left`: the list's songs after the playing one.
-    pub async fn fetch(&self, playing_id: Option<String>, list_left: u64) -> bool {
-        let (seeds, mode, wait) = {
-            let mut state = self.state.lock().unwrap();
-            if state.wanted_fetch().is_some() {
-                state.anchor_on_heard(playing_id.as_deref());
-            }
-            let Some(seeds) = state.wanted_fetch() else { return false };
-            state.begin_fetch(&seeds);
-            (seeds, state.mode(), state.fetch_wait(list_left as usize))
-        };
-        let (client, db) = (self.core.client.clone(), self.core.db.clone());
-        let asked = seeds.clone();
+    /// asks for songs when some are wanted, with what the player holds as `queue`. true when an answer came.
+    pub async fn fetch(&self, playing_id: Option<String>, queue: Vec<AutoplaySong>) -> bool {
+        let taken: Vec<_> = queue.iter().map(AutoplaySong::taken).collect();
+        let Some(ask) = self.state.lock().unwrap().next_ask(playing_id.as_deref(), &taken) else { return false };
+        let (core, asked) = (self.core.clone(), ask.clone());
         let answers = self
             .core
-            .on_runtime(async move { navia_core::autoplay::fetch_answers_after(&client, &db, navia_core::autoplay::Externals::shared(), &asked, mode, wait).await })
+            .on_runtime(async move {
+                let account = core.autoplay_account();
+                navia_core::autoplay::answer(&core.client, &core.db, navia_core::autoplay::Externals::shared(), account, &asked).await
+            })
             .await
             .unwrap_or_default();
-        self.state.lock().unwrap().finish_answers(seeds, answers);
+        self.state.lock().unwrap().finish_answers(ask, answers);
         true
     }
 
@@ -2931,10 +3142,19 @@ impl NaviaAutoplay {
         let _ = self.core.on_runtime(async move { navia_core::autoplay::look_up_bpm(&db, &song_id).await }).await;
     }
 
-    /// Up to `limit` songs to offer after `queue`, as library rows where possible.
-    pub fn songs(&self, queue: Vec<AutoplaySong>, limit: u32) -> Vec<SongRow> {
+    /// up to `limit` songs to offer after `queue`, as library rows where possible. with `on_show` they're on the screen,
+    /// so they count as suggested.
+    pub fn songs(&self, queue: Vec<AutoplaySong>, limit: u32, on_show: bool) -> Vec<SongRow> {
         let taken: Vec<_> = queue.iter().map(AutoplaySong::taken).collect();
-        let songs = self.state.lock().unwrap().songs(&taken, limit as usize);
+        let songs = {
+            let mut state = self.state.lock().unwrap();
+            state.set_private(self.core.private_mode.load(Ordering::SeqCst));
+            let songs = state.songs(&taken, limit as usize);
+            if on_show {
+                state.on_show();
+            }
+            songs
+        };
         self.core.library_rows(songs)
     }
 
@@ -2998,9 +3218,8 @@ impl NaviaCore {
         self.library_rows(songs)
     }
 
-    /// Start Artist Radio (`navia_core::artist_radio`). Uses Deezer's artist radio mapped onto the library when Deezer
-    /// is enabled, filled from the server's `getSimilarSongs2`. Library songs only, in radio order. Empty in test runs
-    /// or when neither source has anything. Read-only.
+    /// start Artist Radio (`navia_core::artist_radio`). library songs only, in radio order. empty in test runs or when no
+    /// source has anything. read-only.
     pub async fn artist_radio(&self, artist_id: String, artist_name: String) -> Vec<SongRow> {
         if !self.external_allowed() {
             return Vec::new();
@@ -3070,6 +3289,9 @@ pub struct NowPlayingRow {
     pub state: Option<NowPlayingState>,
     pub position_ms: Option<u64>,
     pub can_listen_along: bool,
+    /// `playbackRate`, which carries a sharing Navia's flags.
+    #[uniffi(default = None)]
+    pub playback_rate: Option<f64>,
 }
 
 impl NaviaCore {
@@ -3081,7 +3303,7 @@ impl NaviaCore {
             navia_core::listen_along::SessionState::Playing => NowPlayingState::Playing,
             navia_core::listen_along::SessionState::Paused => NowPlayingState::Paused,
         });
-        NowPlayingRow { user: e.user, player: e.player, song: song_row(rowid, e.song), state, position_ms: e.position_ms, can_listen_along }
+        NowPlayingRow { user: e.user, player: e.player, song: song_row(rowid, e.song), state, position_ms: e.position_ms, can_listen_along, playback_rate: e.rate }
     }
 }
 
@@ -3094,7 +3316,7 @@ impl NowPlayingRow {
             NowPlayingState::Paused => S::Paused,
         });
         let song = navia_core::client::Song { id: self.song.id.clone(), ..Default::default() };
-        navia_core::listen_along::NowPlaying { user: self.user.clone(), player: self.player.clone(), song, state, position_ms: self.position_ms, minutes_ago: 0 }
+        navia_core::listen_along::NowPlaying { user: self.user.clone(), player: self.player.clone(), song, state, position_ms: self.position_ms, minutes_ago: 0, rate: self.playback_rate }
     }
 
     fn matches(&self, e: &navia_core::listen_along::NowPlaying) -> bool {
@@ -3134,6 +3356,8 @@ pub struct FollowLocal {
     pub lead: bool,
     pub seen: Option<FollowSeen>,
     pub ended: bool,
+    /// the player's start or seek hasn't landed yet (`NaviaPlayer::settling`).
+    pub settling: bool,
     pub viewer: String,
     pub two_way_since: Option<u64>,
     pub now_ms: u64,
@@ -3159,6 +3383,7 @@ impl FollowLocal {
             lead: self.lead,
             seen: self.seen.map(|s| navia_core::listen_along::Seen { song_id: s.song_id, position_ms: s.position_ms, playing: s.playing, at_ms: s.at_ms }),
             ended: self.ended,
+            settling: self.settling,
             viewer: self.viewer,
             two_way_since: self.two_way_since,
             now_ms: self.now_ms,
@@ -3227,8 +3452,14 @@ pub fn listen_along_timing() -> ListenAlongTiming {
 
 /// Whether Autoplay should hand the player its next song now.
 #[uniffi::export]
-pub fn autoplay_starts_now(enabled: bool, repeat: crate::RepeatMode, station: bool, left_after_current: u64) -> bool {
-    navia_core::autoplay::starts_now(enabled, repeat.into(), station, left_after_current as usize)
+pub fn autoplay_starts_now(enabled: bool, repeat: crate::RepeatMode, station: bool, left_after_current: u64, handed_over: u64, radio_waiting: bool) -> bool {
+    navia_core::autoplay::starts_now(enabled, repeat.into(), station, left_after_current as usize, handed_over as usize, radio_waiting)
+}
+
+/// whether Autoplay may ask for songs now.
+#[uniffi::export]
+pub fn autoplay_wants_fetch(enabled: bool, repeat: crate::RepeatMode, station: bool, radio_waiting: bool, queue_visible: bool, own_left: u64) -> bool {
+    navia_core::autoplay::wants_fetch(enabled, repeat.into(), station, radio_waiting, queue_visible, own_left as usize)
 }
 
 impl NaviaCore {
@@ -3265,6 +3496,11 @@ impl navia_integrations::art::ServerLookup for NaviaCore {
         let (client, id) = (self.client.clone(), song_id.to_owned());
         let song = self.rt.block_on(async move { client.song(&id).await }).map_err(|e| navia_integrations::art::ArtError(e.to_string()))?;
         Ok(song.isrc.into_iter().next())
+    }
+
+    fn station_image(&self, track_id: &str) -> Result<Option<String>, navia_integrations::art::ArtError> {
+        let stream = track_id.strip_prefix(crate::discord_api::STATION_ITEM);
+        Ok(stream.and_then(|url| self.station_picture(url, self.external_allowed())))
     }
 }
 
@@ -3406,6 +3642,16 @@ impl NaviaCore {
         };
         let choice = navia_core::shares::ShareChoice { description, expires_ms, downloadable };
         self.on_runtime(async move { navia_core::shares::update(&client, &db, &link, choice, downloads).await }).await?.map_err(share_problem)
+    }
+
+    /// the user's working link for `target`, or a new one with the server's defaults.
+    pub async fn share_link_for(&self, target: ShareTargetRow) -> Result<ShareLinkRow, NaviaError> {
+        let (client, db) = (self.share_writer()?, self.db.clone());
+        let downloads = self.sharing().is_some_and(|s| s.downloads);
+        let target = navia_core::shares::ShareTarget { kind: kind_of(&target.kind), ids: target.ids };
+        let now = navia_core::lanyard::now_ms();
+        let link = self.on_runtime(async move { navia_core::shares::link_for(&client, &db, target, downloads, now).await }).await?.map_err(share_problem)?;
+        Ok(link_row(link))
     }
 
     pub async fn delete_share(&self, id: String) -> Result<(), NaviaError> {
@@ -3663,11 +3909,10 @@ impl NaviaCore {
     }
 
     /// "Let listeners control playback", whether this player follows someone, and whether it has
-    /// a song queued for the listening session: the reports' client name carries the marks (only
-    /// while sharing).
-    pub fn set_listen_marks(&self, control: bool, following: bool, queued: bool) {
+    /// a song queued for the listening session: the reports' rate says so, only while sharing.
+    pub fn set_listen_flags(&self, control: bool, following: bool, queued: bool) {
         let reporter = self.reporter.clone();
-        self.rt.spawn(async move { reporter.set_listen_marks(control, following, queued).await });
+        self.rt.spawn(async move { reporter.set_listen_flags(control, following, queued).await });
     }
 }
 
@@ -3689,92 +3934,140 @@ pub fn host_mirror(host: HostRow, prev: Vec<ListenerRow>, now: Vec<ListenerRow>,
     Some(HostMirror { action, user: m.user, led })
 }
 
-/// whose session song plays at the end of the current one (`navia_core::listen_along::Turn`).
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionTurn {
-    Mine,
-    Theirs,
-    Nobody,
+/// what the app does for a listening session (`navia_core::listen_along::SessionAction`).
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum SessionActionRow {
+    Hold { on: bool },
+    Next,
+    CheckNow,
 }
 
-impl From<navia_core::listen_along::Turn> for SessionTurn {
-    fn from(t: navia_core::listen_along::Turn) -> Self {
-        use navia_core::listen_along::Turn;
-        match t {
-            Turn::Mine => Self::Mine,
-            Turn::Theirs => Self::Theirs,
-            Turn::Nobody => Self::Nobody,
-        }
-    }
+/// a song from the other side arrived (`navia_core::listen_along::Arrival`).
+#[derive(uniffi::Record)]
+pub struct SessionArrival {
+    pub release_hold: bool,
+    pub put_back: Option<String>,
 }
 
-/// one side's hand-over of session songs at a song's end (`navia_core::listen_along::Handover`).
+fn session_actions(actions: Vec<navia_core::listen_along::SessionAction>) -> Vec<SessionActionRow> {
+    use navia_core::listen_along::SessionAction;
+    actions
+        .into_iter()
+        .map(|a| match a {
+            SessionAction::Hold(on) => SessionActionRow::Hold { on },
+            SessionAction::Next => SessionActionRow::Next,
+            SessionAction::CheckNow => SessionActionRow::CheckNow,
+        })
+        .collect()
+}
+
+/// the listening session as the app drives it (`navia_core::listen_along::SessionDriver`).
 #[derive(uniffi::Object, Default)]
-pub struct SessionHandover(std::sync::Mutex<navia_core::listen_along::Handover>);
+pub struct SessionDriver(std::sync::Mutex<navia_core::listen_along::SessionDriver>);
 
 #[uniffi::export]
-impl SessionHandover {
+impl SessionDriver {
     #[uniffi::constructor]
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self::default())
     }
 
-    /// the turn for the coming end, from the last stretch of the current song.
-    pub fn plan(&self, mine: bool, theirs: bool, host: bool) -> SessionTurn {
-        self.0.lock().expect("handover").plan(mine, theirs, host).into()
-    }
-
-    /// the turn worked out for the coming end, if any.
-    pub fn turn(&self) -> Option<SessionTurn> {
-        self.0.lock().expect("handover").turn.map(Into::into)
-    }
-
-    pub fn at_end(&self, mine: bool, theirs: bool, host: bool) -> SessionTurn {
-        self.0.lock().expect("handover").at_end(mine, theirs, host, navia_core::lanyard::now_ms()).into()
+    pub fn holding(&self) -> bool {
+        self.0.lock().expect("session").holding()
     }
 
     pub fn waiting(&self) -> bool {
-        self.0.lock().expect("handover").waiting_since.is_some()
+        self.0.lock().expect("session").waiting()
+    }
+
+    pub fn check(&self, on: bool, host: bool, mine: bool, theirs: bool) -> Vec<SessionActionRow> {
+        session_actions(self.0.lock().expect("session").check(on, host, mine, theirs, navia_core::lanyard::now_ms()))
+    }
+
+    pub fn queue_ended(&self, on: bool, mine: bool, theirs: bool) -> Vec<SessionActionRow> {
+        session_actions(self.0.lock().expect("session").queue_ended(on, mine, theirs, navia_core::lanyard::now_ms()))
+    }
+
+    pub fn track_changed(&self, on: bool, following: bool, current_queued: bool, song_id: String) -> Vec<SessionActionRow> {
+        session_actions(self.0.lock().expect("session").track_changed(on, following, current_queued, &song_id, navia_core::lanyard::now_ms()))
+    }
+
+    pub fn followed_ended(&self, on: bool, mine: bool, theirs: bool) -> bool {
+        self.0.lock().expect("session").followed_ended(on, mine, theirs, navia_core::lanyard::now_ms())
     }
 
     pub fn started_mine(&self, song_id: String) {
-        self.0.lock().expect("handover").started_mine(&song_id, navia_core::lanyard::now_ms());
+        self.0.lock().expect("session").started_mine(&song_id, navia_core::lanyard::now_ms());
     }
 
-    /// the own session song to put back first after a double start, if any.
-    pub fn theirs_arrived(&self) -> Option<String> {
-        self.0.lock().expect("handover").theirs_arrived(navia_core::lanyard::now_ms())
+    pub fn theirs_arrived(&self) -> SessionArrival {
+        let a = self.0.lock().expect("session").theirs_arrived(navia_core::lanyard::now_ms());
+        SessionArrival { release_hold: a.release_hold, put_back: a.put_back }
     }
 
-    pub fn wait_over(&self) -> bool {
-        self.0.lock().expect("handover").wait_over(navia_core::lanyard::now_ms())
+    pub fn not_taken(&self, playing: Option<String>) -> Option<String> {
+        self.0.lock().expect("session").not_taken(playing.as_deref())
     }
 
-    pub fn song_changed(&self) {
-        self.0.lock().expect("handover").song_changed();
+    pub fn catch_up_ms(&self, position_ms: u64, playing: bool) -> u64 {
+        self.0.lock().expect("session").catch_up_ms(position_ms, playing)
     }
 
-    pub fn reset(&self) {
-        *self.0.lock().expect("handover") = Default::default();
+    pub fn note_start(&self, playing: bool) {
+        self.0.lock().expect("session").note_start(navia_core::lanyard::now_ms(), playing);
+    }
+
+    pub fn note_landed(&self) {
+        self.0.lock().expect("session").note_landed(navia_core::lanyard::now_ms());
+    }
+
+    /// play resumed to match the other side (`navia_core::listen_along::SessionDriver::note_resumed`).
+    pub fn note_resumed(&self) {
+        self.0.lock().expect("session").note_resumed();
+    }
+
+    /// the first check after a landing (`navia_core::listen_along::SessionDriver::landed_drift`): true asks
+    /// to seek once more.
+    pub fn landed_drift(&self, drift_ms: i64, playing: bool) -> bool {
+        self.0.lock().expect("session").landed_drift(drift_ms, playing)
     }
 }
 
-/// milliseconds until the next listen-along check (`navia_core::listen_along::check_every`).
+/// a Listening Now row read `age_ms` ago, moved on to now (`navia_core::listen_along::joined`).
 #[uniffi::export]
-pub fn listen_check_every_ms(session: bool, left_ms: Option<u64>, waiting: bool) -> u64 {
-    navia_core::listen_along::check_every(session, left_ms, waiting).as_millis() as u64
+pub fn listen_joined(entry: NowPlayingRow, age_ms: u64) -> NowPlayingRow {
+    let moved = navia_core::listen_along::joined(entry.core(), age_ms);
+    NowPlayingRow { position_ms: moved.position_ms, ..entry }
 }
 
-/// whether the client name of a `getNowPlaying` entry says it has a song queued for the session.
-#[uniffi::export]
-pub fn has_session_queue(player: String) -> bool {
-    player.contains(navia_core::listen_along::SHARE_MARK) && player.contains(navia_core::listen_along::QUEUE_MARK)
+fn rate_flags(rate: Option<f64>) -> Option<navia_core::listen_channel::Flags> {
+    navia_core::listen_channel::read_rate(rate?).1
 }
 
-/// Whether a `getNowPlaying` session lets listeners control it, from its client name's mark.
+/// whether a `getNowPlaying` session has a song queued for the listening session, from its rate.
 #[uniffi::export]
-pub fn allows_control(player: String) -> bool {
-    player.contains(navia_core::listen_along::SHARE_MARK) && player.contains(navia_core::listen_along::CONTROL_MARK)
+pub fn has_session_queue(rate: Option<f64>) -> bool {
+    rate_flags(rate).is_some_and(|f| f.queued)
+}
+
+/// whether a `getNowPlaying` session lets listeners control it, from its rate.
+#[uniffi::export]
+pub fn allows_control(rate: Option<f64>) -> bool {
+    rate_flags(rate).is_some_and(|f| f.control)
+}
+
+/// the followed session's `playbackRate` in a fresh [`NaviaCore::now_playing`], for its flags.
+#[uniffi::export]
+pub fn followed_rate(user: String, player: String, entries: Vec<NowPlayingRow>) -> Option<f64> {
+    use navia_core::listen_along as la;
+    let core: Vec<la::NowPlaying> = entries.iter().map(NowPlayingRow::core).collect();
+    la::followed_entry(&la::Followed { user, player }, &core).and_then(|e| e.rate)
+}
+
+/// milliseconds until the next listen-along poll (`navia_core::listen_channel::poll_every`).
+#[uniffi::export]
+pub fn listen_poll_every_ms(ring_ok: bool, close: bool, session: bool, left_ms: Option<u64>, waiting: bool, sending: bool) -> u64 {
+    navia_core::listen_channel::poll_every(ring_ok, close, session, left_ms, waiting, sending).as_millis() as u64
 }
 
 /// The current time in Unix milliseconds, as the listen-along checks use it.
@@ -3811,11 +4104,6 @@ impl NaviaAnimatedArt {
     /// no transparent pixels, so the frames can be drawn without alpha.
     pub fn opaque(&self) -> bool {
         self.inner.opaque
-    }
-
-    /// memory every frame takes decoded; never more than 64 MB.
-    pub fn decoded_bytes(&self) -> u64 {
-        self.inner.decoded_bytes()
     }
 
     pub fn frame(&self, index: u32) -> Result<Vec<u8>, NaviaError> {

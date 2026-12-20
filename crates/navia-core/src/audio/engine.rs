@@ -852,23 +852,32 @@ impl Worker {
 
     /// Open a track. While the server is unreachable this retries with backoff and the queue
     /// keeps its place. Any command interrupts the wait.
-    fn open(&mut self, req: &TrackRequest) -> std::result::Result<Option<(Decoder, u64)>, Interrupt> {
+    /// a seek during the open doesn't start it over: the open carries on and `seek_to` is where to
+    /// go once it's done, so the bytes it has fetched stay and no second open runs beside it.
+    fn open(&mut self, req: &TrackRequest, seek_to: &mut Option<u64>) -> std::result::Result<Option<(Decoder, u64)>, Interrupt> {
         let job = match self.preload.take() {
             Some(job) if job.token == req.token && job.start_ms == req.start_ms => job,
             _ => spawn_open(req),
         };
         let mut waiting = false;
-        let result = self.open_with_retries(job, req, &mut waiting);
+        let result = self.open_with_retries(job, req, &mut waiting, seek_to);
         if waiting {
             let _ = self.tx.send(EngineEvent::WaitEnded);
         }
         result
     }
 
-    fn open_with_retries(&mut self, mut job: OpenJob, req: &TrackRequest, waiting: &mut bool) -> std::result::Result<Option<(Decoder, u64)>, Interrupt> {
+    fn open_with_retries(&mut self, mut job: OpenJob, req: &TrackRequest, waiting: &mut bool, seek_to: &mut Option<u64>) -> std::result::Result<Option<(Decoder, u64)>, Interrupt> {
         let mut delay = RETRY_MIN;
         loop {
-            self.poll()?;
+            match self.poll() {
+                Err(Interrupt::Seek(ms)) => {
+                    self.flush();
+                    self.hold_position(ms);
+                    *seek_to = Some(ms);
+                }
+                other => other?,
+            }
             match job.rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(Ok(opened)) => return Ok(Some(opened)),
                 Ok(Err(Error::Canceled)) => {
@@ -882,7 +891,7 @@ impl Worker {
                     }
                     self.backoff(delay)?;
                     delay = (delay * 2).min(RETRY_MAX);
-                    job = spawn_open(req);
+                    job = spawn_open(&TrackRequest { start_ms: seek_to.take().unwrap_or(job.start_ms), ..req.clone() });
                 }
                 Ok(Err(e)) => {
                     let _ = self.tx.send(EngineEvent::Error { track: req.token, message: e.to_string() });
@@ -911,12 +920,23 @@ impl Worker {
         }
     }
 
-    /// Open `req` at `start_ms`. A seek during the open restarts it at the new place, so only
+    /// opens `req` at `start_ms`, then goes to the last place a seek during the open asked for. only
     /// a load, stop or exit leaves. Returns None when the track can't be played.
     fn open_track(&mut self, req: &TrackRequest, mut start_ms: u64) -> std::result::Result<Option<(Decoder, u64)>, Leave> {
         loop {
-            match self.open(&TrackRequest { start_ms, ..req.clone() }) {
-                Ok(opened) => return Ok(opened),
+            let mut seek_to = None;
+            match self.open(&TrackRequest { start_ms, ..req.clone() }, &mut seek_to) {
+                Ok(Some((mut decoder, at))) => {
+                    let Some(ms) = seek_to else { return Ok(Some((decoder, at))) };
+                    // reachable by a stop or load while it seeks
+                    self.set_reading(decoder.stream());
+                    let landed = self.seek_track(&mut decoder, req, ms);
+                    if !matches!(landed, Ok(Some(_))) {
+                        self.set_reading(None);
+                    }
+                    return Ok(landed?.map(|at| (decoder, at)));
+                }
+                Ok(None) => return Ok(None),
                 Err(Interrupt::Leave(leave)) => return Err(leave),
                 Err(Interrupt::Seek(ms)) => {
                     self.flush();

@@ -16,7 +16,12 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 
 mod animated;
+pub mod colors;
+pub mod homepage;
+pub mod page;
 pub use animated::AnimatedArt;
+pub use colors::ArtColors;
+pub use page::PhotoField;
 use animated::Sniff;
 
 /// The artwork cache's size limit. Images average about 70 KB, so this holds around 30,000,
@@ -39,8 +44,22 @@ const NO_STORE_PREFIX: &str = "no-store-";
 const ORIGINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 const BUSY_WAITS: [std::time::Duration; 2] = [std::time::Duration::from_millis(400), std::time::Duration::from_millis(1200)];
 const BUSY_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+const WEB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WEB_ENDPOINT: &str = "a web image";
+/// web images wider than this are kept with their size read from the header and no tint: only small ones are read for
+/// color, and decoding a 4K banner whole just for its size costs tens of MB for a moment.
+const WEB_TINT_MAX_WIDTH: u32 = 640;
+/// enough of a homepage to hold its head and icon tags.
+const HOMEPAGE_HEAD_BYTES: usize = 256 * 1024;
 
 pub const COVER_STEPS: [u32; 5] = [128, 256, 512, 1024, 2048];
+
+fn ico_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
 
 pub fn cover_step(pixels: u32) -> u32 {
     let largest = COVER_STEPS[COVER_STEPS.len() - 1];
@@ -68,6 +87,9 @@ pub struct CoverArt {
     pub height: u32,
     /// Dominant color of the art, as RGB.
     pub tint: [u8; 3],
+    /// read when the image is decoded at [`colors::SOURCE_SIDE`] or more, else on the first [`ArtworkCache::colors`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<ArtColors>,
     /// the server said not to store it (Navidrome's no-cover placeholder): show it, but ask again
     /// after [`NO_STORE_TTL`], since a real cover may have been added by then.
     #[serde(skip)]
@@ -102,16 +124,20 @@ struct Inner {
     failed: std::sync::Mutex<HashSet<String>>,
     /// one animated cover decodes at a time, so only one cover's full-size frames are in memory.
     decode: Semaphore,
+    /// for images from public addresses, never with the server's login.
+    web: std::sync::OnceLock<reqwest::Client>,
+    /// where each homepage icon was loaded from, by file base, once read.
+    icon_sources: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
 
-struct KeyLock<'a> {
+pub(crate) struct KeyLock<'a> {
     keys: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     key: String,
-    lock: Arc<Mutex<()>>,
+    pub(crate) lock: Arc<Mutex<()>>,
 }
 
 impl<'a> KeyLock<'a> {
-    fn take(keys: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>, key: &str) -> Self {
+    pub(crate) fn take(keys: &'a std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>, key: &str) -> Self {
         let lock = keys.lock().unwrap().entry(key.to_string()).or_default().clone();
         Self { keys, key: key.to_string(), lock }
     }
@@ -141,6 +167,8 @@ impl ArtworkCache {
                 no_store: std::sync::Mutex::new(no_store),
                 failed: Default::default(),
                 decode: Semaphore::new(1),
+                web: std::sync::OnceLock::new(),
+                icon_sources: Default::default(),
             }),
         })
     }
@@ -228,18 +256,36 @@ impl ArtworkCache {
         if no_store {
             return self.keep_unstored(base, bytes).await;
         }
+        self.keep(base, bytes, Some(self.animated_marker(cover_art_id))).await
+    }
+
+    /// writes a fetched image with its sidecar. `marker` notes a cover that came back animated.
+    async fn keep(&self, base: PathBuf, bytes: impl AsRef<[u8]> + Send + 'static, marker: Option<PathBuf>) -> Result<CoverArt> {
+        self.keep_tinted(base, bytes, marker, u32::MAX).await
+    }
+
+    /// as `keep`, reading the tint only up to `tint_width` wide.
+    async fn keep_tinted(&self, base: PathBuf, bytes: impl AsRef<[u8]> + Send + 'static, marker: Option<PathBuf>, tint_width: u32) -> Result<CoverArt> {
         let path = base.with_extension("img");
-        let marker = self.animated_marker(cover_art_id);
         let cover = tokio::task::spawn_blocking(move || -> Result<(CoverArt, u64)> {
-            let image = decode(&bytes)?;
+            let bytes = bytes.as_ref();
+            let (width, height) = dimensions(bytes)?;
+            let (tint, colors) = if width <= tint_width {
+                let image = decode(bytes)?;
+                (dominant_tint(&image), (width.max(height) >= colors::SOURCE_SIDE).then(|| colors::art_colors(&image)).flatten())
+            } else {
+                ([0; 3], None)
+            };
             // servers that keep animation at a size (Navidrome with ffmpeg's animated WebP encoder)
             // give it away for free. a still answer proves nothing: the original may be a GIF.
-            if animated::sniff(&bytes) == Sniff::Animated {
+            if let Some(marker) = marker
+                && animated::sniff(bytes) == Sniff::Animated
+            {
                 let _ = atomic_write(&marker, b"1");
             }
-            atomic_write(&path, &bytes)?;
+            atomic_write(&path, bytes)?;
             let written = bytes.len() as u64;
-            let cover = CoverArt { path, width: image.width(), height: image.height(), tint: dominant_tint(&image), placeholder: false };
+            let cover = CoverArt { path, width, height, tint, colors, placeholder: false };
             atomic_write(&sidecar_path(&base), serde_json::to_string(&cover).map_err(|e| Error::Sync(e.to_string()))?.as_bytes())?;
             Ok((cover, written))
         })
@@ -247,6 +293,147 @@ impl ArtworkCache {
         .map_err(|e| Error::DatabaseTask(e.to_string()))??;
         self.spawn_trim(cover.1);
         Ok(cover.0)
+    }
+
+    fn web_base(&self, url: &str) -> PathBuf {
+        self.inner.config.dir.join(format!("{:x}", md5::compute(format!("web\0{url}"))))
+    }
+
+    /// an image from a public address (Apple Music's editorial art), kept like a cover: on disk with its size and tint,
+    /// trimmed with the rest. sent without the server's login.
+    pub async fn web_image(&self, url: &str) -> Result<CoverArt> {
+        let base = self.web_base(url);
+        let lock = self.key_lock(&base.to_string_lossy());
+        let _guard = lock.lock.lock().await;
+        if let Some(found) = self.cached(&base) {
+            touch(&found.path);
+            return Ok(found);
+        }
+        let http = self.inner.web.get_or_init(|| crate::client::public_http(WEB_CONNECT_TIMEOUT));
+        let response = http.get(url).timeout(FETCH_TIMEOUT).send().await.map_err(|e| Error::Network(e.without_url().to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::HttpStatus { status: status.as_u16(), endpoint: WEB_ENDPOINT.to_string() });
+        }
+        let bytes = response.bytes().await.map_err(|e| Error::Network(e.without_url().to_string()))?;
+        self.keep_tinted(base, bytes, None, WEB_TINT_MAX_WIDTH).await
+    }
+
+    /// an internet radio station's picture: the server's cover for it, else its homepage's own icon. the icon is
+    /// looked up once and kept on disk like a cover. a homepage without one isn't asked again this run.
+    pub async fn station(&self, cover_art: Option<&str>, homepage: Option<&str>) -> Result<CoverArt> {
+        if let Some(id) = cover_art.filter(|c| !c.is_empty())
+            && let Ok(found) = self.cover(id, Some(COVER_STEPS[1])).await
+            && !found.placeholder
+        {
+            return Ok(found);
+        }
+        self.station_icon(homepage.unwrap_or_default()).await
+    }
+
+    /// the station's homepage icon alone, also when the server has a cover for it: only the icon has a public address.
+    pub async fn station_icon(&self, homepage: &str) -> Result<CoverArt> {
+        let Some(page) = reqwest::Url::parse(homepage.trim()).ok().filter(|u| matches!(u.scheme(), "http" | "https")) else {
+            return Err(Error::Sync("the station has no picture".into()));
+        };
+        let key = format!("icon\0{page}");
+        let base = self.icon_base(&page);
+        let lock = self.key_lock(&base.to_string_lossy());
+        let _guard = lock.lock.lock().await;
+        if let Some(found) = self.cached(&base) {
+            touch(&found.path);
+            return Ok(found);
+        }
+        if self.inner.failed.lock().unwrap().contains(&key) {
+            return Err(Error::Sync("the station's homepage has no icon".into()));
+        }
+        let found = self.homepage_icon(&page, base).await;
+        if found.is_err() {
+            self.inner.failed.lock().unwrap().insert(key);
+        }
+        found
+    }
+
+    fn icon_base(&self, page: &reqwest::Url) -> PathBuf {
+        self.inner.config.dir.join(format!("{:x}", md5::compute(format!("icon\0{page}"))))
+    }
+
+    /// the public address a station's homepage icon was taken from, once it's cached. the first ask reads a small file.
+    pub fn station_icon_url(&self, homepage: &str) -> Option<String> {
+        let base = self.icon_base(&reqwest::Url::parse(homepage.trim()).ok()?);
+        if let Some(found) = self.inner.icon_sources.lock().unwrap().get(&base) {
+            return Some(found.clone());
+        }
+        let found = std::fs::read_to_string(base.with_extension("src")).ok().filter(|u| !u.is_empty())?;
+        self.inner.icon_sources.lock().unwrap().insert(base, found.clone());
+        Some(found)
+    }
+
+    async fn homepage_icon(&self, page: &reqwest::Url, base: PathBuf) -> Result<CoverArt> {
+        let http = self.inner.web.get_or_init(|| crate::client::public_http(WEB_CONNECT_TIMEOUT));
+        let net = |e: reqwest::Error| Error::Network(e.without_url().to_string());
+        let mut html = Vec::new();
+        if let Ok(mut response) = http.get(page.clone()).timeout(FETCH_TIMEOUT).send().await
+            && response.status().is_success()
+        {
+            while html.len() < HOMEPAGE_HEAD_BYTES
+                && let Some(chunk) = response.chunk().await.map_err(net)?
+            {
+                html.extend_from_slice(&chunk);
+            }
+        }
+        for url in homepage::icon_candidates(&String::from_utf8_lossy(&html), page) {
+            let Ok(response) = http.get(url).timeout(FETCH_TIMEOUT).send().await else { continue };
+            if !response.status().is_success() {
+                continue;
+            }
+            let source = response.url().to_string();
+            let Ok(bytes) = response.bytes().await else { continue };
+            // apps decode cached files themselves, and not all of them read ICO.
+            let bytes = if bytes.starts_with(&[0, 0, 1, 0]) { ico_as_png(&bytes).unwrap_or_else(|| bytes.to_vec()) } else { bytes.to_vec() };
+            if let Ok(found) = self.keep(base.clone(), bytes, None).await {
+                let _ = atomic_write(&base.with_extension("src"), source.as_bytes());
+                self.inner.icon_sources.lock().unwrap().insert(base, source);
+                return Ok(found);
+            }
+        }
+        Err(Error::Sync("the station's homepage has no icon".into()))
+    }
+
+    /// a [`Self::web_image`] from the cache only, for offline.
+    pub fn kept_web_image(&self, url: &str) -> Option<CoverArt> {
+        let found = self.cached(&self.web_base(url))?;
+        touch(&found.path);
+        Some(found)
+    }
+
+    /// a kept image's background and text colors, read from the file and kept in its sidecar the first time when they
+    /// weren't read as it was kept. `None` for a placeholder.
+    pub async fn colors(&self, cover: &CoverArt) -> Option<ArtColors> {
+        if cover.colors.is_some() || cover.placeholder {
+            return cover.colors;
+        }
+        let mut cover = cover.clone();
+        tokio::task::spawn_blocking(move || {
+            let image = decode(&std::fs::read(&cover.path).ok()?).ok()?;
+            cover.colors = colors::art_colors(&image);
+            if let Ok(text) = serde_json::to_string(&cover) {
+                let _ = atomic_write(&cover.path.with_extension("json"), text.as_bytes());
+            }
+            cover.colors
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// the field of a photo's colors that fills its page. `None` for a placeholder.
+    pub async fn photo_field(&self, cover_art_id: &str) -> Result<Option<PhotoField>> {
+        let cover = self.cover(cover_art_id, Some(COVER_STEPS[0])).await?;
+        if cover.placeholder {
+            return Ok(None);
+        }
+        Ok(tokio::task::spawn_blocking(move || page::photo_field(&decode(&std::fs::read(&cover.path).ok()?).ok()?)).await.ok().flatten())
     }
 
     async fn request(&self, cover_art_id: &str, size: Option<u32>, timeout: std::time::Duration) -> Result<(SemaphorePermit<'_>, reqwest::Response)> {
@@ -284,7 +471,7 @@ impl ArtworkCache {
             if !path.exists() {
                 atomic_write(&path, bytes.as_ref())?;
             }
-            Ok(CoverArt { path, width: image.width(), height: image.height(), tint: dominant_tint(&image), placeholder: true })
+            Ok(CoverArt { path, width: image.width(), height: image.height(), tint: dominant_tint(&image), colors: None, placeholder: true })
         })
         .await
         .map_err(|e| Error::DatabaseTask(e.to_string()))??;
@@ -450,6 +637,7 @@ impl ArtworkCache {
     /// Deletes every cached image. Images already on screen stay in the apps' memory.
     pub fn clear(&self) {
         self.inner.unstored.lock().unwrap().clear();
+        self.inner.icon_sources.lock().unwrap().clear();
         let Ok(entries) = std::fs::read_dir(&self.inner.config.dir) else { return };
         for entry in entries.flatten() {
             if entry.metadata().is_ok_and(|m| m.is_file()) {
@@ -489,7 +677,16 @@ fn image_matches(cover: &CoverArt) -> bool {
     size == Some((cover.width, cover.height))
 }
 
-fn decode(bytes: &[u8]) -> Result<RgbaImage> {
+/// the image's size from its header, without decoding it.
+fn dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| Error::Decode { endpoint: "getCoverArt".to_string(), detail: e.to_string() })?
+        .into_dimensions()
+        .map_err(|e| Error::Decode { endpoint: "getCoverArt".to_string(), detail: e.to_string() })
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<RgbaImage> {
     Ok(image::load_from_memory(bytes).map_err(|e| Error::Decode { endpoint: "getCoverArt".to_string(), detail: e.to_string() })?.into_rgba8())
 }
 
@@ -507,14 +704,14 @@ fn write_no_store(path: &Path, known: &HashSet<(u64, String)>) -> Result<()> {
     atomic_write(path, text.as_bytes())
 }
 
-fn touch(path: &Path) {
+pub(crate) fn touch(path: &Path) {
     let now = std::time::SystemTime::now();
     if let Ok(f) = std::fs::File::options().write(true).open(path) {
         let _ = f.set_modified(now);
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -526,7 +723,8 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn trim_dir(dir: &Path, max_bytes: u64) -> Result<u64> {
+/// the oldest files of a folder out, by last use, until it holds `max_bytes` at most.
+pub(crate) fn trim_dir(dir: &Path, max_bytes: u64) -> Result<u64> {
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let mut total = 0u64;
     for entry in std::fs::read_dir(dir)? {
@@ -559,48 +757,68 @@ fn trim_dir(dir: &Path, max_bytes: u64) -> Result<u64> {
 pub const PALETTE_COLORS: usize = 3;
 pub const PALETTE_HUE_GAP: f32 = 45.0;
 pub const PALETTE_MIN_SHARE: f32 = 0.12;
+/// covers are read at this many pixels a side.
+const HUE_SIDE: u32 = 32;
+const HUE_BINS: usize = 24;
 
-pub fn cover_palette(image: &RgbaImage) -> Vec<[u8; 3]> {
-    const SIDE: u32 = 32;
-    const BINS: usize = 24;
-    let small = resize_rgba(image, SIDE, SIDE, FilterType::Bilinear);
-    let mut weight = [0.0f32; BINS];
-    let mut color = [[0.0f32; 3]; BINS];
-    let mut across = [0.0f32; BINS];
-    for (x, _, px) in small.enumerate_pixels() {
-        if px.0[3] < 128 {
-            continue;
+/// a cover's colors by hue, each weighted by saturation and brightness, with where across the cover they sit.
+struct HueBins {
+    weight: [f32; HUE_BINS],
+    color: [[f32; 3]; HUE_BINS],
+    across: [f32; HUE_BINS],
+    total: [f32; 3],
+    pixels: f32,
+}
+
+impl HueBins {
+    fn of(image: &RgbaImage) -> Self {
+        let small = resize_rgba(image, HUE_SIDE, HUE_SIDE, FilterType::Bilinear);
+        let mut bins = HueBins { weight: [0.0; HUE_BINS], color: [[0.0; 3]; HUE_BINS], across: [0.0; HUE_BINS], total: [0.0; 3], pixels: 0.0 };
+        for (x, _, px) in small.enumerate_pixels() {
+            if px.0[3] < 128 {
+                continue;
+            }
+            let [r, g, b] = [px.0[0] as f32, px.0[1] as f32, px.0[2] as f32];
+            bins.total[0] += r;
+            bins.total[1] += g;
+            bins.total[2] += b;
+            bins.pixels += 1.0;
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            let chroma = max - min;
+            if chroma < 16.0 {
+                continue;
+            }
+            let hue = if max == r {
+                ((g - b) / chroma).rem_euclid(6.0)
+            } else if max == g {
+                (b - r) / chroma + 2.0
+            } else {
+                (r - g) / chroma + 4.0
+            } / 6.0;
+            let bin = ((hue * HUE_BINS as f32) as usize).min(HUE_BINS - 1);
+            let w = chroma / max.max(1.0) * (max / 255.0);
+            bins.weight[bin] += w;
+            bins.color[bin][0] += r * w;
+            bins.color[bin][1] += g * w;
+            bins.color[bin][2] += b * w;
+            bins.across[bin] += x as f32 * w;
         }
-        let [r, g, b] = [px.0[0] as f32, px.0[1] as f32, px.0[2] as f32];
-        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-        let chroma = max - min;
-        if chroma < 16.0 {
-            continue;
-        }
-        let hue = if max == r {
-            ((g - b) / chroma).rem_euclid(6.0)
-        } else if max == g {
-            (b - r) / chroma + 2.0
-        } else {
-            (r - g) / chroma + 4.0
-        } / 6.0;
-        let bin = ((hue * BINS as f32) as usize).min(BINS - 1);
-        let w = chroma / max.max(1.0) * (max / 255.0);
-        weight[bin] += w;
-        color[bin][0] += r * w;
-        color[bin][1] += g * w;
-        color[bin][2] += b * w;
-        across[bin] += x as f32 * w;
+        bins
     }
-    let gap = (PALETTE_HUE_GAP * BINS as f32 / 360.0).round() as usize;
-    let mut order: Vec<usize> = (0..BINS).filter(|&b| weight[b] > 0.0).collect();
+}
+
+/// up to [`PALETTE_COLORS`] distinct strong colors of a cover, left to right.
+pub fn cover_palette(image: &RgbaImage) -> Vec<[u8; 3]> {
+    let HueBins { weight, color, across, .. } = HueBins::of(image);
+    let gap = (PALETTE_HUE_GAP * HUE_BINS as f32 / 360.0).round() as usize;
+    let mut order: Vec<usize> = (0..HUE_BINS).filter(|&b| weight[b] > 0.0).collect();
     order.sort_by(|a, b| weight[*b].total_cmp(&weight[*a]));
     let mut picked: Vec<usize> = Vec::new();
     for bin in order {
         if picked.len() >= PALETTE_COLORS || picked.first().is_some_and(|&f| weight[bin] < weight[f] * PALETTE_MIN_SHARE) {
             break;
         }
-        if picked.iter().all(|&p| p.abs_diff(bin).min(BINS - p.abs_diff(bin)) >= gap) {
+        if picked.iter().all(|&p| p.abs_diff(bin).min(HUE_BINS - p.abs_diff(bin)) >= gap) {
             picked.push(bin);
         }
     }
@@ -611,50 +829,73 @@ pub fn cover_palette(image: &RgbaImage) -> Vec<[u8; 3]> {
 /// The most prominent color: strongest hue bin weighted by saturation and brightness.
 /// Falls back to the average for grayscale art.
 pub fn dominant_tint(image: &RgbaImage) -> [u8; 3] {
-    let small = resize_rgba(image, 32, 32, FilterType::Bilinear);
-    const BINS: usize = 24;
-    let mut weight = [0.0f32; BINS];
-    let mut color = [[0.0f32; 3]; BINS];
-    let mut total_rgb = [0.0f32; 3];
-    let mut count = 0.0f32;
-    for px in small.pixels() {
-        if px.0[3] < 128 {
-            continue;
-        }
-        let [r, g, b] = [px.0[0] as f32, px.0[1] as f32, px.0[2] as f32];
-        total_rgb[0] += r;
-        total_rgb[1] += g;
-        total_rgb[2] += b;
-        count += 1.0;
-        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-        let chroma = max - min;
-        if chroma < 16.0 {
-            continue;
-        }
-        let hue = if max == r {
-            ((g - b) / chroma).rem_euclid(6.0)
-        } else if max == g {
-            (b - r) / chroma + 2.0
-        } else {
-            (r - g) / chroma + 4.0
-        } / 6.0;
-        let bin = ((hue * BINS as f32) as usize).min(BINS - 1);
-        let saturation = chroma / max.max(1.0);
-        let w = saturation * (max / 255.0);
-        weight[bin] += w;
-        color[bin][0] += r * w;
-        color[bin][1] += g * w;
-        color[bin][2] += b * w;
-    }
-    let best = weight.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, w)| (i, *w)).unwrap_or((0, 0.0));
+    let bins = HueBins::of(image);
+    let best = bins.weight.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, w)| (i, *w)).unwrap_or((0, 0.0));
     if best.1 > 0.0 {
-        let w = weight[best.0];
-        [(color[best.0][0] / w) as u8, (color[best.0][1] / w) as u8, (color[best.0][2] / w) as u8]
-    } else if count > 0.0 {
-        [(total_rgb[0] / count) as u8, (total_rgb[1] / count) as u8, (total_rgb[2] / count) as u8]
+        bins.color[best.0].map(|c| (c / best.1) as u8)
+    } else if bins.pixels > 0.0 {
+        bins.total.map(|c| (c / bins.pixels) as u8)
     } else {
         [0, 0, 0]
     }
+}
+
+/// a picture's main colors: k-means over its pixels in OKLab, each center with its share of the pixels, largest first.
+/// empty with fewer pixels than colors.
+pub fn picture_clusters(px: &[[f32; 3]], k: usize) -> Vec<([f32; 3], f32)> {
+    if k == 0 || px.len() < k {
+        return Vec::new();
+    }
+    let mut sorted = px.to_vec();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut centers: Vec<[f32; 3]> = (0..k).map(|i| sorted[(2 * i + 1) * sorted.len() / (2 * k)]).collect();
+    let d2 = |p: &[f32; 3], c: &[f32; 3]| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
+    let mut members = vec![0usize; px.len()];
+    for _ in 0..12 {
+        for (i, p) in px.iter().enumerate() {
+            members[i] = (0..k).min_by(|&a, &b| d2(p, &centers[a]).total_cmp(&d2(p, &centers[b]))).unwrap_or(0);
+        }
+        let mut sums = vec![[0f32; 3]; k];
+        let mut counts = vec![0usize; k];
+        for (i, &m) in members.iter().enumerate() {
+            for c in 0..3 {
+                sums[m][c] += px[i][c];
+            }
+            counts[m] += 1;
+        }
+        for c in 0..k {
+            if counts[c] > 0 {
+                centers[c] = sums[c].map(|v| v / counts[c] as f32);
+            }
+        }
+    }
+    let mut counts = vec![0usize; k];
+    for &m in &members {
+        counts[m] += 1;
+    }
+    let mut out: Vec<([f32; 3], f32)> = (0..k).map(|c| (centers[c], counts[c] as f32 / px.len() as f32)).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// the cluster a picture's vivid color comes from: colorful, and large enough to read as the picture's.
+pub fn vivid_cluster(clusters: &[([f32; 3], f32)]) -> Option<usize> {
+    let score = |(p, share): &([f32; 3], f32)| p[1].hypot(p[2]) * share.sqrt();
+    (0..clusters.len()).max_by(|&a, &b| score(&clusters[a]).total_cmp(&score(&clusters[b])))
+}
+
+/// a square of pixels with premultiplied alpha, as a platform's drawing context gives them, as an image.
+pub fn from_premultiplied(rgba: &[u8], side: u32) -> Option<RgbaImage> {
+    let mut straight = rgba.to_vec();
+    for px in straight.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a > 0.0 && a < 255.0 {
+            for c in &mut px[..3] {
+                *c = (*c as f32 * 255.0 / a).round().min(255.0) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(side, side, straight)
 }
 
 fn resize_rgba(src: &RgbaImage, width: u32, height: u32, filter: FilterType) -> RgbaImage {
@@ -777,7 +1018,7 @@ mod tests {
 
     #[test]
     fn only_a_copy_clearly_short_of_its_step_is_the_whole_source() {
-        let cover = |width, height| CoverArt { path: PathBuf::new(), width, height, tint: [0; 3], placeholder: false };
+        let cover = |width, height| CoverArt { path: PathBuf::new(), width, height, tint: [0; 3], colors: None, placeholder: false };
         assert!(is_whole_source(&cover(640, 640), 1024));
         assert!(!is_whole_source(&cover(1024, 576), 1024));
         assert!(!is_whole_source(&cover(1023, 1023), 1024), "a resize a pixel short");

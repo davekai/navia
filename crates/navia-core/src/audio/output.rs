@@ -518,6 +518,9 @@ pub struct CaptureBackend {
     pub default_rate: u32,
     /// Simulated time to open a stream.
     pub open_delay: Duration,
+    /// the first stream starts pulling once this many frames are buffered, 0 at once. a test that
+    /// checks the audio itself starts after the network is done, so a fast clock can't outrun it.
+    pub start_after_frames: usize,
 }
 
 #[derive(Default)]
@@ -553,7 +556,7 @@ impl CaptureBuffer {
 
 impl Default for CaptureBackend {
     fn default() -> Self {
-        Self { capture: Arc::new(CaptureBuffer::default()), speed: 1.0, rates: (8_000, 384_000), default_rate: 48_000, open_delay: Duration::ZERO }
+        Self { capture: Arc::new(CaptureBuffer::default()), speed: 1.0, rates: (8_000, 384_000), default_rate: 48_000, open_delay: Duration::ZERO, start_after_frames: 0 }
     }
 }
 
@@ -612,9 +615,14 @@ impl OutputBackend for CaptureBackend {
         }
         let running = Arc::new(AtomicBool::new(true));
         let (flag, capture, speed) = (running.clone(), self.capture.clone(), self.speed);
+        // the first open only, so a reopen for a new rate plays at once
+        let start_after = std::mem::take(&mut self.start_after_frames);
         let thread = thread::Builder::new()
             .name("navia-capture".into())
             .spawn(move || {
+                while start_after > 0 && flag.load(Ordering::Acquire) && core.lock().expect("core").buffered_frames() < start_after {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 let mut block = vec![0.0f32; 4096];
                 let mut i = 0;
                 let started = std::time::Instant::now();

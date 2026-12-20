@@ -64,11 +64,14 @@ fn streamed_wav_tracks_join_bit_exact_with_no_gap() {
     library.raw.insert("b".into(), wav_bytes(&b, 44_100));
     let server = TestServer::start(library, Faults::default());
 
-    let (p, capture) = player(&server.url, 25.0, (8_000, 192_000), OutputPolicy::FollowTrack);
+    // the device starts once both songs are decoded: the join is checked, not how fast the fake
+    // network answers a clock running 25 times real time
+    let backend = CaptureBackend { speed: 25.0, rates: (8_000, 192_000), start_after_frames: (a.len() + b.len()) / 2, ..Default::default() };
+    let capture = backend.capture.clone();
+    let p = Player::with_backend(Arc::new(ServerResolver::new(client(&server.url)).unwrap()), Box::new(backend), PlayerConfig::default()).unwrap();
     p.set_queue(items(&[("a", 3003), ("b", 2022)]), 0, 0, false);
     wait_status(&p, PlayerStatus::Stopped, Duration::from_secs(30));
-    let snap = p.snapshot();
-    assert_eq!(snap.underrun_frames, 0, "underruns");
+    assert_eq!(p.snapshot().underrun_frames, 0, "underruns");
 
     let samples = capture.samples();
     let audio = audio_from_first(&samples);

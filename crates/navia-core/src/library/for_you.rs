@@ -282,18 +282,7 @@ pub fn round_robin(lists: &[Vec<u32>], skip: &mut HashSet<u32>, limit: usize) ->
     out
 }
 
-/// The civil date of a day count since 1970-01-01 (proleptic Gregorian).
-pub fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
+pub use crate::dates::civil_from_days as civil;
 
 /// An album's full first-release date: `originalReleaseDate`, else `releaseDate`.
 pub fn first_release(album: &Album) -> Option<(i32, i32, i32)> {
@@ -403,10 +392,7 @@ impl Library {
 
     fn put_mixes(&self, stored: &StoredMixes) -> Result<()> {
         let json = serde_json::to_string(stored).unwrap_or_default();
-        self.write_quiet(|tx| {
-            tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![META_MIXES, json])?;
-            Ok(())
-        })
+        self.write_quiet(|tx| super::put_meta(tx, META_MIXES, Some(&json)))
     }
 
     fn song_rowids_in_order(&self, ids: &[String]) -> Result<Vec<u32>> {

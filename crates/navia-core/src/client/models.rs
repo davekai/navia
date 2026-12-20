@@ -379,6 +379,29 @@ pub struct Playlist {
     pub entry: Vec<Song>,
 }
 
+/// Navidrome compares usernames without regard to case.
+pub fn same_user(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
+impl Playlist {
+    /// evaluated smart playlists carry `validUntil`. one never evaluated is still read-only to its own owner, which a
+    /// regular playlist never is.
+    pub fn is_smart(&self, me: &str) -> bool {
+        self.valid_until.is_some() || self.readonly.unwrap_or(false) && self.owner.as_deref().is_some_and(|o| same_user(o, me))
+    }
+
+    /// listed with this user's own playlists. an unknown owner counts as theirs.
+    pub fn is_mine(&self, me: &str) -> bool {
+        self.owner.as_deref().is_none_or(|o| o.is_empty() || same_user(o, me))
+    }
+
+    /// whether this user may edit its details: its owner, or an admin. an unknown owner isn't enough.
+    pub fn is_owned(&self, me: &str, admin: Option<bool>) -> bool {
+        admin == Some(true) || self.owner.as_deref().is_some_and(|o| !o.is_empty() && same_user(o, me))
+    }
+}
+
 /// A change to a playlist's details through `updatePlaylist`: only the fields that are `Some`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlaylistDetails {

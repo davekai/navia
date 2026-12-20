@@ -18,6 +18,7 @@ use crate::client::models::Song;
 use crate::deezer::{Deezer, UserAction};
 use crate::library::Library;
 use crate::library::sync::{PlaylistEditError, Syncer};
+use crate::library::whereabouts::{Presence, older_ids, whereabouts};
 
 /// Navia songs looked up on Spotify in one sync at most, the rest stay Navia-only until the next.
 pub const SPOTIFY_LOOKUPS: usize = 60;
@@ -106,23 +107,23 @@ impl SyncPlan {
 
 /// the library song a Spotify search hit stands for, judged strictly.
 fn same_song(song: &Song, hit: &SourceTrack, by_isrc: bool) -> bool {
-    let (ours, theirs) = (Version::parse(&song.title), Version::parse(&hit.title));
-    if ours.core != theirs.core || !ours.same_recording(&theirs) || ours.cut != theirs.cut {
-        return false;
-    }
     let credit = song.artists.first().map(|a| a.name.clone()).or_else(|| song.artist.clone()).unwrap_or_default();
-    let ours: Vec<String> = crate::lanyard::matching::names(&credit);
-    if !hit.artists.iter().flat_map(|a| crate::lanyard::matching::names(a)).any(|a| ours.contains(&a)) {
-        return false;
-    }
-    let (Some(d), Some(h)) = (song.duration, hit.duration_s) else { return false };
-    (d - h as i64).abs() <= if by_isrc { ISRC_LENGTH_S } else { NAME_LENGTH_S }
+    let theirs: Vec<String> = hit.artists.iter().flat_map(|a| crate::lanyard::matching::names(a)).collect();
+    let lengths = (song.duration, hit.duration_s.map(|d| d as i64));
+    super::same_recording(&song.title, &hit.title, &crate::lanyard::matching::names(&credit), &theirs, lengths, if by_isrc { ISRC_LENGTH_S } else { NAME_LENGTH_S })
 }
 
 /// a library song on Spotify: by ISRC first, then by title and first artist.
 pub(crate) async fn find_on_spotify(lib: &SpotifyLibrary, song: &Song) -> Result<Option<SourceTrack>, LibraryError> {
+    find_recording(lib, song, false).await
+}
+
+/// [`find_on_spotify`], where with `isrc_alone` an ISRC hit of about the same length is enough, so a title tagged in
+/// another script (romanized against native) still matches.
+pub(crate) async fn find_recording(lib: &SpotifyLibrary, song: &Song, isrc_alone: bool) -> Result<Option<SourceTrack>, LibraryError> {
     for isrc in song.isrc.iter().map(|i| i.trim()).filter(|i| !i.is_empty()).take(2) {
-        if let Some(hit) = lib.search(&format!("isrc:{isrc}"), 5).await?.into_iter().find(|h| same_song(song, h, true)) {
+        let close = |h: &SourceTrack| matches!((song.duration, h.duration_s), (Some(a), Some(b)) if (a - b as i64).abs() <= ISRC_LENGTH_S);
+        if let Some(hit) = lib.search(&format!("isrc:{isrc}"), 5).await?.into_iter().find(|h| same_song(song, h, true) || isrc_alone && close(h)) {
             return Ok(Some(hit));
         }
     }
@@ -142,6 +143,7 @@ fn entry_from_track(t: &SourceTrack, song_id: Option<String>) -> BaseEntry {
         duration_ms: t.duration_s.map(|s| s * 1000),
         isrc: t.isrc.clone(),
         hidden: false,
+        away: false,
     }
 }
 
@@ -155,6 +157,7 @@ fn entry_from_song(s: &Song, remote_id: Option<String>) -> BaseEntry {
         duration_ms: s.duration.map(|d| d.max(0) as u32 * 1000),
         isrc: s.isrc.first().cloned(),
         hidden: false,
+        away: false,
     }
 }
 
@@ -162,7 +165,6 @@ fn entry_from_song(s: &Song, remote_id: Option<String>) -> BaseEntry {
 pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyLibrary, playlist_id: &str, mut on: impl FnMut(Progress)) -> Result<SyncPlan, SyncError> {
     let info = source_info(db, playlist_id).filter(|i| i.service == Service::Spotify).ok_or(SyncError::NotPaired)?;
     two_way::pair_state(db, playlist_id).filter(|p| p.two_way).ok_or(SyncError::NotPaired)?;
-    let base = two_way::base(db, playlist_id);
     let remote = lib.playlist(&info.source_id).await?;
     if !remote.editable {
         return Err(SyncError::ReadOnly);
@@ -171,7 +173,10 @@ pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
         return Err(SyncError::Partial);
     }
     syncer.refresh_playlist(playlist_id).await?;
-    let server: Vec<String> = db.playlist(playlist_id)?.map(|p| p.entry.into_iter().map(|s| s.id).collect()).unwrap_or_default();
+    let mut server = listed(db, playlist_id)?;
+    // read once the server has answered, as that can give every song a new id.
+    let mut base = two_way::base(db, playlist_id);
+    let Lacking { back, unsure } = account_for(syncer, db, playlist_id, &mut base, &mut server).await?;
 
     // which library song each Spotify song is: from the base, else matched now (dimmed rows again
     // too, as the library may have gained them).
@@ -189,8 +194,21 @@ pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
         song_of.insert(t.id.clone(), m.found.as_ref().filter(|_| sure).map(|c| c.song.id.clone()));
     }
 
+    // a song the library lacked that the server's list has now takes its dimmed row's place.
+    let mut held: HashSet<String> = base.iter().filter_map(|e| e.song_id.clone()).collect();
+    for e in base.iter_mut().filter(|e| e.song_id.is_none() && !e.hidden) {
+        if let Some(Some(s)) = e.remote_id.as_ref().and_then(|r| song_of.get(r))
+            && server.contains(s)
+            && held.insert(s.clone())
+        {
+            e.song_id = Some(s.clone());
+        }
+    }
+
     // Navia's songs the base doesn't pair: the same song matched from Spotify now, else a lookup.
-    let rows = two_way::rows(&base, &server);
+    let marked: HashSet<String> = base.iter().filter(|e| e.away).filter_map(|e| e.song_id.clone()).collect();
+    let away: HashSet<&String> = marked.iter().chain(&unsure).collect();
+    let rows = two_way::rows_with(&base, &server, |e| e.song_id.as_ref().is_some_and(|s| away.contains(s) || back.contains(s)));
     let paired: HashSet<&str> = base.iter().filter_map(|e| e.song_id.as_deref()).collect();
     let mut claimable: HashMap<String, Vec<String>> = HashMap::new();
     for i in &remote.items {
@@ -216,6 +234,8 @@ pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
         } else if asked < SPOTIFY_LOOKUPS && let Some(song) = songs.get(id) {
             asked += 1;
             match find_on_spotify(lib, song).await {
+                // another version of a song that's in the playlist too. taking its place would swap the two here.
+                Ok(Some(hit)) if song_of.get(&hit.id).and_then(Option::as_ref).is_some_and(|of| of != id && (server.contains(of) || away.contains(of) || back.contains(of))) => song_key(id),
                 Ok(Some(hit)) => {
                     found += 1;
                     song_of.insert(hit.id.clone(), Some(id.clone()));
@@ -241,22 +261,35 @@ pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
     // the agreed list, each entry with what's known of it.
     let tracks: HashMap<&str, &SourceTrack> = remote.items.iter().map(|i| (i.track.id.as_str(), &i.track)).chain(found_tracks.iter().map(|(k, t)| (k.as_str(), t))).collect();
     let by_key: HashMap<String, &BaseEntry> = base.iter().map(|e| (e.key(), e)).collect();
-    let result: Vec<BaseEntry> = merged
-        .result
-        .iter()
-        .map(|k| {
-            if let Some(id) = k.strip_prefix("song:") {
-                return by_key.get(k).map(|e| (*e).clone()).or_else(|| songs.get(id).map(|s| entry_from_song(s, None))).unwrap_or(BaseEntry { song_id: Some(id.to_string()), ..Default::default() });
-            }
-            let song = song_of.get(k).cloned().flatten();
-            match (tracks.get(k.as_str()), by_key.get(k)) {
-                (Some(t), _) => entry_from_track(t, song),
-                (None, Some(e)) => BaseEntry { song_id: song.or_else(|| e.song_id.clone()), hidden: false, ..(*e).clone() },
-                (None, None) => BaseEntry { remote_id: Some(k.clone()), song_id: song, ..Default::default() },
-            }
-        })
-        .collect();
-    let server_after: Vec<String> = result.iter().filter_map(|e| e.song_id.clone()).collect();
+    let entry_of = |k: &str| -> BaseEntry {
+        if let Some(id) = k.strip_prefix("song:") {
+            return by_key.get(k).map(|e| (*e).clone()).or_else(|| songs.get(id).map(|s| entry_from_song(s, None))).unwrap_or(BaseEntry { song_id: Some(id.to_string()), ..Default::default() });
+        }
+        let song = song_of.get(k).cloned().flatten();
+        let mut entry = match (tracks.get(k), by_key.get(k)) {
+            (Some(t), _) => entry_from_track(t, song),
+            (None, Some(e)) => BaseEntry { song_id: song.or_else(|| e.song_id.clone()), hidden: false, ..(*e).clone() },
+            (None, None) => BaseEntry { remote_id: Some(k.to_string()), song_id: song, ..Default::default() },
+        };
+        entry.away = entry.song_id.as_ref().is_some_and(|s| marked.contains(s));
+        entry
+    };
+    let mut result: Vec<BaseEntry> = merged.result.iter().map(|k| entry_of(k)).collect();
+    let mut server_after: Vec<String> = result.iter().filter_map(|e| e.song_id.clone()).filter(|s| !away.contains(s)).collect();
+    let adds = added(&server, &server_after);
+    let with_adds: Vec<String> = server.iter().chain(&adds).cloned().collect();
+    // a row number means another row to the server while it hides some, and a new order would drop those. so until the
+    // songs are back only additions go there, and the base keeps the list as it is there for the rest to show again.
+    if with_adds != server_after && (!away.is_empty() || syncer.hides_songs(playlist_id, server.len()).await?) {
+        tracing::info!(playlist_id, "songs are missing on the server, so only additions go to the playlist");
+        let merged_keys: HashSet<&str> = merged.result.iter().map(String::as_str).collect();
+        let there: HashSet<&String> = local_keys.iter().collect();
+        let stays = |k: &String| merged_keys.contains(k.as_str()) || by_key.get(k).is_some_and(|e| e.song_id.is_some());
+        let mut keys: Vec<String> = local_keys.iter().filter(|k| stays(k)).cloned().collect();
+        keys.extend(merged.result.iter().filter(|k| !there.contains(k)).cloned());
+        result = keys.iter().map(|k| entry_of(k)).collect();
+        server_after = with_adds;
+    }
     let server_edits = merge::edits_between(&server, &server_after);
     let to_spotify = Counts::of(&merged.remote);
     let to_navia = Counts::of(&server_edits);
@@ -276,6 +309,75 @@ pub async fn plan(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
         server_after,
         result,
     })
+}
+
+fn listed(db: &Library, playlist_id: &str) -> Result<Vec<String>, SyncError> {
+    let Some(now) = db.playlist(playlist_id)? else { return Err(SyncError::NotPaired) };
+    Ok(now.entry.into_iter().map(|s| s.id).collect())
+}
+
+/// the songs `after` has more often than `before`, in its order.
+fn added(before: &[String], after: &[String]) -> Vec<String> {
+    let mut had: HashMap<&str, usize> = HashMap::new();
+    for s in before {
+        *had.entry(s).or_default() += 1;
+    }
+    after.iter().filter(|s| had.get_mut(s.as_str()).filter(|n| **n > 0).map(|n| *n -= 1).is_none()).cloned().collect()
+}
+
+/// songs of the base that the server's list lacks though nobody is known to have taken them off.
+struct Lacking {
+    /// away at the last sync and there again now, but their rows were lost meanwhile.
+    back: HashSet<String>,
+    /// nothing certain now, so they wait for the next sync.
+    unsure: HashSet<String>,
+}
+
+/// works out why the server's list lacks songs of the base. only those the server still has were taken off it: the rest are
+/// marked away, or lose their song when the server doesn't know it any more, so it's matched again.
+async fn account_for(syncer: &Syncer, db: &Library, playlist_id: &str, base: &mut [BaseEntry], server: &mut Vec<String>) -> Result<Lacking, SyncError> {
+    let missing = |base: &[BaseEntry], server: &[String]| -> HashSet<String> {
+        let has: HashSet<&str> = server.iter().map(String::as_str).collect();
+        base.iter().filter_map(|e| e.song_id.clone()).filter(|s| !has.contains(s.as_str())).collect()
+    };
+    let gone = missing(base, server);
+    let places = whereabouts(syncer.client(), db, gone).await;
+    if places.values().any(|p| matches!(p, Presence::Here { .. })) {
+        // the list may be older than the answer about its songs.
+        syncer.refresh_playlist(playlist_id).await?;
+        *server = listed(db, playlist_id)?;
+    }
+    let gone = missing(base, server);
+    let unknown: HashSet<String> = gone.iter().filter(|s| places.get(*s) == Some(&Presence::Unknown)).cloned().collect();
+    let here = if unknown.is_empty() { HashSet::new() } else { db.song_ids()? };
+    let older = older_ids(&unknown, here.iter().chain(server.iter()));
+    let mut lacking = Lacking { back: HashSet::new(), unsure: HashSet::new() };
+    for e in base.iter_mut() {
+        let Some(song) = e.song_id.clone().filter(|s| gone.contains(s)) else {
+            e.away = false;
+            continue;
+        };
+        match places.get(&song) {
+            Some(Presence::Here { .. }) => {
+                if std::mem::take(&mut e.away) {
+                    lacking.back.insert(song);
+                }
+            }
+            Some(Presence::Unknown) if older.contains_key(&song) => {
+                e.song_id = older.get(&song).cloned();
+                e.away = false;
+            }
+            Some(Presence::Unknown) if e.remote_id.is_some() && !here.contains(&song) => {
+                e.song_id = None;
+                e.away = false;
+            }
+            Some(Presence::Away) => e.away = true,
+            _ => {
+                lacking.unsure.insert(song);
+            }
+        }
+    }
+    Ok(lacking)
 }
 
 /// the uids of the list as the edits left it, read again where an edit added songs.
@@ -437,6 +539,27 @@ pub async fn sync(syncer: &Syncer, db: &Library, deezer: &Deezer, lib: &SpotifyL
         }
     })
     .await
+}
+
+/// the Spotify playlist a two-way playlist syncs with.
+fn paired(db: &Library, playlist_id: &str) -> Option<String> {
+    two_way::pair_state(db, playlist_id).filter(|p| p.two_way)?;
+    source_info(db, playlist_id).filter(|i| i.service == Service::Spotify && i.source_id != super::spotify::LIKED_SONGS).map(|i| i.source_id)
+}
+
+/// whether the Spotify playlist a two-way playlist syncs with is public. `None` unless it's
+/// two-way and this account owns it.
+pub async fn public_on_spotify(db: &Library, lib: &SpotifyLibrary, playlist_id: &str) -> Result<Option<bool>, LibraryError> {
+    let Some(source) = paired(db, playlist_id) else { return Ok(None) };
+    let seen = lib.visibility(&source).await?;
+    Ok(seen.can_change.then_some(seen.public))
+}
+
+/// makes the Spotify playlist a two-way playlist syncs with public or private. the server's own
+/// public setting stays as it is.
+pub async fn set_public_on_spotify(db: &Library, lib: &SpotifyLibrary, playlist_id: &str, public: bool) -> Result<(), SyncError> {
+    let source = paired(db, playlist_id).ok_or(SyncError::NotPaired)?;
+    Ok(lib.set_public(&source, public).await?)
 }
 
 /// the agreed list at a two-way import: the source's songs in order, each with the library song

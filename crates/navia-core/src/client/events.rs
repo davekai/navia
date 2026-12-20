@@ -33,6 +33,8 @@ pub enum ServerEvent {
     Scan { scanning: bool },
     /// sent first on every connection.
     ServerStart { start_time: Option<String> },
+    /// after every playback report of anyone on the server, with how many sessions there are.
+    NowPlayingCount { count: u64 },
     KeepAlive,
     Other(String),
 }
@@ -70,6 +72,7 @@ impl ServerEvent {
             "scanStatus" => ServerEvent::Scan { scanning: value.get("scanning").and_then(Value::as_bool).unwrap_or(false) },
             "serverStart" => ServerEvent::ServerStart { start_time: value.get("startTime").and_then(Value::as_str).map(str::to_string) },
             "keepAlive" => ServerEvent::KeepAlive,
+            "nowPlayingCount" => ServerEvent::NowPlayingCount { count: value.get("count").and_then(Value::as_u64).unwrap_or(0) },
             other => ServerEvent::Other(other.to_string()),
         }
     }

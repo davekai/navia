@@ -116,3 +116,56 @@ async fn servers_older_than_the_route_are_not_offered_it() {
     let support = server.read_only_client().playlist_image_support().await.unwrap();
     assert!(!support.supported);
 }
+
+fn list_playlist(st: &mut State, name: &str, cover: &str, changed: &str) {
+    let entry = json!({"id": "pl1", "name": name, "owner": "tester", "readonly": false, "songCount": 0, "duration": 0, "coverArt": cover, "changed": changed});
+    st.canned.insert("getPlaylists".to_string(), json!({"playlists": {"playlist": [entry.clone()]}}));
+    st.canned.insert("getPlaylist:pl1".to_string(), json!({"playlist": entry}));
+}
+
+/// "Road Trip" with `image` as its picture is renamed "Night Drive" on the server between two playlist syncs. returns
+/// the images the second sync uploaded.
+async fn rename_elsewhere(image: Vec<u8>) -> Vec<Vec<u8>> {
+    let server = FakeServer::start(state()).await;
+    login_ok(&server).await;
+    let uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, shared) = (uploads.clone(), server.state.clone());
+    Mock::given(method("POST"))
+        .and(path(PLAYLIST_PATH))
+        .respond_with(move |request: &wiremock::Request| {
+            seen.lock().unwrap().push(request.body.clone());
+            list_playlist(&mut shared.lock().unwrap(), "Night Drive", "pl-pl1_0000000000000002", "2026-01-02T00:00:00Z");
+            ResponseTemplate::new(200).set_body_string("{\"status\":\"ok\"}")
+        })
+        .mount(&server.server)
+        .await;
+    {
+        let mut st = server.state.lock().unwrap();
+        st.cover_png = Some(image);
+        list_playlist(&mut st, "Road Trip", "pl-pl1_0000000000000001", "2026-01-01T00:00:00Z");
+    }
+    let (_db, library) = open_library();
+    let syncer = Syncer::new(server.client(), library, SyncOptions::default()).with_cover_writer(server.client());
+    syncer.sync_playlists().await.unwrap();
+    list_playlist(&mut server.state.lock().unwrap(), "Night Drive", "pl-pl1_0000000000000001", "2026-01-02T00:00:00Z");
+    syncer.sync_playlists().await.unwrap();
+    uploads.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_rename_elsewhere_redraws_a_drawn_cover_with_the_new_name() {
+    let drawn = navia_core::covers::render_cover_png("ink", "Road Trip", navia_core::covers::COVER_EXPORT_PX).unwrap();
+    let uploads = rename_elsewhere(drawn).await;
+    assert_eq!(uploads.len(), 1);
+    let mark = b"ink\nNight Drive";
+    assert!(uploads[0].windows(mark.len()).any(|w| w == mark), "drawn in the same style with the new name");
+}
+
+#[tokio::test]
+async fn a_rename_elsewhere_leaves_a_photo_alone() {
+    let side = navia_core::covers::COVER_EXPORT_PX;
+    let photo = image::RgbImage::from_fn(side, side, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+    let mut png = Vec::new();
+    photo.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert!(rename_elsewhere(png).await.is_empty());
+}

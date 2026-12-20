@@ -20,10 +20,9 @@ fn main() {
     let all = lib.filtered_artists(None, &FilterState::default(), now).unwrap().len();
     let mut state = FilterState::default();
     state.toggle_choice(FilterId::Plays, "played");
-    state.toggle_choice(FilterId::Albums, "many");
     let t = Instant::now();
     let some = lib.filtered_artists(None, &state, now).unwrap().len();
-    println!("artists {all}; played with 6+ albums {some} in {:?}", t.elapsed());
+    println!("artists {all}; played {some} in {:?}", t.elapsed());
     state.set(FilterId::Downloaded, Some(FilterValue::On));
     let t = Instant::now();
     println!("and downloaded {} in {:?}", lib.filtered_artists(None, &state, now).unwrap().len(), t.elapsed());

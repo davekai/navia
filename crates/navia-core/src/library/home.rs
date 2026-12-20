@@ -2,13 +2,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::params;
 
 use super::Library;
 use super::taste::{Taste, now_unix};
 use crate::error::Result;
 
 pub const HOME_AWAY_SECS: i64 = 3600;
+/// albums on Home's Recently Added and Top Albums shelves.
+pub const HOME_SHELF_ALBUMS: usize = 16;
+/// albums Discover reads for its Recently Added shelf.
+pub const DISCOVER_RECENT_ALBUMS: usize = 22;
+/// albums and songs the All tab of search shows.
+pub const SEARCH_ALBUMS_SHOWN: usize = 20;
+pub const SEARCH_SONGS_SHOWN: usize = 12;
+
+/// places in `matches` of the songs a search lists. All Results leaves out the songs its top card
+/// shows, then keeps [`SEARCH_SONGS_SHOWN`]. other scopes list every match.
+pub fn search_songs_shown<T: PartialEq>(matches: &[T], in_card: &[T], all_results: bool) -> Vec<usize> {
+    if !all_results {
+        return (0..matches.len()).collect();
+    }
+    (0..matches.len()).filter(|i| !in_card.contains(&matches[*i])).take(SEARCH_SONGS_SHOWN).collect()
+}
 const META_HOME_TURN: &str = "home_turn";
 
 #[derive(Default)]
@@ -96,13 +111,7 @@ impl Library {
     }
 
     fn save_turn(&self, turn: i64) -> Result<()> {
-        self.write_quiet(|tx| {
-            tx.execute(
-                "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![META_HOME_TURN, turn.to_string()],
-            )?;
-            Ok(())
-        })
+        self.write_quiet(|tx| super::put_meta(tx, META_HOME_TURN, Some(&turn.to_string())))
     }
 }
 
@@ -115,6 +124,15 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
     const MINUTE: i64 = 60;
+
+    #[test]
+    fn all_results_leaves_out_the_top_card_songs_before_counting() {
+        let matches: Vec<u32> = (0..20).collect();
+        let shown = search_songs_shown(&matches, &[0, 3], true);
+        assert_eq!(shown.len(), SEARCH_SONGS_SHOWN);
+        assert!(!shown.contains(&0) && !shown.contains(&3));
+        assert_eq!(search_songs_shown(&matches, &[0, 3], false).len(), 20);
+    }
 
     fn library(dir: &tempfile::TempDir) -> Library {
         let lib = Library::open(&LibraryConfig { path: dir.path().join("lib.sqlite") }).unwrap();

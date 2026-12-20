@@ -2,7 +2,9 @@
 //!
 //! The GPUI and SwiftUI apps stay thin by using only this crate's plain types.
 
+pub mod accounts;
 pub mod album_heat;
+pub mod apple_music;
 pub mod artist_radio;
 pub mod artwork;
 pub mod audio;
@@ -12,16 +14,21 @@ pub mod capabilities;
 pub mod client;
 pub mod connect;
 pub mod covers;
+pub mod dates;
 pub mod deezer;
 pub mod display;
 pub mod downloads;
 pub mod engine;
+pub mod global_keys;
+pub mod internet_radio;
 pub mod error;
 pub mod lanyard;
 pub mod library;
 pub mod listen_along;
-pub mod listenbrainz;
+pub mod listen_channel;
 pub mod lyrics;
+mod pacer;
+mod private_file;
 pub mod quality;
 pub mod play_queue;
 pub mod playlist_import;
@@ -30,6 +37,7 @@ pub mod queue_sync;
 pub mod recommend;
 pub mod reporting;
 pub mod session;
+pub mod settings_transfer;
 pub mod shares;
 pub mod similar_artists;
 pub mod smart_editor;

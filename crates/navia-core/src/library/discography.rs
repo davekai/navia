@@ -43,9 +43,13 @@ pub struct DiscographyAlbum {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Discography {
     pub sections: Vec<(ReleaseSection, Vec<DiscographyAlbum>)>,
+    /// every album of every section in one list, newest first.
+    pub newest: Vec<DiscographyAlbum>,
     pub source: DiscographySource,
     /// Albums the server listed that this library hasn't stored yet (the next sync brings them).
     pub not_synced: usize,
+    /// the artist page's Latest Release.
+    pub latest: Option<DiscographyAlbum>,
 }
 
 impl Discography {
@@ -61,6 +65,11 @@ pub fn section_for(artist_id: &str, album: &Album) -> ReleaseSection {
     if !album_artist {
         return ReleaseSection::AppearsOn;
     }
+    release_kind(album)
+}
+
+/// what an album is by its release types, for everyone. never Appears On.
+pub fn release_kind(album: &Album) -> ReleaseSection {
     let has = |kind: &str| album.release_types.iter().any(|t| t.trim().eq_ignore_ascii_case(kind));
     if album.is_compilation == Some(true) || has("compilation") {
         ReleaseSection::Compilations
@@ -71,12 +80,54 @@ pub fn section_for(artist_id: &str, album: &Album) -> ReleaseSection {
     }
 }
 
-/// Newest first: the release date's year, else the album year, then the release date, then name.
+/// newest first by the year an album shows, then its day in that year, then name. a reissue's later date doesn't
+/// move it away from its year.
 fn newest_first(a: &Album, b: &Album) -> std::cmp::Ordering {
-    let year = |x: &Album| x.release_date.as_ref().and_then(|d| d.year).or(x.year).unwrap_or(0);
-    let date = |x: &Album| x.release_date.as_ref().map(|d| (d.month.unwrap_or(0), d.day.unwrap_or(0))).unwrap_or((0, 0));
-    let name = |x: &Album| x.sort_name.clone().unwrap_or_else(|| x.name.clone()).to_lowercase();
-    year(b).cmp(&year(a)).then(date(b).cmp(&date(a))).then_with(|| name(a).cmp(&name(b)))
+    let day = |x: &Album| {
+        let known = |n: Option<i32>| n.filter(|n| *n > 0);
+        let dates = || [&x.original_release_date, &x.release_date].into_iter().flatten();
+        let year = known(x.year).or_else(|| dates().find_map(|d| known(d.year))).unwrap_or(0);
+        let (month, date) = dates().find(|d| d.year == Some(year)).map_or((0, 0), |d| (known(d.month).unwrap_or(0), known(d.day).unwrap_or(0)));
+        (year, month, date)
+    };
+    let name = |x: &Album| super::text::sort_key(x.sort_name.as_deref().unwrap_or(&x.name));
+    day(b).cmp(&day(a)).then_with(|| name(a).cmp(&name(b)))
+}
+
+/// the first-release day as (year, month, day), 0 where unknown: `originalReleaseDate`, else
+/// `releaseDate`, else the album year.
+fn first_release_day(album: &Album) -> (i32, i32, i32) {
+    let known = |n: Option<i32>| n.filter(|n| *n > 0).unwrap_or(0);
+    [&album.original_release_date, &album.release_date]
+        .into_iter()
+        .flatten()
+        .find(|d| known(d.year) > 0)
+        .map(|d| (known(d.year), known(d.month), known(d.day)))
+        .unwrap_or((known(album.year), 0, 0))
+}
+
+/// on the same day an album goes before an EP, a single, then a compilation.
+fn kind_rank(section: ReleaseSection, album: &Album) -> u8 {
+    match section {
+        ReleaseSection::Albums => 0,
+        ReleaseSection::SinglesAndEps if album.release_types.iter().any(|t| t.trim().eq_ignore_ascii_case("ep")) => 1,
+        ReleaseSection::SinglesAndEps => 2,
+        ReleaseSection::Compilations => 3,
+        ReleaseSection::AppearsOn => 4,
+    }
+}
+
+/// the newest of the artist's own releases (Appears On left out): the latest first-release
+/// day, then album, EP, single, compilation, then name.
+fn latest_release<'a>(albums: impl IntoIterator<Item = (ReleaseSection, &'a (u32, Album))>) -> Option<DiscographyAlbum> {
+    let name = |a: &Album| super::text::sort_key(a.sort_name.as_deref().unwrap_or(&a.name));
+    albums
+        .into_iter()
+        .filter(|(s, _)| *s != ReleaseSection::AppearsOn)
+        .min_by(|(sa, (_, a)), (sb, (_, b))| {
+            first_release_day(b).cmp(&first_release_day(a)).then(kind_rank(*sa, a).cmp(&kind_rank(*sb, b))).then_with(|| name(a).cmp(&name(b)))
+        })
+        .map(|(_, (rowid, a))| DiscographyAlbum { rowid: *rowid, id: a.id.clone() })
 }
 
 /// Groups stored albums for `artist_id`, each section newest first.
@@ -86,6 +137,10 @@ pub fn group(artist_id: &str, albums: Vec<(u32, Album)>, source: DiscographySour
         let section = section_for(artist_id, &album);
         buckets.iter_mut().find(|(s, _)| *s == section).expect("every section has a bucket").1.push((rowid, album));
     }
+    let latest = latest_release(buckets.iter().flat_map(|(s, list)| list.iter().map(move |a| (*s, a))));
+    let mut all: Vec<&(u32, Album)> = buckets.iter().flat_map(|(_, list)| list).collect();
+    all.sort_by(|a, b| newest_first(&a.1, &b.1));
+    let newest = all.into_iter().map(|(rowid, a)| DiscographyAlbum { rowid: *rowid, id: a.id.clone() }).collect();
     let sections = buckets
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -94,13 +149,18 @@ pub fn group(artist_id: &str, albums: Vec<(u32, Album)>, source: DiscographySour
             (section, list.into_iter().map(|(rowid, a)| DiscographyAlbum { rowid, id: a.id }).collect())
         })
         .collect();
-    Discography { sections, source, not_synced }
+    Discography { sections, newest, source, not_synced, latest }
 }
 
 /// Albums the "More by" shelf under an album shows at most.
 pub const MORE_BY_SHOWN: usize = 20;
 /// The album artist name Navidrome gives compilations without one (its `consts.VariousArtists`).
 pub const VARIOUS_ARTISTS: &str = "Various Artists";
+
+/// whether a credit is the compilations' "Various Artists", however it's written.
+pub fn is_various_artists(name: &str) -> bool {
+    crate::lanyard::matching::key(name) == crate::lanyard::matching::key(VARIOUS_ARTISTS)
+}
 
 /// "More by <album artist>" under an album.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,30 +169,22 @@ pub struct MoreBy {
     pub artist_name: String,
     /// The album artist's other albums in the library, newest first, at most [`MORE_BY_SHOWN`].
     pub albums: Vec<DiscographyAlbum>,
-    /// The artist section "See Discography" opens: the first of theirs these albums are in.
-    pub section: ReleaseSection,
 }
 
 /// The shelf for an album, newest first and without the album itself. `None` for Various
 /// Artists or when nothing else is there.
 pub fn more_by(album: &Album, artist_name: &str, others: Vec<(u32, Album)>) -> Option<MoreBy> {
     let artist_id = album.artist_id.clone().filter(|id| !id.is_empty()).or_else(|| album.artists.first().map(|a| a.id.clone()))?;
-    if artist_name.trim().eq_ignore_ascii_case(VARIOUS_ARTISTS) {
+    if is_various_artists(artist_name) {
         return None;
     }
-    let mut list: Vec<(u32, Album, ReleaseSection)> = others
-        .into_iter()
-        .filter(|(_, a)| a.id != album.id)
-        .map(|(r, a)| {
-            let section = section_for(&artist_id, &a);
-            (r, a, section)
-        })
-        .filter(|(_, _, s)| *s != ReleaseSection::AppearsOn)
-        .collect();
-    let section = ReleaseSection::ALL.into_iter().find(|s| list.iter().any(|(_, _, x)| x == s))?;
+    let mut list: Vec<(u32, Album)> = others.into_iter().filter(|(_, a)| a.id != album.id && section_for(&artist_id, a) != ReleaseSection::AppearsOn).collect();
+    if list.is_empty() {
+        return None;
+    }
     list.sort_by(|a, b| newest_first(&a.1, &b.1));
     list.truncate(MORE_BY_SHOWN);
-    Some(MoreBy { artist_id, artist_name: artist_name.to_string(), albums: list.into_iter().map(|(rowid, a, _)| DiscographyAlbum { rowid, id: a.id }).collect(), section })
+    Some(MoreBy { artist_id, artist_name: artist_name.to_string(), albums: list.into_iter().map(|(rowid, a)| DiscographyAlbum { rowid, id: a.id }).collect() })
 }
 
 impl Library {
@@ -248,9 +300,6 @@ mod tests {
         ];
         let m = more_by(&this, "Me", others).unwrap();
         assert_eq!(m.albums.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["single", "old"]);
-        assert_eq!(m.section, ReleaseSection::Albums);
-        let only_singles = vec![(3, album("single", &["me"], &["single"], None, 2024))];
-        assert_eq!(more_by(&this, "Me", only_singles).unwrap().section, ReleaseSection::SinglesAndEps);
     }
 
     #[test]
@@ -307,6 +356,76 @@ mod tests {
         let ids: Vec<&str> = d.section(ReleaseSection::Albums).iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["new", "old"]);
         assert!(d.section(ReleaseSection::Compilations).is_empty());
+        assert_eq!(d.latest.map(|a| a.id), Some("new".to_string()));
+    }
+
+    fn dated(id: &str, types: &[&str], original: Option<(i32, i32, i32)>, release: Option<(i32, i32, i32)>, year: i32) -> Album {
+        let mut a = album(id, &["me"], types, None, year);
+        let day = |d: Option<(i32, i32, i32)>| d.map(|(y, m, d)| crate::client::ItemDate { year: Some(y), month: Some(m).filter(|m| *m > 0), day: Some(d).filter(|d| *d > 0) });
+        a.original_release_date = day(original);
+        a.release_date = day(release);
+        a
+    }
+
+    #[test]
+    fn the_whole_discography_is_one_list_by_release_day_across_types() {
+        let albums = vec![
+            dated("spring-single", &["single"], None, Some((2024, 3, 1)), 2024),
+            dated("autumn-album", &["album"], None, Some((2024, 10, 4)), 2024),
+            dated("summer-ep", &["ep"], None, Some((2024, 7, 12)), 2024),
+            dated("a-year-only", &["album"], None, None, 2025),
+            album("guest", &["other"], &["album"], None, 2023),
+        ];
+        let d = group("me", albums.into_iter().enumerate().map(|(i, a)| (i as u32, a)).collect(), DiscographySource::Library, 0);
+        let ids: Vec<&str> = d.newest.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a-year-only", "autumn-album", "summer-ep", "spring-single", "guest"]);
+    }
+
+    #[test]
+    fn a_reissue_stays_in_the_year_it_shows() {
+        let albums = vec![
+            dated("pool", &["album"], None, Some((2016, 5, 8)), 2016),
+            dated("reissued-single", &["single"], Some((1996, 1, 22)), Some((2016, 5, 13)), 1996),
+            dated("reissued-without-original", &["album"], None, Some((2009, 3, 24)), 1997),
+            dated("limbs", &["album"], None, Some((2011, 2, 18)), 2011),
+        ];
+        let d = group("me", albums.into_iter().enumerate().map(|(i, a)| (i as u32, a)).collect(), DiscographySource::Library, 0);
+        let ids: Vec<&str> = d.newest.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["pool", "limbs", "reissued-without-original", "reissued-single"]);
+    }
+
+    fn latest_of(albums: Vec<Album>) -> String {
+        let d = group("me", albums.into_iter().enumerate().map(|(i, a)| (i as u32, a)).collect(), DiscographySource::Library, 0);
+        d.latest.unwrap().id
+    }
+
+    #[test]
+    fn latest_release_is_the_newest_first_release_day() {
+        // a single a month older than the album of the same year loses, whatever the order.
+        let single = dated("single", &["single"], Some((2026, 2, 27)), Some((2026, 2, 27)), 2026);
+        let full = dated("album", &["album"], Some((2026, 3, 27)), Some((2026, 3, 27)), 2026);
+        assert_eq!(latest_of(vec![single.clone(), full.clone()]), "album");
+        assert_eq!(latest_of(vec![full, single]), "album");
+        // a reissue counts from its first release.
+        let reissue = dated("reissue", &["single"], Some((2024, 3, 22)), Some((2025, 8, 1)), 2024);
+        let newer = dated("newer", &["album"], Some((2024, 10, 18)), None, 2024);
+        assert_eq!(latest_of(vec![reissue, newer]), "newer");
+        // only the release date known.
+        let late = dated("late", &["single"], None, Some((2020, 5, 1)), 2020);
+        let early = dated("early", &["album"], None, Some((2020, 1, 1)), 2020);
+        assert_eq!(latest_of(vec![early, late]), "late");
+    }
+
+    #[test]
+    fn latest_release_ties_go_album_ep_single_compilation() {
+        let single = album("single", &["me"], &["single"], None, 2021);
+        let ep = album("ep", &["me"], &["ep"], None, 2021);
+        let comp = album("comp", &["me"], &["compilation"], None, 2021);
+        let full = album("full", &["me"], &["album"], None, 2021);
+        let guest = album("guest", &["other"], &["album"], None, 2030);
+        assert_eq!(latest_of(vec![single.clone(), ep.clone(), comp.clone(), full, guest.clone()]), "full");
+        assert_eq!(latest_of(vec![comp.clone(), single.clone(), ep, guest.clone()]), "ep");
+        assert_eq!(latest_of(vec![comp, single, guest]), "single");
     }
 
     fn stored(albums: Vec<Album>, songs: Vec<crate::client::Song>) -> (tempfile::TempDir, Library) {

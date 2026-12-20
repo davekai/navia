@@ -34,12 +34,6 @@ pub enum PlayHistoryRefresh {
 }
 
 impl Library {
-    /// Row ids for "Your Top Songs", at most `limit`, by recent-taste score. Never padded with
-    /// songs from outside the window.
-    pub fn top_song_rowids(&self, limit: u32) -> Result<Vec<u32>> {
-        Ok(self.taste()?.top_songs(limit as usize))
-    }
-
     pub fn top_song_rowids_at(&self, limit: u32, now: i64) -> Result<Vec<u32>> {
         Ok(self.taste_at(now)?.top_songs(limit as usize))
     }

@@ -147,3 +147,49 @@ async fn the_backoff_doubles_to_its_cap_and_ends_with_an_answer() {
     assert_eq!(client.native_retry_in(), None);
     assert_eq!(count(&server, "/auth/login").await, 4);
 }
+
+/// a proxy in front of the server can answer for `/auth/login` itself and let `/rest` through.
+#[tokio::test]
+async fn a_proxys_refusal_of_the_native_login_leaves_an_accepted_login_alone() {
+    for status in [401, 403] {
+        let server = FakeServer::start(State::default()).await;
+        login_refused(&server, status, None, 9).await;
+        let client = server.client();
+        client.ping().await.unwrap();
+
+        assert!(client.album_barcode("a1").await.is_err());
+        assert!(!client.login_refused(), "HTTP {status} from a proxy isn't the server's word on the login");
+        client.music_folders().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_account_id_comes_with_a_login_made_anyway() {
+    let server = FakeServer::start(State::default()).await;
+    let reply = json!({"token": "jwt", "id": "f47ac10b-58cc-4372-a567-0e02b2c3d479", "username": "Sam"});
+    Mock::given(method("POST")).and(path("/auth/login")).respond_with(ResponseTemplate::new(200).set_body_json(reply)).mount(&server.server).await;
+    songs_for(&server, "jwt").await;
+    let client = server.client();
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hear = |client: &navia_core::client::Client| {
+        let heard = heard.clone();
+        client.on_account_id(move |id| heard.lock().unwrap().push(id.to_string()));
+    };
+    hear(&client);
+    assert_eq!(client.account_id(), None);
+    client.album_barcode("a1").await.unwrap();
+    assert_eq!(client.ask_account_id().await.as_deref(), Some("7rke2SAWaicSeSYzkhww6R"), "as Navidrome writes it since 0.64");
+
+    let next = client.continued(navia_core::client::ClientConfig::new(server.server.uri(), client.credentials().clone())).unwrap();
+    hear(&next);
+    next.album_barcode("a2").await.unwrap();
+    assert_eq!(*heard.lock().unwrap(), ["7rke2SAWaicSeSYzkhww6R", "7rke2SAWaicSeSYzkhww6R"]);
+    assert_eq!(count(&server, "/auth/login").await, 1);
+}
+
+#[tokio::test]
+async fn without_an_id_in_the_login_there_is_none() {
+    let server = FakeServer::start(State::default()).await;
+    login_gives(&server, "jwt", None, 1).await;
+    assert_eq!(server.client().ask_account_id().await, None);
+}

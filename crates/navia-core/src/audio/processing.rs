@@ -5,6 +5,8 @@
 //! It is real-time safe, adds no latency, and smooths every parameter. While off it does nothing,
 //! so the path stays bit-exact.
 
+use super::effects::{Compressor, CompressorPreset, Reverb, ReverbSettings};
+
 /// One stage of the [`ProcessingChain`]. None exist yet.
 pub trait Processor: Send {
     /// Called before the first block and whenever the output rate changes.
@@ -66,7 +68,6 @@ impl ProcessingChain {
     }
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // Equalizer
 // ---------------------------------------------------------------------------------------------
@@ -108,8 +109,12 @@ pub struct EqBand {
     pub q: f32,
 }
 
-/// Everything the equalizer does, in run order: preamp, filters, mono, crossfeed, balance,
-/// then the limiter last so its ceiling holds. Volume comes after all of it.
+/// everything the equalizer does, in run order: compressor, reverb, preamp, filters, mono,
+/// crossfeed, balance, then the limiter last so its ceiling holds. volume comes after all of it.
+///
+/// the compressor sees the program before any of the listener's tone changes, so a preset acts the
+/// same whatever the curve, and a bass boost can't make it pump. the reverb follows it, so its tail
+/// is never squeezed, and comes before the filters, so a headphone correction covers the tail too.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct EqSettings {
     pub preamp_db: f32,
@@ -120,12 +125,20 @@ pub struct EqSettings {
     pub mono: bool,
     /// 0 to 1, or `None` when off.
     pub crossfeed: Option<f32>,
+    pub compressor: Option<CompressorPreset>,
+    pub reverb: Option<ReverbSettings>,
 }
 
 impl EqSettings {
     /// True when nothing would change the samples, so the output stays bit-exact.
     pub fn is_identity(&self) -> bool {
-        self.preamp_db == 0.0 && self.bands.iter().all(|b| b.gain_db == 0.0) && self.balance == 0.0 && !self.mono && self.crossfeed.is_none_or(|c| c <= 0.0)
+        self.preamp_db == 0.0
+            && self.bands.iter().all(|b| b.gain_db == 0.0)
+            && self.balance == 0.0
+            && !self.mono
+            && self.crossfeed.is_none_or(|c| c <= 0.0)
+            && self.compressor.is_none()
+            && self.reverb.is_none_or(|r| r.mix <= 0.0)
     }
 }
 
@@ -139,13 +152,15 @@ pub(crate) struct EqTarget {
     balance: f64,
     mono: bool,
     crossfeed: f64,
+    compressor: Option<CompressorPreset>,
+    reverb: Option<ReverbSettings>,
 }
 
 const IDLE_BAND: EqBand = EqBand { shape: FilterShape::Peaking, freq_hz: 1000.0, gain_db: 0.0, q: 1.0 };
 
 impl EqTarget {
     pub(crate) const fn off() -> Self {
-        Self { preamp_db: 0.0, bands: [IDLE_BAND; MAX_EQ_BANDS], count: 0, limiter: false, balance: 0.0, mono: false, crossfeed: 0.0 }
+        Self { preamp_db: 0.0, bands: [IDLE_BAND; MAX_EQ_BANDS], count: 0, limiter: false, balance: 0.0, mono: false, crossfeed: 0.0, compressor: None, reverb: None }
     }
 
     pub(crate) fn from_settings(settings: Option<&EqSettings>) -> Self {
@@ -162,7 +177,10 @@ impl EqTarget {
         for (slot, band) in out.bands.iter_mut().zip(&s.bands) {
             *slot = EqBand { shape: band.shape, freq_hz: band.freq_hz.clamp(1.0, 192_000.0), gain_db: band.gain_db.clamp(-30.0, 30.0), q: band.q.max(0.01) };
         }
-        out.limiter = s.limiter;
+        out.compressor = s.compressor;
+        out.reverb = s.reverb.filter(|r| r.mix > 0.0).map(|r| ReverbSettings { mix: r.mix.min(1.0), ..r });
+        // either effect can raise peaks, so the limiter holds the ceiling whatever its switch says.
+        out.limiter = s.limiter || out.compressor.is_some() || out.reverb.is_some();
         out.balance = f64::from(s.balance).clamp(-1.0, 1.0);
         out.mono = s.mono;
         out.crossfeed = s.crossfeed.map_or(0.0, |c| f64::from(c).clamp(0.0, 1.0) * CROSSFEED_MAX);
@@ -185,6 +203,14 @@ impl Coefs {
         Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
     }
 
+    /// the filter's gain in dB at a frequency.
+    pub(crate) fn db_at(&self, freq_hz: f64, rate: f64) -> f64 {
+        let w = std::f64::consts::TAU * freq_hz.min(rate * 0.45) / rate;
+        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+        let mag = |x0: f64, x1: f64, x2: f64| (x0 + x1 * c1 + x2 * c2).hypot(x1 * s1 + x2 * s2);
+        20.0 * (mag(self.b0, self.b1, self.b2) / mag(1.0, self.a1, self.a2)).log10()
+    }
+
     /// one sample through transposed direct form II with state `z`.
     pub(crate) fn run(&self, z: &mut [f64; 2], x: f64) -> f64 {
         let y = self.b0 * x + z[0];
@@ -194,7 +220,7 @@ impl Coefs {
     }
 }
 
-/// The cookbook biquads, the same formulas as `filter_db` in the app's curve.
+/// the cookbook biquads. the Equalizer page draws its curve from these too.
 pub(crate) fn design(shape: FilterShape, freq_hz: f64, gain_db: f64, q: f64, rate: f64) -> Coefs {
     // Above Nyquist a filter can't act on anything in the signal.
     if gain_db == 0.0 || freq_hz >= rate * 0.49 {
@@ -358,6 +384,8 @@ pub struct Equalizer {
     lp_coef: f64,
     bypassed: bool,
     block: Box<[f64; BLOCK_FRAMES * 2]>,
+    compressor: Compressor,
+    reverb: Reverb,
 }
 
 impl Default for Equalizer {
@@ -386,6 +414,8 @@ impl Equalizer {
             lp_coef: 0.0,
             bypassed: true,
             block: Box::new([0.0; BLOCK_FRAMES * 2]),
+            compressor: Compressor::new(),
+            reverb: Reverb::new(),
         }
     }
 
@@ -401,6 +431,8 @@ impl Equalizer {
 
     pub(crate) fn set_target(&mut self, target: EqTarget) {
         self.target = target;
+        self.compressor.set_target(target.compressor);
+        self.reverb.set_target(target.reverb);
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let band = if i < target.count { target.bands[i] } else { EqBand { gain_db: 0.0, ..slot.target } };
             slot.target = band;
@@ -443,6 +475,8 @@ impl Equalizer {
         self.delay_write = 0;
         self.lp_diff = 0.0;
         self.limiter_gain = 1.0;
+        self.compressor.configure(self.rate);
+        self.reverb.configure(self.rate);
         self.bypassed = false;
         self.check_bypass();
     }
@@ -465,7 +499,7 @@ impl Equalizer {
 
     fn check_bypass(&mut self) {
         let t = &self.target;
-        let idle = t.count == 0 && t.preamp_db == 0.0 && t.balance == 0.0 && !t.mono && t.crossfeed == 0.0;
+        let idle = t.count == 0 && t.preamp_db == 0.0 && t.balance == 0.0 && !t.mono && t.crossfeed == 0.0 && self.compressor.is_idle() && self.reverb.is_idle();
         self.bypassed = idle && self.preamp_db == 0.0 && self.balance == 0.0 && self.mono == 0.0 && self.crossfeed == 0.0 && self.limiter_gain == 1.0 && self.slots.iter().all(Slot::settled);
     }
 
@@ -477,6 +511,8 @@ impl Equalizer {
         self.delay = [[0.0; CROSSFEED_BUF]; 2];
         self.lp_diff = 0.0;
         self.limiter_gain = 1.0;
+        self.compressor.reset();
+        self.reverb.clear();
     }
 
     /// Processes interleaved stereo in place. Does nothing at all while bypassed.
@@ -514,6 +550,8 @@ impl Equalizer {
         for (i, s) in chunk.iter().enumerate() {
             self.block[i] = f64::from(*s);
         }
+        self.compressor.process(&mut self.block[..frames * 2], frames);
+        self.reverb.process(&mut self.block[..frames * 2], frames);
         let n = frames as f64;
         let pre_step = (pre_b - pre_a) / n;
         for f in 0..frames {
