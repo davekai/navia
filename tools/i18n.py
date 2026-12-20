@@ -19,8 +19,8 @@ LANGS = ["fr", "es", "de"]
 APPLE_RES = os.path.join(ROOT, "apps/navia-apple/Navia/Resources/Locales")
 
 SOURCES = {
-    # The core's Songs filters and smart playlist editor also write catalog keys.
-    "rust": sorted(glob.glob(os.path.join(ROOT, "apps/navia-gpui/src/*.rs"))) + [os.path.join(ROOT, "crates/navia-core/src/song_filters.rs")] + sorted(glob.glob(os.path.join(ROOT, "crates/navia-core/src/smart_editor/*.rs"))),
+    # The core's filters, smart playlist editor and equalizer model also write catalog keys.
+    "rust": sorted(glob.glob(os.path.join(ROOT, "apps/navia-gpui/src/*.rs"))) + [os.path.join(ROOT, f"crates/navia-core/src/{page}_filters.rs") for page in ("song", "album", "artist")] + [os.path.join(ROOT, "crates/navia-core/src/audio/eq_model.rs")] + sorted(glob.glob(os.path.join(ROOT, "crates/navia-core/src/smart_editor/*.rs"))),
     "swift": sorted(glob.glob(os.path.join(ROOT, "apps/navia-apple/Navia/**/*.swift"), recursive=True)),
 }
 # Files whose strings never reach the user.
