@@ -13,6 +13,11 @@ pub const fn text_style(points: f32) -> f32 {
     points / BASE_SCALE
 }
 
+/// a size the system's own controls have in points, in tokens.
+pub const fn system_pt(points: f32) -> f32 {
+    points / BASE_SCALE
+}
+
 pub const fn display_text(token: f32) -> f32 {
     ((token * BASE_SCALE + 0.5) as i32) as f32 / BASE_SCALE
 }
@@ -28,6 +33,7 @@ pub const ACTIVE_FILL: u32 = 0x00000038;
 pub const EXPANDED_BG: u32 = 0x101014;
 /// The danger color.
 pub const DANGER: u32 = 0xe5484d;
+pub const STATION_ON_AIR: u32 = DANGER;
 /// The tint used when an album has none.
 pub const TINT_FALLBACK: u32 = 0x34506b;
 /// The shade the dock's gradient darkens toward at its foot. The player shades that follow are
@@ -40,13 +46,56 @@ pub const PLAYER_SHADE_MIX: f32 = 0.72;
 pub const ACCENT_WHEEL_CHECK_SHADOW: u32 = 0x000000d9;
 pub const ACCENT_WHEEL_CHECK_BLUR: f32 = 2.0;
 /// `--glass-edge`: the inset 1px ring and the faint top highlight of every glass surface.
-pub const GLASS_ALPHA: f32 = 0.34;
+pub const GLASS_ALPHA: f32 = 0.52;
 pub const GLASS_EDGE: u32 = 0xffffff29;
 pub const GLASS_EDGE_TOP: u32 = 0xffffff0f;
+/// `--glass-rim`, `--glass-rim-edge`, `--glass-glow`, `--glass-rim-shade`: the system glass's edge, its light from
+/// above and below. a light line inside the edge, a fainter one inside that (`RIM_EDGE`) and a soft light that fades
+/// inward over `GLOW_REACH`, strongest where the edge faces up or down and fading linearly with the facing's angle,
+/// gone at `RIM_SPREAD` radians (the glow at `GLOW_SHARE` of it), that fade raised to `RIM_FALLOFF`, and a thin shade
+/// outside it where it faces sideways (the facing to `RIM_SHADE_FALLOFF`).
+pub const GLASS_RIM: u32 = 0xffffff2f;
+pub const GLASS_RIM_W: f32 = system_pt(0.5);
+pub const GLASS_RIM_EDGE: u32 = 0xffffff16;
+pub const GLASS_RIM_EDGE_W: f32 = system_pt(0.5);
+pub const GLASS_GLOW: u32 = 0xffffff17;
+pub const GLASS_GLOW_REACH: f32 = system_pt(2.05);
+pub const GLASS_RIM_SPREAD: f32 = 1.396;
+pub const GLASS_GLOW_SHARE: f32 = 0.65;
+pub const GLASS_RIM_FALLOFF: f32 = 1.15;
+pub const GLASS_RIM_SHADE: u32 = 0x00000085;
+pub const GLASS_RIM_SHADE_W: f32 = system_pt(0.54);
+pub const GLASS_RIM_SHADE_FALLOFF: f32 = 1.9;
+/// `--switch-lens-shade`, `--switch-lens-shade-w`: the held switch's lens has the system glass's edge with a darker
+/// shade all around it.
+pub const SWITCH_LENS_SHADE: u32 = 0x000000c4;
+pub const SWITCH_LENS_SHADE_W: f32 = system_pt(1.0);
+/// `--switch-track`: the switch's track while off.
+pub const SWITCH_TRACK: u32 = 0xffffff19;
+/// `--switch-track-press`: the light laid over the whole track, off or on, while the switch is held.
+pub const SWITCH_TRACK_PRESS: u32 = 0xffffff19;
+/// `--shadow-switch-knob`: the knob's wide soft shadow and its close one.
+pub const SHADOW_SWITCH_KNOB: [(u32, f32, f32); 2] = [(0x0000001a, system_pt(3.0), system_pt(24.0)), (0x0000001a, system_pt(1.0), system_pt(4.0))];
+/// `--segmented-ink`: an unselected segment's label.
+pub const SEGMENTED_INK: u32 = 0xffffffd9;
 pub const SCROLL_ARROW_FILL: u32 = 0x2d2e328c;
 pub const SCROLL_ARROW_SOLID: u32 = 0x333438fa;
-/// `--menu-edge-color`: menus and popovers take a fainter ring than other glass, with the same top highlight.
-pub const MENU_EDGE: u32 = 0xffffff14;
+/// `--menu-rim-spread-*`, `--menu-rim-oval*`, `--menu-rim-shade`: a menu's or panel's glass edge is the system glass's with
+/// a darker shade, its light widening from `GLASS_RIM_SPREAD` to `MENU_RIM_SPREAD_MAX` as its shorter side
+/// grows from `MENU_RIM_SPREAD_FROM` over `MENU_RIM_SPREAD_OVER`, and from `MENU_RIM_OVAL_FROM` its facing bent
+/// `MENU_RIM_OVAL` toward the middle, so the light is brightest at the middle of the top and bottom.
+pub const MENU_RIM_SPREAD_MAX: f32 = std::f32::consts::FRAC_PI_2;
+pub const MENU_RIM_SPREAD_FROM: f32 = system_pt(96.0);
+pub const MENU_RIM_SPREAD_OVER: f32 = system_pt(96.0);
+pub const MENU_RIM_OVAL: f32 = 0.5;
+pub const MENU_RIM_OVAL_FROM: f32 = system_pt(64.0);
+pub const MENU_RIM_SHADE: u32 = 0x000000d9;
+pub const MENU_RIM_SHADE_W: f32 = system_pt(0.5);
+pub const MENU_RULE: u32 = 0xffffff24;
+/// whether menu rows show their keyboard shortcut at the end. off, the rows keep the shortcut for nothing but this.
+pub const MENU_SHOW_SHORTCUTS: bool = false;
+/// `--menu-shortcut-ink`: a menu row's shortcut, as faint as the system's.
+pub const MENU_SHORTCUT_INK: u32 = 0xffffff40;
 /// `--button-edge`: a filled button's light hairline.
 pub const BUTTON_EDGE: u32 = 0xffffff38;
 /// The dark fade at the top of the dock, under its buttons.
@@ -105,18 +154,72 @@ pub const BG_WINDOW_ALPHA: f32 = 0.91;
 pub const SIDEBAR_WINDOW_ALPHA: f32 = 0.90;
 pub const SIDEBAR_WINDOW_LIFT: f32 = 0.045;
 pub const SIDEBAR_FILL_ALPHA: f32 = 0.28;
+/// the system's dark glass as a flat fill: a tenth of white plus four tenths of what's under it, so white ends at half.
+pub const DARK_GLASS: u32 = 0x2b2b2b99;
+pub const DARK_GLASS_HOVER: u32 = 0x3d3d3d99;
+/// a banner this light or lighter (0 to 1) has the dark glass over it.
+pub const BANNER_BRIGHT: f32 = 0.58;
 
 pub mod size {
-    use super::{display_text, text_style};
+    use super::{display_text, system_pt, text_style};
+    use gpui::FontWeight;
 
     pub const TEXT_XS: f32 = text_style(11.0);
     pub const TEXT_SM: f32 = text_style(12.0);
     pub const TEXT_MD: f32 = text_style(13.0);
     pub const TEXT_LG: f32 = text_style(15.0);
-    pub const TEXT_SECTION: f32 = display_text(25.0);
+    pub const TEXT_SECTION: f32 = text_style(18.0);
     pub const TEXT_FEATURE: f32 = text_style(17.0);
     pub const TEXT_SUBTITLE: f32 = display_text(23.0);
-    pub const TEXT_TITLE: f32 = display_text(42.0);
+    /// album, playlist and mix titles.
+    pub const TEXT_TITLE: f32 = text_style(26.0);
+    /// the artist's name over its photo or banner.
+    pub const TEXT_HERO: f32 = text_style(42.0);
+    /// plain text where a weight has to be named.
+    pub const BODY_WEIGHT: FontWeight = FontWeight::NORMAL;
+    /// a line or word that stands out a little: names in short lists, counts, field labels, status lines.
+    pub const EMPHASIS_WEIGHT: FontWeight = FontWeight::MEDIUM;
+    /// a line that stands out clearly without heading anything: a picked or current name, figures, the top result.
+    pub const STRONG_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    /// small labels: kinds, uppercase labels, tags, badges, group headings in menus and lists, MORE.
+    pub const LABEL_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    /// headings of panels, dialogs, notices and empty states.
+    pub const HEADING_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    pub const SECTION_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    /// the smart playlist editor's section headings, bolder than a page's.
+    pub const EDITOR_SECTION_WEIGHT: FontWeight = FontWeight::BOLD;
+    /// page, hero and sheet titles, names on station and mix tiles.
+    pub const TITLE_WEIGHT: FontWeight = FontWeight::BOLD;
+    /// Roundup's big figures and year.
+    pub const DISPLAY_WEIGHT: FontWeight = FontWeight::EXTRA_BOLD;
+    pub const BUTTON_WEIGHT: FontWeight = FontWeight::MEDIUM;
+    pub const PRIMARY_BUTTON_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    /// a button in a connected service's colors.
+    pub const SERVICE_BUTTON_WEIGHT: FontWeight = FontWeight::BOLD;
+    pub const PLAYER_TITLE_WEIGHT: FontWeight = FontWeight::MEDIUM;
+    pub const QUALITY_WEIGHT: FontWeight = FontWeight::MEDIUM;
+    /// timed lyric lines and backing vocals, untimed lyrics, a translation or pronunciation line.
+    pub const LYRIC_WEIGHT: FontWeight = FontWeight::BOLD;
+    pub const LYRIC_PLAIN_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    pub const LYRIC_SECOND_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+    pub const ROUNDUP_TEXT_WEIGHT: FontWeight = FontWeight::MEDIUM;
+    pub const ROUNDUP_LABEL_WEIGHT: FontWeight = FontWeight::BOLD;
+    /// small marks: the explicit E, the repeat-one badge.
+    pub const GLYPH_WEIGHT: FontWeight = FontWeight::BOLD;
+    pub const ROW_TITLE_WEIGHT: FontWeight = BODY_WEIGHT;
+    pub const CARD_TEXT: f32 = text_style(12.0);
+    pub const CARD_TITLE_WEIGHT: FontWeight = BODY_WEIGHT;
+    pub const SETTINGS_LABEL_WEIGHT: FontWeight = BODY_WEIGHT;
+    pub const ALBUM_ARTIST_WEIGHT: FontWeight = BODY_WEIGHT;
+    pub const ALBUM_META_TEXT: f32 = TEXT_SM;
+    pub const ALBUM_META_WEIGHT: FontWeight = LABEL_WEIGHT;
+    pub const TABLE_HEAD_TEXT: f32 = TEXT_SM;
+    pub const TABLE_HEAD_WEIGHT: FontWeight = LABEL_WEIGHT;
+    pub const LATEST_YEAR_TEXT: f32 = TEXT_XS;
+    pub const LATEST_YEAR_WEIGHT: FontWeight = LABEL_WEIGHT;
+    pub const LATEST_TITLE_TEXT: f32 = TEXT_LG;
+    pub const LATEST_TITLE_WEIGHT: FontWeight = BODY_WEIGHT;
+    pub const LATEST_COUNT_TEXT: f32 = TEXT_LG;
     pub const BADGE_TEXT: f32 = display_text(12.0);
     pub const QUALITY_TEXT: f32 = display_text(12.0);
     pub const QUALITY_BAR_TEXT: f32 = display_text(11.5);
@@ -130,6 +233,7 @@ pub mod size {
     /// the top result card's bottom padding, the gap under its header and between its buttons.
     pub const TOP_RESULT_SPACE: f32 = 12.0;
     pub const TOP_RESULT_SONGS: usize = 6;
+    pub const SONG_COLUMN_GAP: f32 = 38.0;
 
     pub const R_XS: f32 = 6.0;
     pub const R_SM: f32 = 8.0;
@@ -138,10 +242,17 @@ pub mod size {
     pub const R_LG: f32 = 22.0;
     /// The corner radius of every floating panel.
     pub const R_FLOAT: f32 = 16.0;
-    /// A submenu's width, its maximum height before it scrolls, and its gap from the parent menu.
+    /// a submenu's width, its maximum height before it scrolls, how far it overlaps its parent menu (the parent's
+    /// pad), and the room above and below its find field.
     pub const SUBMENU_W: f32 = 260.0;
     pub const SUBMENU_MAX_H: f32 = 440.0;
-    pub const SUBMENU_GAP: f32 = 4.0;
+    pub const SUBMENU_OVERLAP: f32 = system_pt(5.0);
+    pub const SUBMENU_FIND_SPACE: f32 = system_pt(4.0);
+    /// how much wider than the lines to a submenu's near corners a move still counts as heading into it, in radians,
+    /// and how far the pointer may drift while it rests, across plus down.
+    pub const SUBMENU_AIM_WIDEN: f32 = 0.2618;
+    pub const SUBMENU_AIM_STILL: f32 = system_pt(3.0);
+    pub const MENU_BUTTON_GAP: f32 = 4.0;
     /// The anchored popover's width and maximum height, for the smart rules panel and the Songs
     /// filters, which set their own width. Content scrolls past the maximum.
     pub const POP_W: f32 = 380.0;
@@ -208,6 +319,11 @@ pub mod size {
     /// The square X button that removes a queue row.
     pub const QUEUE_REMOVE_W: f32 = 28.0;
     pub const QUEUE_ROW_GLYPH: f32 = 13.0;
+    /// the three-line grip that takes a movable queue row's time on hover, its box, and its ink at rest and lifted.
+    pub const QUEUE_GRIP_GLYPH: f32 = 15.0;
+    pub const QUEUE_GRIP_W: f32 = 36.0;
+    pub const QUEUE_GRIP_INK: f32 = 0.6;
+    pub const QUEUE_GRIP_LIFTED_INK: f32 = 0.9;
     pub const DRAG_OUT_CARD_W: f32 = 280.0;
     pub const DRAG_OUT_OFFSET_X: f32 = 14.0;
     pub const DRAG_OUT_OFFSET_Y: f32 = 12.0;
@@ -232,27 +348,45 @@ pub mod size {
     pub const DIALOG_ACTIONS_GAP: f32 = 10.0;
     pub const DIALOG_ACTIONS_TOP: f32 = 4.0;
     /// `--menu-*`: every menu, select list and submenu. one text size (`--text-sm`, 13 px at the base scale, as the
-    /// platforms' own menus); `--menu-detail-text` for a row's second line, counts and the account's host.
+    /// platforms' own menus), and `--menu-detail-text` for a row's second line, counts and the account's host. menus and
+    /// submenus take the Mac's native menu metrics, in its points.
     pub const MENU_TEXT: f32 = TEXT_MD;
     pub const MENU_DETAIL_TEXT: f32 = TEXT_XS;
     pub const MENU_MIN_W: f32 = 100.0;
-    pub const SELECT_MIN_W: f32 = 236.0;
     pub const MENU_MAX_W: f32 = 380.0;
     pub const MENU_HEADER_W: f32 = 260.0 / super::BASE_SCALE;
-    pub const MENU_PAD: f32 = 6.0;
-    pub const MENU_ROW_H: f32 = 28.0;
-    pub const MENU_ROW_PAD_X: f32 = 16.0;
+    /// `--menu-r`: a menu's and submenu's corner, a step tighter than other floating panels.
+    pub const MENU_R: f32 = system_pt(12.0);
+    pub const MENU_PAD: f32 = system_pt(5.0);
+    pub const MENU_ROW_H: f32 = system_pt(24.0);
+    /// `--menu-row-pad-x`, `--menu-row-pad-end`: a row's content from the menu's content edge, before and after.
+    pub const MENU_ROW_PAD_X: f32 = system_pt(11.0);
+    pub const MENU_ROW_PAD_END: f32 = system_pt(15.5);
     pub const MENU_ROW_PAD_Y: f32 = 6.0;
+    /// a select list's row and a find field.
     pub const MENU_ROW_R: f32 = 10.0;
+    /// `--menu-lit-r`: the accent fill of a menu's pointed or focused row and quick button.
+    pub const MENU_LIT_R: f32 = system_pt(7.0);
+    /// the account header's gap between the avatar and the name.
     pub const MENU_GAP: f32 = 12.0;
-    pub const MENU_ICON: f32 = 16.0;
-    pub const MENU_END_GAP: f32 = 18.0;
-    pub const MENU_CARET: f32 = 13.0;
-    pub const MENU_CHECK: f32 = 12.0;
-    pub const MENU_CHECK_PAD: f32 = 8.0;
+    /// `--menu-icon-cell`, `--menu-icon`, `--menu-icon-gap`: the cell every row icon is centered in, so labels line up
+    /// whatever the glyph's width, and the room after it. the icon is sized so the glyphs' drawn ink matches the Mac's
+    /// symbols on average, not by their point size.
+    pub const MENU_ICON_CELL: f32 = system_pt(20.0);
+    pub const MENU_ICON: f32 = system_pt(16.25);
+    pub const MENU_ICON_GAP: f32 = system_pt(7.25);
+    /// `--menu-end-gap`: the least room between the labels and the column of shortcuts and carets.
+    pub const MENU_END_GAP: f32 = system_pt(24.0);
+    pub const MENU_CARET: f32 = system_pt(12.5);
+    /// the caret glyph's empty right side, hung into the row's end pad so its ink ends where a shortcut's does.
+    pub const MENU_CARET_BEARING: f32 = MENU_CARET * 0.26;
+    /// `--menu-check`, `--menu-check-pad`, `--menu-check-gap`: the check column a list with a chosen row keeps.
+    pub const MENU_CHECK: f32 = system_pt(12.0);
+    pub const MENU_CHECK_PAD: f32 = system_pt(7.25);
+    pub const MENU_CHECK_GAP: f32 = system_pt(6.25);
     pub const MENU_SPINNER: f32 = 15.0;
-    pub const MENU_RULE_INSET: f32 = 13.0;
-    pub const MENU_RULE_GAP: f32 = 6.0;
+    pub const MENU_RULE_INSET: f32 = system_pt(11.0);
+    pub const MENU_RULE_GAP: f32 = system_pt(5.0);
     pub const MENU_EMPTY_PAD_Y: f32 = 10.0;
     pub const MENU_AVATAR: f32 = 34.0;
     pub const MENU_HEADER_PAD_Y: f32 = 8.0;
@@ -265,9 +399,30 @@ pub mod size {
     pub const MENU_HEADING_H: f32 = 30.0;
     pub const MENU_HEADING_ICON: f32 = 15.0;
     pub const MENU_HEADING_GAP: f32 = 7.0;
-    /// `--menu-quick-size`: a song menu's square quick action buttons.
-    pub const MENU_QUICK_SIZE: f32 = 34.0 / super::BASE_SCALE;
-    pub const MENU_QUICK_ICON: f32 = MENU_QUICK_SIZE * 20.0 / 42.0;
+    /// `--menu-content-inset`: the quick row and a submenu's find field from the menu's edge.
+    pub const MENU_CONTENT_INSET: f32 = system_pt(14.0);
+    /// `--menu-quick-*`: a song menu's square quick action buttons, spread over the content width, never closer than
+    /// `MENU_QUICK_GAP_RATIO` of a square. the icon is larger than the Mac's symbol points, as its glyphs fill less
+    /// of their box.
+    pub const MENU_QUICK_SIZE: f32 = system_pt(34.0);
+    pub const MENU_QUICK_ICON: f32 = system_pt(19.0);
+    pub const MENU_QUICK_PAD_TOP: f32 = system_pt(5.0);
+    pub const MENU_QUICK_PAD_BOTTOM: f32 = system_pt(4.0);
+    pub const MENU_QUICK_R: f32 = system_pt(8.0);
+    pub const MENU_QUICK_GAP_RATIO: f32 = 0.4;
+    /// a select's pill: its text inset, the room after the caret and the gap between them.
+    pub const SELECT_PAD_LEAD: f32 = 16.0;
+    pub const SELECT_PAD_TRAIL: f32 = 12.0;
+    pub const SELECT_PILL_GAP: f32 = 6.0;
+    /// a select's list under its pill, on the menu glass: taller rows than a menu's, the chosen one marked at its end
+    /// in the accent. it flips above the pill when it fits better there, keeping at least `SELECT_MIN_H`.
+    pub const SELECT_GAP: f32 = 6.0;
+    pub const SELECT_MIN_W: f32 = 240.0;
+    pub const SELECT_MIN_H: f32 = 160.0;
+    pub const SELECT_ROW_H: f32 = 34.0;
+    pub const SELECT_ROW_PAD_X: f32 = 11.0;
+    pub const SELECT_CHECK_GAP: f32 = 10.0;
+    pub const SELECT_CHECK_GLYPH: f32 = 13.0;
     /// `--pin-box-w`, `--pin-box-h`, `--pin-gap`, `--pin-text`.
     pub const PIN_BOX_W: f32 = 54.0;
     pub const PIN_BOX_H: f32 = 62.0;
@@ -337,10 +492,15 @@ pub mod size {
     /// `--button-small-h`, `--button-small-pad`.
     pub const BUTTON_SMALL_H: f32 = 30.0;
     pub const BUTTON_SMALL_PAD: f32 = 12.0;
+    /// a compact glass action, such as a Settings row's button: the system's large glass button, its padding to the
+    /// label.
+    pub const BUTTON_COMPACT_H: f32 = system_pt(28.0);
+    pub const BUTTON_COMPACT_PAD: f32 = system_pt(14.0);
+    /// `--button-glass-h`, `--button-glass-pad`: a glass text button, the system's extra large glass button.
+    pub const BUTTON_GLASS_H: f32 = system_pt(36.0);
+    pub const BUTTON_GLASS_PAD: f32 = system_pt(18.0);
     /// The gap between a button's glyph and its label.
     pub const BUTTON_GAP: f32 = 8.0;
-    /// a full-size text button's side padding.
-    pub const BUTTON_PAD: f32 = 18.0;
     pub const FIELD_PAD: f32 = 15.0;
     /// A labeled text field. Label to field, field to message, and an inner action's inset.
     pub const FIELD_LABEL_GAP: f32 = 7.0;
@@ -367,6 +527,15 @@ pub mod size {
     pub const WINDOW_CORNER_GAP: f32 = 12.0;
     /// A disabled text button's opacity, or the alpha of a disabled primary or danger fill.
     pub const DISABLED_OPACITY: f32 = 0.4;
+    pub const SETTINGS_PILL_MIN_W: f32 = 240.0;
+    /// previous and Next glyphs: the docked player, the bar, the mini player and the large mini player.
+    pub const DOCK_SKIP: f32 = 32.0;
+    pub const BAR_SKIP: f32 = system_pt(17.5);
+    pub const MINI_SKIP: f32 = 20.0;
+    pub const MINI_SKIP_LARGE: f32 = 26.0;
+    pub const ICON_DISABLED: f32 = 0.3;
+    /// a section that does nothing while its switch is off, like the Equalizer's controls.
+    pub const SECTION_OFF_OPACITY: f32 = 0.45;
     /// The sheet dialog's width and maximum height, and its info rows' art, label column, padding
     /// and section gap.
     pub const SHEET_W: f32 = 560.0;
@@ -384,8 +553,27 @@ pub mod size {
     pub const SHEET_COVER_OVERLAP: f32 = 120.0;
     pub const SHEET_COVER_FOCUS_Y: f32 = 0.22;
     pub const SHEET_COVER_FADE_FROM: f32 = 0.45;
+    /// the sheet with Apple's picture of the artist on top, square across it: where the text starts over it, as a share
+    /// of the sheet's width.
+    pub const SHEET_PORTRAIT_TEXT_TOP: f32 = 0.69;
     pub const SHEET_SECTION_GAP: f32 = 22.0;
     pub const SHEET_LABEL_GAP: f32 = 8.0;
+    /// the Keyboard Shortcuts list: a row's text to its keys, alternative keys apart, a group's head over its rows,
+    /// the In Other Apps title over its groups and that part below the app's own, and the media keys' glyphs, whose
+    /// fill icons sit in a box larger than their ink, to match the Mac's symbols at `shortcutGlyphScale`.
+    pub const SHORTCUT_ROW_GAP: f32 = 16.0;
+    pub const SHORTCUT_KEY_GAP: f32 = 10.0;
+    pub const SHORTCUT_HEAD_GAP: f32 = 4.0;
+    pub const SHORTCUT_TITLE_GAP: f32 = 16.0;
+    pub const SHORTCUT_PART_GAP: f32 = 40.0;
+    pub const SHORTCUT_MEDIA_ICON: f32 = 16.0;
+    /// a shortcut field: its width, its clear mark's inset and the room the text leaves for it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const KEY_FIELD_W: f32 = 140.0;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const KEY_CLEAR_INSET: f32 = 8.0;
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const KEY_CLEAR_ROOM: f32 = 26.0;
     pub const IMPORT_STATUS_GAP: f32 = 8.0;
     pub const IMPORT_TOOLS_GAP: f32 = 12.0;
     pub const IMPORT_ROW_GAP: f32 = 12.0;
@@ -445,17 +633,43 @@ pub mod size {
     /// `--marquee-fade`, `--marquee-gap`.
     pub const MARQUEE_FADE: f32 = 18.0;
     pub const MARQUEE_GAP: f32 = 48.0;
+    /// `--marquee-roll-fade`: a rolling line's leading fade, as wide as the gap, so the copy leaving is faded out by the time the next one rests.
+    pub const MARQUEE_ROLL_FADE: f32 = MARQUEE_GAP;
     /// `--sidebar-cover`, `--sidebar-cover-r`.
     pub const SIDEBAR_COVER: f32 = 22.0;
     pub const SIDEBAR_COVER_R: f32 = 5.0;
     /// `--sidebar-cover-glyph`: the play or pause glyph over a sidebar playlist cover.
     pub const SIDEBAR_COVER_GLYPH: f32 = 12.0;
+    /// icon sizes named as the Mac's symbol sizes for the same place, in this icon set's own boxes.
+    pub const POPUP_GLYPH: f32 = 14.0;
+    pub const ACCENT_CHECK_GLYPH: f32 = 13.0;
+    pub const SECTION_CHEVRON_GLYPH: f32 = 19.0;
+    pub const SETTINGS_CHEVRON_GLYPH: f32 = 16.0;
+    pub const ROW_CHEVRON_GLYPH: f32 = 12.0;
+    pub const ALBUM_ARTIST_CHEVRON_GLYPH: f32 = 21.0;
+    pub const HI_RES_GLYPH: f32 = 16.0;
+    pub const DISC_GLYPH: f32 = 18.0;
+    pub const QUALITY_SYNC_GLYPH: f32 = 10.0;
+    pub const ROW_PLAY_GLYPH: f32 = 16.0;
+    pub const OFFLINE_GLYPH: f32 = 20.0;
+    pub const SMART_HEAD_GLYPH: f32 = 16.0;
+    pub const SMART_WARNING_GLYPH: f32 = 15.0;
+    pub const SMART_HINT_GLYPH: f32 = 15.0;
+    pub const SMART_NOTE_GLYPH: f32 = 14.0;
+    pub const SMART_PILL_GLYPH: f32 = 13.0;
+    pub const SMART_PILL_CARET_GLYPH: f32 = 11.0;
+    pub const INFO_SMART_GLYPH: f32 = 13.0;
+    pub const SPOTIFY_CONNECTED_GLYPH: f32 = 20.0;
     /// `--search-clear`, `--search-clear-lg`, `--search-clear-sm`: the clear button at the end of a search field with text (toolbar fields, the Search page's field, find fields in menus and filters).
     pub const SEARCH_CLEAR: f32 = 16.0;
     /// `--settings-section-gap`: between the Settings sections.
     pub const SETTINGS_SECTION_GAP: f32 = 30.0;
+    pub const SETTINGS_BUTTONS_GAP: f32 = 10.0;
+    pub const SETTINGS_CARD_R: f32 = 14.0;
     /// `--settings-text-min`: the least a Settings row's text keeps beside its control; narrower, the control goes under the text.
     pub const SETTINGS_TEXT_MIN: f32 = 240.0;
+    /// a Settings row's label and hint lines, as the system font's own line height.
+    pub const SETTINGS_TEXT_LINE: f32 = 1.2;
     pub const SEARCH_CLEAR_LG: f32 = 20.0;
     pub const SEARCH_CLEAR_SM: f32 = 14.0;
     /// `--sidebar-heading-top`, `--sidebar-heading-pad-y`: the room above a sidebar heading, and the padding above and below its text (where a foldable one's hover fill reaches).
@@ -466,7 +680,7 @@ pub mod size {
     /// an accent preset's round swatch in Settings.
     pub const ACCENT_SWATCH: f32 = 26.0;
     /// `--sidebar-active-weight`.
-    pub const SIDEBAR_ACTIVE_WEIGHT: gpui::FontWeight = gpui::FontWeight::SEMIBOLD;
+    pub const SIDEBAR_ACTIVE_WEIGHT: FontWeight = STRONG_WEIGHT;
     pub const DOCK_W: f32 = 437.0;
     pub const DOCK_MIN_W: f32 = 340.0;
     pub const DOCK_MAX_W: f32 = 640.0;
@@ -481,7 +695,7 @@ pub mod size {
     pub const FLOAT_CHIP_LINE: f32 = 1.2;
     pub const FLOAT_SATURATION: f32 = 1.6;
     pub const MENU_BLUR: f32 = FLOAT_BLUR;
-    pub const MENU_SATURATION: f32 = 1.8;
+    pub const MENU_SATURATION: f32 = 1.9;
     /// `--bar-blur`.
     pub const BAR_BLUR: f32 = 44.0;
     pub const BAR_SATURATION: f32 = 1.6;
@@ -568,9 +782,9 @@ pub mod size {
     pub const BAR_GLOW_DRIFT_RATE: f32 = 30.0;
     pub const BAR_GLOW_DRIFT_STEPS: u32 = 72;
     pub const BAR_UNDER_BLUR: f32 = 10.0;
-    pub const BAR_UNDER_BLUR_UNDER: f32 = R_LG;
+    /// `--bar-under-blur-under`: how far the strip reaches up behind the bar, to its middle, where its round ends are widest.
+    pub const BAR_UNDER_BLUR_UNDER: f32 = BAR_R;
     pub const BAR_UNDER_BLUR_FADE: f32 = 8.0;
-    pub const BAR_UNDER_BLUR_SPILL: f32 = 28.0;
     pub const MINI_W: f32 = 366.0;
     pub const MINI_H: f32 = 100.0;
     pub const MINI_LARGE: f32 = 366.0; // the large one is a square.
@@ -605,6 +819,8 @@ pub mod size {
     pub const SCRUB_LINE_HOVER: f32 = 7.0;
     pub const SCRUB_SLOT: f32 = 14.0;
     pub const SCRUB_CHIP_EDGE: f32 = 46.0;
+    /// `--live-line`: a station's line where a song's progress would be, the player's ink at this opacity.
+    pub const LIVE_LINE: f32 = 0.3;
     /// A pressed small control's opacity, play and skip's scale when hovered and pressed, and an
     /// icon button's opacity at rest.
     pub const PRESS_DIM: f32 = 0.7;
@@ -621,6 +837,9 @@ pub mod size {
     /// `--expanded-panel-top`, `--expanded-edge`.
     pub const EXPANDED_PANEL_TOP: f32 = 88.0;
     pub const EXPANDED_EDGE: f32 = 24.0;
+    /// the full screen player's place in a narrow window, over lyrics or the queue.
+    pub const STACKED_X: f32 = 26.0;
+    pub const STACKED_TOP: f32 = 60.0;
     /// `--lyric-expanded`: a share of the width, clamped; plain lyrics are `LYRIC_PLAIN_SCALE` of it.
     pub const LYRIC_EXPANDED_SHARE: f32 = 0.027;
     pub const LYRIC_EXPANDED_MIN: f32 = 28.0;
@@ -630,12 +849,31 @@ pub mod size {
     pub const LYRIC_WORD_LIFT: f32 = 0.09;
     /// `--lyrics-credit-scale`, `--lyrics-credit-opacity`.
     pub const LYRICS_CREDIT_SCALE: f32 = 0.5;
+    pub const LYRICS_CREDIT_LINE: f32 = 1.35;
     pub const LYRICS_CREDIT_OPACITY: f32 = 0.6;
+    /// `--cover-tall-ratio`: the full screen cover's height over its width with a tall loop video.
+    pub const COVER_TALL_RATIO: f32 = 4.0 / 3.0;
+    /// how far the cover has grown, as a share, once the tall loop has fully taken over from the square one.
+    pub const COVER_FADE_SHARE: f32 = 0.85;
+    /// a tall loop matching at less than this scale is cut from the square one, which then fills the growing cover.
+    pub const COVER_FIT_WHOLE: f32 = 0.9;
+    /// how far ahead of the loop it takes over from the other shape starts, in seconds.
+    pub const COVER_JOIN_LEAD: f64 = 0.15;
     /// `--cover-paused-scale`.
     pub const COVER_PAUSED_SCALE: f32 = 0.73;
     pub const ICON_REST: f32 = 0.88;
     /// How much smaller the switch is inside a menu row.
     pub const SWITCH_COMPACT: f32 = 0.86;
+    /// `--switch-*`: the system switch. held, the knob turns into a glass lens of `LENS` size over the track.
+    pub const SWITCH_W: f32 = system_pt(54.0);
+    pub const SWITCH_H: f32 = system_pt(24.0);
+    pub const SWITCH_KNOB_W: f32 = system_pt(32.0);
+    pub const SWITCH_KNOB_H: f32 = system_pt(20.0);
+    pub const SWITCH_INSET: f32 = system_pt(2.0);
+    pub const SWITCH_LENS_W: f32 = system_pt(50.0);
+    pub const SWITCH_LENS_H: f32 = system_pt(31.0);
+    /// a disabled switch's track shows at this opacity, its knob whole.
+    pub const SWITCH_DISABLED: f32 = 0.5;
     /// Shuffle and repeat's opacity while off, and the player switcher's unselected segments.
     pub const MODE_REST: f32 = 0.62;
     /// A disabled mode button, like Shuffle during a station.
@@ -658,6 +896,7 @@ pub mod size {
     pub const ARTIST_HEAD_TITLE_GAP: f32 = 16.0;
     pub const ARTIST_COLUMNS_GAP: f32 = 44.0;
     pub const ARTIST_COLUMNS_STACK_GAP: f32 = 24.0;
+    pub const ARTIST_TOP_ROWS: usize = 6;
     pub const PAGE_GLOW_SATURATION: f32 = 1.2;
     pub const PAGE_GLOW_STEP: f32 = 0.02;
     pub const PAGE_GLOW_CELLS: u32 = 8;
@@ -665,6 +904,10 @@ pub mod size {
     pub const PAGE_TONE_FLOOR_L: f32 = 0.18;
     pub const PAGE_TONE_STEP: f32 = 0.01;
     pub const PAGE_TONE_CONTRAST: f32 = 4.5;
+    /// a page in a picture's own color keeps it, and its dim inks brighten to `PAGE_TONE_CONTRAST` over the page and to
+    /// this over glass, at most to `PAGE_INK_BRIGHTEST`.
+    pub const PAGE_PILL_CONTRAST: f32 = 3.0;
+    pub const PAGE_INK_BRIGHTEST: f32 = 0.96;
     pub const PAGE_GLASS_LIGHT: f32 = 0.12;
     pub const GAMUT_FIT_MIN_C: f32 = 0.02;
     pub const GAMUT_FIT_STEP: f32 = 0.005;
@@ -674,6 +917,10 @@ pub mod size {
     pub const PAGE_LIFT_C: f32 = 1.08;
     pub const PAGE_GLASS_L: f32 = 0.1;
     pub const PAGE_GLASS_TINT: f32 = 0.38;
+    /// `--page-glass-white`, `--page-glass-saturation`: a toned page's glass as the Mac's system glass draws it, its
+    /// own white over the page, the tint over that, and the page under it not saturated.
+    pub const PAGE_GLASS_WHITE: f32 = 0.082;
+    pub const PAGE_GLASS_SATURATION: f32 = 1.0;
     pub const PAGE_INK_T3: (f32, f32, f32) = (0.78, 0.7, 0.05);
     pub const PAGE_INK_T2: (f32, f32, f32) = (0.86, 0.6, 0.045);
     pub const PAGE_INK_LINE: (f32, f32, f32) = (0.86, 0.6, 0.13);
@@ -688,6 +935,26 @@ pub mod size {
     pub const PAGE_TINT_MID: f32 = 0.34;
     pub const PAGE_TINT_MID_AT: f32 = 0.62;
     pub const HERO_GLOW_OPACITY: f32 = 0.6;
+    /// the blur's deviation as a share of the card's height.
+    pub const HERO_GLOW_BLUR: f32 = 0.17;
+    pub const HERO_GLOW_SATURATION: f32 = 1.3;
+    /// the art under the blur fills a box this much larger than the card, centered.
+    pub const HERO_GLOW_OVERSIZE: f32 = 1.4;
+    /// Discover's featured cards: their picture's height and the gap between two.
+    pub const FEATURE_H: f32 = 284.0;
+    pub const FEATURE_GAP: f32 = 13.0;
+    /// the Radio page's On Air card: the station's picture, its padding and line gap, the live dot, and how far the
+    /// picture's tint is darkened under the glow.
+    pub const STATION_HERO_ART: f32 = 186.0;
+    pub const STATION_HERO_PAD: f32 = 32.0;
+    pub const STATION_HERO_LINE_GAP: f32 = 6.0;
+    pub const STATION_HERO_TITLE: f32 = display_text(32.0);
+    pub const STATION_LIVE_DOT: f32 = 7.0;
+    pub const STATION_HERO_SHADE: f32 = 0.55;
+    /// a group's heading in the station list: its icon and the room above and below it.
+    pub const STATION_GROUP_ICON: f32 = 24.0;
+    pub const STATION_GROUP_TOP: f32 = 18.0;
+    pub const STATION_GROUP_BOTTOM: f32 = 6.0;
     pub const PAGE_GLOW_OPACITY: f32 = 0.72;
     pub const PLAYER_GLOW_OPACITY: f32 = 0.55;
     /// The brightness multiplier applied in the page and player glows.
@@ -705,15 +972,78 @@ pub mod size {
     pub const DUET_LIGHT_REACH: f32 = 0.55;
     pub const DUET_LIGHT_FAR: f32 = 0.35;
     pub const DUET_LIGHT_PLAIN: f32 = 0.32;
-    pub const EDGE_BLUR: f32 = 24.0;
-    pub const EDGE_SATURATION: f32 = 1.4;
-    /// The lower part of the top edge that fades out.
-    pub const EDGE_FADE: f32 = 0.45;
-    /// A slight page-color dimming so controls read over the blur.
-    pub const EDGE_TINT: f32 = 0.62;
+    /// the soft edge under the top bar: the page's backdrop shown again over what scrolls under
+    /// the bar, this opaque at the window's top, thinning linearly to nothing at its foot.
+    pub const SCROLL_EDGE_OPACITY: f32 = 0.85;
+    /// how far the soft edge reaches past the top bar's foot.
+    pub const SCROLL_EDGE_REACH: f32 = 10.0;
+    /// a slight blur of what's right under the bar, fading out by `SCROLL_EDGE_BLUR_REACH` below the window's top.
+    pub const SCROLL_EDGE_BLUR: f32 = 3.0;
+    pub const SCROLL_EDGE_BLUR_REACH: f32 = 24.0;
+    /// the artist banner's art: across the page from the window's top, this tall per width, filled from its center.
+    pub const APPLE_BANNER_ASPECT: f32 = 1.0 / 2.0;
+    /// the cells a banner's light is read in: all of them, those beside the sidebar and those under the window buttons.
+    pub const APPLE_LIGHT_COLUMNS: u32 = 8;
+    pub const APPLE_LIGHT_ROWS: u32 = 4;
+    pub const APPLE_LIGHT_SIDE: u32 = 2;
+    pub const APPLE_LIGHT_TOP: u32 = 2;
+    /// the banner's header, where its title and buttons sit, grows by this share of the page width over `HEAD_BASE`.
+    pub const APPLE_BANNER_HEAD_SHARE: f32 = 11.0 / 32.0;
+    pub const APPLE_BANNER_HEAD_BASE: f32 = system_pt(219.0);
+    /// Apple's art fades evenly into the color under it from `FADE_FROM` to `FADE_TO` of its height, its last row
+    /// stretched down past its foot to there. nothing darkens it.
+    pub const APPLE_BANNER_FADE_FROM: f32 = 0.5;
+    pub const APPLE_BANNER_FADE_TO: f32 = 1.3;
+    /// the blur at its foot, from none at `FROM` to full at `FULL`, shares of its height.
+    pub const APPLE_BANNER_FOOT_BLUR: f32 = 36.0;
+    pub const APPLE_BANNER_FOOT_BLUR_FROM: f32 = 0.8;
+    pub const APPLE_BANNER_FOOT_BLUR_FULL: f32 = 1.15;
+    /// how many stacked blurs a live one is made of.
+    pub const APPLE_BANNER_FOOT_BLUR_STEPS: usize = 2;
+    pub const APPLE_BANNER_CONTENT_BOTTOM: f32 = 40.0;
+    pub const APPLE_LOGO_MAX_W: f32 = 420.0;
+    pub const APPLE_LOGO_MAX_H: f32 = 120.0;
+    /// the logo keeps its own color only with this contrast over the banner's lower part and the page.
+    pub const APPLE_LOGO_CONTRAST_MIN: f32 = 3.0;
+    pub const APPLE_LOGO_SAMPLE_FROM: f32 = 0.55;
+    /// the banner moves at this share of the scroll.
+    pub const APPLE_BANNER_PARALLAX: f32 = 0.5;
+    /// the banner blurs and fades into the page color while these shares of its art's height scroll by.
+    pub const APPLE_COLLAPSE_FROM: f32 = 0.28;
+    pub const APPLE_COLLAPSE_TO: f32 = 0.6;
+    pub const APPLE_COLLAPSE_BLUR: f32 = 40.0;
+    /// a motion frame is letterboxed when rows and columns this share dark (at most `APPLE_BAR_INK`) frame its art,
+    /// the widest at least `APPLE_BAR_LEAST` of the side, read at `APPLE_BAR_SAMPLE` a side.
+    pub const APPLE_BAR_INK: u8 = 8;
+    pub const APPLE_BAR_SHARE: f32 = 0.98;
+    pub const APPLE_BAR_LEAST: f32 = 0.05;
+    pub const APPLE_BAR_SAMPLE: u32 = 384;
+    /// a letterboxed band's foot reaches this share of the title's height into the title.
+    pub const APPLE_BAND_TITLE_REACH: f32 = 0.22;
+    /// the side player's video: shade from top to bottom, faded out from `MOTION_FADE_FROM` down.
+    pub const MOTION_SHADE_TOP: f32 = 0.0;
+    pub const MOTION_SHADE: f32 = 0.0;
+    pub const MOTION_FADE_FROM: f32 = 0.75;
+    /// art is asked for at sizes rounded up to this many pixels, so a resize asks again only now and then.
+    pub const APPLE_ART_SIZE_STEP: f32 = 64.0;
+    /// how many of Home's artists keep their banners and top songs ready.
+    pub const ARTIST_PREFETCH_HOME: usize = 8;
+    /// seconds Home rests before its prefetch, and the pointer rests on an artist card before its own.
+    pub const HOME_PREFETCH_WAIT: f32 = 1.5;
+    pub const HOVER_PREFETCH_WAIT: f32 = 0.15;
+    /// `--banner-wait`, `--search-prefetch-wait`: an artist page nothing is known of waits this long for Apple's
+    /// answer before it draws without it, and search results are looked up once typing has stopped this long.
+    pub const BANNER_WAIT: f32 = 0.4;
+    pub const SEARCH_PREFETCH_WAIT: f32 = 0.3;
     pub const PANEL_GAP: f32 = 6.0;
     pub const SIDEBAR_ROW_INSET: f32 = 12.0;
     pub const WINDOW_MIN_W: f32 = 620.0;
+    /// page widths in tokens where layouts change. the Mac's `pageBreaks` lists the same widths.
+    pub const BREAK_STACK: f32 = 620.0;
+    pub const BREAK_FORM: f32 = 720.0;
+    pub const BREAK_COMPACT: f32 = 760.0;
+    pub const BREAK_WIDE: f32 = 900.0;
+    pub const BREAK_FULL: f32 = 1000.0;
     pub const WINDOW_MIN_H: f32 = 480.0;
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub const WINDOW_RADIUS: f32 = 16.0;
@@ -733,8 +1063,27 @@ pub mod size {
     pub const FRAME_GRIP_INSIDE: f32 = 4.0;
     /// How far a corner grip extends past the edge grips, so corners are easier to catch.
     pub const FRAME_GRIP_CORNER: f32 = 10.0;
+    /// `--bar-w`: the bottom bar's widest, narrower pages keep `PANEL_GAP` at its sides.
     pub const BAR_W: f32 = 1010.0;
-    pub const BAR_H: f32 = 62.0;
+    /// `--bar-h`: the bottom bar's height, a capsule (`--bar-r`). `--bar-inset` from the window's bottom edge is `Theme::bar_inset`.
+    pub const BAR_H: f32 = system_pt(54.0);
+    pub const BAR_R: f32 = BAR_H / 2.0;
+    /// `--bar-pad`: inside the bar's ends and between its three groups, `--bar-info-pad` around the artwork and title.
+    pub const BAR_PAD: f32 = system_pt(9.0);
+    pub const BAR_INFO_PAD: f32 = system_pt(8.0);
+    /// `--bar-transport-box`, `--bar-play-box`: previous, next, shuffle and repeat, and play, side by side with no gap.
+    pub const BAR_TRANSPORT_BOX: f32 = system_pt(28.0);
+    pub const BAR_PLAY_BOX: f32 = system_pt(36.0);
+    /// `--bar-play`, `--bar-mode`: the play and the shuffle and repeat sizes (`BAR_SKIP` for previous and next).
+    pub const BAR_PLAY: f32 = system_pt(22.5);
+    pub const BAR_MODE: f32 = system_pt(14.0);
+    /// `--bar-icon-box`, `--bar-icon`, `--bar-icon-gap`: the bar's other buttons and the space between them.
+    pub const BAR_ICON_BOX: f32 = system_pt(36.0);
+    pub const BAR_ICON: f32 = system_pt(15.0);
+    pub const BAR_ICON_GAP: f32 = system_pt(1.0);
+    /// `--bar-group-gap`: between the right group's clusters, 9 pt with the icon gap on each side.
+    pub const BAR_GROUP_GAP: f32 = system_pt(7.0);
+    pub const BAR_TITLE_WEIGHT: FontWeight = STRONG_WEIGHT;
     /// The player chip over the bar, centered above the play controls. Its maximum width and gap.
     pub const CHIP_ABOVE_MAX_W: f32 = 360.0;
     pub const CHIP_ABOVE_GAP: f32 = 10.0;
@@ -744,24 +1093,29 @@ pub mod size {
     pub const SCROLL_ARROW_W: f32 = 34.0;
     pub const SCROLL_ARROW_H: f32 = 62.0;
     pub const SCROLL_ARROW_GLYPH: f32 = 31.0;
-    /// `--segmented-*`: `GLASS` is the larger page size, a full pill.
-    pub const SEGMENTED_H: f32 = 28.0;
-    pub const SEGMENTED_R: f32 = R_XS;
-    pub const SEGMENTED_GLASS_H: f32 = 32.0;
-    pub const SEGMENTED_PAD_X: f32 = 15.0;
-    pub const SEGMENTED_DIVIDER_W: f32 = 1.0;
-    pub const SEGMENTED_DIVIDER_INSET: f32 = 6.0;
+    /// `--segmented-*`: the system segmented control, every segment as wide as the widest. `GLASS` is the larger
+    /// page size, a full pill.
+    pub const SEGMENTED_H: f32 = system_pt(24.0);
+    pub const SEGMENTED_R: f32 = system_pt(6.0);
+    pub const SEGMENTED_GLASS_H: f32 = system_pt(28.0);
+    pub const SEGMENTED_PAD_X: f32 = system_pt(12.0);
+    pub const SEGMENTED_GLASS_PAD_X: f32 = system_pt(14.0);
+    pub const SEGMENTED_DIVIDER_W: f32 = system_pt(1.0);
+    pub const SEGMENTED_DIVIDER_INSET: f32 = system_pt(5.0);
     pub const ICON_W: f32 = 38.0;
     pub const ICON_BUTTON_H: f32 = 34.0;
     pub const ICON_BUTTON_GLYPH: f32 = 20.0;
-    /// `--bar-art`, `--bar-art-inset`, `--bar-line-gap`.
-    pub const BAR_ART: f32 = 38.0;
-    pub const BAR_ART_INSET: f32 = 11.0;
-    pub const BAR_LINE_GAP: f32 = 5.0;
+    /// a Mac symbol size as the icon box that draws a glyph as large: `ICON_BUTTON_GLYPH` against the Mac icon button's 17.
+    pub const SYMBOL_TO_ICON: f32 = ICON_BUTTON_GLYPH / 17.0;
+    pub const BAR_ART: f32 = system_pt(34.0);
+    pub const BAR_ART_R: f32 = system_pt(5.0);
+    pub const BAR_ART_TOP: f32 = system_pt(10.0);
+    pub const BAR_ART_LEAD: f32 = BAR_PAD + BAR_INFO_PAD;
+    pub const BAR_LINE_GAP: f32 = system_pt(3.5);
     /// `--bar-art-grow`, `--bar-art-expand`.
     pub const BAR_ART_EXPAND: f32 = 22.0;
     pub const BAR_ART_GROW: f32 = 1.08;
-    pub const BAR_SCRUB_REST: f32 = 2.0;
+    pub const BAR_SCRUB_REST: f32 = system_pt(2.0);
     pub const BAR_SCRUB_HOVER: f32 = 5.0;
     pub const BAR_SCRUB_RISE: f32 = 6.0;
     pub const BAR_SCRUB_REACH: f32 = 8.0;
@@ -774,6 +1128,9 @@ pub mod size {
     /// `--active-fill-pad`: twice this at the sides.
     pub const ACTIVE_FILL_PAD: f32 = 3.0;
     pub const ACTION_W: f32 = 41.0;
+    pub const SONG_ACTIONS_PAD: f32 = 12.0;
+    /// a compact song row's length to its actions, with the row's gap.
+    pub const ROW_TIME_GAP: f32 = 4.0;
     pub const ROW_H: f32 = 78.0;
     /// song table number columns: Time and Plays, right-aligned with `NUM_CELL_PAD` after them; the song name ends with `NAME_CELL_PAD`, other cells with `CELL_PAD`.
     pub const TIME_COL_W: f32 = 78.0;
@@ -824,15 +1181,20 @@ pub mod size {
     pub const NARROW_TILE_GAP: f32 = 14.0;
     pub const NARROW_GRID_CARD: f32 = 150.0;
     pub const NARROW_SECTION_GAP: f32 = 30.0;
-    pub const NARROW_TEXT_SECTION: f32 = 20.0;
-    pub const NARROW_TEXT_TITLE: f32 = 30.0;
+    pub const NARROW_TEXT_SECTION: f32 = text_style(16.0);
+    pub const NARROW_TEXT_TITLE: f32 = text_style(22.0);
+    pub const NARROW_TEXT_HERO: f32 = text_style(35.0);
     pub const NARROW_HERO_ART: f32 = 180.0;
     /// Compact two-line rows, such as album tracks and genre rows.
     pub const MINI_ROW_H: f32 = 65.0;
+    /// room before a compact row's art, and between its art, text and actions.
+    pub const MINI_ROW_LEAD: f32 = 5.0;
+    pub const MINI_ROW_GAP: f32 = 12.0;
     pub const HEAD_META_GAP: f32 = 14.0;
-    pub const HEAD_ACTIONS_GAP: f32 = 28.0;
+    /// a list page's head to its action pills, and the pills to its list (`headActionsGap`, `sectionGap`).
+    pub const HEAD_ACTIONS_GAP: f32 = SECTION_GAP + 6.0;
     pub const ACTION_ROW_GAP: f32 = 8.0;
-    pub const ACTIONS_LIST_GAP: f32 = 32.0;
+    pub const ACTIONS_LIST_GAP: f32 = SECTION_GAP;
     pub const WIDE_ROW_MIN_W: f32 = 225.0;
     pub const WIDE_ROW_ROWS: usize = 3;
     pub const WIDE_ROW_H: f32 = 64.0;
@@ -857,7 +1219,6 @@ pub mod size {
     pub const GENRE_FAN: [FanCard; 3] = [FanCard { x: 0.0, y: 0.0, deg: 10.0 }, FanCard { x: -0.30, y: 0.0, deg: -2.0 }, FanCard { x: -0.56, y: 0.0, deg: -14.0 }];
     pub const GENRE_FAN_HOVER: [FanCard; 3] = [FanCard { x: 0.0, y: -0.03, deg: 13.0 }, FanCard { x: -0.34, y: -0.02, deg: -3.0 }, FanCard { x: -0.64, y: 0.0, deg: -18.0 }];
     pub const GENRE_FAN_SINGLE: FanCard = FanCard { x: 0.0, y: 0.0, deg: 6.0 };
-    pub const GENRE_FAN_STEPS: u32 = 4;
     pub const TILE_FILL_ANGLE: f32 = 150.0;
     pub const TILE_FILL_SHADE: f32 = 0.7;
     pub const TILE_INK_L: f32 = 0.86;
@@ -870,6 +1231,8 @@ pub mod size {
     pub const ALBUM_ARTIST_GAP: f32 = 14.0;
     pub const ALBUM_META_GAP: f32 = 12.0;
     pub const ALBUM_SECTION_GAP: f32 = 32.0;
+    pub const ALBUM_FOOTER_TOP: f32 = 20.0;
+    pub const ALBUM_FOOTER_LINE_GAP: f32 = 4.0;
     /// `--countdown-*`; `PAD_X` once it says "Out now".
     pub const COUNTDOWN_R: f32 = R_FLOAT;
     pub const COUNTDOWN_GAP: f32 = 20.0;
@@ -897,6 +1260,8 @@ pub mod size {
     pub const ART_GLYPH: f32 = 0.406;
     /// `--card-text-gap`.
     pub const CARD_TEXT_GAP: f32 = 10.0;
+    /// most lines of the artist line under a mix or station tile.
+    pub const TILE_LINES: u32 = 2;
     /// `--station-*`: shares of the tile's width, except `STATION_FACE_HOVER` (a scale), `STATION_SHADE` (the tint's
     /// share at the bottom of the shade) and the `*_SHADE_END` stops (shares of the height).
     pub const STATION_PAD: f32 = 0.057;
@@ -929,6 +1294,8 @@ pub mod size {
     pub const SHADOW_ART: (u32, f32, f32, f32) = (0x000000b3, 20.0, 48.0, -20.0);
     /// The floating panel shadow as (color, y offset, blur, spread).
     pub const SHADOW_FLOAT: (u32, f32, f32, f32) = (0x000000b3, 18.0, 50.0, -14.0);
+    /// `--shadow-menu`: the system menu's shadow, its blur the gaussian's deviation.
+    pub const SHADOW_MENU: (u32, f32, f32, f32) = (0x0000003d, system_pt(10.0), system_pt(16.97), 0.0);
 
     /// One card of a fan.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1157,6 +1524,13 @@ pub mod motion {
     /// `--toggle-fade`.
     pub const TOGGLE_FADE: f32 = 0.2;
     pub const MENU_HOLD: f32 = 0.4;
+    /// a pointed row's submenu opens this long after the row lights.
+    pub const SUBMENU_OPEN_DELAY: f32 = 0.2;
+    /// the pointer heading into a submenu keeps its row lit at most this long from the heading's start, this long from
+    /// the last new row it crossed, or resting on another row this long.
+    pub const SUBMENU_AIM_CHECK: f32 = 0.5;
+    pub const SUBMENU_AIM_GIVE_UP: f32 = 1.0;
+    pub const SUBMENU_AIM_REST: f32 = 0.4;
     /// `--lyric-move`, `--lyric-ease`, `--lyric-stagger`.
     pub const LYRIC_MOVE: f32 = 0.62;
     pub const DUET_LIGHT_MOVE: f32 = 0.9;
@@ -1209,8 +1583,23 @@ pub mod motion {
     pub const DRAG_SLIDE: f32 = 0.17;
     pub const DRAG_READ_WAIT: f32 = 0.4;
     pub const TINT_FADE: f32 = 0.32;
+    /// `--banner-arrive`: a banner answering after the page is drawn: the photo header fades out, the banner header
+    /// fades in and the page below moves down to it, on `EASE_OUT`.
+    pub const BANNER_ARRIVE: f32 = 0.32;
     /// Art fading in over its placeholder.
     pub const ART_FADE: f32 = 0.18;
+    /// a motion video fading in over its picture.
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    pub const MOTION_REVEAL: f32 = 0.6;
+    /// how far ahead of the picture on screen a new size of a motion video opens, in seconds.
+    pub const MOTION_SWAP_LEAD: f32 = 0.4;
+    /// art on screen is asked for at a new size once the size has held this long, in seconds.
+    pub const APPLE_ART_SETTLE: f32 = 0.3;
+    /// the side player's cover holds this long after the video's first picture, then the video dissolves in over it.
+    pub const MOTION_HANDOFF_WAIT: f32 = 1.4;
+    pub const MOTION_HANDOFF_FADE: f32 = 1.2;
+    /// seconds motion art stays still after the system stops running hot.
+    pub const HEAT_HOLD: f32 = 30.0;
     /// `--panel-slide`: the sidebar, side player and bar sliding in and out while the page resizes with them.
     pub const PANEL_SLIDE: f32 = 0.3;
     pub const PILL_SLIDE: f32 = 0.5;
@@ -1224,6 +1613,16 @@ pub mod motion {
     /// `--song-fade`: the player's artwork and title cross-fading on a song change.
     pub const SONG_FADE: f32 = 0.25;
     pub const VIEW_FADE: f32 = 0.26;
+    /// `--switch-spring`, `--switch-bounce`: the system switch's knob and fill moving to the new state, and the lens
+    /// shrinking back into the knob as it goes.
+    pub const SWITCH_SPRING: f32 = 0.47;
+    pub const SWITCH_BOUNCE: f32 = 0.29;
+    /// `--switch-lens-in`: the knob turning into the lens when held, and back when let go where it is, on `EASE_IN_OUT`.
+    pub const SWITCH_LENS_IN: f32 = 0.2;
+    /// `--switch-stretch`, `--switch-stretch-bounce`: a held lens widens (and flattens as much) by this share per
+    /// travel per second of its speed, following it on a loose spring of `SWITCH_SPRING`.
+    pub const SWITCH_STRETCH: f32 = 0.0025;
+    pub const SWITCH_STRETCH_BOUNCE: f32 = 0.7;
     pub const SWITCH_DIP: f32 = 0.96;
     pub const SWITCH_DIP_IN: f32 = 0.09;
     pub const SWITCH_DIP_BACK: f32 = 0.24;
@@ -1275,17 +1674,24 @@ pub mod motion {
         })
     }
 
+    /// 0 to 1 with no slope at either end, for `x` from 0 to 1.
+    pub fn smoothstep(x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
+
+    /// fast, then settling: the cubic ease-out, for `x` from 0 to 1.
+    pub fn ease_out_cubic(x: f32) -> f32 {
+        1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+    }
+
     /// how far letter `letter` of a held last word is raised, as a share of the type size, `t` seconds after the word
     /// started in a hold of `held` seconds; at rest at both ends.
     pub fn lyric_wave(letter: usize, t: f32, held: f32) -> f32 {
         if reduced() || t <= 0.0 || t >= held {
             return 0.0;
         }
-        let smooth = |x: f32| {
-            let x = x.clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
-        };
-        let envelope = smooth(t / LYRIC_WAVE_IN) * smooth((held - t) / LYRIC_WAVE_OUT);
+        let envelope = smoothstep(t / LYRIC_WAVE_IN) * smoothstep((held - t) / LYRIC_WAVE_OUT);
         let cycle = t / LYRIC_WAVE_PERIOD - letter as f32 * LYRIC_WAVE_PHASE;
         LYRIC_WAVE_HEIGHT * envelope * (0.5 - 0.5 * (std::f32::consts::TAU * cycle).cos())
     }
@@ -1368,6 +1774,8 @@ pub struct Theme {
     pub covered: bool,
     pub dim_chrome: bool,
     pub ink: Option<crate::page_tone::PageInk>,
+    /// how much of a bright banner is under the top bar, 0 to 1: its glass goes dark with it.
+    pub over_bright: f32,
 }
 
 const ON_ACCENT_DARK: u32 = 0x0b1220;
@@ -1375,7 +1783,7 @@ const ON_ACCENT_DARK: u32 = 0x0b1220;
 impl Theme {
     pub fn new(accent_rgb: u32, zoom: f32, translucent: bool) -> Self {
         let accent = Srgb::hex(accent_rgb);
-        Self { zoom, accent, on_accent: Self::contrast_text(accent), accent_soft: accent.mix(Srgb::hex(0xffffff), 0.55), translucent, covered: false, dim_chrome: false, ink: None }
+        Self { zoom, accent, on_accent: Self::contrast_text(accent), accent_soft: accent.mix(Srgb::hex(0xffffff), 0.55), translucent, covered: false, dim_chrome: false, ink: None, over_bright: 0.0 }
     }
 
     /// White or the dark ink, whichever has more APCA contrast on the accent.
@@ -1489,7 +1897,7 @@ impl Theme {
     pub fn player_track(&self) -> Rgba {
         rgba(0x00000033)
     }
-    /// The player's Lyrics, Artwork and Queue switcher over the cover tint.
+    /// the system glass's fill over the player's cover tint, such as the Lyrics, Artwork and Queue switcher.
     pub fn switcher_glass(&self) -> Rgba {
         rgba(0xffffff1f)
     }
@@ -1498,6 +1906,10 @@ impl Theme {
     }
     pub fn hover(&self) -> Rgba {
         rgba(0xffffff1a)
+    }
+    /// controls' ink: the page ink's `t2` on a toned page, else `--t1`. hover still brightens to `hover_ink`.
+    pub fn control_ink(&self) -> Rgba {
+        self.ink.map_or(self.t1(), |i| i.t2)
     }
     /// What a small control's ink brightens to on hover. The tinted player uses `player_fg` instead.
     pub fn hover_ink(&self) -> Hsla {
@@ -1542,10 +1954,14 @@ impl Theme {
     }
     /// `--segmented-track`, `--segmented-divider`.
     pub fn segmented_track(&self) -> Rgba {
-        rgba(0xffffff14)
+        rgba(0xffffff13)
     }
     pub fn segmented_divider(&self) -> Rgba {
         rgba(0xffffff40)
+    }
+    /// `--segmented-off`: a disabled control's selected segment, the system's gray.
+    pub fn segmented_off(&self) -> Rgba {
+        rgba(0xffffff12)
     }
     /// `--chip-on`, `--on-chip`.
     pub fn chip_on(&self) -> Rgba {
@@ -1574,9 +1990,17 @@ impl Theme {
     pub fn float_fill(&self) -> Rgba {
         rgba(0x26262af5)
     }
-    /// `--menu-glass`: menus and popovers, a light veil so what they float over shows through the blur.
+    /// `--menu-glass`: menus and popovers, a smoky veil over the blur. with `MENU_SATURATION` it is the closest a
+    /// flat veil comes to the Mac's menu material over dark and colored backdrops.
     pub fn menu_glass(&self) -> Rgba {
-        rgba(0x5f5f6469)
+        rgba(0x323232b0)
+    }
+    /// `--menu-lit`, `--menu-lit-ink`: a menu's pointed or focused row, as the system's menus light it.
+    pub fn menu_lit(&self) -> Hsla {
+        self.accent_hsla()
+    }
+    pub fn menu_lit_ink(&self) -> Hsla {
+        self.on_accent.hsla(1.0)
     }
     pub fn dialog_glass(&self) -> Rgba {
         rgba(0x26262ae0)
@@ -1640,12 +2064,9 @@ impl Theme {
     pub fn on_art_placeholder(&self) -> Rgba {
         rgba(0xffffff14)
     }
-    /// The player switcher's selected segment and its edge.
+    /// the player switcher's selected segment.
     pub fn switcher_on(&self) -> Rgba {
         rgba(0xffffff33)
-    }
-    pub fn switcher_edge(&self) -> Rgba {
-        rgba(0xffffff38)
     }
     /// the drawer's solid color, or the docked sidebar's fill over the page and `sidebar_underlay` beneath it,
     /// so a plain page keeps the solid lift and a toned one shows through at `1 - SIDEBAR_FILL_ALPHA`.
@@ -1669,19 +2090,37 @@ impl Theme {
         let alpha = if self.translucent { SIDEBAR_WINDOW_ALPHA } else { 1.0 };
         Rgba { a: (alpha - SIDEBAR_FILL_ALPHA) / (1.0 - SIDEBAR_FILL_ALPHA), ..rgb(BG) }
     }
+    /// how much black goes over a banner as light as `light` (0 to 1) under the sidebar, so it never shows lighter there
+    /// than white does through the system's glass. 0 for a darker one.
+    pub fn sidebar_banner_shade(&self, light: f32) -> f32 {
+        let (fill, dark) = (self.sidebar_material(false), rgba(DARK_GLASS));
+        let most = dark.g * dark.a + (1.0 - dark.a);
+        let through = (1.0 - fill.a) * light;
+        if fill.g * fill.a + through <= most { 0.0 } else { 1.0 - (most - fill.g * fill.a) / through }
+    }
     pub fn sidebar_seam(&self) -> Rgba {
         rgba(0xffffff1f)
     }
     pub fn panel_gap(&self) -> Pixels {
         px(size::PANEL_GAP)
     }
+    pub fn bar_inset(&self) -> Pixels {
+        self.panel_gap()
+    }
     /// `--glass` over `--bg`, nearly opaque so scrolled rows stay unreadable behind pills.
     pub fn glass_fill(&self) -> Rgba {
         self.ink.map_or(rgba(0x27272afa), |i| i.glass_fill)
     }
+    /// how much the glass saturates what's under it.
+    pub fn glass_saturation(&self) -> f32 {
+        if self.ink.is_some() { size::PAGE_GLASS_SATURATION } else { size::GLASS_SATURATION }
+    }
     /// `--glass`, for pills that frost what passes under them.
     pub fn glass(&self) -> Rgba {
-        self.ink.map_or(Rgba { a: GLASS_ALPHA, ..rgb(0x3a3a3e) }, |i| i.glass)
+        let glass = self.ink.map_or(Rgba { a: GLASS_ALPHA, ..rgb(0x3a3a3e) }, |i| i.glass);
+        let (dark, k) = (rgba(DARK_GLASS), self.over_bright);
+        let mix = |a: f32, b: f32| a + (b - a) * k;
+        Rgba { r: mix(glass.r, dark.r), g: mix(glass.g, dark.g), b: mix(glass.b, dark.b), a: mix(glass.a, dark.a) }
     }
     /// The bar glass over the page, for renderers without backdrop blur.
     pub fn bar_fill(&self) -> Rgba {
@@ -1747,6 +2186,20 @@ mod sidebar_tests {
         let t = Theme::new(crate::color::DEFAULT_ACCENT, 1.0, false);
         let half_white = Srgb { r: 0.5, g: 0.5, b: 0.5 };
         assert!(contrast(Srgb { r: 1.0, g: 1.0, b: 1.0 }, over(t.sidebar_material(false), half_white)) >= 4.5);
+    }
+
+    #[test]
+    fn a_white_banner_shows_no_lighter_than_through_the_systems_glass() {
+        for translucent in [false, true] {
+            let t = Theme::new(crate::color::DEFAULT_ACCENT, 1.0, translucent);
+            let shown = |light: f32| {
+                let left = light * (1.0 - t.sidebar_banner_shade(light));
+                over(t.sidebar_material(false), Srgb { r: left, g: left, b: left })
+            };
+            assert!((shown(1.0).g - 0.5).abs() < 0.02, "{:?}", shown(1.0));
+            assert!(contrast(Srgb { r: 1.0, g: 1.0, b: 1.0 }, shown(1.0)) >= 3.8);
+            assert_eq!(t.sidebar_banner_shade(0.5), 0.0, "a darker banner stays as it is");
+        }
     }
 
     #[test]

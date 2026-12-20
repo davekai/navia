@@ -22,6 +22,9 @@ pub struct EditPlaylist {
     /// The values the dialog opened with, so only changed fields are sent.
     original: (String, String, bool),
     pub saving: bool,
+    /// the Spotify switch once flipped here, until then it follows what was read.
+    pub spotify_public: Option<bool>,
+    pub spotify_saving: bool,
     pub error: Option<SharedString>,
     /// the cover row, starting on the cover as it is. `None` where the image can't be changed.
     pub covers: Option<CoverRow>,
@@ -36,7 +39,10 @@ impl Shell {
         let Some(p) = self.playlists_full.iter().find(|p| p.id == id) else { return };
         let (name, description, public) = (p.name.to_string(), p.description.to_string(), p.public);
         let covers = self.core.as_ref().is_some_and(|core| core.lib.can_change_playlist_images()).then(|| CoverRow::new(Some(self.playlist_art_key(&id))));
-        self.edit_playlist = Some(EditPlaylist { id, name: name.clone(), description: description.clone(), public, original: (name, description, public), saving: false, error: None, covers });
+        if let Some(core) = self.core.as_ref() {
+            core.lib.read_spotify_public(&id, true);
+        }
+        self.edit_playlist = Some(EditPlaylist { id, name: name.clone(), description: description.clone(), public, original: (name, description, public), saving: false, spotify_public: None, spotify_saving: false, error: None, covers });
         self.focus_field(TextTarget::PlaylistName, cx);
         cx.notify();
     }
@@ -68,9 +74,10 @@ impl Shell {
     }
 
     pub fn edit_playlist_submit(&mut self, cx: &mut Context<Self>) {
+        let read = self.edit_playlist.as_ref().and_then(|d| self.core.as_ref().and_then(|core| core.lib.spotify_public(&d.id)));
         let Some(d) = self.edit_playlist.as_mut() else { return };
         let (name, description) = (d.name.trim().to_string(), d.description.trim().to_string());
-        if name.is_empty() || d.saving {
+        if name.is_empty() || d.saving || d.spotify_saving {
             return;
         }
         let details = navia_core::client::PlaylistDetails {
@@ -80,8 +87,9 @@ impl Shell {
         };
         // the image changes only when another cover than the one it has was chosen.
         let cover = d.covers.as_ref().and_then(|row| row.pick());
+        let spotify_change = d.spotify_public.zip(read).and_then(|(on, was)| (on != was).then_some(on));
         let unchanged = details == navia_core::client::PlaylistDetails::default();
-        if unchanged && cover.is_none() {
+        if unchanged && spotify_change.is_none() && cover.is_none() {
             self.close_edit_playlist(cx);
             return;
         }
@@ -94,13 +102,18 @@ impl Shell {
         if !unchanged {
             d.saving = true;
             d.error = None;
-            lib.update_playlist_details(id.clone(), details);
+            lib.update_playlist_details(id.clone(), details, cover.is_none());
+        }
+        if let Some(public) = spotify_change {
+            d.spotify_saving = true;
+            d.error = None;
+            lib.set_spotify_public(id.clone(), public);
         }
         if let Some(pick) = cover {
             let title = d.name.trim().to_string();
             self.upload_cover_pick(&id, &title, pick, false);
         }
-        if unchanged {
+        if unchanged && spotify_change.is_none() {
             self.close_edit_playlist(cx);
         }
         cx.notify();
@@ -112,7 +125,7 @@ impl Shell {
         let Some(was) = self.playlists_full.iter().find(|p| p.id == id).map(|p| p.public) else { return };
         self.set_shown_public(&id, !was);
         self.public_pending.0.entry(id.clone()).or_insert(was);
-        lib.update_playlist_details(id.to_string(), navia_core::client::PlaylistDetails { public: Some(!was), ..Default::default() });
+        lib.update_playlist_details(id.to_string(), navia_core::client::PlaylistDetails { public: Some(!was), ..Default::default() }, false);
         self.invalidate_page();
         cx.notify();
     }
@@ -131,11 +144,15 @@ impl Shell {
         let dialog_open = self.edit_playlist.as_ref().is_some_and(|d| d.id == id && d.saving);
         match result {
             Ok(()) => {
-                if dialog_open {
-                    self.close_edit_playlist(cx);
+                if dialog_open && let Some(d) = self.edit_playlist.as_mut() {
+                    d.saving = false;
+                    d.original = (d.name.trim().to_string(), d.description.trim().to_string(), d.public);
+                    if !d.spotify_saving && d.error.is_none() {
+                        self.close_edit_playlist(cx);
+                    }
                 }
                 if let Some(library) = self.library.clone() {
-                    self.playlists = library.playlists();
+                    self.set_playlists(library.playlists());
                     self.playlists_full = library.playlist_details();
                     self.refresh_sidebar_order();
                 }
@@ -156,11 +173,32 @@ impl Shell {
         cx.notify();
     }
 
+    pub fn on_spotify_public_saved(&mut self, id: String, result: Result<(), String>, cx: &mut Context<Self>) {
+        let open = self.edit_playlist.as_mut().filter(|d| d.id.as_ref() == id && d.spotify_saving);
+        match (open, result) {
+            (Some(d), Ok(())) => {
+                d.spotify_saving = false;
+                d.spotify_public = None;
+                if !d.saving && d.error.is_none() {
+                    self.close_edit_playlist(cx);
+                }
+            }
+            (Some(d), Err(message)) => {
+                d.spotify_saving = false;
+                d.error = Some(message.into());
+            }
+            (None, Err(message)) => self.show_toast(message, cx),
+            (None, Ok(())) => {}
+        }
+        cx.notify();
+    }
+
     pub fn render_edit_playlist(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme;
         let cover_row = if self.edit_playlist.is_some() { self.render_cover_row(cx) } else { None };
         let d = self.edit_playlist.as_ref()?;
-        let (name, description, public, saving, error) = (d.name.clone(), d.description.clone(), d.public, d.saving, d.error.clone());
+        let (name, description, public, saving, error) = (d.name.clone(), d.description.clone(), d.public, d.saving || d.spotify_saving, d.error.clone());
+        let spotify_on = d.spotify_public.or_else(|| self.core.as_ref().and_then(|core| core.lib.spotify_public(&d.id)));
         let empty = name.trim().is_empty();
         let name_line = self.field_line(&TextTarget::PlaylistName, &name, "", "edit-playlist-name", t.text(TEXT_MD));
         let name_focused = self.focused_target() == Some(TextTarget::PlaylistName);
@@ -174,6 +212,12 @@ impl Shell {
                 cx.notify();
             }
         });
+        let spotify_toggle = spotify_on.map(|on| switch(&t, "edit-playlist-spotify-public", on, true, cx, move |this, cx| {
+            if let Some(d) = this.edit_playlist.as_mut() {
+                d.spotify_public = Some(!on);
+                cx.notify();
+            }
+        }));
         let close = |this: &mut Shell, cx: &mut Context<Shell>| {
             this.close_edit_playlist(cx);
         };
@@ -192,6 +236,7 @@ impl Shell {
                         .child(crate::ui::dialog_block(&t, tr("Name"), name_field))
                         .child(crate::ui::dialog_block(&t, tr("Description"), description_field))
                         .child(crate::ui::dialog_switch(&t, tr("Public"), tr("Other people on this server can see it."), toggle))
+                        .children(spotify_toggle.map(|toggle| crate::ui::dialog_switch(&t, tr("Public on Spotify"), tr("Anyone can find it on Spotify."), toggle)))
                         .children(error.map(|e| crate::ui::error_text(&t, e)))
                         .child(crate::ui::dialog_actions(&t).child(cancel).child(save)),
                 )

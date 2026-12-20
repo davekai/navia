@@ -1,6 +1,6 @@
 //! moving covers (animated GIF or WebP) for large artwork. each is its own view, so a frame redraws only its slot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,10 +29,21 @@ impl AnimCache {
     }
 }
 
+/// frames decoded ahead of the one shown. only these, the shown one and the first are held.
+const AHEAD: usize = 2;
+
 pub struct AnimCover {
-    frames: Vec<Arc<RenderImage>>,
+    art: Arc<navia_core::artwork::AnimatedArt>,
+    px: u32,
+    first: Arc<RenderImage>,
+    shown: Arc<RenderImage>,
     delays: Vec<Duration>,
     ix: usize,
+    ahead: VecDeque<(usize, Arc<RenderImage>)>,
+    decoding: bool,
+    /// the next frame was due before it was decoded.
+    waiting: bool,
+    retired: Vec<Arc<RenderImage>>,
     /// `None` is a circle.
     radius: Option<Pixels>,
     drawn: bool,
@@ -45,25 +56,86 @@ impl AnimCover {
         if !std::mem::replace(&mut self.drawn, false) {
             return;
         }
-        self.ix = (self.ix + 1) % self.frames.len();
+        let next = (self.ix + 1) % self.delays.len();
+        let image = if next == 0 {
+            Some(self.first.clone())
+        } else {
+            self.ahead.iter().position(|(i, _)| *i == next).and_then(|at| self.ahead.remove(at)).map(|(_, image)| image)
+        };
+        let Some(image) = image else {
+            self.waiting = true;
+            self.drawn = true;
+            self.fetch_ahead(cx);
+            return;
+        };
+        self.waiting = false;
+        let old = std::mem::replace(&mut self.shown, image);
+        if !Arc::ptr_eq(&old, &self.first) {
+            self.retired.push(old);
+        }
+        self.ix = next;
+        self.fetch_ahead(cx);
         cx.notify();
+    }
+
+    /// decodes the next frame not yet held, one at a time, off the main thread.
+    fn fetch_ahead(&mut self, cx: &mut Context<Self>) {
+        let count = self.delays.len();
+        if self.decoding || count < 2 {
+            return;
+        }
+        let Some(next) = (1..=AHEAD).map(|step| (self.ix + step) % count).find(|i| *i != 0 && !self.ahead.iter().any(|(held, _)| held == i)) else { return };
+        self.decoding = true;
+        let (art, px) = (self.art.clone(), self.px);
+        cx.spawn(async move |this, cx| {
+            let image = cx.background_executor().spawn(async move { art.frame(next).ok().map(|f| crate::art::thumbnail(&f, px)) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.decoding = false;
+                if let Some(image) = image {
+                    this.ahead.push_back((next, image));
+                }
+                if this.waiting {
+                    this.tick(cx);
+                } else {
+                    this.fetch_ahead(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// every image it holds, for the window to drop.
+    fn release(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut out = std::mem::take(&mut self.retired);
+        out.extend(self.ahead.drain(..).map(|(_, image)| image));
+        out.push(self.first.clone());
+        if !Arc::ptr_eq(&self.shown, &self.first) {
+            out.push(self.shown.clone());
+        }
+        self.timer = None;
+        out
     }
 }
 
 impl Render for AnimCover {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
         if crate::theme::motion::reduced() {
             self.ix = 0;
+            self.shown = self.first.clone();
             self.timer = None;
-        } else if self.timer.is_none() && self.frames.len() > 1 {
+        } else if self.timer.is_none() && !self.waiting {
             let delay = self.delays[self.ix];
             self.timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |this, cx| this.tick(cx));
             }));
+            self.fetch_ahead(cx);
         }
         self.drawn = true;
-        let el = crate::ui::image(self.frames[self.ix].clone()).size_full();
+        let el = crate::ui::image(self.shown.clone()).size_full();
         match self.radius {
             Some(r) => el.rounded(r),
             None => el.rounded_full(),
@@ -95,19 +167,36 @@ impl Shell {
         self.anim.map.insert(id.clone(), AnimEntry::Loading);
         let lookup = key.to_string();
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            let frames = cx
+            let found = cx
                 .background_executor()
                 .spawn(async move {
                     let art = library.animated_cover(&lookup, px)?;
                     let delays = art.delays_ms.iter().map(|ms| Duration::from_millis(u64::from(*ms))).collect::<Vec<_>>();
-                    let frames = art.frames().ok()?.iter().map(|f| crate::art::thumbnail(f, px)).collect::<Vec<_>>();
-                    (frames.len() > 1 && frames.len() == delays.len()).then_some((frames, delays))
+                    let first = crate::art::thumbnail(&art.frame(0).ok()?, px);
+                    (delays.len() > 1 && delays.len() == art.frame_count()).then_some((Arc::new(art), first, delays))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let asked = this.frame;
-                let entry = match frames {
-                    Some((frames, delays)) => AnimEntry::Moving { view: cx.new(|_| AnimCover { frames, delays, ix: 0, radius, drawn: false, timer: None }), asked },
+                let entry = match found {
+                    Some((art, first, delays)) => AnimEntry::Moving {
+                        view: cx.new(|_| AnimCover {
+                            art,
+                            px,
+                            shown: first.clone(),
+                            first,
+                            delays,
+                            ix: 0,
+                            ahead: VecDeque::new(),
+                            decoding: false,
+                            waiting: false,
+                            retired: Vec::new(),
+                            radius,
+                            drawn: false,
+                            timer: None,
+                        }),
+                        asked,
+                    },
                     None => AnimEntry::Still { asked },
                 };
                 this.anim.map.insert(id, entry);
@@ -118,12 +207,23 @@ impl Shell {
         None
     }
 
+    /// every moving cover's frames, for the hidden release. they come back as their covers are drawn again.
+    pub fn release_moving_covers(&mut self, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
+        let mut out = Vec::new();
+        for (_, entry) in self.anim.map.drain() {
+            if let AnimEntry::Moving { view, .. } = entry {
+                out.extend(view.update(cx, |v, _| v.release()));
+            }
+        }
+        out
+    }
+
     /// frees the frames of moving covers that weren't drawn in the last full frames.
     pub fn evict_moving_covers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let frame = self.frame;
         self.anim.map.retain(|_, entry| match entry {
             AnimEntry::Moving { view, asked } if *asked + 2 < frame => {
-                for image in view.update(cx, |v, _| std::mem::take(&mut v.frames)) {
+                for image in view.update(cx, |v, _| v.release()) {
                     let _ = window.drop_image(image);
                 }
                 false

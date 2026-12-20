@@ -104,6 +104,14 @@ build_binary() {
     rsync -a --delete --exclude target --exclude node_modules --exclude .git --exclude '.env*' \
         --exclude apps/navia-apple --exclude packaging/dist "$ROOT/" "$WORK/src/"
 
+    mkdir -p "$WORK/ffmpeg/$ARCH"
+    docker run --rm --name navia-pkg-ffmpeg --user "$OWNER" -e HOME=/tmp -e NAVIA_PKG_JOBS="${NAVIA_PKG_JOBS:-8}" \
+        -v "$WORK/src/packaging/ffmpeg:/ffmpeg:ro" -v "$WORK/ffmpeg/$ARCH:/out" "$image" \
+        nice -n 15 /ffmpeg/build.sh --target "$ARCH-linux" /out
+    # cargo links FFmpeg again only when its folder has another name.
+    local ffmpeg
+    ffmpeg="/build/ffmpeg-$(sha256sum < "$WORK/ffmpeg/$ARCH/built" | cut -c1-12)"
+
     # Reuse what this machine already downloaded. It's copied, never shared with the container.
     for d in registry git; do
         if [ ! -e "$WORK/cargo-home/$d" ] && [ -d "$HOME/.cargo/$d" ]; then
@@ -118,9 +126,11 @@ build_binary() {
         -v "$WORK/src:/build/navia:ro" \
         -v "$WORK/cargo-home:/build/cargo-home" \
         -v "$CARGO_TARGET:/build/target" \
+        -v "$WORK/ffmpeg/$ARCH:$ffmpeg:ro" \
         -e HOME=/tmp \
         -e CARGO_HOME=/build/cargo-home \
         -e CARGO_TARGET_DIR=/build/target \
+        -e FFMPEG_DIR="$ffmpeg" \
         -e CARGO_PROFILE_RELEASE_STRIP=symbols \
         -e CARGO_PROFILE_RELEASE_DEBUG=0 \
         -e CARGO_INCREMENTAL=0 \
@@ -131,7 +141,8 @@ build_binary() {
         -e CFLAGS="-ffile-prefix-map=/build/cargo-home=/cargo -ffile-prefix-map=/build/navia=/navia" \
         "${cross[@]}" \
         -w /build/navia "$image" \
-        nice -n 15 cargo build --release --locked -j "${NAVIA_PKG_JOBS:-8}" -p navia-gpui
+        nice -n 15 cargo build --release --locked -j "${NAVIA_PKG_JOBS:-8}" -p navia-gpui \
+        --features video,navia-video/static
 }
 
 render() { # template, output
@@ -151,6 +162,7 @@ package() {
     local binary="$CARGO_TARGET/release/navia-gpui"
     [ "$ARCH" = x86_64 ] || binary="$CARGO_TARGET/$ARCH-unknown-linux-gnu/release/navia-gpui"
     [ -x "$binary" ] || { echo "no binary at $binary" >&2; exit 1; }
+    video_check "$binary"
 
     rm -rf "$STAGE" "$DIST"
     mkdir -p "$STAGE" "$DIST"
@@ -318,6 +330,15 @@ appimage_check() {
     [ -s "$1.zsync" ] || { echo "no zsync file next to $1" >&2; exit 1; }
     grep -aq "gh-releases-zsync|$RELEASES_OWNER|$RELEASES_REPO|latest|" "$1" \
         || { echo "$1 has no update information" >&2; exit 1; }
+}
+
+# the binary carries FFmpeg, and starts on machines without the driver libraries.
+video_check() {
+    grep -aq "libva-drm.so.2" "$1" || { echo "$1 was built without video" >&2; exit 1; }
+    if readelf -dW "$1" | grep -E "NEEDED.*lib(av|sw|va|vulkan|cuda|nvcuvid)"; then
+        echo "$1 needs a library that has to be opened at run time" >&2
+        exit 1
+    fi
 }
 
 # Catches a broken desktop entry at build time.

@@ -1,0 +1,403 @@
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1334,6 +1334,11 @@
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+     fn draw(&self, scene: &Scene);
++    /// the renderer's Direct3D 11 device, when video decoders may share it.
++    #[cfg(target_os = "windows")]
++    fn d3d11_device(&self) -> Option<*mut std::ffi::c_void> {
++        None
++    }
+     fn schedule_frame(&self) {}
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+     fn is_subpixel_rendering_supported(&self) -> bool;
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -1467,6 +1467,14 @@
+     fn bt709(&self) -> bool;
+     /// 0-255 code values, else the limited 16-235 range.
+     fn full_range(&self) -> bool;
++    /// the picture as a slice of a Direct3D 11 texture array on the window's device (see
++    /// [`crate::Window::d3d11_device`]), NV12 or P010, sampled where it is instead of uploaded
++    /// from `luma` and `chroma`: the texture (an `ID3D11Texture2D`, kept alive by the picture) and
++    /// the slice.
++    #[cfg(target_os = "windows")]
++    fn d3d11_texture(&self) -> Option<(*mut std::ffi::c_void, u32)> {
++        None
++    }
+ }
+ 
+ /// a video's newest picture, shared with the renderer, which reads it each time it draws. setting a picture and asking
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5933,6 +5933,14 @@
+         self.paint_video_faded(bounds, video, None);
+     }
+ 
++    /// the renderer's Direct3D 11 device (an `ID3D11Device`, not add-ref'd) when it was made with
++    /// video support and multithread protection, so a decoder can decode into textures the
++    /// renderer samples (see [`crate::VideoPicture::d3d11_texture`]).
++    #[cfg(target_os = "windows")]
++    pub fn d3d11_device(&self) -> Option<*mut std::ffi::c_void> {
++        self.platform_window.d3d11_device()
++    }
++
+     /// draws the last frame again on the next frame, without rendering any view: for video sources whose pictures
+     /// change on their own (see [`crate::VideoSource`]).
+     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+--- a/crates/gpui_windows/src/directx_devices.rs
++++ b/crates/gpui_windows/src/directx_devices.rs
+@@ -9,7 +9,7 @@
+             D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+         },
+         Direct3D11::{
+-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
++            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, ID3D11Multithread,
+             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
+             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+         },
+@@ -41,6 +41,8 @@
+     pub(crate) dxgi_factory: IDXGIFactory6,
+     pub(crate) device: ID3D11Device,
+     pub(crate) device_context: ID3D11DeviceContext,
++    /// made with video support and multithread protection, so a decoder can share it.
++    pub(crate) video: bool,
+ }
+ 
+ impl DirectXDevices {
+@@ -48,7 +50,7 @@
+         let debug_layer_available = check_debug_layer_available();
+         let dxgi_factory =
+             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
+-        let (adapter, device, device_context, feature_level) =
++        let (adapter, device, device_context, feature_level, video) =
+             get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+         match feature_level {
+             D3D_FEATURE_LEVEL_11_1 => {
+@@ -68,6 +70,7 @@
+             dxgi_factory,
+             device,
+             device_context,
++            video,
+         })
+     }
+ }
+@@ -111,6 +114,7 @@
+     ID3D11Device,
+     ID3D11DeviceContext,
+     D3D_FEATURE_LEVEL,
++    bool,
+ )> {
+     for adapter_index in 0.. {
+         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+@@ -122,17 +126,21 @@
+         }
+         // Check to see whether the adapter supports Direct3D 11 and create
+         // the device if it does.
+-        let mut context: Option<ID3D11DeviceContext> = None;
+-        let mut feature_level = D3D_FEATURE_LEVEL::default();
+-        if let Some(device) = get_device(
+-            &adapter,
+-            Some(&mut context),
+-            Some(&mut feature_level),
+-            debug_layer_available,
+-        )
+-        .log_err()
+-        {
+-            return Ok((adapter, device, context.unwrap(), feature_level));
++        // with video support first, so video decoders can draw into this device's textures directly
++        for video in [true, false] {
++            let mut context: Option<ID3D11DeviceContext> = None;
++            let mut feature_level = D3D_FEATURE_LEVEL::default();
++            let device = get_device(&adapter, Some(&mut context), Some(&mut feature_level), debug_layer_available, video);
++            let device = if video { device.ok() } else { device.log_err() };
++            if let (Some(device), Some(context)) = (device, context) {
++                // a decoder thread submits to the same immediate context
++                let video = video
++                    && context
++                        .cast::<ID3D11Multithread>()
++                        .map(|multithread| unsafe { multithread.SetMultithreadProtected(true) })
++                        .is_ok();
++                return Ok((adapter, device, context, feature_level, video));
++            }
+         }
+     }
+ 
+@@ -145,13 +153,17 @@
+     context: Option<*mut Option<ID3D11DeviceContext>>,
+     feature_level: Option<*mut D3D_FEATURE_LEVEL>,
+     debug_layer_available: bool,
++    video: bool,
+ ) -> Result<ID3D11Device> {
+     let mut device: Option<ID3D11Device> = None;
+-    let device_flags = if debug_layer_available {
++    let mut device_flags = if debug_layer_available {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
+     } else {
+         D3D11_CREATE_DEVICE_BGRA_SUPPORT
+     };
++    if video {
++        device_flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
++    }
+     unsafe {
+         D3D11CreateDevice(
+             adapter,
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -95,6 +95,8 @@
+     pub(crate) device_context: ID3D11DeviceContext,
+     dxgi_device: Option<IDXGIDevice>,
+     annotation: Option<ID3DUserDefinedAnnotation>,
++    /// video decoders may share the device.
++    video: bool,
+ }
+ 
+ struct DirectXResources {
+@@ -201,6 +203,7 @@
+             dxgi_factory,
+             device,
+             device_context,
++            video,
+         } = directx_devices;
+         let dxgi_device = if disable_direct_composition {
+             None
+@@ -216,6 +219,7 @@
+             device_context: device_context.clone(),
+             dxgi_device,
+             annotation,
++            video: *video,
+         })
+     }
+ }
+@@ -460,6 +464,16 @@
+         Ok(())
+     }
+ 
++    /// the device, for video decoders to decode into textures the renderer samples, when it was
++    /// made with video support.
++    /// `GPUI_SHARED_VIDEO_DEVICE=0` keeps decoders off it, for drivers that can't share.
++    pub(crate) fn video_device(&self) -> Option<*mut std::ffi::c_void> {
++        if std::env::var("GPUI_SHARED_VIDEO_DEVICE").is_ok_and(|v| v == "0") {
++            return None;
++        }
++        self.devices.as_ref().filter(|devices| devices.video).map(|devices| devices.device.as_raw())
++    }
++
+     /// Whether backdrop blurs are drawn: their pipeline was built with the renderer.
+     pub(crate) fn backdrop_blur_available(&self) -> bool {
+         self.backdrop_blurs.available()
+--- a/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
++++ b/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
+@@ -19,9 +19,12 @@
+     float video_pad;
+     // opaque at target y x, clear at y, no fade when equal.
+     float4 video_fade;
++    // the picture's size in texels, then its texture's (larger for a decoder's padded surfaces).
++    float4 luma_size;
++    float4 chroma_size;
+ };
+-Texture2D<float> t_luma: register(t6);
+-Texture2D<float2> t_chroma: register(t7);
++Texture2DArray<float> t_luma: register(t6);
++Texture2DArray<float2> t_chroma: register(t7);
+ SamplerState s_video: register(s3);
+ 
+ float4 video_vertex(uint id: SV_VertexID): SV_Position {
+@@ -31,8 +34,11 @@
+ 
+ float4 video_pixel(float4 position: SV_Position): SV_Target {
+     float2 uv = (position.xy - video_bounds.xy) / video_bounds.zw;
+-    float y = t_luma.SampleLevel(s_video, uv, 0) * sample_scale;
+-    float2 c = t_chroma.SampleLevel(s_video, uv, 0) * sample_scale - 128.0 / 255.0;
++    // the edge texels hold, so a padded surface's rows past the picture never show.
++    float2 luma_uv = clamp(uv * luma_size.xy, 0.5, luma_size.xy - 0.5) / luma_size.zw;
++    float2 chroma_uv = clamp(uv * chroma_size.xy, 0.5, chroma_size.xy - 0.5) / chroma_size.zw;
++    float y = t_luma.SampleLevel(s_video, float3(luma_uv, 0.0), 0) * sample_scale;
++    float2 c = t_chroma.SampleLevel(s_video, float3(chroma_uv, 0.0), 0) * sample_scale - 128.0 / 255.0;
+     if ((color & 2u) == 0u) {
+         y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+         c = c * (255.0 / 224.0);
+@@ -57,15 +63,26 @@
+     rounded_clip: u32,
+     pad: f32,
+     fade: [f32; 4],
++    luma_size: [f32; 4],
++    chroma_size: [f32; 4],
+ }
+ 
+-/// a video source's planes, refilled when its picture changes.
++/// where a source's pictures are sampled from.
++enum Planes {
++    /// planes uploaded from memory, refilled when the picture changes.
++    Own { luma: ID3D11Texture2D, chroma: ID3D11Texture2D },
++    /// a decoder's texture array on this device, with views of the slices drawn so far.
++    Decoder { texture: ID3D11Texture2D, slices: std::collections::HashMap<u32, [Option<ID3D11ShaderResourceView>; 2]> },
++}
++
++/// a video source's planes and the views drawn now.
+ struct VideoTextures {
+     size: (u32, u32),
+     wide: bool,
+-    luma: ID3D11Texture2D,
+-    chroma: ID3D11Texture2D,
++    planes: Planes,
+     views: [Option<ID3D11ShaderResourceView>; 2],
++    /// the planes' sizes in texels: luma, then chroma.
++    extents: [(u32, u32); 2],
+     serial: u64,
+     drawn: u64,
+ }
+@@ -116,6 +133,24 @@
+     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
+ }
+ 
++/// a view of one plane of `slice`, as an array of one, which is how the shader reads every plane.
++fn plane_view(device: &ID3D11Device, texture: &ID3D11Texture2D, format: DXGI_FORMAT, slice: u32) -> Result<ID3D11ShaderResourceView> {
++    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
++        Format: format,
++        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
++        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2DArray: D3D11_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, FirstArraySlice: slice, ArraySize: 1 },
++        },
++    };
++    let mut view = None;
++    unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut view))? };
++    view.context("video plane view")
++}
++
++fn plane_formats(wide: bool) -> (DXGI_FORMAT, DXGI_FORMAT) {
++    if wide { (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM) } else { (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM) }
++}
++
+ fn plane(device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+     let desc = D3D11_TEXTURE2D_DESC {
+         Width: width,
+@@ -132,9 +167,8 @@
+     let mut texture = None;
+     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+     let texture = texture.context("creating a video plane")?;
+-    let mut view = None;
+-    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+-    Ok((texture, view.context("video plane view")?))
++    let view = plane_view(device, &texture, format, 0)?;
++    Ok((texture, view))
+ }
+ 
+ impl VideoSurfaces {
+@@ -213,25 +247,61 @@
+         Ok(())
+     }
+ 
+-    /// the source's textures holding `video`'s picture, uploaded if it's new.
+-    fn textures(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, source: &VideoSource, serial: u64, picture: &dyn VideoPicture) -> Result<&VideoTextures> {
++    /// the source's views of `picture`: the decoder's slice where it decoded on this device, else
++    /// planes uploaded if the picture is new. `None` for a picture from another device (one lost
++    /// since), which isn't drawn.
++    fn textures(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, source: &VideoSource, serial: u64, picture: &dyn VideoPicture) -> Result<Option<&VideoTextures>> {
+         let (width, height) = picture.size();
+         let wide = picture.wide();
+         let frame = self.frame;
+-        let fresh = self.sources.get(&source.id()).is_none_or(|t| t.size != (width, height) || t.wide != wide);
++        let id = source.id();
++        if let Some((raw, slice)) = picture.d3d11_texture() {
++            let Some(texture) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }).cloned() else { return Ok(None) };
++            if unsafe { texture.GetDevice() }.ok().is_none_or(|owner| owner.as_raw() != device.as_raw()) {
++                return Ok(None);
++            }
++            let mut desc = D3D11_TEXTURE2D_DESC::default();
++            unsafe { texture.GetDesc(&mut desc) };
++            let same = self.sources.get(&id).is_some_and(|t| t.size == (width, height) && t.wide == wide && matches!(&t.planes, Planes::Decoder { texture: kept, .. } if kept.as_raw() == texture.as_raw()));
++            if !same {
++                let extents = [(desc.Width, desc.Height), (desc.Width / 2, desc.Height / 2)];
++                self.sources.insert(id, VideoTextures { size: (width, height), wide, planes: Planes::Decoder { texture: texture.clone(), slices: Default::default() }, views: [None, None], extents, serial: u64::MAX, drawn: frame });
++            }
++            let textures = self.sources.get_mut(&id).context("video source missing")?;
++            textures.drawn = frame;
++            if let Planes::Decoder { slices, .. } = &mut textures.planes {
++                let views = match slices.get(&slice) {
++                    Some(views) => views.clone(),
++                    None => {
++                        let (luma, chroma) = plane_formats(wide);
++                        let views = [Some(plane_view(device, &texture, luma, slice)?), Some(plane_view(device, &texture, chroma, slice)?)];
++                        slices.insert(slice, views.clone());
++                        views
++                    }
++                };
++                textures.views = views;
++            }
++            textures.serial = serial;
++            source.mark_drawn(serial);
++            return Ok(Some(textures));
++        }
++        let fresh = self.sources.get(&id).is_none_or(|t| t.size != (width, height) || t.wide != wide || !matches!(t.planes, Planes::Own { .. }));
+         if fresh {
+-            let (luma_format, chroma_format) = if wide { (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM) } else { (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM) };
++            let (luma_format, chroma_format) = plane_formats(wide);
+             let (luma, luma_view) = plane(device, width, height, luma_format)?;
+-            let (chroma, chroma_view) = plane(device, width.div_ceil(2), height.div_ceil(2), chroma_format)?;
+-            self.sources.insert(source.id(), VideoTextures { size: (width, height), wide, luma, chroma, views: [Some(luma_view), Some(chroma_view)], serial: u64::MAX, drawn: frame });
++            let chroma_extent = (width.div_ceil(2), height.div_ceil(2));
++            let (chroma, chroma_view) = plane(device, chroma_extent.0, chroma_extent.1, chroma_format)?;
++            self.sources.insert(id, VideoTextures { size: (width, height), wide, planes: Planes::Own { luma, chroma }, views: [Some(luma_view), Some(chroma_view)], extents: [(width, height), chroma_extent], serial: u64::MAX, drawn: frame });
+         }
+-        let textures = self.sources.get_mut(&source.id()).context("video source missing")?;
++        let textures = self.sources.get_mut(&id).context("video source missing")?;
+         textures.drawn = frame;
+-        if textures.serial != serial {
++        if textures.serial != serial
++            && let Planes::Own { luma, chroma } = &textures.planes
++        {
+             let bytes = if wide { 2 } else { 1 };
+             for (texture, (data, stride), w, h, channels) in [
+-                (&textures.luma, picture.luma(), width, height, 1u32),
+-                (&textures.chroma, picture.chroma(), width.div_ceil(2), height.div_ceil(2), 2),
++                (luma, picture.luma(), width, height, 1u32),
++                (chroma, picture.chroma(), width.div_ceil(2), height.div_ceil(2), 2),
+             ] {
+                 if data.len() < stride as usize * (h as usize - 1) + (w * channels * bytes) as usize {
+                     continue;
+@@ -241,7 +311,7 @@
+             textures.serial = serial;
+             source.mark_drawn(serial);
+         }
+-        Ok(textures)
++        Ok(Some(textures))
+     }
+ }
+ 
+@@ -278,7 +348,13 @@
+             let source = &surface.video.source;
+             let Some((serial, picture)) = source.current() else { continue };
+             let picture = &*picture;
++            let Some(textures) = self.video_surfaces.textures(device, context, source, serial, picture)? else { continue };
++            let views = textures.views.clone();
++            let [(lw, lh), (cw, ch)] = textures.extents;
++            let (width, height) = picture.size();
+             let params = VideoParams {
++                luma_size: [width as f32, height as f32, lw as f32, lh as f32],
++                chroma_size: [width.div_ceil(2) as f32, height.div_ceil(2) as f32, cw as f32, ch as f32],
+                 bounds: [surface.bounds.origin.x.0, surface.bounds.origin.y.0, surface.bounds.size.width.0, surface.bounds.size.height.0],
+                 sample_scale: if picture.wide() { picture.sample_scale() } else { 1.0 },
+                 color: u32::from(picture.bt709()) | (u32::from(picture.full_range()) << 1),
+@@ -286,7 +362,6 @@
+                 pad: 0.0,
+                 fade: surface.fade.map_or([0.0; 4], |(from, to)| [from.0, to.0, 0.0, 0.0]),
+             };
+-            let views = self.video_surfaces.textures(device, context, source, serial, picture)?.views.clone();
+             update_buffer(context, &params_buffer, slice::from_ref(&params))?;
+             let left = cut.origin.x.0.floor();
+             let top = cut.origin.y.0.floor();
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -1052,6 +1052,10 @@
+             .set(Some(callback));
+     }
+ 
++    fn d3d11_device(&self) -> Option<*mut std::ffi::c_void> {
++        self.state.renderer.borrow().video_device()
++    }
++
+     fn draw(&self, scene: &Scene) {
+         self.state
+             .renderer

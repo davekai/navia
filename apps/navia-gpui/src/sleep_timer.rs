@@ -1,4 +1,5 @@
 
+use crate::ui::Tipped;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -62,8 +63,8 @@ impl Shell {
             .whitespace_nowrap()
             .opacity(PLAYER_BADGE_REST)
             .hover(|s| s.bg(t.hover()).opacity(1.0))
-            .tooltip(crate::ui::tip(&t, tr("Sleep Timer")))
-            .children(left.map(|ms| crate::ui::clock_long(ms.div_ceil(1000) as u32)));
+            .tip(&t, tr("Sleep Timer"))
+            .children(left.map(|ms| crate::ui::clock(ms.div_ceil(1000) as u32)));
         Some(crate::ui::menu_on_press(badge, cx, |this, at, cx| {
             let rows = this.sleep_menu_rows();
             this.open_menu(rows, at, false, cx);

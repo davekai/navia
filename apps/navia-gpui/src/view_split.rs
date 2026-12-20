@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, ListAlignment, ListState, MouseButton, SharedString, div, list, px, relative, uniform_list};
+use gpui::{AnyElement, Context, ListAlignment, ListState, MouseButton, SharedString, UniformListScrollHandle, div, list, point, px, relative, uniform_list};
 
 use crate::ui::FullTextTip;
 use crate::focus::FocusStop;
@@ -25,6 +25,7 @@ pub struct SplitPane {
     pub selected: Option<SharedString>,
     pub state: ListState,
     pub blocks: Rc<Vec<Block>>,
+    pub list: UniformListScrollHandle,
     /// What `blocks` shows, so rebuilding the same item keeps its scroll.
     shown: Option<SharedString>,
 }
@@ -38,7 +39,7 @@ impl SplitPane {
 
 impl Default for SplitPane {
     fn default() -> Self {
-        Self { selected: None, state: ListState::new(0, ListAlignment::Top, px(300.0)), blocks: Default::default(), shown: None }
+        Self { selected: None, state: ListState::new(0, ListAlignment::Top, px(300.0)), blocks: Default::default(), list: UniformListScrollHandle::new(), shown: None }
     }
 }
 
@@ -118,10 +119,12 @@ impl Shell {
             let t = this.theme;
             let view_h = layout.viewport.height - t.s(above);
             let row = row.clone();
+            let list_scroll = this.split_pane(page).list.clone();
             let left = uniform_list(id, count, cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let layout = this.layout_ref(window);
                 range.map(|ix| row(this, ix, &layout, cx)).collect()
             }))
+            .track_scroll(&list_scroll)
             .h(view_h)
             .w(t.s(SPLIT_LIST_W))
             .pr(t.s(SPLIT_LIST_PAD))
@@ -160,8 +163,24 @@ impl Shell {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| action(this, cx)))
             .child(div().absolute().left(px(0.0)).right(px(0.0)).top(t.s(SPLIT_ROW_INSET)).bottom(t.s(SPLIT_ROW_INSET)).rounded(t.s(R_MD)).when(on, |d| d.bg(t.hover())))
             .child(div().relative().flex_none().child(art))
-            .child(div().relative().min_w(px(0.0)).line_height(relative(1.32)).child(div().id("name").truncate().font_weight(FontWeight::MEDIUM).child(title.clone()).full_text_tip(&t, title)).child(div().id("sub").truncate().text_color(t.t2()).child(sub.clone()).full_text_tip(&t, sub)))
+            .child(div().relative().min_w(px(0.0)).line_height(relative(1.32)).child(div().id("name").truncate().font_weight(ROW_TITLE_WEIGHT).child(title.clone()).full_text_tip(&t, title)).child(div().id("sub").truncate().text_color(t.t2()).child(sub.clone()).full_text_tip(&t, sub)))
             .when(!last, |d| d.child(div().absolute().left(t.s(SPLIT_LINE_FROM)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))
+    }
+
+    /// script steps: `split-list+PX` and `split-detail+PX` scroll the Artists split's list or page by PX, `split-pick+ID`
+    /// shows that artist.
+    pub fn split_script(&mut self, op: &str, cx: &mut Context<Self>) {
+        let (what, value) = op.split_once('+').unwrap_or((op, ""));
+        match what {
+            "list" => {
+                let handle = self.artists_view.pane.list.0.borrow().base_handle.clone();
+                let at = handle.offset();
+                handle.set_offset(point(at.x, at.y - px(value.parse().unwrap_or(0.0))));
+            }
+            "detail" => self.artists_view.pane.state.scroll_by(px(value.parse().unwrap_or(0.0))),
+            "pick" => self.split_select(SplitPage::Artists, SharedString::from(value.to_string()), cx),
+            _ => {}
+        }
     }
 
     /// Shows a row's item beside the list.

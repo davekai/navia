@@ -40,7 +40,7 @@ actions!(
     [
         ZoomIn, ZoomOut, ZoomReset, Dismiss, FocusSearch, PlaySelected, OpenSettings, GetInfo, GoBack, GoForward, ToggleMiniPlayer, CheckForUpdates, ImportPlaylists, Quit, PlayPause, NextSong, PreviousSong,
         ToggleShuffle, RepeatOff, RepeatAll, RepeatOne, VolumeUp, VolumeDown, ToggleSidebar, ToggleLyrics, ToggleQueue, ToggleFullScreenPlayer, SelectAll, ScrollPageUp, ScrollPageDown, ScrollToTop,
-        ScrollToEnd, CloseWindow, ToggleFullScreen
+        ScrollToEnd, CloseWindow, ToggleFullScreen, ShowKeyboardShortcuts
     ]
 );
 
@@ -91,6 +91,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("f11", ToggleFullScreen, None),
+        KeyBinding::new("ctrl-?", ShowKeyboardShortcuts, None),
+        KeyBinding::new("ctrl-shift-/", ShowKeyboardShortcuts, None),
     ]);
 }
 
@@ -164,6 +166,8 @@ pub enum ListId {
     Page(usize),
     /// The Cached Songs list.
     Cached,
+    /// the songs downloaded on their own, on Downloads.
+    Downloads,
 }
 
 pub struct Player {
@@ -181,6 +185,8 @@ pub struct Player {
     pub status: navia_core::audio::player::PlayerStatus,
     /// The internet radio station playing instead of the queue, which waits underneath.
     pub station: Option<crate::model::RadioStation>,
+    /// what each station's stream headers said this run, by stream address.
+    pub station_facts: std::collections::HashMap<SharedString, navia_core::audio::live::StreamFacts>,
     /// The player is holding its place until the server comes back.
     pub waiting_for_server: bool,
     /// How many listener-queued songs wait right after the current one. They play before the rest
@@ -336,12 +342,15 @@ pub struct Shell {
     pub shares: crate::view_shares::SharesState,
     pub genres: Arc<Vec<crate::model::Genre>>,
     pub artist_index: HashMap<SharedString, u32>,
-    pub top_song_cache: HashMap<SharedString, Vec<u32>>,
+    pub artist_ids: HashMap<SharedString, u32>,
+    pub top_song_cache: HashMap<SharedString, Option<Vec<u32>>>,
     pub similar_cache: HashMap<SharedString, Vec<u32>>,
     /// Autoplay for this session, shared with the background work that queries the server.
     pub autoplay: std::sync::Arc<std::sync::Mutex<navia_core::autoplay::Autoplay>>,
     /// The songs Autoplay offers now, as library rows, after any it already handed the player.
     pub autoplay_rows: Vec<u32>,
+    /// the rows last told to Autoplay as on the screen.
+    pub autoplay_on_show: Vec<u32>,
     /// Bumped by every Autoplay recompute, so a late answer for an older queue is dropped.
     pub autoplay_generation: u64,
     /// The queue context the offer belongs to. A new context clears it.
@@ -405,6 +414,7 @@ pub struct Shell {
     pub recent_chip_hover: Option<usize>,
     /// Settings' search field.
     pub settings_query: String,
+    pub station_query: String,
     pub search_view: crate::view_search::SearchView,
     pub menu: Option<crate::view_menu::MenuState>,
     /// Which account button opened the current menu, if any.
@@ -415,19 +425,21 @@ pub struct Shell {
     pub more_measures: std::collections::HashMap<&'static str, std::rc::Rc<std::cell::RefCell<Option<crate::view_album::MoreMeasure>>>>,
     /// The sign-in screen, which replaces the whole shell while it's up.
     pub connect: Option<crate::view_connect::ConnectState>,
+    /// the question over Home about connecting an account, while open.
+    pub spotify_ask: Option<crate::view_spotify_account::SpotifyAsk>,
     pub confirm: Option<crate::view_connect::Confirm>,
     /// The Get Info sheet, while open.
     pub info: Option<crate::view_info::InfoSheet>,
     pub about: Option<crate::view_about::AboutSheet>,
     pub not_recommended: Vec<navia_core::library::not_recommended::NotRecommendedEntry>,
     pub not_recommended_open: bool,
+    pub shortcuts_open: bool,
+    pub global_keys: crate::global_shortcuts::GlobalKeys,
     /// Get Info's link and button keys this frame, and the copy button last pressed.
     pub info_links: usize,
     pub info_copied: Option<(SharedString, Instant)>,
     /// The password couldn't be saved, so Settings says it will be asked for again.
     pub keyring_note: bool,
-    pub spotify_ask_open: bool,
-    pub spotify_ask_shown: Option<crate::core_library::spotify_connect::SpotifySignIn>,
     pub deezer: crate::deezer_choice::DeezerChoice,
     /// This account's Autoplay mode, read when the account attaches.
     pub autoplay_mode: navia_core::engine::AutoplayMode,
@@ -470,6 +482,13 @@ pub struct Shell {
     pub scroll_restore: Option<(gpui::ListOffset, std::time::Instant)>,
     /// counts page changes, and which way the last one went (1 forward, -1 Back), for the page's entrance.
     pub page_entry: (u64, f32),
+    /// the page came from the sidebar or the top bar's pages, so it shows at once instead of entering.
+    pub page_switched: bool,
+    /// Home's artists to keep ready, handed from the page build to the next frame.
+    pub home_prefetch: Option<Vec<SharedString>>,
+    pub search_prefetch: Option<Vec<SharedString>>,
+    pub prefetch_wanted: [Vec<SharedString>; 3],
+    pub prefetch_timers: [Option<gpui::Task<()>>; 3],
     /// songs just queued or added to a playlist, and when, so their rows light and fade back (`ROW_FLASH`).
     pub row_flash: Option<(Rc<HashSet<u32>>, Instant)>,
     /// when the open page's content arrived after the page was shown, so its blocks fade in one after another.
@@ -483,6 +502,8 @@ pub struct Shell {
     pub bar_raise: BarRaise,
     pub dragging: Option<Drag>,
     pub seek_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    /// what the side player's scrubber showed of the position when last drawn (see `Shell::position_shown`).
+    pub position_drawn: std::cell::Cell<Option<(u32, u32, i32)>>,
     pub volume_bounds: Rc<RefCell<Bounds<Pixels>>>,
     pub art: Arc<ArtWorkers>,
     pub thumbs: ThumbCache,
@@ -519,6 +540,7 @@ pub struct Shell {
     pub lyric_raster: LyricRaster,
     /// The user scrolled the lyrics. Following resumes at the next line.
     pub lyrics_user_scrolled: bool,
+    pub volume_wheel: crate::ui_controls::WheelSteps,
     /// Something in the lyrics is still easing, so another frame is needed.
     pub lyrics_animating: bool,
     pub lyric_layer_press: (u64, bool),
@@ -530,7 +552,15 @@ pub struct Shell {
     pub(crate) lyrics_revision: u32,
     pub expanded_bg: Option<(SharedString, u32, u32, Arc<RenderImage>)>,
     /// The expanded backdrop's brightness grid, for the text scrim.
+    /// the last song's, under the new one while that fades in.
+    pub expanded_bg_before: Option<(SharedString, Arc<RenderImage>)>,
+    /// images something newer took the place of, with the frame it did.
+    pub retired_images: Vec<(u64, Arc<RenderImage>)>,
     pub expanded_peaks: Option<Arc<crate::art::PeakGrid>>,
+    /// lyrics or queue, whichever the full screen player showed last, kept while it slides out.
+    pub expanded_panel: DockView,
+    /// the loop video last shown in the full screen player's cover.
+    pub expanded_loop: Option<crate::view_expanded::CoverLoop>,
     /// The player root and the controls, as drawn last frame.
     pub expanded_controls: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     pub expanded_requested: Option<(SharedString, u32, u32)>,
@@ -538,6 +568,7 @@ pub struct Shell {
     pub list_scroll: UniformListScrollHandle,
     pub featured_scroll: gpui::ScrollHandle,
     pub dock_art_scroll: gpui::ScrollHandle,
+    pub dock_handoff: Option<crate::view_dock::DockHandoff>,
     pub scrollbars: crate::ui_scroll::Scrollbars,
     pub scrollbar_animating: bool,
     pub lyrics_max_scroll: f32,
@@ -550,6 +581,7 @@ pub struct Shell {
     /// The soonest a visible thumbnail can be requested again, and whether a timer waits for it.
     pub next_thumb_retry: Option<Instant>,
     pub anim: crate::anim_art::AnimCache,
+    pub motion: crate::motion_video::MotionPlayers,
     pub thumb_retry_pending: bool,
     pub sidebar_drag: Option<crate::sidebar_playlists::SidebarDrag>,
     pub sidebar_autoscrolling: bool,
@@ -628,6 +660,8 @@ pub struct Shell {
     pub app_menu_click: bool,
     /// Settings > Open at login, as the desktop has it (`autostart.rs`).
     pub open_at_login: crate::autostart::OpenAtLogin,
+    /// the `core_generation` whose library can take an imported settings file.
+    pub import_ready: Option<u64>,
     /// The last update check's outcome.
     pub update_status: crate::updates::UpdateStatus,
     pub update_notice: crate::updates::UpdateNotice,
@@ -659,6 +693,11 @@ impl Shell {
         });
         let activation_changed = cx.observe_window_activation(window, |this, window, cx| {
             this.marquees_refresh(cx);
+            this.window_active = window.is_window_active();
+            if !this.window_active {
+                this.stop_recording(cx);
+            }
+            this.motion_follow(cx);
             if window.is_window_active()
                 && let Some(core) = this.core.as_ref()
             {
@@ -667,7 +706,25 @@ impl Shell {
             cx.notify()
         });
         let visibility_changed = cx.observe_window_visibility(window, |this, visibility, window, cx| this.window_visibility_changed(visibility.is_visible(), window, cx));
-        self._window_subs = vec![button_layout_changed, activation_changed, visibility_changed];
+        let shell = cx.weak_entity();
+        // a recording shortcut field takes every key before the window's own shortcuts see it.
+        let recording_keys = cx.intercept_keystrokes(move |event, _, cx| {
+            if shell.update(cx, |this, cx| this.record_key(&event.keystroke, cx)).unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        });
+        self._window_subs = vec![button_layout_changed, activation_changed, visibility_changed, recording_keys];
+        crate::motion_video::start_probe(window, cx);
+        static MOTION_QUIT: std::sync::Once = std::sync::Once::new();
+        MOTION_QUIT.call_once(|| {
+            // decode threads stop before the process exits: a hardware decoder still running then can crash it.
+            cx.on_app_quit(|this: &mut Self, cx| {
+                this.motion.stop(cx);
+                crate::persist::finish_saves();
+                async {}
+            })
+            .detach();
+        });
         self.button_layout = chrome::current_layout(cx);
         window.focus(&self.focus, cx);
         crate::ui::note_backdrop_blur(window);
@@ -798,7 +855,6 @@ impl Shell {
         });
 
         let order = Vec::new();
-        let prefs_private = prefs.private_mode;
         Self {
             prefs,
             theme,
@@ -839,10 +895,12 @@ impl Shell {
             shares: Default::default(),
             genres: Arc::default(),
             artist_index: HashMap::new(),
+            artist_ids: HashMap::new(),
             top_song_cache: HashMap::new(),
             similar_cache: HashMap::new(),
             autoplay: Default::default(),
             autoplay_rows: Vec::new(),
+            autoplay_on_show: Vec::new(),
             autoplay_generation: 0,
             autoplay_context: 0,
             autoplay_ready: false,
@@ -890,22 +948,24 @@ impl Shell {
             recent_chip_hover: None,
             link_page: None,
             settings_query: String::new(),
+            station_query: String::new(),
             search_view: Default::default(),
             menu: None,
             account_menu_open: None,
             albums_sort_on_open: None,
             more_measures: Default::default(),
             connect: None,
+            spotify_ask: None,
             confirm: None,
             info: None,
             about: None,
             not_recommended: Vec::new(),
             not_recommended_open: false,
+            shortcuts_open: false,
+            global_keys: Default::default(),
             info_links: 0,
             info_copied: None,
             keyring_note: false,
-            spotify_ask_open: false,
-            spotify_ask_shown: None,
             deezer: Default::default(),
             autoplay_mode: Default::default(),
             downloads_view: Default::default(),
@@ -915,11 +975,11 @@ impl Shell {
             art_events,
             toast: None,
             toast_generation: 0,
-            private_mode: prefs_private,
+            private_mode: false,
             offline_switch: false,
             listen: Default::default(),
             controls: Default::default(),
-            eq: crate::eq_model::EqState::load(),
+            eq: <crate::eq_model::EqState as crate::eq_model::Stored>::load(),
             eq_ui: Default::default(),
             smart: Default::default(),
             outputs: Vec::new(),
@@ -939,6 +999,11 @@ impl Shell {
             page_steps: HashMap::new(),
             scroll_restore: None,
             page_entry: (0, 1.0),
+            page_switched: false,
+            home_prefetch: None,
+            search_prefetch: None,
+            prefetch_wanted: Default::default(),
+            prefetch_timers: Default::default(),
             row_flash: None,
             page_land: None,
             expanded: false,
@@ -947,9 +1012,10 @@ impl Shell {
             selection_list: ListId::Songs,
             bar_volume: Default::default(),
             bar_raise: Default::default(),
-            player: Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None },
+            player: Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, station_facts: Default::default(), waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None },
             dragging: None,
             seek_bounds: Rc::new(RefCell::new(Bounds::default())),
+            position_drawn: std::cell::Cell::new(None),
             volume_bounds: Rc::new(RefCell::new(Bounds::default())),
             art,
             thumbs: ThumbCache::default(),
@@ -979,6 +1045,7 @@ impl Shell {
             lyrics_parked: LyricsState::for_full_player(),
             lyric_raster,
             lyrics_user_scrolled: false,
+            volume_wheel: Default::default(),
             lyrics_animating: false,
             lyric_layer_press: (0, false),
             marquees: Default::default(),
@@ -987,13 +1054,18 @@ impl Shell {
             lyrics_song: None,
             lyrics_revision: 0,
             expanded_bg: None,
+            expanded_bg_before: None,
+            retired_images: Vec::new(),
             expanded_peaks: None,
+            expanded_panel: DockView::Queue,
+            expanded_loop: None,
             expanded_controls: Rc::new(RefCell::new([Bounds::default(); 2])),
             expanded_requested: None,
             bar_glow: None,
             list_scroll: UniformListScrollHandle::new(),
             featured_scroll: gpui::ScrollHandle::new(),
             dock_art_scroll: gpui::ScrollHandle::new(),
+            dock_handoff: None,
             scrollbars: Default::default(),
             scrollbar_animating: false,
             lyrics_max_scroll: 0.0,
@@ -1003,6 +1075,7 @@ impl Shell {
             sidebar_folded: [false; 3],
             next_thumb_retry: None,
             anim: Default::default(),
+            motion: Default::default(),
             thumb_retry_pending: false,
             sidebar_drag: None,
             sidebar_autoscrolling: false,
@@ -1040,7 +1113,7 @@ impl Shell {
             frame_request: None,
             frame_granted: None,
             button_layout,
-            button_style: ButtonStyle::detect(),
+            button_style: ButtonStyle::detect(support.compositor_look),
             window_controls: WindowControls::default(),
             maximized: false,
             window_active: true,
@@ -1050,6 +1123,7 @@ impl Shell {
             pending_scroll: None,
             tray,
             open_at_login: crate::autostart::current(),
+            import_ready: None,
             update_status: crate::updates::UpdateStatus::Idle,
             update_notice: Default::default(),
             closed_bounds: None,
@@ -1068,13 +1142,17 @@ impl Shell {
             self.art = self.art.replace_with(library.clone(), tx);
             self.load_catalog(&library);
             // From the local database, so the sidebar is complete even with the server down.
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.library = Some(library);
             self.refresh_sidebar_order();
             self.library_state = LibraryState::Syncing;
+            let imported = core.take_imported();
             self.attach_core(core, cx);
             self.apply_playback_settings();
             self.watch_outputs(cx);
+            if let Some(done) = imported {
+                self.tell_imported(done, cx);
+            }
             cx.notify();
             return;
         }
@@ -1087,7 +1165,7 @@ impl Shell {
         self.starred = songs.iter().enumerate().filter(|(_, s)| s.starred).map(|(i, _)| i as u32).collect();
         self.liked_order = songs.iter().enumerate().filter(|(_, s)| s.starred).map(|(i, _)| i as u32).collect();
         self.downloaded = songs.iter().enumerate().filter(|(_, s)| s.downloaded).map(|(i, _)| i as u32).collect();
-        self.playlists = library.playlists();
+        self.set_playlists(library.playlists());
         self.player.song_ix = library.now_playing();
         self.library_state = if self.sample_mode { LibraryState::Ready } else { LibraryState::NoServer };
         self.load_catalog(&library);
@@ -1138,6 +1216,7 @@ impl Shell {
         self.playlists_full = Arc::default();
         self.genres = Arc::default();
         self.artist_index.clear();
+        self.artist_ids.clear();
         self.top_song_cache.clear();
         self.similar_cache.clear();
         self.autoplay.lock().unwrap().reset();
@@ -1168,19 +1247,16 @@ impl Shell {
         self.confirm = None;
         self.clear_toast();
         self.smart = Default::default();
-        self.hero_bakes = Default::default();
+        let images = self.take_images(cx);
+        self.retire_images(images);
         self.history = vec![Route::Home];
         self.history_pos = 0;
         self.page_steps.clear();
         self.scroll_restore = None;
         self.expanded = false;
         self.selection = Selection::default();
-        self.player = Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None };
-        self.dock_bake = None;
-        self.dock_requested = None;
-        self.expanded_bg = None;
+        self.player = Player { queue: Vec::new(), queue_pos: 0, song_ix: None, position: 42.0, reported: None, playing: false, repeat: navia_core::audio::player::Repeat::Off, shuffle: false, current: None, status: navia_core::audio::player::PlayerStatus::Stopped, station: None, station_facts: Default::default(), waiting_for_server: false, queued_run: 0, current_queued: false, auto_tail: 0, source: None, device_volume: None, device_rate: None, smart: false, recommended: Vec::new(), sleep: None };
         self.expanded_peaks = None;
-        self.expanded_requested = None;
         self.bar_glow = None;
         self.tints.clear();
         self.palettes.clear();
@@ -1226,9 +1302,9 @@ impl Shell {
         let started = Instant::now();
         match self.sort {
             SortKey::MostPlayed => {}
-            SortKey::Title => order.sort_by_cached_key(|i| songs[*i as usize].title.to_lowercase()),
-            SortKey::Artist => order.sort_by_cached_key(|i| songs[*i as usize].artist.to_lowercase()),
-            SortKey::Album => order.sort_by_cached_key(|i| songs[*i as usize].album.to_lowercase()),
+            SortKey::Title => order.sort_by_cached_key(|i| navia_core::library::text::sort_key(&songs[*i as usize].title)),
+            SortKey::Artist => order.sort_by_cached_key(|i| navia_core::library::text::sort_key(&songs[*i as usize].artist)),
+            SortKey::Album => order.sort_by_cached_key(|i| navia_core::library::text::sort_key(&songs[*i as usize].album)),
             SortKey::Year => order.sort_by_key(|i| std::cmp::Reverse(songs[*i as usize].year)),
             // Shortest first, like the other columns' A to Z. A second header click reverses it.
             SortKey::Length => order.sort_by_key(|i| songs[*i as usize].duration_s),
@@ -1509,7 +1585,8 @@ impl Shell {
                 self.thumbs.set_image(&(album_id, size), image, placeholder);
             }
             ArtEvent::Dock { album_id, bake } => {
-                self.dock_bake = Some((album_id, bake));
+                let old = self.dock_bake.replace((album_id, bake));
+                self.retire_images(old.into_iter().flat_map(|(_, bake)| [bake.background.clone(), bake.art_stack.clone()]));
             }
             ArtEvent::Tint { album_id, tint, palette } => {
                 self.palettes.insert(album_id.clone(), palette.into());
@@ -1528,7 +1605,11 @@ impl Shell {
                 self.apply_playlist_tint(key, generation, tint);
             }
             ArtEvent::Expanded { album_id, width, height, image, peaks } => {
-                self.expanded_bg = Some((album_id, width, height, image));
+                let gone = match self.expanded_bg.replace((album_id.clone(), width, height, image)) {
+                    Some((old, _, _, before)) if old != album_id => self.expanded_bg_before.replace((old, before)).map(|(_, image)| image),
+                    same => same.map(|(_, _, _, image)| image),
+                };
+                self.retire_images(gone);
                 self.expanded_peaks = Some(peaks);
             }
             ArtEvent::Bake { kind, id, width, height, image } => self.apply_bake(kind, id, width, height, image),
@@ -1576,6 +1657,10 @@ impl Shell {
 
     fn ensure_backdrops(&mut self, layout: &Layout, cx: &mut Context<Self>) {
         let Some(song) = self.current_song().cloned() else { return };
+        if !self.expanded {
+            // it opens with its tab in place.
+            crate::animation::forget(crate::view_expanded::SPLIT);
+        }
         let (w, h) = ((f32::from(layout.viewport.width) * layout.scale) as u32, (f32::from(layout.viewport.height) * layout.scale) as u32);
         if layout.mode == PlayerMode::Dock && !self.expanded {
             self.ensure_dock_bake(self.dock_geometry(layout), cx);
@@ -1588,6 +1673,11 @@ impl Shell {
                 let blur_px = f32::from(self.theme.s(crate::theme::size::PLAYER_GLOW_BLUR)) * layout.scale;
                 self.art.request(Job::Expanded { album_id: want.0, width: want.1, height: want.2, blur_px });
             }
+        } else if self.expanded_bg.as_ref().is_some_and(|(album, ..)| *album != song.album_id) {
+            // the player opens on its own song's colors, not the last one's.
+            let gone = self.expanded_bg.take().map(|(_, _, _, image)| image);
+            self.retire_images(gone);
+            self.expanded_requested = None;
         }
         let _ = cx;
     }
@@ -1726,7 +1816,7 @@ impl Shell {
             let ms = (self.player.position.max(0.0) * 1000.0) as u64;
             self.core_seek_ms(ms, cx);
         }
-        if self.dock_resizing() || self.sidebar_resizing() {
+        if self.dock_resizing() || self.sidebar_resizing() || matches!(self.dragging, Some(Drag::Volume)) {
             self.prefs.save();
         }
         if matches!(self.dragging, Some(Drag::Pointer)) {
@@ -1778,7 +1868,7 @@ impl Shell {
 
     /// the current song has lyrics, or they're still loading: Lyrics stays put until it's known there are none.
     pub fn may_have_lyrics(&self) -> bool {
-        self.current_song().is_some_and(|s| s.has_lyrics || (self.lyrics_loading && self.lyrics_song.as_ref() == Some(&s.id)))
+        self.player.station.is_none() && self.current_song().is_some_and(|s| s.has_lyrics || (self.lyrics_loading && self.lyrics_song.as_ref() == Some(&s.id)))
     }
 
     pub fn set_zoom(&mut self, zoom: u32, cx: &mut Context<Self>) {
@@ -1805,7 +1895,7 @@ impl Shell {
         }
         self.prefs.system_title_bar = on;
         self.prefs.save();
-        let support = chrome::Support { blur: self.blur_detected, system_frame: true, layer_shell: self.layer_shell_available };
+        let support = chrome::Support { blur: self.blur_detected, system_frame: true, layer_shell: self.layer_shell_available, ..Default::default() };
         self.frame_request = Some(chrome::decorations(support, on));
         cx.notify();
     }
@@ -1884,13 +1974,17 @@ impl Shell {
                     crate::low_power::force(cx, &value);
                     cx.notify();
                 }
+                ScriptAction::Thermal(value) => {
+                    crate::thermal::force(cx, &value);
+                    cx.notify();
+                }
                 ScriptAction::DockDrag(true) => self.dragging = Some(Drag::DockWidth { grab_offset: px(0.0) }),
                 ScriptAction::DockDrag(false) => self.end_drag(cx),
                 ScriptAction::Report => {
                     let layout = self.layout(self.edge.content_size(window.viewport_size()), window.scale_factor());
                     let (page, _) = crate::ui::swap("page-entry", &self.page_entry.0, motion::PAGE_FADE);
                     eprintln!(
-                        "navia: report land={:?} blocks={} page={:.3}:{} {:.0} ms window={:.0} tokens_w={:.0} mode={:?} saved_dock={:.1} dock={:.1} main={:.1} bakes={} shown sidebar={:.3} dock={:.3} bar={:.3} low_power={} moving_covers={}",
+                        "navia: report land={:?} blocks={} page={:.3}:{} {:.0} ms window={:.0} tokens_w={:.0} mode={:?} saved_dock={:.1} dock={:.1} main={:.1} bakes={} shown sidebar={:.3} dock={:.3} bar={:.3} low_power={} heat={} thermal_level={} moving_covers={}",
                         self.page_land.map(|t| t.elapsed().as_millis()),
                         self.page.blocks.len(),
                         page.shown,
@@ -1907,8 +2001,12 @@ impl Shell {
                         layout.dock_shown,
                         layout.bar_shown,
                         crate::low_power::on(),
+                        crate::thermal::hot(),
+                        crate::thermal::system_level(),
                         self.anim.moving()
                     );
+                    eprintln!("navia: report eq {}", self.eq_sent());
+                    eprintln!("navia: report motion {}", self.motion_report(cx));
                 }
                 ScriptAction::Maximize => window.zoom_window(),
                 ScriptAction::Fullscreen => window.toggle_fullscreen(),
@@ -1920,6 +2018,7 @@ impl Shell {
                 ScriptAction::Core(op) => self.core_script(&op, cx),
                 ScriptAction::ConnectStep(which) => self.script_connect_step(&which, cx),
                 ScriptAction::Play(i) => self.play_row(i, cx),
+                ScriptAction::Query(q) if self.route == Route::Discover(crate::pages::DiscoverTab::Radio) => self.set_page_field(q, cx),
                 ScriptAction::Query(q) => {
                     self.query = q;
                     self.rebuild_order();
@@ -1929,6 +2028,7 @@ impl Shell {
                     self.prefs.save();
                 }
                 ScriptAction::Toggle("sortmenu") => self.open_sort_menu(point(px(800.0), px(80.0)), cx),
+                ScriptAction::Toggle("mini") => self.toggle_mini_player(cx),
                 ScriptAction::Toggle("view-lyrics") => self.set_view(DockView::Lyrics, cx),
                 ScriptAction::Toggle("view-queue") => self.set_view(DockView::Queue, cx),
                 ScriptAction::Toggle("view-artwork") => self.set_view(DockView::Artwork, cx),
@@ -1961,10 +2061,17 @@ impl Shell {
                     let songs: Vec<u32> = self.order.iter().take(n).copied().collect();
                     self.add_to_queue(&songs, cx);
                 }
-                ScriptAction::Route(name) => {
-                    let r = self.script_route(&name);
-                    self.navigate(r, cx);
-                }
+                ScriptAction::Route(name) => match name.strip_prefix("sw:") {
+                    // `route=sw:<name>` as the sidebar would.
+                    Some(name) => {
+                        let r = self.script_route(name);
+                        self.switch_to(r, cx);
+                    }
+                    None => {
+                        let r = self.script_route(&name);
+                        self.navigate(r, cx);
+                    }
+                },
                 ScriptAction::Close => {
                     if self.main_window_closing(window, cx) {
                         window.remove_window();
@@ -2051,8 +2158,20 @@ impl Shell {
     }
 
     fn evict_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.thumbs.evict(self.frame, window);
+        self.thumbs.evict(self.frame);
+        let thumbs = self.thumbs.take_retired();
+        self.retire_images(thumbs);
+        self.drop_retired_images(window);
         self.evict_moving_covers(window, cx);
+        self.motion.trim(self.frame, cx);
+        if let Some(ids) = self.home_prefetch.take() {
+            let layout = self.layout_ref(window);
+            self.prefetch_after(crate::view_artist::PrefetchSlot::Home, ids, crate::theme::size::HOME_PREFETCH_WAIT, &layout, cx);
+        }
+        if let Some(ids) = self.search_prefetch.take() {
+            let layout = self.layout_ref(window);
+            self.prefetch_after(crate::view_artist::PrefetchSlot::Search, ids, crate::theme::size::SEARCH_PREFETCH_WAIT, &layout, cx);
+        }
     }
 }
 
@@ -2091,6 +2210,7 @@ impl Render for Shell {
         self.csd = cfg!(target_os = "windows") || matches!(decorations, Decorations::Client { .. });
         self.maximized = window.is_maximized();
         self.window_active = window.is_window_active();
+        self.motion_follow(cx);
         self.window_controls = window.window_controls();
         // Square with no margin on any side that's tiled or against the screen edge.
         let tiling = match decorations {
@@ -2118,9 +2238,10 @@ impl Render for Shell {
         // so per-frame tracking stays correct.
         if self.slots.begin(&layout) {
             self.frame += 1;
+            self.motion_after_frame(cx);
         }
         self.ensure_backdrops(&layout, cx);
-        self.advance_page_tone();
+        self.advance_page_tone(&layout);
         self.evict_thumbs(window, cx);
         self.drop_lyric_garbage(window);
         self.scrollbar_animating = false;
@@ -2229,6 +2350,12 @@ impl Render for Shell {
                     this.navigate(Route::Browse, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowKeyboardShortcuts, window, cx| this.menu_command(window, cx, |s| !s.signing_in, |this, _, cx| this.open_shortcuts(cx))))
+            .on_modifiers_changed(cx.listener(|this, _: &gpui::ModifiersChangedEvent, _, cx| {
+                if this.global_keys.recording.is_some() {
+                    cx.notify();
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key_capture(event, window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.on_key(event, cx)))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
@@ -2281,9 +2408,15 @@ impl Render for Shell {
             let from = if layout.mode == PlayerMode::Dock { point(snap(layout.viewport.width), px(0.0)) } else { point(px(0.0), snap(layout.viewport.height)) };
             self.marquees_follow_offset(from, cx);
             root = root.child(div().absolute().inset_0().paint_offset(from).child(enter_ticker).child(self.slots.expanded_view()).children(self.marquee_overlays(crate::marquee::Host::Expanded)));
+        } else {
+            // it opens in the chosen shape next time, not on the way from the last one.
+            crate::animation::forget(crate::view_expanded::COVER_GROWN);
         }
         if let Some(story) = self.render_roundup(&layout, window, cx) {
             root = root.child(story);
+        }
+        if let Some(dialog) = self.render_spotify_ask(&layout, cx) {
+            root = root.child(dialog);
         }
         if let Some(confirm) = self.render_confirm(cx) {
             root = root.child(confirm);
@@ -2313,8 +2446,8 @@ impl Render for Shell {
         if let Some(sheet) = self.render_not_recommended(window, cx) {
             root = root.child(sheet);
         }
-        if let Some(dialog) = self.render_spotify_ask(&layout, cx) {
-            root = root.child(dialog);
+        if let Some(sheet) = self.render_shortcuts(window, cx) {
+            root = root.child(sheet);
         }
         if let Some(toast) = self.render_toast(&layout, cx) {
             root = root.child(toast);
@@ -2430,6 +2563,7 @@ impl Shell {
             return;
         }
         self.window_shown = shown;
+        self.motion_follow(cx);
         if let Some(handle) = self.main_window {
             crate::animation::set_window_shown(handle.window_id(), shown);
         }
@@ -2487,7 +2621,11 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.close_info(cx) || self.close_about(cx) || self.close_not_recommended(cx) {
+        if self.close_info(cx) || self.close_about(cx) || self.close_not_recommended(cx) || self.close_shortcuts(cx) {
+            return;
+        }
+        if self.spotify_ask.is_some() {
+            self.answer_spotify_step(cx);
             return;
         }
         if self.connect.is_some() {
@@ -2525,8 +2663,8 @@ impl Shell {
             return;
         }
         self.selection.clear();
-        // Cached Songs draws its rows as page blocks, which keep their look until the page rebuilds.
-        if self.selection_list == ListId::Cached {
+        // Cached Songs and Downloads draw their rows as page blocks, which keep their look until the page rebuilds.
+        if matches!(self.selection_list, ListId::Cached | ListId::Downloads) {
             self.invalidate_page();
         }
         cx.notify();
@@ -2541,7 +2679,7 @@ impl Shell {
         }
         // Delete or Backspace takes selected songs out of the queue's Autoplay section.
         let key = event.keystroke.key.as_str();
-        if (key == "delete" || key == "backspace") && self.confirm.is_none() && self.focused_target().is_none() && ((self.selection_list == ListId::Queue && self.queue_remove_selected(cx)) || (self.selection_list == ListId::Cached && self.cached_remove_selected(cx))) {
+        if (key == "delete" || key == "backspace") && self.confirm.is_none() && self.focused_target().is_none() && ((self.selection_list == ListId::Queue && self.queue_remove_selected(cx)) || (self.selection_list == ListId::Cached && self.cached_remove_selected(cx)) || (self.selection_list == ListId::Downloads && self.downloads_remove_selected(cx))) {
             return;
         }
         if self.focused_target().is_none() && self.cover_row_key(key, cx) {
@@ -2558,6 +2696,10 @@ impl Shell {
     /// Runs before anything else sees the key. Tab walks the controls, and Space presses the
     /// keyboard-focused control or toggles playback.
     fn on_key_capture(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.global_keys.swallow.take().is_some_and(|k| k == event.keystroke) {
+            cx.stop_propagation();
+            return;
+        }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if !mods.control && !mods.alt && !mods.platform && self.roundup_key(key, cx) {
@@ -2586,7 +2728,7 @@ impl Shell {
     }
 
     pub fn dialog_open(&self) -> bool {
-        self.confirm.is_some() || self.new_playlist.is_some() || self.airplay_dialog_open() || self.edit_playlist.is_some() || self.info.is_some() || self.about.is_some() || self.not_recommended_open || self.shares.dialog.is_some() || self.roundup_open() || self.import.is_some() || self.spotify_ask_open
+        self.confirm.is_some() || self.spotify_ask.is_some() || self.new_playlist.is_some() || self.airplay_dialog_open() || self.edit_playlist.is_some() || self.info.is_some() || self.about.is_some() || self.not_recommended_open || self.shortcuts_open || self.shares.dialog.is_some() || self.roundup_open() || self.import.is_some()
     }
 
     fn history_shortcut(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -2726,7 +2868,6 @@ impl Shell {
         if f32::from(bounds.size.width) > 0.0 {
             let frac = (f32::from(x - bounds.origin.x) / f32::from(bounds.size.width)).clamp(0.0, 1.0);
             self.set_volume_percent(frac * 100.0);
-            self.prefs.save();
             cx.notify();
         }
     }

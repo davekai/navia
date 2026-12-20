@@ -7,15 +7,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, BoxShadow, Bounds, Context, CursorStyle, FontWeight, Hsla, MouseButton, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, point, px, relative, size};
+use gpui::{AnyElement, BoxShadow, Bounds, Context, CursorStyle, Hsla, MouseButton, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, point, px, relative, size};
 
 use crate::color::{tint_fg, tint_vivid};
-use crate::eq_model::{self, BANDS, BAND_LABELS, BUILT_IN_PRESETS, Correction, CustomPreset, EQ_RANGE, EqMode, EqProfile, MAX_FILTERS, OUTPUT_DEFAULT, correction_curve, emptiest_freq, format_db, format_freq, freq_to_x, gain_to_y, peak_level, profile_curve, snap_freq, snap_gain, x_to_freq, y_to_gain};
+use crate::eq_model::{self, Stored, BANDS, BAND_LABELS, BUILT_IN_PRESETS, COMPRESSOR_PRESETS, Correction, CustomPreset, EQ_RANGE, EqMode, EqProfile, MAX_FILTERS, OUTPUT_DEFAULT, REVERB_PRESETS, correction_curve, emptiest_freq, format_db, format_freq, freq_to_x, gain_to_y, peak_level, profile_curve, snap_freq, snap_gain, x_to_freq, y_to_gain};
 use crate::pages::Block;
 use crate::shell::{Drag, Layout, Shell};
 use crate::theme::size::*;
-use crate::ui::{glass_edge, icon};
-use crate::ui_controls::{PointerDrag, SelectOption, SliderSpec, TextTarget, glass_action, line_edge, pill_shell, primary_action, round_button, segmented_glass, switch, with_ring};
+use crate::ui::icon;
+use crate::ui_controls::{PointerDrag, SelectOption, SliderSpec, TextTarget, field_ring, glass_action, line_edge, pill_shell, primary_action, round_button, segmented_glass, segmented_settings, switch};
 use crate::view_settings::{RowPos, section_title, settings_row};
 
 const TICKS: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
@@ -65,13 +65,38 @@ fn balance_text(v: f32) -> String {
 }
 
 impl Shell {
+    /// the outputs here now, by id and name, so a settings file can match them on another computer.
+    pub fn note_outputs(&mut self, found: &[(String, String)]) {
+        if self.eq.note_outputs(found) {
+            self.eq.save();
+        }
+    }
+
+    pub fn toggle_equalizer(&mut self, cx: &mut Context<Self>) {
+        self.eq.enabled = !self.eq.enabled;
+        self.eq.save();
+        // reaches the player now, even while no frame is drawn.
+        self.core_flush_requests();
+        cx.notify();
+    }
+
+    /// on the current output's profile.
+    pub fn toggle_reverb(&mut self, cx: &mut Context<Self>) {
+        let on = !self.eq.profile().reverb;
+        self.eq.profile().reverb = on;
+        self.eq.save();
+        self.core_flush_requests();
+        cx.notify();
+    }
+
     pub fn build_equalizer(&mut self, _layout: &Layout) -> Vec<Block> {
         let header = Shell::plain_block(|this, layout, window, cx| this.render_eq_master(layout, window, cx));
         let graph = Shell::plain_block(|this, layout, window, cx| this.render_eq_graph_card(layout, window, cx));
         let gain = Shell::plain_block(|this, layout, _, cx| this.render_eq_gain(layout, cx));
         let hp = Shell::plain_block(|this, layout, _, cx| this.render_eq_headphones(layout, cx));
         let stereo = Shell::plain_block(|this, layout, _, cx| this.render_eq_stereo(layout, cx));
-        vec![header, Block::Spacer(22.0), graph, Block::Spacer(30.0), gain, Block::Spacer(30.0), hp, Block::Spacer(30.0), stereo]
+        let effects = Shell::plain_block(|this, layout, _, cx| this.render_eq_effects(layout, cx));
+        vec![header, Block::Spacer(22.0), graph, Block::Spacer(30.0), gain, Block::Spacer(30.0), hp, Block::Spacer(30.0), stereo, Block::Spacer(30.0), effects]
     }
 
     fn eq_frame(&self, layout: &Layout, content: gpui::Div) -> gpui::Div {
@@ -84,15 +109,12 @@ impl Shell {
         if self.eq.enabled {
             el
         } else {
-            div().relative().child(el.opacity(0.45)).child(div().absolute().inset_0().occlude())
+            div().relative().child(el.opacity(SECTION_OFF_OPACITY)).child(div().absolute().inset_0().occlude())
         }
     }
 
-    pub fn eq_correction(&self, name: &str) -> Option<Correction> {
-        if name.is_empty() {
-            return None;
-        }
-        self.eq.headphones.iter().find(|h| h.name == name).map(|h| h.correction.clone()).or_else(|| self.sample_mode.then(|| eq_model::sample_headphones().into_iter().find(|h| h.name == name).map(|h| h.correction)).flatten())
+    pub fn eq_correction(&self, profile: &EqProfile) -> Option<Correction> {
+        self.eq.correction(profile, self.sample_mode)
     }
 
     pub fn equalizer_summary(&self) -> String {
@@ -112,12 +134,8 @@ impl Shell {
         let t = self.theme;
         self.ensure_outputs(cx);
         let enabled = self.eq.enabled;
-        let hint = if enabled { tr("On. Your EQ, correction and stereo settings shape everything Navia plays.") } else { tr("Off. Audio plays unprocessed: no EQ, correction or stereo changes. Your settings are kept.") };
-        let toggle = switch(&t, "eq-enabled", enabled, true, cx, |this, cx| {
-            this.eq.enabled = !this.eq.enabled;
-            this.eq.save();
-            cx.notify();
-        })
+        let hint = if enabled { tr("On. Your settings shape everything Navia plays.") } else { tr("Off. Audio plays unprocessed: no EQ, correction, stereo changes or effects. Your settings are kept.") };
+        let toggle = switch(&t, "eq-enabled", enabled, true, cx, |this, cx| this.toggle_equalizer(cx))
         .into_any_element();
         let outputs = self.output_options();
         let current = if outputs.iter().any(|o| o.value == self.eq.output.as_str()) { self.eq.output.clone() } else { OUTPUT_DEFAULT.to_string() };
@@ -139,8 +157,8 @@ impl Shell {
     fn render_eq_graph_card(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let main_tokens = f32::from(layout.main_width) / t.token_scale();
-        let narrow = main_tokens <= 620.0;
-        let compact = main_tokens <= 760.0;
+        let narrow = main_tokens <= BREAK_STACK;
+        let compact = main_tokens <= BREAK_COMPACT;
         let profile = self.eq.profile_ref();
         let tint = self.tint();
         let vivid = tint_vivid(tint);
@@ -149,7 +167,7 @@ impl Shell {
         let fg = tint_fg(tint);
         let parametric = profile.mode == EqMode::Parametric;
 
-        let correction = self.eq_correction(&profile.headphone);
+        let correction = self.eq_correction(&profile);
         let toolbar = self.render_eq_toolbar(&profile, narrow, window, cx);
 
         let plot_h = if compact { 220.0 } else { 280.0 };
@@ -210,7 +228,7 @@ impl Shell {
         let t = self.theme;
         let mode = profile.mode;
         let parametric = mode == EqMode::Parametric;
-        let segmented = segmented_glass(&t, "eq-mode", mode, &[(EqMode::Graphic, tr("Graphic")), (EqMode::Parametric, tr("Parametric"))], cx, |this, next, cx| {
+        let segmented = segmented_glass(&t, "eq-mode", mode, &[(EqMode::Graphic, tr("Graphic")), (EqMode::Parametric, tr("Parametric"))], self.eq.enabled, cx, |this, next, cx| {
             this.eq.profile().mode = next;
             this.eq.save();
             cx.notify();
@@ -222,11 +240,10 @@ impl Shell {
             let can_save = !trimmed.is_empty() && !name_taken(&trimmed);
             let focused = self.controls.text == Some(TextTarget::EqPresetName);
             let line = self.text_line(&TextTarget::EqPresetName, &name, tr("Preset name"), "eq-name-text", window);
-            let input = pill_shell(&t, "eq-name")
+            let input = pill_shell(&t, "eq-name", field_ring(&t, focused, false))
                 .w(t.s(200.0))
                 .px(t.s(16.0))
                 .cursor_text()
-                .when(focused, |d| d.shadow(with_ring(glass_edge(), t.accent_hsla())))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.focus_text(TextTarget::EqPresetName, cx);
@@ -254,10 +271,11 @@ impl Shell {
         if let Some(name) = selected {
             presets = presets.child(round_button(&t, "eq-delete-preset", trf("Delete {name}", &[("name", &name)]), "trash-regular").stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 this.eq.delete_preset(&name, mode);
+                this.eq.save();
                 cx.notify();
             })));
         }
-        presets = presets.child(round_button(&t, "eq-save-preset", tr("Save as preset"), "floppy-disk-regular").stop(&t).on_click(cx.listener(|this, _, _, cx| {
+        presets = presets.child(round_button(&t, "eq-save-preset", tr("Save as preset"), "arrow-square-down-regular").stop(&t).on_click(cx.listener(|this, _, _, cx| {
             let profile = this.eq.profile_ref();
             let name = if profile.mode == EqMode::Parametric { profile.parametric_preset } else { profile.preset };
             let custom = this.eq.custom.iter().any(|p| p.mode == profile.mode && p.name == name);
@@ -316,6 +334,7 @@ impl Shell {
             EqMode::Parametric => CustomPreset { name, mode: EqMode::Parametric, gains: None, filters: Some(profile.filters.clone()) },
         };
         self.eq.save_preset(entry);
+        self.eq.save();
         self.eq_ui.naming = false;
         self.controls.text = None;
         cx.notify();
@@ -338,7 +357,7 @@ impl Shell {
                 f.gain = eq_model::clamp_gain(v);
             }
             if let Some(v) = q {
-                f.q = v.clamp(0.2, 8.0);
+                f.q = v.clamp(eq_model::Q_MIN, eq_model::Q_MAX);
             }
             p.parametric_preset.clear();
         }
@@ -464,7 +483,7 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .text_size(t.text(TEXT_XS))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(LABEL_WEIGHT)
                         .text_color(t.on_accent.hsla(1.0))
                         .child(format!("{}", i + 1)),
                 );
@@ -570,7 +589,7 @@ impl Shell {
             let gain_text = db(filter.gain);
             let gain = self.render_slider(SliderSpec::new(format!("eq-f-gain-{id}"), filter.gain, -EQ_RANGE, EQ_RANGE, move |this, v, cx| this.eq_set_filter(i, None, Some(v), None, cx)).step(0.5).origin(0.0).width(None).on_end(|this, _| this.eq.save()), cx);
             let q_text = format!("{:.1}", filter.q);
-            let q = self.render_slider(SliderSpec::new(format!("eq-f-q-{id}"), filter.q, 0.2, 8.0, move |this, v, cx| this.eq_set_filter(i, None, None, Some(v), cx)).step(0.1).width(None).on_end(|this, _| this.eq.save()), cx);
+            let q = self.render_slider(SliderSpec::new(format!("eq-f-q-{id}"), filter.q, eq_model::Q_MIN, eq_model::Q_MAX, move |this, v, cx| this.eq_set_filter(i, None, None, Some(v), cx)).step(0.1).width(None).on_end(|this, _| this.eq.save()), cx);
             let param = |label: &'static str, value: String, child: AnyElement| {
                 div()
                     .flex()
@@ -581,9 +600,9 @@ impl Shell {
                     .child(div().flex().flex_row().justify_between().gap(t.s(8.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(label).child(div().text_color(t.t1()).child(value)))
                     .child(child)
             };
-            let badge = div().flex().items_center().justify_center().flex_none().size(t.s(24.0)).rounded_full().bg(if active { t.accent_hsla() } else { t.panel_2().into() }).text_size(t.text(TEXT_XS)).font_weight(FontWeight::SEMIBOLD).text_color(if active { t.on_accent.hsla(1.0) } else { t.t2().into() }).child(format!("{}", i + 1));
+            let badge = div().flex().items_center().justify_center().flex_none().size(t.s(24.0)).rounded_full().bg(if active { t.accent_hsla() } else { t.panel_2().into() }).text_size(t.text(TEXT_XS)).font_weight(LABEL_WEIGHT).text_color(if active { t.on_accent.hsla(1.0) } else { t.t2().into() }).child(format!("{}", i + 1));
             let params = div().flex().min_w(px(0.0)).flex_1().when(narrow, |d| d.flex_col().gap(t.s(10.0))).when(!narrow, |d| d.flex_row().gap(t.s(18.0))).child(param(tr("Frequency"), freq_text, freq)).child(param(tr("Gain"), gain_text, gain)).child(param("Q", q_text, q));
-            let remove = crate::ui::ink_button(&t, ("eq-f-remove", i), trf("Remove filter {n}", &[("n", &(i + 1).to_string())]), "x-regular", 16.0, t.t1().into(), t.hover_ink()).w(t.s(ACTION_W)).when(!can_remove, |d| d.opacity(0.35)).when(can_remove, |d| {
+            let remove = crate::ui::ink_button(&t, ("eq-f-remove", i), trf("Remove filter {n}", &[("n", &(i + 1).to_string())]), "x-regular", 16.0, t.t1().into(), t.hover_ink()).w(t.s(ACTION_W)).when(!can_remove, |d| d.opacity(ICON_DISABLED)).when(can_remove, |d| {
                 d.stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                     this.eq.profile().filters.retain(|f| f.id != id);
                     this.eq.profile().parametric_preset.clear();
@@ -623,19 +642,23 @@ impl Shell {
     fn render_eq_gain(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let profile = self.eq.profile_ref();
-        let correction = self.eq_correction(&profile.headphone);
+        let correction = self.eq_correction(&profile);
         let peak = peak_level(&profile, correction.as_ref());
         let preamp_slider = self.render_slider(SliderSpec::new("eq-preamp", profile.preamp, -EQ_RANGE, EQ_RANGE, |this, v, cx| {
             this.eq.profile().preamp = v;
             cx.notify();
         }).step(0.5).origin(0.0).on_end(|this, _| this.eq.save()), cx);
-        let limiter = switch(&t, "eq-limiter", profile.limiter, true, cx, |this, cx| {
+        // the player keeps the limiter on under either effect, so their gain can't clip.
+        let effects_on = profile.compressor || profile.reverb;
+        let limiter = switch(&t, "eq-limiter", profile.limiter || effects_on, !effects_on, cx, |this, cx| {
             let v = !this.eq.profile().limiter;
             this.eq.profile().limiter = v;
             this.eq.save();
             cx.notify();
         }).into_any_element();
-        let limiter_hint: SharedString = if peak > 0.05 {
+        let limiter_hint: SharedString = if effects_on {
+            tr("Stays on while the compressor or reverb is on.").into()
+        } else if peak > 0.05 {
             trf("Catches peaks that would clip. These settings reach {level}.", &[("level", &db((peak * 10.0).round() / 10.0))]).into()
         } else {
             tr("Catches peaks that would clip. These settings stay below 0 dB.").into()
@@ -659,7 +682,7 @@ impl Shell {
         }
         options.extend(self.eq.headphones.iter().map(|h| SelectOption::grouped(h.name.clone(), h.name.clone(), tr_dyn(&h.group))));
         let has_imported = !self.eq.headphones.is_empty();
-        let select = self.select_pill("eq-headphone", profile.headphone.clone(), Rc::new(options), tr("None"), Some(if main_tokens <= 620.0 { 220.0 } else { 280.0 }), |this, value, cx| {
+        let select = self.select_pill("eq-headphone", profile.headphone.clone(), Rc::new(options), tr("None"), Some(if main_tokens <= BREAK_STACK { 220.0 } else { 280.0 }), |this, value, cx| {
             this.eq.profile().headphone = value.to_string();
             this.eq.save();
             cx.notify();
@@ -709,7 +732,7 @@ impl Shell {
 
     pub fn eq_import_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let name = eq_model::headphone_name_from_path(path);
-        let result = std::fs::read_to_string(path).map_err(|e| trf("That file couldn't be read: {error}", &[("error", &e.to_string())])).and_then(|text| eq_model::parse_autoeq(&name, &text));
+        let result = std::fs::read_to_string(path).map_err(|e| trf("That file couldn't be read: {error}", &[("error", &e.to_string())])).and_then(|text| eq_model::read_autoeq(&name, &text));
         match result {
             Ok(mut headphone) => {
                 if headphone.name.is_empty() {
@@ -759,6 +782,51 @@ impl Shell {
                 cx.notify();
             }).on_end(|this, _| this.eq.save()), cx);
             card = card.child(settings_row(&t, tr("Crossfeed strength"), Some(format!("{}%", profile.crossfeed_amount.round() as i32).into()), amount, RowPos::Last));
+        }
+        self.eq_frame(layout, self.eq_inert(card)).into_any_element()
+    }
+
+    fn render_eq_effects(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let profile = self.eq.profile_ref();
+        let compressor = switch(&t, "eq-compressor", profile.compressor, true, cx, |this, cx| {
+            let v = !this.eq.profile().compressor;
+            this.eq.profile().compressor = v;
+            this.eq.save();
+            cx.notify();
+        }).into_any_element();
+        let reverb = switch(&t, "eq-reverb", profile.reverb, true, cx, |this, cx| this.toggle_reverb(cx)).into_any_element();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .child(section_title(&t, tr("Effects")))
+            .child(settings_row(&t, tr("Compressor"), Some(tr("Evens out loud and quiet parts.").into()), compressor, RowPos::First));
+        if profile.compressor {
+            let options: Vec<_> = COMPRESSOR_PRESETS.iter().map(|c| (c.preset, tr(c.name), None)).collect();
+            let hint = COMPRESSOR_PRESETS.iter().find(|c| c.preset == profile.compressor_preset).map(|c| tr(c.hint).into());
+            let strength = segmented_settings(&t, "eq-compressor-preset", profile.compressor_preset, &options, true, cx, |this, value, cx| {
+                this.eq.profile().compressor_preset = value;
+                this.eq.save();
+                cx.notify();
+            }).into_any_element();
+            card = card.child(settings_row(&t, tr("Compressor strength"), hint, strength, RowPos::Middle));
+        }
+        card = card.child(settings_row(&t, tr("Reverb"), Some(tr("Adds the sound of a space around the music.").into()), reverb, if profile.reverb { RowPos::Middle } else { RowPos::Last }));
+        if profile.reverb {
+            let options: Vec<_> = REVERB_PRESETS.iter().map(|r| (r.preset, tr(r.name), None)).collect();
+            let hint = REVERB_PRESETS.iter().find(|r| r.preset == profile.reverb_preset).map(|r| tr(r.hint).into());
+            let space = segmented_settings(&t, "eq-reverb-preset", profile.reverb_preset, &options, true, cx, |this, value, cx| {
+                this.eq.profile().reverb_preset = value;
+                this.eq.save();
+                cx.notify();
+            }).into_any_element();
+            let mix = self.render_slider(SliderSpec::new("eq-reverb-mix", profile.reverb_mix, 0.0, 100.0, |this, v, cx| {
+                this.eq.profile().reverb_mix = v;
+                cx.notify();
+            }).on_end(|this, _| this.eq.save()), cx);
+            card = card
+                .child(settings_row(&t, tr("Reverb space"), hint, space, RowPos::Middle))
+                .child(settings_row(&t, tr("Reverb mix"), Some(format!("{}%", profile.reverb_mix.round() as i32).into()), mix, RowPos::Last));
         }
         self.eq_frame(layout, self.eq_inert(card)).into_any_element()
     }

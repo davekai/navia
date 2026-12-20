@@ -5,7 +5,7 @@ use crate::i18n::tr;
 use gpui::prelude::*;
 use navia_core::library::collections::CollectionKind;
 use crate::focus::FocusStop;
-use gpui::{FontWeight, div, px, relative};
+use gpui::{div, px, relative};
 
 use crate::model::{PlaylistDetails, Section};
 use crate::pages::{Block, CardItem, PageMetrics, Route, grid_fit};
@@ -14,6 +14,7 @@ use crate::theme::size::*;
 use crate::view_albums::grid_blocks;
 use crate::view_cards::long_duration;
 use crate::view_menu::MenuRow;
+use navia_core::library::text::{Needle, sort_key};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlaylistSort {
@@ -91,7 +92,7 @@ impl Shell {
     pub fn build_playlists(&mut self, layout: &Layout) -> Vec<Block> {
         let m = PageMetrics::of(layout);
         let all = self.playlists_full.clone();
-        let needle = self.playlists_view.query.trim().to_lowercase();
+        let needle = Needle::new(&self.playlists_view.query);
         let kind = self.playlists_view.kind;
         let scope = self.playlists_view.scope;
         let mut found: Vec<u32> = (0..all.len() as u32)
@@ -108,12 +109,12 @@ impl Shell {
                     PlaylistScope::Shared => p.section() == Section::Shared,
                     PlaylistScope::Downloaded => self.collection_status(CollectionKind::Playlist, &p.id).is_some(),
                 };
-                in_scope && of_kind && (needle.is_empty() || p.name.to_lowercase().contains(&needle))
+                in_scope && of_kind && needle.matches(&p.name)
             })
             .collect();
         match self.playlists_view.sort {
             PlaylistSort::Library => {}
-            PlaylistSort::Name => found.sort_by_cached_key(|i| all[*i as usize].name.to_lowercase()),
+            PlaylistSort::Name => found.sort_by_cached_key(|i| sort_key(&all[*i as usize].name)),
             PlaylistSort::Songs => found.sort_by_key(|i| std::cmp::Reverse(all[*i as usize].song_count)),
         }
         if self.playlists_view.sort != PlaylistSort::Library && self.playlists_view.descending != (self.playlists_view.sort == PlaylistSort::Songs) {
@@ -175,7 +176,7 @@ impl Shell {
                             }))
                             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_playlist_menu(menu_id.clone(), event.position, cx)))
                             .child(div().w(t.s(55.0)).flex_none().child(thumb))
-                            .child(div().id("name").flex_1().truncate().min_w(px(0.0)).font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
+                            .child(div().id("name").flex_1().truncate().min_w(px(0.0)).font_weight(ROW_TITLE_WEIGHT).text_color(t.t1()).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
                             .child(div().w(relative(0.2)).flex_none().flex().flex_row().items_center().gap(t.s(DOWNLOAD_MARK_GAP)).min_w(px(0.0)).children(this.download_mark(CollectionKind::Playlist, &p.id)).child(div().min_w(px(0.0)).truncate().child(crate::view_cards::playlist_subtitle(&p))))
                             .child(div().w(relative(0.2)).flex_none().child(long_duration(p.duration_s)))
                             .when(pos + 1 < count, |d| d.child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))

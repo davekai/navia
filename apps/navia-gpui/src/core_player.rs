@@ -12,7 +12,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::Context;
 use navia_core::audio::output::{CaptureBackend, CpalBackend, OutputBackend};
-use navia_core::audio::processing::{EqBand, EqSettings, FilterShape};
+use navia_core::audio::processing::EqSettings;
 use navia_core::downloads::{DownloadEvent, DownloadRequest};
 use navia_core::audio::player::{OutputPolicy, Player as CorePlayer, PlayerConfig, PlayerEvent, PlayerStatus, QueueItem, Repeat, ServerResolver};
 use navia_core::library::StarTable;
@@ -60,6 +60,7 @@ pub enum CoreEvent {
     /// What the Songs filters know about every song, reread after the library changes.
     FilterIndex(Arc<navia_core::song_filters::FilterIndex>),
     AlbumFilterIndex(Arc<navia_core::album_filters::AlbumFilterIndex>),
+    AlbumOrder(Box<(crate::view_albums::OrderAsk, Arc<Vec<u32>>)>),
     ArtistMatches { generation: u64, matches: Option<std::collections::HashSet<gpui::SharedString>>, index: Option<Arc<navia_core::artist_filters::ArtistFilterIndex>> },
     Starred(Vec<u32>),
     Restore { queue: Box<PlayQueue<u32>>, position_ms: u64, repeat: Repeat, source: Option<QueueSource> },
@@ -82,11 +83,14 @@ pub enum CoreEvent {
     /// Share link results, for the list, a new link, a saved edit or a deleted link.
     Shares(Result<Vec<navia_core::shares::ShareLink>, String>),
     ShareCreated(Result<navia_core::shares::ShareLink, String>),
+    ShareLinkFound(Result<navia_core::shares::ShareLink, String>),
     ShareSaved(Result<(), String>),
     ShareDeleted(Result<String, String>),
     /// An image upload or removal finished, so refresh this playlist's cover everywhere.
     PlaylistImageChanged { id: String, removed: bool },
     PlaylistImageFailed { message: String },
+    /// a renamed playlist's ready-made cover was drawn again with the new name, or why not.
+    PlaylistCoverRedrawn { id: String, result: Result<(), String> },
     /// A smart playlist's name and rules were saved. `created` means it's new.
     SmartSaved { id: String, name: String, created: bool },
     SmartSaveFailed { message: String },
@@ -94,6 +98,8 @@ pub enum CoreEvent {
     PlaylistOrderSaved { id: String, result: Result<(), navia_core::library::sync::PlaylistEditError> },
     /// A playlist's name, description or Public setting was saved, or the reason it wasn't.
     PlaylistDetailsSaved { id: String, result: Result<(), String> },
+    /// a two-way playlist went public or private on Spotify, or the reason it didn't.
+    SpotifyPublicSaved { id: String, result: Result<(), navia_core::playlist_import::spotify_sync::SyncError> },
     PlaylistDeleted { id: String, result: Result<(), String> },
     /// songs were added or removed, or weren't and why; the stored copy is current either way. `toast` replaces the success message.
     PlaylistSongsChanged { id: String, name: String, added: bool, toast: Option<String>, result: Result<(), navia_core::library::sync::PlaylistEditError> },
@@ -218,6 +224,8 @@ pub struct TrackExtras {
     pub cover: Option<String>,
     pub mbid: Option<String>,
     pub isrc: Option<String>,
+    /// a playing station's homepage icon as its public address, for Discord.
+    pub station_image: Option<String>,
 }
 
 pub struct Core {
@@ -246,7 +254,7 @@ pub struct Core {
     pub connected: Option<bool>,
     maintenance_ticks: u32,
     /// The equalizer settings last sent to the player, so unchanged frames send nothing.
-    eq_plan: Option<Option<crate::eq_model::EqPlan>>,
+    eq_plan: Option<Option<EqSettings>>,
     /// A newer queue from another client or device, offered in the player until answered.
     pub queue_offer: Option<QueueOffer>,
 }
@@ -291,7 +299,8 @@ fn real_or_capture_backend() -> Box<dyn OutputBackend> {
     Box::new(CpalBackend::default())
 }
 
-/// Keeps glibc's per-thread arenas from holding on to freed memory. Call first in `main`.
+/// keeps glibc from holding on to freed memory in many arenas. its mmap threshold is left alone, since mapping each
+/// decoded cover on its own costs a quarter more CPU while albums scroll. call first in `main`.
 pub fn limit_allocator_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -535,12 +544,16 @@ impl Shell {
 
     /// Connects the real library and player. The network side runs in the background.
     pub fn attach_core(&mut self, lib: Arc<CoreLibrary>, cx: &mut Context<Self>) {
-        let key = crate::account::account_key(lib.server_url(), lib.username());
-        if self.prefs.migrate_spotify_step(&key) {
+        let key = lib.account_key();
+        if self.prefs.open_account(&key) {
             self.prefs.save();
         }
         crate::persist::set_active_account(Some(key));
         self.load_account_state();
+        if self.prefs.follow_new_ids(|ids| lib.new_ids(ids.iter().map(String::as_str))) {
+            self.prefs.save();
+            self.refresh_sidebar_order();
+        }
         let (tx, mut rx) = unbounded::<CoreEvent>();
         self.core_generation += 1;
         let generation = self.core_generation;
@@ -560,8 +573,8 @@ impl Shell {
         })
         .detach();
 
-        // Listening Now, following and the reports' share mark.
-        self.start_listen_checks(generation, cx);
+        // Listening Now, following and what the reports say about sharing.
+        self.start_listen_checks(generation, lib.listen_channel(), cx);
         self.load_deezer_choice(&lib);
         self.autoplay_mode = lib.autoplay_mode();
         if self.prefs.share_listening {
@@ -575,6 +588,7 @@ impl Shell {
             let control = lib.downloads.quality_control();
             navia_integrations::metered::spawn_watcher(move |metered| control.set_metered(metered));
         }
+        lib.start_apple_art_pass();
 
         let config = PlayerConfig { policy: OutputPolicy::FollowTrack, ..Default::default() };
         let airplay = if real_outputs_allowed() { crate::airplay::start(&lib, tx.clone()) } else { None };
@@ -647,7 +661,7 @@ impl Shell {
         }
 
         self.ensure_media_controls(tx.clone());
-        crate::global_shortcuts::start(self.integrations.media_keys_handled, cx);
+        crate::global_shortcuts::start(self.integrations.media_keys_handled, crate::global_shortcuts::saved_keys(&self.prefs.global_keys), cx);
         let player_for_edits = player.clone();
         self.core = Some(Core { lib: lib.clone(), player, airplay, events: tx.clone(), rows: RowCache::default(), row_tx, order_generation: 0, pq: PlayQueue::new(), edits: crate::queue_bridge::spawn_edit_worker(lib.clone(), player_for_edits), saved_queue: None, saver: spawn_saver(), seek_guard: None, last_saved: Instant::now(), extras: None, sync_notified: None, connected: None, maintenance_ticks: 0, eq_plan: None, queue_offer: None });
         self.load_not_recommended();
@@ -675,7 +689,7 @@ impl Shell {
         self.core_refresh_server_settings(cx);
         self.core_refresh_downloaded(cx);
         self.start_imports();
-        self.private_mode = self.prefs.private_mode;
+        self.private_mode = self.prefs.account().private_mode;
         self.apply_reporting();
         // before the background starts, so a launch with the switch on never tries the server
         self.offline_switch = self.prefs.offline_accounts.contains(&lib.account_key());
@@ -707,6 +721,7 @@ impl Shell {
         }
         self.core_generation += 1;
         crate::persist::set_active_account(None);
+        self.prefs.open_account(crate::persist::NO_ACCOUNT);
         if let Some(core) = self.core.take() {
             *self.integrations.target.lock().unwrap() = None;
             core.player.stop();
@@ -734,13 +749,15 @@ impl Shell {
         core.order_generation += 1;
         let (lib, tx, generation) = (core.lib.clone(), core.events.clone(), core.order_generation);
         let (sort, query, filters) = (self.sort, self.query.clone(), self.song_filters.state.clone());
-        // Column sorts read A to Z and shortest first, reversed by a second header click. The core
-        // lists durations longest first.
-        let reverse = match sort {
-            crate::shell::SortKey::Length => !self.sort_desc,
-            crate::shell::SortKey::Title | crate::shell::SortKey::Artist | crate::shell::SortKey::Album | crate::shell::SortKey::MostPlayed | crate::shell::SortKey::Year => self.sort_desc,
-            crate::shell::SortKey::Added => self.songs_added_head && !self.sort_desc,
+        // column sorts read A to Z and shortest first, the others most and newest first, and a second header click
+        // reverses either.
+        use crate::shell::SortKey;
+        let wants_descending = match sort {
+            SortKey::Length | SortKey::Title | SortKey::Artist | SortKey::Album => self.sort_desc,
+            SortKey::MostPlayed | SortKey::Year => !self.sort_desc,
+            SortKey::Added => !(self.songs_added_head && !self.sort_desc),
         };
+        let reverse = wants_descending != crate::core_library::song_order_of(sort).descending();
         std::thread::spawn(move || {
             let mut order = lib.order(sort, &query, &filters);
             if reverse {
@@ -749,6 +766,16 @@ impl Shell {
             let total = (query.trim().is_empty() && filters.is_empty()).then_some(order.len());
             let _ = tx.unbounded_send(CoreEvent::Order { generation, order, total });
             // The core caches this until the library changes, so it's cheap after the first read.
+            if let Ok(index) = lib.db.song_filters() {
+                let _ = tx.unbounded_send(CoreEvent::FilterIndex(index));
+            }
+        });
+    }
+
+    pub fn request_song_filters(&mut self) {
+        let Some(core) = self.core.as_ref() else { return };
+        let (lib, tx) = (core.lib.clone(), core.events.clone());
+        std::thread::spawn(move || {
             if let Ok(index) = lib.db.song_filters() {
                 let _ = tx.unbounded_send(CoreEvent::FilterIndex(index));
             }
@@ -796,16 +823,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// follows the server's favorites and now playing settings, read again after each sync.
-    fn core_refresh_server_settings(&mut self, cx: &mut Context<Self>) {
+    /// follows the server's favorites and now playing settings, read again after each sync and
+    /// when listen-along finds its own session hidden or back.
+    pub(crate) fn core_refresh_server_settings(&mut self, cx: &mut Context<Self>) {
         let on = !self.core.as_ref().is_some_and(|c| c.lib.favorites_off());
-        let now_playing = !self.core.as_ref().is_some_and(|c| c.lib.db.now_playing_off());
+        let now_playing = !self.core.as_ref().is_some_and(|c| c.lib.now_playing_hidden());
         if on == self.favorites_on && now_playing == self.now_playing_on {
             return;
         }
         self.now_playing_on = now_playing;
         self.favorites_on = on;
-        crate::global_shortcuts::set_favorites(on);
+        self.global_favorites(on);
         if !on {
             use crate::shell::Route;
             use navia_core::song_filters::FilterId;
@@ -911,7 +939,7 @@ impl Shell {
     /// Sets Private mode, which stops reports and hides Discord until turned off.
     pub fn set_private_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.private_mode = on;
-        self.prefs.private_mode = on;
+        self.prefs.account_mut().private_mode = on;
         self.prefs.save();
         self.apply_reporting();
         // Listening Now and following show only while not private.
@@ -1017,8 +1045,9 @@ impl Shell {
                 self.core_refresh_starred(cx);
                 self.core_refresh_server_settings(cx);
                 self.core_refresh_downloaded(cx);
+                self.follow_new_ids();
                 if let Some(library) = self.library.clone() {
-                    self.playlists = library.playlists();
+                    self.set_playlists(library.playlists());
                     self.refresh_sidebar_order();
                     self.load_catalog(&library);
                 }
@@ -1047,6 +1076,7 @@ impl Shell {
             }
             CoreEvent::FilterIndex(index) => self.set_filter_index(crate::view_filters::FilterPage::Songs, index, cx),
             CoreEvent::AlbumFilterIndex(index) => self.on_album_filter_index(index, cx),
+            CoreEvent::AlbumOrder(answer) => self.on_album_order(answer, cx),
             CoreEvent::ArtistMatches { generation, matches, index } => self.on_artist_matches(generation, matches, index, cx),
             CoreEvent::Order { generation, order, total } => {
                 let Some(core) = self.core.as_ref() else { return };
@@ -1113,6 +1143,9 @@ impl Shell {
             CoreEvent::PlayRows(rows) => self.core_play_rows(rows, cx),
             CoreEvent::Downloaded(rows) => {
                 self.downloaded = rows.into_iter().collect();
+                if self.album_filters.state.is_set(navia_core::song_filters::FilterId::Downloaded) {
+                    self.invalidate_page();
+                }
                 cx.notify();
             }
             CoreEvent::Download(event) => self.on_download_event(event, cx),
@@ -1148,6 +1181,7 @@ impl Shell {
             }
             CoreEvent::Shares(result) => self.on_shares(result, cx),
             CoreEvent::ShareCreated(result) => self.on_share_created(result, cx),
+            CoreEvent::ShareLinkFound(result) => self.on_share_link_found(result, cx),
             CoreEvent::ShareSaved(result) => self.on_share_saved(result, cx),
             CoreEvent::ShareDeleted(result) => self.on_share_deleted(result, cx),
             CoreEvent::PlaylistImageChanged { id, removed } => self.on_playlist_image_changed(id, removed, cx),
@@ -1155,10 +1189,12 @@ impl Shell {
                 self.take_cover_upload(None);
                 self.show_toast(message, cx)
             }
+            CoreEvent::PlaylistCoverRedrawn { id, result } => self.on_playlist_cover_redrawn(id, result, cx),
             CoreEvent::SmartSaved { id, name, created } => self.on_smart_saved(id, name, created, cx),
             CoreEvent::SmartSaveFailed { message } => self.on_smart_save_failed(message, cx),
             CoreEvent::PlaylistOrderSaved { id, result } => self.on_playlist_order_saved(id, result, cx),
             CoreEvent::PlaylistDetailsSaved { id, result } => self.on_playlist_details_saved(id, result, cx),
+            CoreEvent::SpotifyPublicSaved { id, result } => self.on_spotify_public_saved(id, result.map_err(|e| crate::view_spotify_account::sync_error_text(&e)), cx),
             CoreEvent::PlaylistDeleted { id, result } => self.on_playlist_deleted(id, result, cx),
             CoreEvent::AirPlayChanged => self.on_airplay_changed(cx),
             CoreEvent::RemoteReady => {
@@ -1195,11 +1231,18 @@ impl Shell {
             return;
         }
         self.drop_along(cx);
-        let song = Song { id: format!("station:{}", station.id).into(), title: station.name.clone(), artist: tr("Internet radio").into(), ..Song::default() };
+        // the player draws art by `album_id`, so the station's picture key stands in for a cover.
+        let album_id = station.art().unwrap_or_default();
+        let song = Song { id: format!("{}{}", crate::core_library::STATION_ITEM, station.id).into(), title: station.name.clone(), artist: tr("Internet radio").into(), album_id, ..Song::default() };
         if let Some(core) = self.core.as_ref() {
             core.player.play_live(QueueItem::new(song.id.to_string(), None), station.url.to_string());
         }
+        if self.prefs.last_station.as_deref() != Some(station.url.as_ref()) {
+            self.prefs.last_station = Some(station.url.to_string());
+            self.prefs.save();
+        }
         self.player.station = Some(station);
+        self.invalidate_page();
         self.player.current = Some(song);
         self.player.song_ix = Some(LIVE_ROW);
         self.player.position = 0.0;
@@ -1207,7 +1250,9 @@ impl Shell {
         self.player.status = PlayerStatus::Buffering;
         self.lyrics.clear();
         self.lyrics_song = None;
+        self.request_tint(cx);
         self.publish_integrations(true);
+        self.fetch_track_extras(cx);
         cx.notify();
     }
 
@@ -1221,6 +1266,7 @@ impl Shell {
 
     fn core_leave_station(&mut self, cx: &mut Context<Self>) {
         self.player.station = None;
+        self.invalidate_page();
         self.player.position = 0.0;
         self.player.playing = false;
         self.player.status = PlayerStatus::Stopped;
@@ -1299,6 +1345,13 @@ impl Shell {
                 PlayerEvent::TrackChanged { .. } | PlayerEvent::QueueChanged => return,
                 PlayerEvent::Position { ms } => {
                     self.player.position = *ms as f32 / 1000.0;
+                    if let Some(facts) = self.core.as_ref().and_then(|c| c.player.stream_facts())
+                        && let Some(url) = self.player.station.as_ref().map(|s| s.url.clone())
+                        && self.player.station_facts.get(&url) != Some(&facts)
+                    {
+                        self.player.station_facts.insert(url, facts);
+                        self.invalidate_page();
+                    }
                     let title = self.core.as_ref().and_then(|c| c.player.stream_title());
                     if let (Some(title), Some(current)) = (title, self.player.current.as_mut())
                         && current.artist != title
@@ -1372,7 +1425,7 @@ impl Shell {
                 }
                 let heard = self.player.queue.get(self.player.queue_pos).copied();
                 self.queue_smart(cx);
-                self.session_track_changed();
+                self.session_track_changed(cx);
                 self.autoplay_update(heard, cx);
                 self.request_tint(cx);
                 self.fetch_track_extras(cx);
@@ -1381,7 +1434,7 @@ impl Shell {
                 cx.notify();
             }
             PlayerEvent::StatusChanged(status) => {
-                self.note_started(status);
+                self.note_landing();
                 self.player.status = status;
                 self.player.playing = matches!(status, PlayerStatus::Playing | PlayerStatus::Buffering);
                 self.publish_integrations(true);
@@ -1404,6 +1457,7 @@ impl Shell {
                 if self.seek_dragging() || settling {
                     return;
                 }
+                self.note_landing();
                 self.player.position = ms as f32 / 1000.0;
                 self.player.reported = Some((self.player.position, Instant::now()));
                 self.publish_integrations(false);
@@ -1598,6 +1652,15 @@ impl Shell {
         cx.notify();
     }
 
+    /// what the player was last sent, for scripted reports.
+    pub fn eq_sent(&self) -> String {
+        match self.core.as_ref().and_then(|c| c.eq_plan.as_ref()) {
+            None => "unsent".into(),
+            Some(None) => "off".into(),
+            Some(Some(p)) => format!("limiter={} compressor={:?} reverb={:?} bands={}", p.limiter, p.compressor, p.reverb, p.bands.len()),
+        }
+    }
+
     /// Applies the equalizer settings for the output in use, whenever they change.
     fn core_sync_equalizer(&mut self) {
         // a chosen output that's unplugged plays on the system default, so that's the profile heard.
@@ -1605,14 +1668,12 @@ impl Shell {
             Some(id) if self.outputs.is_empty() || self.outputs.iter().any(|(d, _)| d == id) => id.clone(),
             _ => crate::eq_model::OUTPUT_DEFAULT.to_string(),
         };
-        let correction = self.eq_correction(&self.eq.profile_for(&output).headphone);
-        let plan = self.eq.plan_for(&output, correction.as_ref());
+        let plan = self.eq.plan_for(&output, self.sample_mode);
         let Some(core) = self.core.as_mut() else { return };
         if core.eq_plan.as_ref() == Some(&plan) {
             return;
         }
-        let settings = plan.as_ref().map(eq_settings);
-        core.player.set_eq(settings.as_ref());
+        core.player.set_eq(plan.as_ref());
         core.eq_plan = Some(plan);
     }
 
@@ -1670,6 +1731,8 @@ impl Shell {
 
     /// Starts playing `list` at `order_ix`, queueing a window of it around that row.
     fn core_play_from(&mut self, list: Arc<Vec<u32>>, order_ix: usize, cx: &mut Context<Self>) {
+        // taken even when nothing starts, so it never names the next list.
+        let source = self.take_play_source();
         let Some(&rowid) = list.get(order_ix) else { return };
         // Following someone who lets listeners control playback, so the song plays for both.
         if self.along_play_song(rowid, cx) {
@@ -1684,7 +1747,6 @@ impl Shell {
             self.show_toast(tr(NEEDS_SERVER), cx);
             return;
         }
-        let source = self.take_play_source();
         let shuffled = self.player.shuffle;
         let Some(core) = self.core.as_mut() else { return };
         self.plays += 1;
@@ -1755,18 +1817,6 @@ impl Shell {
         if !rows.is_empty() {
             self.core_play_from(Arc::new(rows), 0, cx);
         }
-    }
-
-    /// The artist page's Play. Top songs, or their albums when the server has none.
-    pub fn core_play_artist(&mut self, artist_id: String, name: String, cx: &mut Context<Self>) {
-        let Some(core) = self.core.as_ref() else { return };
-        let (lib, tx) = (core.lib.clone(), core.events.clone());
-        cx.background_executor()
-            .spawn(async move {
-                let rows = lib.artist_play_rowids(&artist_id, &name);
-                let _ = tx.unbounded_send(CoreEvent::PlayRows(rows));
-            })
-            .detach();
     }
 
     /// Handles a click on a queue row.
@@ -1912,13 +1962,22 @@ impl Shell {
 
     fn fetch_track_extras(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
+        if let Some(station) = self.player.station.clone() {
+            let (lib, tx, song_id) = (core.lib.clone(), core.events.clone(), format!("{}{}", crate::core_library::STATION_ITEM, station.id));
+            cx.background_executor().spawn(async move {
+                let (cover, station_image) = lib.station_picture(&station);
+                let _ = tx.unbounded_send(CoreEvent::TrackExtras(TrackExtras { song_id, cover, mbid: None, isrc: None, station_image }));
+            })
+            .detach();
+            return;
+        }
         let Some(song) = self.player.current.as_ref().filter(|s| !s.album_id.is_empty()) else { return };
         let (lib, tx, song_id, album_id) = (core.lib.clone(), core.events.clone(), song.id.to_string(), song.album_id.to_string());
         cx.background_executor().spawn(async move {
             let cover = lib.cover_file(&album_id);
             let mbid = lib.album_mbid(&album_id);
             let isrc = lib.song_isrc(&song_id);
-            let _ = tx.unbounded_send(CoreEvent::TrackExtras(TrackExtras { song_id, cover, mbid, isrc }));
+            let _ = tx.unbounded_send(CoreEvent::TrackExtras(TrackExtras { song_id, cover, mbid, isrc, station_image: None }));
         })
         .detach();
     }
@@ -1929,6 +1988,7 @@ impl Shell {
         let track = self.player.current.as_ref().map(|s| {
             let extras = core.extras.as_ref().filter(|e| e.song_id == s.id.as_ref());
             let (cover_url, release_mbid, isrc) = extras.map(|e| (e.cover.clone(), e.mbid.clone(), e.isrc.clone())).unwrap_or_default();
+            let station = self.player.station.as_ref().map(|_| navia_integrations::StationPicture { url: extras.and_then(|e| e.station_image.clone()) });
             TrackInfo {
                 id: s.id.to_string(),
                 title: s.title.to_string(),
@@ -1937,9 +1997,10 @@ impl Shell {
                 duration: (s.duration_s > 0).then(|| Duration::from_secs(u64::from(s.duration_s))),
                 release_mbid,
                 release_group_mbid: None,
-                album_id: (!s.album_id.is_empty()).then(|| s.album_id.to_string()),
+                album_id: (!s.album_id.is_empty() && station.is_none()).then(|| s.album_id.to_string()),
                 isrc,
                 cover_url,
+                station,
             }
         });
         let state = match self.player.status {
@@ -2095,6 +2156,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// the sidebar's lists, the sorts and the playing song after the server gave its songs and playlists new ids.
+    fn follow_new_ids(&mut self) {
+        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
+        if self.prefs.follow_new_ids(|ids| lib.new_ids(ids.iter().map(String::as_str))) {
+            self.prefs.save();
+        }
+        let Some((rowid, id)) = self.player.song_ix.zip(self.player.current.as_ref().map(|s| s.id.clone())) else { return };
+        if let Some(new) = lib.new_ids([id.as_ref()]).remove(id.as_ref())
+            && let Some((_, song)) = lib.rows(&[rowid as u32]).pop().filter(|(_, s)| s.id.as_ref() == new)
+        {
+            self.player.current = Some(song);
+        }
+    }
+
     fn core_restore_session(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         let (lib, tx) = (core.lib.clone(), core.events.clone());
@@ -2102,7 +2177,7 @@ impl Shell {
         adopt_legacy_session(&path);
         cx.background_executor().spawn(async move {
             let Ok(text) = std::fs::read(&path) else { return };
-            let Ok(value) = serde_json::from_slice::<Value>(&text) else { return };
+            let Ok(value) = serde_json::from_slice::<Value>(&text).map(|v| lib.with_new_ids(v)) else { return };
             let queue: Vec<u32> = value["queue"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
             let pos = value["pos"].as_u64().unwrap_or(0) as usize;
             if queue.is_empty() || pos >= queue.len() {
@@ -2124,6 +2199,7 @@ impl Shell {
             let saved = std::fs::read(path.with_file_name("queue.json"))
                 .ok()
                 .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
+                .map(|v| lib.with_new_ids(v))
                 .filter(|v| v["song_id"] == value["song_id"])
                 .and_then(|v| serde_json::from_value::<PlayQueue<u32>>(v["queue"].clone()).ok())
                 .filter(|q| q.current().map(|e| e.song) == Some(rowid));
@@ -2242,9 +2318,10 @@ impl Shell {
                     .detach();
                 }
             }
-            // `core=station` plays the first internet radio station and `core=station_stop` stops it.
+            // `core=station` plays the first internet radio station (`core=station+N` the Nth) and `core=station_stop` stops it.
             "station" => {
-                if let Some(station) = self.library.as_ref().and_then(|l| l.radio_stations().first().cloned()) {
+                let ix = value.parse::<usize>().unwrap_or(0);
+                if let Some(station) = self.library.as_ref().and_then(|l| l.radio_stations().get(ix).cloned()) {
                     self.core_play_or_toggle_station(station, cx);
                 }
             }
@@ -2290,7 +2367,7 @@ impl Shell {
                     context,
                     based_on,
                     self.autoplay_section().len(),
-                    self.prefs.autoplay,
+                    self.prefs.account().autoplay,
                     self.autoplay.lock().unwrap().seeds(),
                     self.player.queued_run,
                     self.player.auto_tail,
@@ -2337,7 +2414,7 @@ impl Shell {
             // "Let listeners control playback", with `control+on|off`.
             "control" => {
                 self.prefs.listeners_control = value == "on";
-                self.apply_listen_marks();
+                self.apply_listen_flags();
             }
             "listen_along" => {
                 if let Some(e) = self.listen.listing.iter().find(|e| e.user == value).cloned() {
@@ -2566,25 +2643,6 @@ impl Shell {
         }
         cx.notify();
     }
-}
-
-fn eq_settings(plan: &crate::eq_model::EqPlan) -> EqSettings {
-    use crate::eq_model::FilterKind;
-    let bands = plan
-        .filters
-        .iter()
-        .map(|f| EqBand {
-            shape: match f.kind {
-                FilterKind::Peaking => FilterShape::Peaking,
-                FilterKind::LowShelf => FilterShape::LowShelf,
-                FilterKind::HighShelf => FilterShape::HighShelf,
-            },
-            freq_hz: f.freq,
-            gain_db: f.gain_db,
-            q: f.q,
-        })
-        .collect();
-    EqSettings { preamp_db: plan.preamp_db, bands, limiter: plan.limiter, balance: plan.balance, mono: plan.mono, crossfeed: plan.crossfeed }
 }
 
 fn core_want_current(shell: &mut Shell, rowid: u32) {

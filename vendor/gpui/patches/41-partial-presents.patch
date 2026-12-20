@@ -1,0 +1,2265 @@
+--- a/crates/gpui/src/damage.rs
++++ b/crates/gpui/src/damage.rs
+@@ -0,0 +1,656 @@
++//! which pixels a present repaints.
++//!
++//! a renderer whose back buffers keep their content (flip-sequential swap chains, or a kept
++//! frame texture) repaints a few scissored rectangles instead of the whole window: what differs
++//! from the scene presented last (primitive by primitive, see [`SceneFingerprint`]) and the
++//! surfaces whose picture is new, grown to every blur footprint they touch, plus whatever the
++//! previous presents changed in the buffer about to be drawn.
++//!
++//! based on the damage planning of gpui-ce PR #6 (artisanstreet/gpui-ce, BSD-3-Clause, Copyright (c) 2026,
++//! Artisan Street).
++
++use std::collections::VecDeque;
++
++use crate::{Bounds, ScaledPixels, Scene};
++
++/// the most rectangles a repaint is split into. each costs a pass over the scene's batches.
++const MAX_DAMAGE_RECTS: usize = 6;
++
++/// rectangles this close merge: the strip between them is cheaper than another pass.
++const MERGE_GAP: i32 = 8;
++
++/// past this share of the target (in tenths), one whole pass costs less than the scissored ones.
++const PARTIAL_LIMIT_TENTHS: i64 = 9;
++
++/// what a backdrop blur needs of a partial repaint: the pass of any rectangle it draws into reads
++/// all of `reads` (what lies under it and its reach), so that rectangle must hold it whole, and
++/// when anything in `reads` changes, what it draws (`writes`) changes too.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Footprint {
++    /// what it reads.
++    pub reads: DamageRect,
++    /// what it draws, inside `reads`.
++    pub writes: DamageRect,
++}
++
++/// whole device pixels, half-open.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub struct DamageRect {
++    /// the first row.
++    pub top: i32,
++    /// the first column.
++    pub left: i32,
++    /// one past the last row.
++    pub bottom: i32,
++    /// one past the last column.
++    pub right: i32,
++}
++
++impl DamageRect {
++    /// the smallest pixel rectangle covering `bounds`, edges rounded outward.
++    pub fn covering(bounds: &Bounds<ScaledPixels>) -> Self {
++        let (x, y, w, h) = (bounds.origin.x.0, bounds.origin.y.0, bounds.size.width.0, bounds.size.height.0);
++        if !(w > 0. && h > 0.) {
++            return Self::default();
++        }
++        Self { left: x.floor() as i32, top: y.floor() as i32, right: (x + w).ceil() as i32, bottom: (y + h).ceil() as i32 }
++    }
++
++    /// the whole of a `width` by `height` target.
++    pub fn target(width: u32, height: u32) -> Self {
++        Self { left: 0, top: 0, right: width as i32, bottom: height as i32 }
++    }
++
++    #[allow(missing_docs)]
++    pub fn is_empty(&self) -> bool {
++        self.right <= self.left || self.bottom <= self.top
++    }
++
++    #[allow(missing_docs)]
++    pub fn area(&self) -> i64 {
++        if self.is_empty() { 0 } else { i64::from(self.right - self.left) * i64::from(self.bottom - self.top) }
++    }
++
++    /// the box around both. an empty one adds nothing.
++    pub fn union(self, other: Self) -> Self {
++        if self.is_empty() {
++            return other;
++        }
++        if other.is_empty() {
++            return self;
++        }
++        Self { left: self.left.min(other.left), top: self.top.min(other.top), right: self.right.max(other.right), bottom: self.bottom.max(other.bottom) }
++    }
++
++    #[allow(missing_docs)]
++    pub fn intersect(self, other: Self) -> Self {
++        Self { left: self.left.max(other.left), top: self.top.max(other.top), right: self.right.min(other.right), bottom: self.bottom.min(other.bottom) }
++    }
++
++    #[allow(missing_docs)]
++    pub fn intersects(&self, other: &Self) -> bool {
++        !self.intersect(*other).is_empty()
++    }
++
++    /// whether `other` lies inside this one. an empty one lies inside anything.
++    pub fn contains(&self, other: &Self) -> bool {
++        other.is_empty() || (self.left <= other.left && self.top <= other.top && self.right >= other.right && self.bottom >= other.bottom)
++    }
++
++    /// whether `bounds` reaches into this rectangle.
++    pub fn touches(&self, bounds: &Bounds<ScaledPixels>) -> bool {
++        self.intersects(&Self::covering(bounds))
++    }
++
++    /// as device-pixel bounds, for clips.
++    pub fn bounds(&self) -> Bounds<ScaledPixels> {
++        Bounds {
++            origin: crate::point(ScaledPixels(self.left as f32), ScaledPixels(self.top as f32)),
++            size: crate::size(ScaledPixels((self.right - self.left) as f32), ScaledPixels((self.bottom - self.top) as f32)),
++        }
++    }
++
++    /// the box around both repaints little more than the two do: at most 10% more, or they
++    /// nearly touch along a shared side.
++    fn merges_with(&self, other: &Self) -> bool {
++        let both = self.area() + other.area() - self.intersect(*other).area();
++        let gap_x = (other.left - self.right).max(self.left - other.right);
++        let gap_y = (other.top - self.bottom).max(self.top - other.bottom);
++        let aligned = (self.left == other.left && self.right == other.right) || (self.top == other.top && self.bottom == other.bottom);
++        (aligned && gap_x.max(gap_y) <= MERGE_GAP) || self.union(*other).area() * 10 <= both * 11
++    }
++}
++
++/// what one present repaints.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Repaint {
++    /// the screen already shows this: no render, no present.
++    Nothing,
++    /// only these rectangles, one pass each (they may overlap), and every pixel outside them is kept
++    /// from the back buffer.
++    Partial(Vec<DamageRect>),
++    /// the whole target.
++    Full,
++}
++
++/// a planned present, handed back to [`DamageTracker::presented`] once shown.
++#[derive(Clone, Debug)]
++pub struct FramePlan {
++    /// what differs from the last present, `None` for everything.
++    changed: Option<Vec<DamageRect>>,
++    /// what this present repaints.
++    pub repaint: Repaint,
++    /// the rectangles a partial repaint would have taken, when it was drawn whole for their size.
++    pub too_large: Vec<DamageRect>,
++}
++
++/// what recent presents changed, for the buffer the next one draws into.
++#[derive(Debug)]
++pub struct DamageTracker {
++    /// how many presents ago the buffer drawn into next was last drawn.
++    buffer_age: usize,
++    /// the buffers hold presents this tracker planned.
++    known: bool,
++    /// what each of the last `buffer_age - 1` presents changed, oldest first.
++    history: VecDeque<Option<Vec<DamageRect>>>,
++}
++
++impl DamageTracker {
++    /// for back buffers drawn in turn, `buffer_age` of them (1 for a kept frame texture).
++    pub fn new(buffer_age: usize) -> Self {
++        Self { buffer_age: buffer_age.max(1), known: false, history: VecDeque::new() }
++    }
++
++    /// forgets what the buffers hold: the next presents repaint everything until each was drawn.
++    pub fn invalidate(&mut self) {
++        self.known = false;
++        self.history.clear();
++    }
++
++    /// plans a present. `changed` is what differs from the last present, `None` for anything,
++    /// `footprints` the areas a repaint touching them must hold whole (what a blur reads), `None`
++    /// when a partial repaint can't be made right.
++    pub fn plan(&self, changed: Option<&[DamageRect]>, footprints: Option<&[Footprint]>, width: u32, height: u32) -> FramePlan {
++        let target = DamageRect::target(width, height);
++        let changed = match (self.known, changed, footprints) {
++            (true, Some(changed), Some(footprints)) => settle(changed.iter().copied(), footprints, target),
++            _ => None,
++        };
++        let mut too_large = Vec::new();
++        let repaint = match (&changed, footprints) {
++            (None, _) | (_, None) => Repaint::Full,
++            (Some(now), _) if now.is_empty() => Repaint::Nothing,
++            (Some(_), _) if self.history.len() + 1 < self.buffer_age => Repaint::Full,
++            (Some(now), Some(footprints)) => {
++                let stale = self.history.iter().try_fold(now.clone(), |mut stale, earlier| {
++                    stale.extend(earlier.as_ref()?);
++                    Some(stale)
++                });
++                match stale.and_then(|stale| settle(stale, footprints, target)) {
++                    Some(rects) if covered_area(&rects) * 10 <= target.area() * PARTIAL_LIMIT_TENTHS => Repaint::Partial(rects),
++                    Some(rects) => {
++                        too_large = rects;
++                        Repaint::Full
++                    }
++                    None => Repaint::Full,
++                }
++            }
++        };
++        FramePlan { changed, repaint, too_large }
++    }
++
++    /// records that `plan` reached the screen.
++    pub fn presented(&mut self, plan: FramePlan) {
++        self.known = true;
++        if plan.repaint == Repaint::Nothing {
++            return;
++        }
++        self.history.push_back(plan.changed);
++        while self.history.len() >= self.buffer_age {
++            self.history.pop_front();
++        }
++    }
++}
++
++/// the rectangles a partial repaint draws, one pass each, covering `damage` inside `target`:
++/// a blur whose reads touch them draws again, so a rectangle holds its reads whole, and a
++/// rectangle that draws any of a blur holds all it reads, so the pass reads it fresh. at most
++/// [`MAX_DAMAGE_RECTS`], `None` when that doesn't settle.
++fn settle(damage: impl IntoIterator<Item = DamageRect>, footprints: &[Footprint], target: DamageRect) -> Option<Vec<DamageRect>> {
++    let mut rects: Vec<DamageRect> = damage.into_iter().map(|r| r.intersect(target)).filter(|r| !r.is_empty()).collect();
++    for _ in 0..64 {
++        let mut grew = false;
++        for f in footprints {
++            let reads = f.reads.intersect(target);
++            if rects.iter().any(|r| r.intersects(&reads)) && !rects.iter().any(|r| r.contains(&reads)) {
++                rects.push(reads);
++                grew = true;
++            }
++        }
++        for rect in &mut rects {
++            for f in footprints {
++                let reads = f.reads.intersect(target);
++                if rect.intersects(&f.writes) && !rect.contains(&reads) {
++                    *rect = rect.union(reads);
++                    grew = true;
++                }
++            }
++        }
++        grew |= tidy(&mut rects);
++        if !grew {
++            rects.sort_unstable();
++            return Some(rects);
++        }
++    }
++    None
++}
++
++/// drops rectangles inside others, merges those whose box costs little more, and the cheapest
++/// pairs past [`MAX_DAMAGE_RECTS`]. returns whether anything changed.
++fn tidy(rects: &mut Vec<DamageRect>) -> bool {
++    let mut changed = false;
++    loop {
++        let found = (0..rects.len()).find_map(|a| {
++            (0..rects.len()).find(|&b| b != a && (rects[a].contains(&rects[b]) || (a < b && rects[a].merges_with(&rects[b])))).map(|b| (a, b))
++        });
++        let (a, b) = match found {
++            Some(pair) => pair,
++            None if rects.len() > MAX_DAMAGE_RECTS => cheapest_pair(rects),
++            None => return changed,
++        };
++        let merged = rects[a].union(rects[b]);
++        rects.swap_remove(a.max(b));
++        rects[a.min(b)] = merged;
++        changed = true;
++    }
++}
++
++fn cheapest_pair(rects: &[DamageRect]) -> (usize, usize) {
++    let mut cheapest = (0, 1);
++    let mut cost = i64::MAX;
++    for a in 0..rects.len() {
++        for b in a + 1..rects.len() {
++            let extra = rects[a].union(rects[b]).area() - covered_area(&[rects[a], rects[b]]);
++            if extra < cost {
++                cheapest = (a, b);
++                cost = extra;
++            }
++        }
++    }
++    cheapest
++}
++
++/// for stats: the damage before it settled, and the blurs it grew by.
++pub fn explain(changed: &[DamageRect], footprints: &[Footprint], settled: &[DamageRect]) -> String {
++    let grew: Vec<String> = footprints
++        .iter()
++        .filter(|f| settled.iter().any(|r| r.intersects(&f.reads)))
++        .map(|f| format!("reads {:?} writes {:?}", (f.reads.left, f.reads.top, f.reads.right, f.reads.bottom), (f.writes.left, f.writes.top, f.writes.right, f.writes.bottom)))
++        .collect();
++    let seeds: Vec<String> = changed.iter().map(|r| format!("{:?}", (r.left, r.top, r.right, r.bottom))).collect();
++    format!("changed {} | blurs {}", seeds.join(" "), grew.join(", "))
++}
++
++/// the pixels the rectangles cover, overlaps counted once.
++pub fn covered_area(rects: &[DamageRect]) -> i64 {
++    disjoint(rects).iter().map(DamageRect::area).sum()
++}
++
++/// the same pixels as `rects`, as rectangles that don't overlap: bands between the rectangles'
++/// top and bottom edges, each split at their left and right edges, runs joined.
++pub fn disjoint(rects: &[DamageRect]) -> Vec<DamageRect> {
++    let mut ys: Vec<i32> = rects.iter().filter(|r| !r.is_empty()).flat_map(|r| [r.top, r.bottom]).collect();
++    ys.sort_unstable();
++    ys.dedup();
++    let mut out: Vec<DamageRect> = Vec::new();
++    for band in ys.windows(2) {
++        let (top, bottom) = (band[0], band[1]);
++        let mut spans: Vec<(i32, i32)> = rects.iter().filter(|r| !r.is_empty() && r.top <= top && r.bottom >= bottom).map(|r| (r.left, r.right)).collect();
++        spans.sort_unstable();
++        let mut joined: Vec<(i32, i32)> = Vec::new();
++        for (left, right) in spans {
++            match joined.last_mut() {
++                Some(last) if left <= last.1 => last.1 = last.1.max(right),
++                _ => joined.push((left, right)),
++            }
++        }
++        for (left, right) in joined {
++            // a span the band above ended with grows down instead of starting a rectangle
++            match out.iter_mut().find(|r| r.bottom == top && r.left == left && r.right == right) {
++                Some(r) => r.bottom = bottom,
++                None => out.push(DamageRect { left, top, right, bottom }),
++            }
++        }
++    }
++    out
++}
++
++/// what a scene draws, one entry a primitive, blur, field or group: a hash of everything that
++/// decides its pixels (its draw order and rounded clip included) and the area it can touch. two
++/// scenes differ where entries are in one and not the other. sprites name atlas tiles, whose
++/// pixels a renderer must treat as changed itself when it uploads into the atlas.
++#[derive(Default)]
++pub struct SceneFingerprint {
++    /// sorted by hash.
++    entries: Vec<(u64, DamageRect)>,
++}
++
++impl SceneFingerprint {
++    /// the areas of everything drawn in one and not in the other.
++    pub fn changes(&self, newer: &SceneFingerprint) -> Vec<DamageRect> {
++        let (a, b) = (&self.entries, &newer.entries);
++        let (mut i, mut j) = (0, 0);
++        let mut out = Vec::new();
++        while i < a.len() || j < b.len() {
++            match (a.get(i), b.get(j)) {
++                (Some(x), Some(y)) if x.0 == y.0 => {
++                    i += 1;
++                    j += 1;
++                }
++                (Some(x), Some(y)) if x.0 < y.0 => {
++                    out.push(x.1);
++                    i += 1;
++                }
++                (Some(_), Some(y)) => {
++                    out.push(y.1);
++                    j += 1;
++                }
++                (Some(x), None) => {
++                    out.push(x.1);
++                    i += 1;
++                }
++                (None, Some(y)) => {
++                    out.push(y.1);
++                    j += 1;
++                }
++                (None, None) => break,
++            }
++        }
++        out
++    }
++}
++
++struct Fingerprinter {
++    clips: Vec<u64>,
++    target: DamageRect,
++    entries: Vec<(u64, DamageRect)>,
++}
++
++/// the bytes of a plain `repr(C)` primitive, which the renderers upload as they are.
++fn bytes_of<T>(value: &T) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) }
++}
++
++fn hash_of(parts: &[&[u8]]) -> u64 {
++    use std::hash::Hasher;
++    let mut hasher = collections::FxHasher::default();
++    for part in parts {
++        hasher.write(part);
++    }
++    hasher.finish()
++}
++
++impl Fingerprinter {
++    fn clip(&self, rounded_clip: u32) -> u64 {
++        rounded_clip.checked_sub(1).and_then(|i| self.clips.get(i as usize)).copied().unwrap_or(0)
++    }
++
++    fn add(&mut self, kind: u8, parts: &[&[u8]], rounded_clip: u32, area: Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) {
++        let clip = self.clip(rounded_clip);
++        let hash = hash_of(&[&[kind], bytes_of(&clip), &hash_of(parts).to_le_bytes()]);
++        let area = DamageRect::covering(&area.intersect(mask)).intersect(self.target);
++        self.entries.push((hash, area));
++    }
++
++    fn scene(&mut self, scene: &Scene) {
++        for q in &scene.quads {
++            self.add(1, &[bytes_of(q)], q.rounded_clip, q.bounds, &q.content_mask.bounds);
++        }
++        for s in &scene.shadows {
++            let reach = s.bounds.dilate(ScaledPixels(3. * s.blur_radius.0 + 1.)).union(&s.element_bounds.dilate(ScaledPixels(s.edge.shade_width.0 + 1.)));
++            self.add(2, &[bytes_of(s)], s.rounded_clip, reach, &s.content_mask.bounds);
++        }
++        for u in &scene.underlines {
++            self.add(3, &[bytes_of(u)], u.rounded_clip, u.bounds, &u.content_mask.bounds);
++        }
++        for s in &scene.monochrome_sprites {
++            self.add(4, &[bytes_of(s)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
++        }
++        for s in &scene.subpixel_sprites {
++            self.add(5, &[bytes_of(s)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
++        }
++        for s in &scene.polychrome_sprites {
++            self.add(6, &[bytes_of(s)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
++        }
++        for p in &scene.paths {
++            let vertices: Vec<u8> = p.vertices.iter().flat_map(|v| [v.xy_position.x.0, v.xy_position.y.0, v.st_position.x, v.st_position.y, v.content_mask.bounds.origin.x.0, v.content_mask.bounds.origin.y.0, v.content_mask.bounds.size.width.0, v.content_mask.bounds.size.height.0]).flat_map(f32::to_le_bytes).collect();
++            self.add(7, &[bytes_of(&p.order), bytes_of(&p.bounds), bytes_of(&p.content_mask), bytes_of(&p.color), &vertices], p.rounded_clip, p.bounds, &p.content_mask.bounds);
++        }
++        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++        for s in &scene.surfaces {
++            let fade = s.fade.map_or([0.; 2], |(a, b)| [a.0, b.0]);
++            self.add(8, &[bytes_of(&s.order), bytes_of(&s.bounds), bytes_of(&s.content_mask), &s.video.source.id().to_le_bytes(), bytes_of(&fade)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
++        }
++        for b in &scene.backdrop_blurs {
++            let fields = [
++                b.order as f32,
++                b.blur_radius.0,
++                b.saturation,
++                b.opacity,
++                b.vivid,
++                f32::from(u8::from(b.keep_alpha)),
++                b.capture as f32,
++                b.replay as f32,
++            ];
++            let visible = b.bounds.intersect(&b.content_mask.bounds);
++            let reads = visible.extend(b.reach.map(|r| ScaledPixels(r.0.max(0.))));
++            self.add(9, &[bytes_of(&fields), bytes_of(&b.fades), bytes_of(&b.bounds), bytes_of(&b.content_mask), bytes_of(&b.corner_radii), bytes_of(&b.reach)], b.rounded_clip, reads, &reads);
++        }
++        for f in &scene.shader_fields {
++            self.add(10, &[bytes_of(&f.order), bytes_of(&f.bounds), bytes_of(&f.content_mask), &f.program.id.to_le_bytes(), bytes_of(&f.uniforms)], 0, f.bounds, &f.content_mask.bounds);
++        }
++        for g in &scene.filter_groups {
++            let mut inner = Fingerprinter { clips: self.clips.clone(), target: DamageRect::target(u32::MAX >> 1, u32::MAX >> 1), entries: Vec::new() };
++            inner.scene(&g.scene);
++            inner.entries.sort_unstable_by_key(|e| e.0);
++            let content: Vec<u8> = inner.entries.iter().flat_map(|e| e.0.to_le_bytes()).collect();
++            let header = [g.blur_radius.0, g.opacity, g.offset.x.0, g.offset.y.0];
++            let radii = g.mask_corner_radii.map(|r| [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0]);
++            let composite = g.composite_bounds();
++            self.add(11, &[bytes_of(&g.order), bytes_of(&g.bounds), bytes_of(&header), bytes_of(&radii.unwrap_or([-1.; 4])), bytes_of(&g.content_mask), &content], g.rounded_clip, composite, &composite);
++        }
++    }
++}
++
++/// what a backdrop blur reads: what lies under it and its reach around it.
++fn blur_reads(blur: &crate::BackdropBlur) -> Bounds<ScaledPixels> {
++    blur.bounds.intersect(&blur.content_mask.bounds).extend(blur.reach.map(|r| ScaledPixels(r.0.max(0.))))
++}
++
++impl Scene {
++    /// the fingerprint [`SceneFingerprint::changes`] compares, for a `width` by `height` target.
++    pub fn fingerprint(&self, width: u32, height: u32) -> SceneFingerprint {
++        let mut clips: Vec<u64> = Vec::with_capacity(self.rounded_clips.len());
++        for node in &self.rounded_clips {
++            let parent = node.parent.checked_sub(1).and_then(|i| clips.get(i as usize)).copied().unwrap_or(0);
++            clips.push(hash_of(&[bytes_of(node), &parent.to_le_bytes()]));
++        }
++        let mut f = Fingerprinter { clips, target: DamageRect::target(width, height), entries: Vec::with_capacity(self.quads.len() + self.monochrome_sprites.len() + 64) };
++        f.scene(self);
++        f.entries.sort_unstable_by_key(|e| e.0);
++        SceneFingerprint { entries: f.entries }
++    }
++
++    /// each backdrop blur's [`Footprint`]: a replay reads the capture it shows too. `None` when
++    /// a video sits inside a filter group, whose composite can't be cut to a part.
++    pub fn damage_footprints(&self, width: u32, height: u32) -> Option<Vec<Footprint>> {
++        if self.filter_groups.iter().any(|group| group.scene.has_surfaces()) {
++            return None;
++        }
++        let target = DamageRect::target(width, height);
++        let mut footprints = Vec::with_capacity(self.backdrop_blurs.len());
++        for blur in &self.backdrop_blurs {
++            if blur.capture != 0 {
++                continue;
++            }
++            let visible = blur.bounds.intersect(&blur.content_mask.bounds);
++            if !(visible.size.width.0 > 0. && visible.size.height.0 > 0.) {
++                continue;
++            }
++            let mut reads = DamageRect::covering(&blur_reads(blur));
++            if blur.replay != 0 {
++                for capture in self.backdrop_blurs.iter().filter(|b| b.capture == blur.replay) {
++                    reads = reads.union(DamageRect::covering(&blur_reads(capture)));
++                }
++            }
++            footprints.push(Footprint { reads: reads.intersect(target), writes: DamageRect::covering(&visible).intersect(target) });
++        }
++        Some(footprints)
++    }
++
++    /// whether a partial repaint's pass for `clip` runs `blur`: a capture whenever it copies any
++    /// of it, a blur when it draws into it.
++    pub fn blur_runs_in(blur: &crate::BackdropBlur, clip: &DamageRect) -> bool {
++        if blur.capture != 0 {
++            clip.touches(&blur_reads(blur))
++        } else {
++            clip.touches(&blur.bounds.intersect(&blur.content_mask.bounds))
++        }
++    }
++
++    /// whether any primitive of `batch` draws inside `clip`, so a scissored pass draws it.
++    pub fn batch_reaches(&self, batch: &crate::PrimitiveBatch, clip: &DamageRect) -> bool {
++        use crate::PrimitiveBatch as B;
++        let touches = |bounds: Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>| clip.touches(&bounds.intersect(mask));
++        match batch {
++            B::Shadows(range) => self.shadows[range.clone()].iter().any(|s| {
++                let shade = s.element_bounds.dilate(ScaledPixels(s.edge.shade_width.0 + 1.));
++                touches(s.bounds.dilate(ScaledPixels(3. * s.blur_radius.0 + 1.)), &s.content_mask.bounds) || touches(shade, &s.content_mask.bounds)
++            }),
++            B::Quads(range) => self.quads[range.clone()].iter().any(|q| touches(q.bounds, &q.content_mask.bounds)),
++            B::Paths(range) => self.paths[range.clone()].iter().any(|p| clip.touches(&p.clipped_bounds())),
++            B::Underlines(range) => self.underlines[range.clone()].iter().any(|u| touches(u.bounds, &u.content_mask.bounds)),
++            B::MonochromeSprites { range, .. } => self.monochrome_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
++            B::SubpixelSprites { range, .. } => self.subpixel_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
++            B::PolychromeSprites { range, .. } => self.polychrome_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
++            B::Surfaces(range) => self.surfaces[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
++        }
++    }
++
++    fn has_surfaces(&self) -> bool {
++        !self.surfaces.is_empty() || self.filter_groups.iter().any(|group| group.scene.has_surfaces())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> DamageRect {
++        DamageRect { left, top, right, bottom }
++    }
++
++    fn fp(r: DamageRect) -> Footprint {
++        Footprint { reads: r, writes: r }
++    }
++
++    fn present(tracker: &mut DamageTracker, changed: &[DamageRect], footprints: &[Footprint]) -> Repaint {
++        let plan = tracker.plan(Some(changed), Some(footprints), 100, 100);
++        let repaint = plan.repaint.clone();
++        tracker.presented(plan);
++        repaint
++    }
++
++    #[test]
++    fn buffers_are_drawn_whole_until_each_holds_a_known_present() {
++        let video = rect(10, 10, 20, 20);
++        let mut tracker = DamageTracker::new(3);
++        assert_eq!(present(&mut tracker, &[video], &[]), Repaint::Full);
++        assert_eq!(present(&mut tracker, &[video], &[]), Repaint::Full);
++        assert_eq!(present(&mut tracker, &[video], &[]), Repaint::Full);
++        assert_eq!(present(&mut tracker, &[video], &[]), Repaint::Partial(vec![video]));
++        tracker.invalidate();
++        assert_eq!(present(&mut tracker, &[video], &[]), Repaint::Full);
++        let plan = tracker.plan(None, Some(&[]), 100, 100);
++        assert_eq!(plan.repaint, Repaint::Full);
++    }
++
++    #[test]
++    fn a_buffer_catches_up_on_what_the_presents_since_it_was_drawn_changed() {
++        let (a, b) = (rect(10, 10, 20, 20), rect(60, 60, 70, 70));
++        let mut tracker = DamageTracker::new(3);
++        for _ in 0..3 {
++            assert_eq!(present(&mut tracker, &[a], &[]), Repaint::Full);
++        }
++        assert_eq!(present(&mut tracker, &[a], &[]), Repaint::Partial(vec![a]));
++        assert_eq!(present(&mut tracker, &[b], &[]), Repaint::Partial(vec![a, b]));
++        assert_eq!(present(&mut tracker, &[b], &[]), Repaint::Partial(vec![a, b]));
++        assert_eq!(present(&mut tracker, &[b], &[]), Repaint::Partial(vec![b]));
++    }
++
++    #[test]
++    fn nothing_new_skips_the_present() {
++        let mut tracker = DamageTracker::new(2);
++        assert_eq!(present(&mut tracker, &[], &[]), Repaint::Full);
++        assert_eq!(present(&mut tracker, &[], &[]), Repaint::Nothing);
++    }
++
++    #[test]
++    fn damage_grows_to_hold_every_blur_it_touches_whole() {
++        let mut tracker = DamageTracker::new(1);
++        present(&mut tracker, &[], &[]);
++        let video = rect(10, 10, 30, 30);
++        let blurs = [fp(rect(25, 0, 40, 12)), fp(rect(0, 28, 20, 40)), fp(rect(80, 80, 90, 90))];
++        // the second blur reaches the first only through the video, and the third not at all
++        assert_eq!(present(&mut tracker, &[video], &blurs), Repaint::Partial(vec![rect(0, 0, 40, 40)]));
++    }
++
++    #[test]
++    fn a_blur_reaching_into_the_damage_repaints_beside_it_without_joining_it() {
++        let mut tracker = DamageTracker::new(1);
++        present(&mut tracker, &[], &[]);
++        let side = Footprint { reads: rect(0, 0, 30, 100), writes: rect(0, 0, 20, 100) };
++        let video = rect(25, 10, 60, 40);
++        assert_eq!(present(&mut tracker, &[video], &[side]), Repaint::Partial(vec![rect(0, 0, 30, 100), video]));
++        // a rectangle that draws part of the blur holds all it reads
++        let under = rect(10, 10, 60, 40);
++        assert_eq!(present(&mut tracker, &[under], &[side]), Repaint::Partial(vec![rect(0, 0, 60, 100)]));
++    }
++
++    #[test]
++    fn most_of_the_target_is_drawn_whole() {
++        let mut tracker = DamageTracker::new(1);
++        present(&mut tracker, &[], &[]);
++        let plan = tracker.plan(Some(&[rect(0, 0, 100, 91)]), Some(&[]), 100, 100);
++        assert_eq!((plan.repaint, plan.too_large), (Repaint::Full, vec![rect(0, 0, 100, 91)]));
++        assert_eq!(present(&mut tracker, &[rect(0, 0, 100, 70)], &[]), Repaint::Partial(vec![rect(0, 0, 100, 70)]));
++    }
++
++    #[test]
++    fn overlapping_rectangles_count_their_pixels_once() {
++        let rects = [rect(0, 0, 10, 10), rect(5, 5, 15, 15), rect(20, 0, 30, 5)];
++        assert_eq!(covered_area(&rects), 100 + 100 - 25 + 50);
++        let parts = disjoint(&rects);
++        assert_eq!(parts.iter().map(DamageRect::area).sum::<i64>(), 225);
++        for (i, a) in parts.iter().enumerate() {
++            assert!(parts[i + 1..].iter().all(|b| !a.intersects(b)), "{parts:?}");
++        }
++    }
++
++    #[test]
++    fn a_video_inside_a_filter_group_needs_a_whole_repaint() {
++        let mut tracker = DamageTracker::new(1);
++        present(&mut tracker, &[], &[]);
++        let plan = tracker.plan(Some(&[rect(0, 0, 10, 10)]), None, 100, 100);
++        assert_eq!(plan.repaint, Repaint::Full);
++    }
++
++    #[test]
++    fn two_scenes_differ_where_an_entry_is_in_one_only() {
++        let (a, b, c) = (rect(0, 0, 1, 1), rect(5, 5, 6, 6), rect(9, 9, 10, 10));
++        let old = SceneFingerprint { entries: vec![(1, a), (2, b), (2, b)] };
++        let new = SceneFingerprint { entries: vec![(1, a), (2, b), (3, c)] };
++        assert_eq!(old.changes(&new), vec![b, c]);
++        assert!(new.changes(&new).is_empty());
++    }
++}
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -31,6 +31,7 @@
+ mod asset_cache;
+ mod assets;
+ mod bounds_tree;
++mod damage;
+ mod color;
+ mod element;
+ mod elements;
+@@ -138,6 +139,7 @@
+ pub use profiler::*;
+ pub use refineable::*;
+ pub use scene::*;
++pub use damage::{DamageRect, DamageTracker, Footprint, FramePlan, Repaint, SceneFingerprint, covered_area, disjoint, explain};
+ pub use shared_uri::*;
+ pub use spring::*;
+ pub use style::*;
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1839,6 +1839,8 @@
+ pub struct AtlasState<Backend> {
+     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+     pub backend: Backend,
++    /// tiles filled so far: a tile's pixels can change while sprites name it the same way.
++    inserts: u64,
+ }
+ 
+ impl<Backend> AtlasState<Backend> {
+@@ -1846,14 +1848,21 @@
+         Self {
+             tiles_by_key: FxHashMap::default(),
+             backend,
++            inserts: 0,
+         }
+     }
+ 
++    /// how many tiles were filled so far, cleared ones counted too.
++    pub fn inserts(&self) -> u64 {
++        self.inserts
++    }
++
+     pub fn contains(&self, key: &AtlasKey) -> bool {
+         self.tiles_by_key.contains_key(key)
+     }
+ 
+     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
++        self.inserts += 1;
+         self.tiles_by_key.clear();
+         reset_backend(&mut self.backend);
+     }
+@@ -1881,6 +1890,7 @@
+                 let tile = self
+                     .backend
+                     .insert(entry.key().texture_kind(), size, &bytes)?;
++                self.inserts += 1;
+                 entry.insert(tile);
+                 Ok(Some(tile))
+             }
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -70,6 +70,8 @@
+     pub shader_fields: Vec<ShaderField>,
+     /// groups being painted, innermost last. primitives inserted now go to the last one's scene.
+     open_filter_groups: Vec<OpenFilterGroup>,
++    /// a number no other finished scene has, so a renderer knows when it's showing the same one.
++    pub serial: u64,
+ }
+ 
+ /// content painted into its own scene, then blurred, faded and moved as one image and composited
+@@ -620,6 +622,8 @@
+     }
+ 
+     pub fn finish(&mut self) {
++        static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++        self.serial = SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         self.shadows.sort_by_key(|shadow| shadow.order);
+         self.quads.sort_by_key(|quad| quad.order);
+         self.paths.sort_by_key(|path| path.order);
+--- a/crates/gpui_windows/src/directx_atlas.rs
++++ b/crates/gpui_windows/src/directx_atlas.rs
+@@ -56,6 +56,11 @@
+         Some(texture.view.clone())
+     }
+ 
++    /// how many tiles were filled so far.
++    pub(crate) fn inserts(&self) -> u64 {
++        self.0.lock().inserts()
++    }
++
+     pub(crate) fn handle_device_lost(
+         &self,
+         device: &ID3D11Device,
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -29,6 +29,7 @@
+ 
+ mod backdrop_blur;
+ mod filter_groups;
++mod partial;
+ mod shader_fields;
+ mod video_surfaces;
+ 
+@@ -74,6 +75,15 @@
+     shader_fields: ShaderFields,
+     /// video sources' textures and the shader that draws them.
+     video_surfaces: VideoSurfaces,
++    /// what recent presents changed, so a new video picture repaints only around it.
++    damage: DamageTracker,
++    /// the rectangle a partial repaint draws in now, `None` for the whole frame.
++    clip: Option<DamageRect>,
++    /// the scene whose primitives are in the buffers, and where each scene's start.
++    uploaded: Option<(u64, SceneBases)>,
++    present_debug: partial::PresentDebug,
++    /// what the last plan was made for.
++    shown: partial::ShownScene,
+ }
+ 
+ /// Direct3D objects
+@@ -101,6 +111,8 @@
+ 
+     // Cached viewport
+     viewport: D3D11_VIEWPORT,
++    /// without and with the scissor test.
++    rasterizers: [ID3D11RasterizerState; 2],
+ }
+ 
+ struct DirectXRenderPipelines {
+@@ -259,6 +271,11 @@
+             target_override: None,
+             shader_fields: ShaderFields::default(),
+             video_surfaces: VideoSurfaces::default(),
++            damage: DamageTracker::new(BUFFER_COUNT),
++            clip: None,
++            uploaded: None,
++            present_debug: partial::PresentDebug::default(),
++            shown: partial::ShownScene::default(),
+         })
+     }
+ 
+@@ -267,6 +284,23 @@
+     }
+ 
+     fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
++        self.bind_frame()?;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let device_context = &self.devices.as_ref().context("devices missing")?.device_context;
++        unsafe {
++            device_context.ClearRenderTargetView(
++                resources
++                    .render_target_view
++                    .as_ref()
++                    .context("missing render target view")?,
++                clear_color,
++            );
++        }
++        Ok(())
++    }
++
++    /// binds the frame's target and the globals every batch reads, without clearing.
++    fn bind_frame(&self) -> Result<()> {
+         let resources = self.resources.as_ref().expect("resources missing");
+         let device_context = &self
+             .devices
+@@ -286,13 +320,6 @@
+             }],
+         )?;
+         unsafe {
+-            device_context.ClearRenderTargetView(
+-                resources
+-                    .render_target_view
+-                    .as_ref()
+-                    .context("missing render target view")?,
+-                clear_color,
+-            );
+             device_context
+                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+@@ -306,18 +333,6 @@
+         Ok(())
+     }
+ 
+-    #[inline]
+-    fn present(&mut self) -> Result<()> {
+-        let result = unsafe {
+-            self.resources
+-                .as_ref()
+-                .expect("resources missing")
+-                .swap_chain
+-                .Present(0, DXGI_PRESENT(0))
+-        };
+-        result.ok().context("Presenting swap chain failed")
+-    }
+-
+     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+         try_to_recover_from_device_lost(|| {
+             self.handle_device_lost_impl(directx_devices)
+@@ -391,6 +406,8 @@
+         self.filter_groups = FilterGroups::new(&self.devices.as_ref().context("devices missing")?.device);
+         self.shader_fields = ShaderFields::default();
+         self.video_surfaces = VideoSurfaces::default();
++        self.forget_shown();
++        self.uploaded = None;
+         self.direct_composition = direct_composition;
+         self.skip_draws = true;
+         Ok(())
+@@ -406,13 +423,41 @@
+             // and so likely do not have the textures anymore that are required for drawing
+             return Ok(());
+         }
+-        self.render(scene, background_appearance)?;
++        let started = std::time::Instant::now();
++        let plan = self.plan_frame(scene);
++        let repaint = plan.repaint.clone();
++        self.present_debug.count(&repaint, &plan.too_large, self.width, self.height);
++        let whole = match &repaint {
++            Repaint::Nothing => {
++                self.damage.presented(plan);
++                return Ok(());
++            }
++            Repaint::Full => {
++                self.render(scene, background_appearance)?;
++                true
++            }
++            Repaint::Partial(rects) => self.render_partial(scene, rects, background_appearance)?,
++        };
+         let has_effects = !scene.backdrop_blurs.is_empty() || !scene.filter_groups.is_empty();
+         self.backdrop_blurs.note_frame(has_effects);
+         self.filter_groups.note_frame(!scene.filter_groups.is_empty());
+         self.shader_fields.retire(scene);
+         self.video_surfaces.retire();
+-        self.present()
++        let rects = match &repaint {
++            Repaint::Partial(rects) if !whole => Some(rects.as_slice()),
++            _ => None,
++        };
++        let presented = self.present_rects(rects);
++        self.present_debug.timed(started);
++        match presented {
++            Ok(true) => self.damage.presented(plan),
++            Ok(false) => self.forget_shown(),
++            Err(error) => {
++                self.forget_shown();
++                return Err(error);
++            }
++        }
++        Ok(())
+     }
+ 
+     /// Whether backdrop blurs are drawn: their pipeline was built with the renderer.
+@@ -433,14 +478,29 @@
+         // clear in every mode, as the wgpu renderer is: a blur reading past the window's rounded
+         // corners would pull an opaque clear color into the frame
+         let _ = background_appearance;
++        self.clip = None;
+         self.pre_draw(&[0.0f32; 4])?;
+-        let bases = self.upload_scene_buffers(scene)?;
++        self.apply_clip();
++        let bases = self.scene_bases(scene)?;
+         self.target_override = None;
+         let result = self.draw_scene(scene, &bases, 0);
+         self.target_override = None;
+         result
+     }
+ 
++    /// where `scene`'s primitives start in the buffers, uploading them unless they're there.
++    fn scene_bases(&mut self, scene: &Scene) -> Result<SceneBases> {
++        if let Some((serial, bases)) = &self.uploaded
++            && *serial == scene.serial
++        {
++            return Ok(bases.clone());
++        }
++        self.uploaded = None;
++        let bases = self.upload_scene_buffers(scene)?;
++        self.uploaded = Some((scene.serial, bases.clone()));
++        Ok(bases)
++    }
++
+     /// draws `scene`'s batches into the current target, running its backdrop blurs and filter
+     /// groups at their draw orders: a blur before the primitives of its order, a group after
+     /// them. `bases` locates its primitives in the uploaded buffers; `depth` is how many filter
+@@ -469,12 +529,16 @@
+                 }
+                 match next.2 {
+                     0 => {
+-                        if let Some(field) = pending_fields.next() {
++                        if let Some(field) = pending_fields.next()
++                            && !self.clipped_out(&field.bounds.intersect(&field.content_mask.bounds))
++                        {
+                             self.draw_shader_field(field).context("drawing a shader field")?;
+                         }
+                     }
+                     1 => {
+-                        if let Some(blur) = pending_blurs.next() {
++                        if let Some(blur) = pending_blurs.next()
++                            && !self.blur_clipped_out(blur)
++                        {
+                             let _annotation = annotation
+                                 .as_ref()
+                                 .map(|annotation| Annotation::new(annotation, HSTRING::from("backdrop blur")));
+@@ -482,7 +546,9 @@
+                         }
+                     }
+                     _ => {
+-                        if let Some((group, group_bases)) = pending_groups.next() {
++                        if let Some((group, group_bases)) = pending_groups.next()
++                            && !self.clipped_out(&group.composite_bounds())
++                        {
+                             let _annotation = annotation
+                                 .as_ref()
+                                 .map(|annotation| Annotation::new(annotation, HSTRING::from("filter group")));
+@@ -491,6 +557,9 @@
+                     }
+                 }
+             }
++            if self.batch_clipped_out(scene, &batch) {
++                continue;
++            }
+             let _annotation = annotation
+                 .as_ref()
+                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+@@ -529,16 +598,24 @@
+             })?;
+         }
+         for field in pending_fields {
+-            self.draw_shader_field(field).context("drawing a shader field")?;
++            if !self.clipped_out(&field.bounds.intersect(&field.content_mask.bounds)) {
++                self.draw_shader_field(field).context("drawing a shader field")?;
++            }
+         }
+         // a blur above everything else still frosts what is beneath it
+         for blur in pending_blurs {
++            if self.blur_clipped_out(blur) {
++                continue;
++            }
+             let _annotation = annotation
+                 .as_ref()
+                 .map(|annotation| Annotation::new(annotation, HSTRING::from("backdrop blur")));
+             self.draw_backdrop_blur(blur).context("drawing a backdrop blur")?;
+         }
+         for (group, group_bases) in pending_groups {
++            if self.clipped_out(&group.composite_bounds()) {
++                continue;
++            }
+             let _annotation = annotation
+                 .as_ref()
+                 .map(|annotation| Annotation::new(annotation, HSTRING::from("filter group")));
+@@ -565,6 +642,7 @@
+             !self.skip_draws,
+             "render_to_image unavailable while recovering from a lost device"
+         );
++        self.forget_shown();
+         self.render(scene, background_appearance)?;
+ 
+         let devices = self.devices.as_ref().context("devices missing")?;
+@@ -633,6 +711,7 @@
+         }
+         self.width = width;
+         self.height = height;
++        self.forget_shown();
+ 
+         // Clear the render target before resizing
+         let devices = self.devices.as_ref().context("devices missing")?;
+@@ -1060,9 +1139,10 @@
+             path_intermediate_msaa_view,
+             viewport,
+         ) = create_resources(devices, &swap_chain, width, height)?;
+-        set_rasterizer_state(&devices.device, &devices.device_context)?;
++        let rasterizers = set_rasterizer_state(&devices.device, &devices.device_context)?;
+ 
+         Ok(Self {
++            rasterizers,
+             swap_chain,
+             render_target: Some(render_target),
+             render_target_view,
+@@ -1632,8 +1712,9 @@
+ }
+ 
+ #[inline]
+-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+-    let desc = D3D11_RASTERIZER_DESC {
++/// sets the rasterizer state batches draw with, and returns it and its twin with the scissor test.
++fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<[ID3D11RasterizerState; 2]> {
++    let mut desc = D3D11_RASTERIZER_DESC {
+         FillMode: D3D11_FILL_SOLID,
+         CullMode: D3D11_CULL_NONE,
+         FrontCounterClockwise: false.into(),
+@@ -1650,8 +1731,14 @@
+         device.CreateRasterizerState(&desc, Some(&mut state))?;
+         state.unwrap()
+     };
++    desc.ScissorEnable = true.into();
++    let scissor_state = unsafe {
++        let mut state = None;
++        device.CreateRasterizerState(&desc, Some(&mut state))?;
++        state.context("scissor rasterizer state")?
++    };
+     unsafe { device_context.RSSetState(&rasterizer_state) };
+-    Ok(())
++    Ok([rasterizer_state, scissor_state])
+ }
+ 
+ // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
+--- a/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
++++ b/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
+@@ -373,6 +373,7 @@
+         let blurred_width = width.div_ceil(downsample);
+         let blurred_height = height.div_ceil(downsample);
+ 
++        let clip = self.clip_state().context("resources missing")?;
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let resources = self.resources.as_ref().context("resources missing")?;
+         let (render_target, render_target_view) = self.current_target(resources)?;
+@@ -414,6 +415,7 @@
+         unsafe {
+             device_context.OMSetRenderTargets(None, None);
+             device_context.CopySubresourceRegion(&textures.source.texture, 0, 0, 0, 0, &render_target, 0, Some(&region));
++            clip.off(device_context);
+             device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+             device_context.VSSetShader(&pipeline.pass_vertex, None);
+             device_context.PSSetShader(&pipeline.pass_fragment, None);
+@@ -457,6 +459,7 @@
+                 device_context.VSSetShader(&pipeline.composite_vertex, None);
+                 device_context.PSSetShader(&pipeline.composite_fragment, None);
+                 device_context.OMSetBlendState(&pipeline.replace_blend_state, None, 0xFFFFFFFF);
++                clip.on(device_context);
+                 device_context.Draw(4, 0);
+             }
+             anyhow::Ok(())
+@@ -470,6 +473,7 @@
+             device_context.OMSetRenderTargets(Some(slice::from_ref(&render_target_view)), None);
+             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+         }
++        clip.on(device_context);
+         result
+     }
+ 
+--- a/crates/gpui_windows/src/directx_renderer/filter_groups.rs
++++ b/crates/gpui_windows/src/directx_renderer/filter_groups.rs
+@@ -16,7 +16,7 @@
+ 
+ /// where a scene's primitives start in the uploaded buffers, and its groups', in the order of
+ /// `Scene::filter_groups`.
+-#[derive(Default)]
++#[derive(Clone, Default)]
+ pub(super) struct SceneBases {
+     pub(super) shadows: usize,
+     pub(super) quads: usize,
+@@ -243,6 +243,8 @@
+         };
+         let devices = self.devices.clone().context("devices missing")?;
+         let device_context = &devices.device_context;
++        let clip = self.clip_state().context("resources missing")?;
++        clip.off(device_context);
+         let (target_texture, target_view, target_rtv) =
+             self.filter_groups.target(&devices.device, depth, frame)?;
+         let full_viewport = self.resources.as_ref().context("resources missing")?.viewport;
+@@ -372,6 +374,7 @@
+             device_context.VSSetShader(&pipeline.composite_vertex, None);
+             device_context.PSSetShader(&pipeline.composite_fragment, None);
+             device_context.OMSetBlendState(&pipeline.over_blend_state, None, 0xFFFFFFFF);
++            clip.on(device_context);
+             device_context.Draw(4, 0);
+             // the next group may render into the texture just sampled
+             device_context.PSSetShaderResources(4, Some(&[None]));
+--- a/crates/gpui_windows/src/directx_renderer/partial.rs
++++ b/crates/gpui_windows/src/directx_renderer/partial.rs
+@@ -0,0 +1,352 @@
++//! presents that repaint only what changed since the last one, when the scene is the same and
++//! only video pictures are new. the swap chain flips in sequence and keeps each buffer's pixels,
++//! so a buffer is caught up on the damage of the presents since it was drawn, scissored, and
++//! `Present1` tells the compositor which rectangles changed.
++
++use super::*;
++use windows::Win32::Foundation::RECT;
++
++/// `GPUI_FULL_PRESENT=1` turns partial repaints off, `GPUI_VERIFY_FRAMES=1` checks each partial
++/// repaint against a whole one, `GPUI_PRESENT_STATS=1` prints what the presents repainted.
++pub(super) struct PresentDebug {
++    full_only: bool,
++    verify: bool,
++    stats: bool,
++    /// `GPUI_PRESENT_STATS=2`: also what the damage grew from.
++    detail: bool,
++    counts: PresentCounts,
++}
++
++#[derive(Default)]
++struct PresentCounts {
++    since: Option<std::time::Instant>,
++    full: u64,
++    partial: u64,
++    nothing: u64,
++    /// repainted pixels over the target's, summed over the partial presents.
++    share: f64,
++    verified: u64,
++    mismatched: u64,
++    worst: u8,
++    /// full presents chosen because the damage was too large.
++    too_large: u64,
++    example: Option<String>,
++    detail: Option<String>,
++    /// new scenes planned.
++    scenes: u64,
++    /// time drawing and presenting: total and longest, and the gaps between draws past two frames of 30 a second.
++    busy: std::time::Duration,
++    busiest: std::time::Duration,
++    last_start: Option<std::time::Instant>,
++    long_gaps: u64,
++    longest_gap: std::time::Duration,
++}
++
++impl Default for PresentDebug {
++    fn default() -> Self {
++        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
++        Self { full_only: on("GPUI_FULL_PRESENT"), verify: on("GPUI_VERIFY_FRAMES"), stats: on("GPUI_PRESENT_STATS") || std::env::var("GPUI_PRESENT_STATS").is_ok_and(|v| v == "2"),
++            detail: std::env::var("GPUI_PRESENT_STATS").is_ok_and(|v| v == "2"), counts: PresentCounts::default() }
++    }
++}
++
++impl PresentDebug {
++    /// notes a draw that started at `start` and has just presented.
++    pub(super) fn timed(&mut self, start: std::time::Instant) {
++        if !self.stats {
++            return;
++        }
++        let c = &mut self.counts;
++        let took = start.elapsed();
++        c.busy += took;
++        c.busiest = c.busiest.max(took);
++        if let Some(last) = c.last_start.replace(start) {
++            let gap = start.duration_since(last);
++            if gap > std::time::Duration::from_millis(34) {
++                c.long_gaps += 1;
++            }
++            c.longest_gap = c.longest_gap.max(gap);
++        }
++    }
++
++    pub(super) fn count(&mut self, repaint: &Repaint, too_large: &[DamageRect], width: u32, height: u32) {
++        if !self.stats {
++            return;
++        }
++        let c = &mut self.counts;
++        let now = std::time::Instant::now();
++        let since = *c.since.get_or_insert(now);
++        match repaint {
++            Repaint::Nothing => c.nothing += 1,
++            Repaint::Full => c.full += 1,
++            Repaint::Partial(rects) => {
++                c.partial += 1;
++                c.share += covered_area(rects) as f64 / (f64::from(width) * f64::from(height)).max(1.);
++                if c.example.is_none() {
++                    c.example = Some(format!("partial {rects:?}"));
++                }
++            }
++        }
++        if !too_large.is_empty() {
++            c.too_large += 1;
++            c.example = Some(format!("too large {too_large:?}"));
++        }
++        if now.duration_since(since).as_secs() >= 10 {
++            let share = if c.partial > 0 { c.share / c.partial as f64 * 100. } else { 0. };
++            eprintln!(
++                "gpui: presents in {:.1} s: full {} (too large {}) partial {} (avg {share:.1}% of the window) skipped {}, new scenes {}, verified {} mismatched {} worst {}; {}",
++                now.duration_since(since).as_secs_f32(),
++                c.full,
++                c.too_large,
++                c.partial,
++                c.nothing,
++                c.scenes,
++                c.verified,
++                c.mismatched,
++                c.worst,
++                c.example.as_deref().unwrap_or("")
++            );
++            if let Some(detail) = c.detail.take() {
++                eprintln!("gpui: damage {detail}");
++            }
++            eprintln!(
++                "gpui: drawing took {:.1} ms a present on average, at most {:.1} ms; {} gaps over 34 ms, longest {:.1} ms",
++                c.busy.as_secs_f64() * 1000. / (c.full + c.partial).max(1) as f64,
++                c.busiest.as_secs_f64() * 1000.,
++                c.long_gaps,
++                c.longest_gap.as_secs_f64() * 1000.
++            );
++            let last_start = c.last_start;
++            *c = PresentCounts { since: Some(now), last_start, ..Default::default() };
++        }
++    }
++}
++
++/// the rasterizer state for draws into the current target, taken before a pass borrows the
++/// renderer: `off` for the effects' own textures, `on` for the target.
++#[derive(Clone)]
++pub(super) struct ClipState {
++    plain: ID3D11RasterizerState,
++    scissor: Option<(ID3D11RasterizerState, RECT)>,
++}
++
++impl ClipState {
++    pub(super) fn off(&self, context: &ID3D11DeviceContext) {
++        unsafe { context.RSSetState(&self.plain) };
++    }
++
++    pub(super) fn on(&self, context: &ID3D11DeviceContext) {
++        unsafe {
++            match &self.scissor {
++                Some((state, rect)) => {
++                    context.RSSetState(state);
++                    context.RSSetScissorRects(Some(slice::from_ref(rect)));
++                }
++                None => context.RSSetState(&self.plain),
++            }
++        }
++    }
++}
++
++/// the scene the last plan was made for, which the next is compared with.
++#[derive(Default)]
++pub(super) struct ShownScene {
++    serial: Option<u64>,
++    fingerprint: Option<SceneFingerprint>,
++    atlas_inserts: u64,
++}
++
++fn device_rect(rect: &DamageRect) -> RECT {
++    RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
++}
++
++impl DirectXRenderer {
++    /// the clip for draws into the current target: a partial repaint's rectangle on the frame's
++    /// target, none on a filter group's.
++    pub(super) fn clip_state(&self) -> Option<ClipState> {
++        let resources = self.resources.as_ref()?;
++        let [plain, scissor] = resources.rasterizers.clone();
++        let scissor = self.clip.filter(|_| self.target_override.is_none()).map(|rect| (scissor, device_rect(&rect)));
++        Some(ClipState { plain, scissor })
++    }
++
++    /// sets [`Self::clip_state`] for the batches that follow.
++    pub(super) fn apply_clip(&self) {
++        if let (Some(state), Some(devices)) = (self.clip_state(), self.devices.as_ref()) {
++            state.on(&devices.device_context);
++        }
++    }
++
++    /// whether a partial repaint's pass skips `blur` (see [`Scene::blur_runs_in`]).
++    pub(super) fn blur_clipped_out(&self, blur: &BackdropBlur) -> bool {
++        self.target_override.is_none() && self.clip.is_some_and(|clip| !Scene::blur_runs_in(blur, &clip))
++    }
++
++    /// whether a partial repaint leaves `bounds` alone, so what draws there can be skipped.
++    pub(super) fn clipped_out(&self, bounds: &Bounds<ScaledPixels>) -> bool {
++        self.target_override.is_none() && self.clip.is_some_and(|clip| !clip.touches(bounds))
++    }
++
++    /// whether no primitive of `batch` draws inside a partial repaint's rectangle.
++    pub(super) fn batch_clipped_out(&self, scene: &Scene, batch: &PrimitiveBatch) -> bool {
++        self.clip.filter(|_| self.target_override.is_none()).is_some_and(|clip| !scene.batch_reaches(batch, &clip))
++    }
++
++    /// what this present repaints: what differs from the scene shown last, the surfaces whose
++    /// picture is new, and what blurs read around them. the whole frame when the atlas changed
++    /// (a tile's pixels may have, under the same name).
++    pub(super) fn plan_frame(&mut self, scene: &Scene) -> FramePlan {
++        let (width, height) = (self.width, self.height);
++        if self.present_debug.full_only {
++            return self.damage.plan(None, None, width, height);
++        }
++        let inserts = self.atlas.inserts();
++        let atlas_same = std::mem::replace(&mut self.shown.atlas_inserts, inserts) == inserts;
++        let mut changed = self.video_surfaces.changed(scene);
++        let known = if self.shown.serial == Some(scene.serial) {
++            atlas_same
++        } else {
++            self.present_debug.counts.scenes += 1;
++            let fingerprint = scene.fingerprint(width, height);
++            let known = match &self.shown.fingerprint {
++                Some(old) if atlas_same => {
++                    changed.extend(old.changes(&fingerprint));
++                    true
++                }
++                _ => false,
++            };
++            self.shown.fingerprint = Some(fingerprint);
++            self.shown.serial = Some(scene.serial);
++            known
++        };
++        let footprints = scene.damage_footprints(width, height);
++        let plan = self.damage.plan(known.then_some(changed.as_slice()), footprints.as_deref(), width, height);
++        if self.present_debug.detail && self.present_debug.counts.detail.is_none() {
++            let settled = match &plan.repaint {
++                Repaint::Partial(rects) => rects.as_slice(),
++                _ => plan.too_large.as_slice(),
++            };
++            if !settled.is_empty() {
++                self.present_debug.counts.detail = Some(explain(&changed, footprints.as_deref().unwrap_or(&[]), settled));
++            }
++        }
++        plan
++    }
++
++    /// forgets what the buffers hold, so the next presents repaint everything.
++    pub(super) fn forget_shown(&mut self) {
++        self.damage.invalidate();
++        self.shown = ShownScene::default();
++    }
++
++    /// repaints `rects` of the current back buffer, which holds the frame from the presents
++    /// before, one scissored pass over the scene each. returns true when the check that follows
++    /// (`GPUI_VERIFY_FRAMES`) repainted the whole frame.
++    pub(super) fn render_partial(&mut self, scene: &Scene, rects: &[DamageRect], background_appearance: WindowBackgroundAppearance) -> Result<bool> {
++        self.bind_frame()?;
++        let bases = self.scene_bases(scene)?;
++        self.target_override = None;
++        let devices = self.devices.clone().context("devices missing")?;
++        let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
++        let view: ID3D11View = self.resources.as_ref().and_then(|r| r.render_target_view.clone()).context("missing render target view")?.cast()?;
++        let result = (|| {
++            for rect in rects {
++                self.clip = Some(*rect);
++                self.apply_clip();
++                unsafe { context1.ClearView(&view, &[0.0f32; 4], Some(&[device_rect(rect)])) };
++                self.draw_scene(scene, &bases, 0)?;
++            }
++            anyhow::Ok(())
++        })();
++        self.clip = None;
++        self.apply_clip();
++        self.target_override = None;
++        result?;
++        self.video_surfaces.keep(scene);
++        if self.present_debug.verify {
++            self.verify_partial(scene, background_appearance)?;
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
++    /// reads the partial repaint back, draws the whole frame over it and compares the two.
++    fn verify_partial(&mut self, scene: &Scene, background_appearance: WindowBackgroundAppearance) -> Result<()> {
++        let partial = self.read_target()?;
++        self.render(scene, background_appearance)?;
++        let whole = self.read_target()?;
++        let worst = partial.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
++        let c = &mut self.present_debug.counts;
++        c.verified += 1;
++        if worst > 0 {
++            c.mismatched += 1;
++            if worst > c.worst {
++                let at = partial.iter().zip(&whole).position(|(a, b)| a.abs_diff(*b) == worst).unwrap_or(0) / 4;
++                eprintln!("gpui: partial repaint differs by {worst} at x {} y {}", at as u32 % self.width, at as u32 / self.width);
++            }
++        }
++        c.worst = c.worst.max(worst);
++        if !self.present_debug.stats && c.verified % 100 == 0 {
++            eprintln!("gpui: verified {} partial repaints, {} differed, worst {}", c.verified, c.mismatched, c.worst);
++        }
++        Ok(())
++    }
++
++    /// the frame's target as BGRA bytes, rows packed.
++    fn read_target(&self) -> Result<Vec<u8>> {
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let target = resources.render_target.as_ref().context("render target missing")?;
++        let desc = D3D11_TEXTURE2D_DESC {
++            Width: self.width,
++            Height: self.height,
++            MipLevels: 1,
++            ArraySize: 1,
++            Format: RENDER_TARGET_FORMAT,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Usage: D3D11_USAGE_STAGING,
++            BindFlags: 0,
++            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
++            MiscFlags: 0,
++        };
++        let mut staging = None;
++        unsafe { devices.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
++        let staging = staging.context("staging texture")?;
++        let context = &devices.device_context;
++        let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
++        unsafe {
++            context.CopyResource(&staging, target);
++            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
++            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
++            let row = self.width as usize * 4;
++            for y in 0..self.height as usize {
++                let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row);
++                out[y * row..(y + 1) * row].copy_from_slice(src);
++            }
++            context.Unmap(&staging, 0);
++        }
++        Ok(out)
++    }
++
++    /// presents the back buffer, telling the compositor which rectangles changed when only some
++    /// did. returns whether the present went through as usual, so the buffers' contents are
++    /// known.
++    pub(super) fn present_rects(&mut self, rects: Option<&[DamageRect]>) -> Result<bool> {
++        let swap_chain = &self.resources.as_ref().context("resources missing")?.swap_chain;
++        let result = match rects {
++            None => unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) },
++            Some(rects) => {
++                let mut list: Vec<RECT> = disjoint(rects).iter().map(device_rect).collect();
++                let parameters = DXGI_PRESENT_PARAMETERS {
++                    DirtyRectsCount: list.len() as u32,
++                    pDirtyRects: list.as_mut_ptr(),
++                    pScrollRect: std::ptr::null_mut(),
++                    pScrollOffset: std::ptr::null_mut(),
++                };
++                unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &parameters) }
++            }
++        };
++        result.ok().context("Presenting swap chain failed")?;
++        Ok(result == windows::Win32::Foundation::S_OK)
++    }
++}
+--- a/crates/gpui_windows/src/directx_renderer/shader_fields.rs
++++ b/crates/gpui_windows/src/directx_renderer/shader_fields.rs
+@@ -158,6 +158,7 @@
+             ((field.bounds.size.width.0.ceil() / down).ceil() as u32).max(1),
+             ((field.bounds.size.height.0.ceil() / down).ceil() as u32).max(1),
+         );
++        let clip = self.clip_state().context("resources missing")?;
+         let devices = self.devices.as_ref().context("devices missing")?;
+         let resources = self.resources.as_ref().context("resources missing")?;
+         let target_view = self.current_target_view(resources).clone();
+@@ -216,6 +217,7 @@
+             device_context.PSSetShaderResources(FIELD_TEXTURE_SLOT, Some(&[None]));
+             device_context.OMSetRenderTargets(Some(&[Some(low_target)]), None);
+             device_context.RSSetViewports(Some(slice::from_ref(&low_viewport)));
++            clip.off(device_context);
+             device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+             device_context.IASetInputLayout(None);
+             device_context.OMSetBlendState(None, None, 0xFFFFFFFF);
+@@ -226,6 +228,7 @@
+ 
+             device_context.OMSetRenderTargets(Some(slice::from_ref(&target_view)), None);
+             device_context.RSSetViewports(Some(slice::from_ref(&main_viewport)));
++            clip.on(device_context);
+             device_context.PSSetShader(&main, None);
+             device_context.PSSetShaderResources(FIELD_TEXTURE_SLOT, Some(&[Some(low_view)]));
+             device_context.PSSetSamplers(FIELD_SAMPLER_SLOT, Some(slice::from_ref(&sampler)));
+--- a/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
++++ b/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
+@@ -151,6 +151,27 @@
+         self.frame += 1;
+     }
+ 
++    /// the surfaces of `scene` whose picture isn't the one drawn last.
++    pub(super) fn changed(&self, scene: &Scene) -> Vec<DamageRect> {
++        scene
++            .surfaces
++            .iter()
++            .filter(|surface| {
++                surface.video.source.current().is_some_and(|(serial, _)| self.sources.get(&surface.video.source.id()).is_none_or(|t| t.serial != serial))
++            })
++            .map(|surface| DamageRect::covering(&surface.bounds.intersect(&surface.content_mask.bounds)))
++            .collect()
++    }
++
++    /// keeps the textures of every surface in `scene` through a repaint that didn't draw them all.
++    pub(super) fn keep(&mut self, scene: &Scene) {
++        for surface in &scene.surfaces {
++            if let Some(textures) = self.sources.get_mut(&surface.video.source.id()) {
++                textures.drawn = self.frame;
++            }
++        }
++    }
++
+     pub(super) fn clear(&mut self) {
+         *self = Self::default();
+     }
+--- a/crates/gpui_wgpu/src/wgpu_atlas.rs
++++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
+@@ -45,6 +45,11 @@
+ }
+ 
+ impl WgpuAtlas {
++    /// how many tiles were filled so far.
++    pub fn inserts(&self) -> u64 {
++        self.0.lock().inserts()
++    }
++
+     pub fn new(
+         device: Arc<wgpu::Device>,
+         queue: Arc<wgpu::Queue>,
+--- a/crates/gpui_wgpu/src/wgpu_partial.rs
++++ b/crates/gpui_wgpu/src/wgpu_partial.rs
+@@ -0,0 +1,301 @@
++//! presents that repaint only what changed since the last one. a frame with a backdrop blur is
++//! drawn into a kept texture and copied to the surface, so that texture still holds the last
++//! frame: only the damage is drawn again, scissored, before the copy.
++
++use super::*;
++
++/// `GPUI_FULL_PRESENT=1` turns partial repaints off, `GPUI_VERIFY_FRAMES=1` checks each partial
++/// repaint against a whole one, `GPUI_PRESENT_STATS=1` prints what the presents repainted.
++pub(super) struct PartialState {
++    pub(super) damage: DamageTracker,
++    serial: Option<u64>,
++    fingerprint: Option<SceneFingerprint>,
++    atlas_inserts: u64,
++    /// the kept frame's view and the rectangle drawn now, while a partial repaint draws.
++    pub(super) clip: Option<(wgpu::TextureView, Bounds<u32>)>,
++    full_only: bool,
++    /// frames draw into the kept frame and are copied to the target: on for a window's frames.
++    pub(super) keep_frame: bool,
++    pub(super) verify: bool,
++    stats: bool,
++    /// `GPUI_PRESENT_STATS=2`: also what the damage grew from.
++    detail: bool,
++    counts: Counts,
++}
++
++#[derive(Default)]
++struct Counts {
++    since: Option<std::time::Instant>,
++    full: u64,
++    partial: u64,
++    nothing: u64,
++    share: f64,
++    verified: u64,
++    mismatched: u64,
++    worst: u8,
++    too_large: u64,
++    example: Option<String>,
++    detail: Option<String>,
++    /// new scenes planned.
++    scenes: u64,
++}
++
++impl Default for PartialState {
++    fn default() -> Self {
++        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
++        Self {
++            damage: DamageTracker::new(1),
++            serial: None,
++            fingerprint: None,
++            atlas_inserts: 0,
++            clip: None,
++            full_only: on("GPUI_FULL_PRESENT"),
++            keep_frame: false,
++            verify: on("GPUI_VERIFY_FRAMES"),
++            stats: on("GPUI_PRESENT_STATS") || std::env::var("GPUI_PRESENT_STATS").is_ok_and(|v| v == "2"),
++            detail: std::env::var("GPUI_PRESENT_STATS").is_ok_and(|v| v == "2"),
++            counts: Counts::default(),
++        }
++    }
++}
++
++impl PartialState {
++    /// whether partial repaints are on (`GPUI_FULL_PRESENT` turns them off).
++    pub(super) fn enabled(&self) -> bool {
++        !self.full_only
++    }
++
++    /// forgets what the kept frame holds, so the next present repaints everything.
++    pub(super) fn forget(&mut self) {
++        self.damage.invalidate();
++        self.serial = None;
++        self.fingerprint = None;
++    }
++
++    pub(super) fn count(&mut self, repaint: &Repaint, too_large: &[DamageRect], width: u32, height: u32) {
++        if !self.stats {
++            return;
++        }
++        let c = &mut self.counts;
++        let now = std::time::Instant::now();
++        let since = *c.since.get_or_insert(now);
++        match repaint {
++            Repaint::Nothing => c.nothing += 1,
++            Repaint::Full => c.full += 1,
++            Repaint::Partial(rects) => {
++                c.partial += 1;
++                c.share += gpui::covered_area(rects) as f64 / (f64::from(width) * f64::from(height)).max(1.);
++                if c.example.is_none() {
++                    c.example = Some(format!("partial {rects:?}"));
++                }
++            }
++        }
++        if !too_large.is_empty() {
++            c.too_large += 1;
++            c.example = Some(format!("too large {too_large:?}"));
++        }
++        if now.duration_since(since).as_secs() >= 10 {
++            let share = if c.partial > 0 { c.share / c.partial as f64 * 100. } else { 0. };
++            eprintln!(
++                "gpui: presents in {:.1} s: full {} (too large {}) partial {} (avg {share:.1}% of the window) skipped {}, new scenes {}, verified {} mismatched {} worst {}; {}",
++                now.duration_since(since).as_secs_f32(),
++                c.full,
++                c.too_large,
++                c.partial,
++                c.nothing,
++                c.scenes,
++                c.verified,
++                c.mismatched,
++                c.worst,
++                c.example.as_deref().unwrap_or("")
++            );
++            if let Some(detail) = c.detail.take() {
++                eprintln!("gpui: damage {detail}");
++            }
++            *c = Counts { since: Some(now), ..Default::default() };
++        }
++    }
++
++    fn note_check(&mut self, worst: u8, at: Option<(u32, u32)>) {
++        let c = &mut self.counts;
++        c.verified += 1;
++        if worst > 0 {
++            c.mismatched += 1;
++            if worst > c.worst
++                && let Some((x, y)) = at
++            {
++                eprintln!("gpui: partial repaint differs by {worst} at x {x} y {y}");
++            }
++        }
++        c.worst = c.worst.max(worst);
++        if !self.stats && c.verified % 100 == 0 {
++            eprintln!("gpui: verified {} partial repaints, {} differed, worst {}", c.verified, c.mismatched, c.worst);
++        }
++    }
++}
++
++impl WgpuRendererCore {
++    /// what this present repaints: what differs from the scene shown last, the surfaces whose
++    /// picture is new, and what blurs read around them. the whole frame unless the kept frame
++    /// from the last present is there, or when the atlas changed (a tile's pixels may have,
++    /// under the same name).
++    pub(super) fn plan_frame(&mut self, scene: &Scene, width: u32, height: u32, kept: bool) -> FramePlan {
++        let inserts = self.atlas.inserts();
++        let state = &mut self.partial;
++        if state.full_only || !kept {
++            state.forget();
++            return state.damage.plan(None, None, width, height);
++        }
++        let atlas_same = std::mem::replace(&mut state.atlas_inserts, inserts) == inserts;
++        let mut changed = video_changes(&self.resources.video_sources, scene);
++        let known = if state.serial == Some(scene.serial) {
++            atlas_same
++        } else {
++            state.counts.scenes += 1;
++            let fingerprint = scene.fingerprint(width, height);
++            let known = match &state.fingerprint {
++                Some(old) if atlas_same => {
++                    changed.extend(old.changes(&fingerprint));
++                    true
++                }
++                _ => false,
++            };
++            state.fingerprint = Some(fingerprint);
++            state.serial = Some(scene.serial);
++            known
++        };
++        let footprints = scene.damage_footprints(width, height);
++        let plan = state.damage.plan(known.then_some(changed.as_slice()), footprints.as_deref(), width, height);
++        if state.detail && state.counts.detail.is_none() {
++            let settled = match &plan.repaint {
++                Repaint::Partial(rects) => rects.as_slice(),
++                _ => plan.too_large.as_slice(),
++            };
++            if !settled.is_empty() {
++                state.counts.detail = Some(gpui::explain(&changed, footprints.as_deref().unwrap_or(&[]), settled));
++            }
++        }
++        plan
++    }
++
++    /// whether the next frame draws into the kept frame, and it holds the last one at this size.
++    pub(super) fn kept_frame_ready(&self, scene: &Scene, target_copies: bool, width: u32, height: u32) -> bool {
++        (self.partial.keep_frame || (!scene.backdrop_blurs.is_empty() && !target_copies))
++            && self.resources.backdrop_frame.as_ref().is_some_and(|frame| frame.texture.width() == width && frame.texture.height() == height)
++    }
++
++    /// the scissor for a pass drawing into `view`: the rectangle a partial repaint draws now,
++    /// when `view` is the kept frame.
++    pub(super) fn scissor_for(&self, view: &wgpu::TextureView) -> Option<Bounds<u32>> {
++        self.partial.clip.as_ref().filter(|(clipped, _)| clipped == view).map(|(_, rect)| *rect)
++    }
++
++    /// whether a partial repaint's pass on `view` skips `blur` (see [`Scene::blur_runs_in`]).
++    pub(super) fn blur_clipped_out(&self, view: &wgpu::TextureView, blur: &BackdropBlur) -> bool {
++        self.scissor_for(view).is_some_and(|clip| !Scene::blur_runs_in(blur, &as_damage(clip)))
++    }
++
++    /// whether a partial repaint leaves `bounds` of `view` alone, so what draws there can be skipped.
++    pub(super) fn clipped_out(&self, view: &wgpu::TextureView, bounds: &Bounds<ScaledPixels>) -> bool {
++        self.scissor_for(view).is_some_and(|clip| !as_damage(clip).touches(bounds))
++    }
++
++    /// whether no primitive of `batch` draws in the part of `view` repainted now.
++    pub(super) fn batch_clipped_out(&self, view: &wgpu::TextureView, scene: &Scene, batch: &PrimitiveBatch) -> bool {
++        self.scissor_for(view).is_some_and(|clip| !scene.batch_reaches(batch, &as_damage(clip)))
++    }
++
++    /// empties the rectangle about to be repainted.
++    pub(super) fn clear_clip(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
++        let Some(clip) = self.scissor_for(view) else { return };
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("damage_clear"),
++            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                view,
++                resolve_target: None,
++                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
++                depth_slice: None,
++            })],
++            depth_stencil_attachment: None,
++            ..Default::default()
++        });
++        pass.set_scissor_rect(clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
++        pass.set_pipeline(&self.resources.pipelines.damage_clear);
++        pass.draw(0..4, 0..1);
++    }
++
++    /// reads the kept frame back (rows packed, 4 bytes a pixel), waiting for the GPU.
++    fn read_kept_frame(&self) -> Option<Vec<u8>> {
++        let frame = self.resources.backdrop_frame.as_ref()?;
++        let (width, height) = (frame.texture.width(), frame.texture.height());
++        let row = width * 4;
++        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let device = &self.resources.device;
++        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("verify_readback"),
++            size: u64::from(padded) * u64::from(height),
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++            mapped_at_creation: false,
++        });
++        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("verify_readback") });
++        encoder.copy_texture_to_buffer(
++            wgpu::TexelCopyTextureInfo { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
++            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) } },
++            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
++        );
++        self.resources.queue.submit(std::iter::once(encoder.finish()));
++        let slice = buffer.slice(..);
++        slice.map_async(wgpu::MapMode::Read, |_| {});
++        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
++        let mapped = slice.get_mapped_range().ok()?;
++        let mut out = Vec::with_capacity((row * height) as usize);
++        for y in 0..height {
++            let start = (y * padded) as usize;
++            out.extend_from_slice(&mapped[start..start + row as usize]);
++        }
++        drop(mapped);
++        buffer.unmap();
++        Some(out)
++    }
++
++    /// after a partial repaint: reads it back, draws the whole frame and compares the two.
++    pub(super) fn verify_partial(
++        &mut self,
++        scene: &Scene,
++        target_texture: &wgpu::Texture,
++        target_view: &wgpu::TextureView,
++        size: Size<DevicePixels>,
++        premultiplied_alpha: bool,
++        clear_color: wgpu::Color,
++    ) -> Result<()> {
++        let Some(partial) = self.read_kept_frame() else { return Ok(()) };
++        self.render_frame(scene, target_texture, target_view, size, premultiplied_alpha, clear_color, None)?;
++        let Some(whole) = self.read_kept_frame() else { return Ok(()) };
++        let width = size.width.0 as u32;
++        let worst = partial.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
++        let at = (worst > 0).then(|| {
++            let i = partial.iter().zip(&whole).position(|(a, b)| a.abs_diff(*b) == worst).unwrap_or(0) as u32 / 4;
++            (i % width, i / width)
++        });
++        self.partial.note_check(worst, at);
++        Ok(())
++    }
++}
++
++fn as_damage(rect: Bounds<u32>) -> DamageRect {
++    DamageRect { left: rect.origin.x as i32, top: rect.origin.y as i32, right: (rect.origin.x + rect.size.width) as i32, bottom: (rect.origin.y + rect.size.height) as i32 }
++}
++
++pub(super) fn as_bounds(rect: &DamageRect) -> Bounds<u32> {
++    Bounds { origin: Point { x: rect.left.max(0) as u32, y: rect.top.max(0) as u32 }, size: Size { width: (rect.right - rect.left).max(0) as u32, height: (rect.bottom - rect.top).max(0) as u32 } }
++}
++
++/// the surfaces of `scene` whose picture isn't the one drawn last.
++fn video_changes(sources: &FxHashMap<u64, VideoTextures>, scene: &Scene) -> Vec<DamageRect> {
++    scene
++        .surfaces
++        .iter()
++        .filter(|s| s.video.source.current().is_some_and(|(serial, _)| sources.get(&s.video.source.id()).is_none_or(|t| t.serial != serial)))
++        .map(|s| DamageRect::covering(&s.bounds.intersect(&s.content_mask.bounds)))
++        .collect()
++}
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -3,6 +3,7 @@
+ use bytemuck::{Pod, Zeroable};
+ use collections::FxHashMap;
+ use gpui::{
++    DamageRect, DamageTracker, FramePlan, Repaint, SceneFingerprint,
+     AtlasTextureId, BackdropBlur, Background, DrawOrder, FilterGroup, ShaderField, ShaderProgram, Bounds, DevicePixels, GpuSpecs, Path, Point,
+     PaintSurface, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+ };
+@@ -234,6 +235,8 @@
+     backdrop_composite: wgpu::RenderPipeline,
+     filter_clear: wgpu::RenderPipeline,
+     filter_composite: wgpu::RenderPipeline,
++    /// empties the scissored rectangle a partial repaint draws in.
++    damage_clear: wgpu::RenderPipeline,
+ }
+ 
+ /// One frame allocation of instance data, ready to bind.
+@@ -452,8 +455,13 @@
+     adapter_info: wgpu::AdapterInfo,
+     target_format: wgpu::TextureFormat,
+     max_texture_size: u32,
++    /// what the kept frame holds, for repainting only what changed.
++    partial: partial::PartialState,
+ }
+ 
++#[path = "wgpu_partial.rs"]
++mod partial;
++
+ /// GPU resources of a windowed renderer. A surface is only ever configured against the
+ /// device that owns `core`, so it cannot outlive it: there is no surface-only state.
+ enum RendererState {
+@@ -1304,7 +1312,35 @@
+             &shader_module,
+         );
+ 
++        let damage_clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("damage_clear_layout"),
++            bind_group_layouts: &[],
++            immediate_size: 0,
++        });
++        let damage_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some("damage_clear"),
++            layout: Some(&damage_clear_layout),
++            vertex: wgpu::VertexState {
++                module: &shader_module,
++                entry_point: Some("vs_backdrop_blur"),
++                buffers: &[],
++                compilation_options: Default::default(),
++            },
++            fragment: Some(wgpu::FragmentState {
++                module: &shader_module,
++                entry_point: Some("fs_filter_clear"),
++                targets: &[Some(wgpu::ColorTargetState { format: surface_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
++                compilation_options: Default::default(),
++            }),
++            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
++            depth_stencil: None,
++            multisample: wgpu::MultisampleState::default(),
++            multiview_mask: None,
++            cache: None,
++        });
++
+         WgpuPipelines {
++            damage_clear,
+             backdrop_blur,
+             backdrop_composite,
+             filter_clear,
+@@ -1543,6 +1579,13 @@
+             self.failed_frame_count = 0;
+         }
+ 
++        let (width, height) = (self.surface_config.width, self.surface_config.height);
++        let target_copies = self.surface_config.usage.contains(wgpu::TextureUsages::COPY_SRC);
++        core.partial.keep_frame = core.partial.enabled();
++        let kept = core.kept_frame_ready(scene, target_copies, width, height);
++        let plan = core.plan_frame(scene, width, height, kept);
++        core.partial.count(&plan.repaint, &plan.too_large, width, height);
++
+         let frame = match surface.get_current_texture() {
+             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+@@ -1575,6 +1618,14 @@
+             .create_view(&wgpu::TextureViewDescriptor::default());
+         let premultiplied_alpha =
+             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
++        // the kept frame still shows the last present when nothing changed: it's only copied again.
++        let rects = match &plan.repaint {
++            Repaint::Full => None,
++            Repaint::Partial(rects) => Some(rects.as_slice()),
++            Repaint::Nothing => Some(&[][..]),
++        }
++        .filter(|_| size.width.0 as u32 == width && size.height.0 as u32 == height);
++        let partial = rects.is_some_and(|rects| !rects.is_empty());
+         if let Err(error) = core.render_frame(
+             scene,
+             &frame.texture,
+@@ -1582,12 +1633,25 @@
+             size,
+             premultiplied_alpha,
+             wgpu::Color::TRANSPARENT,
++            rects,
+         ) {
+             log::error!("{error:#}");
++            core.partial.forget();
+             return false;
+         }
++        if partial && core.partial.verify {
++            if let Err(error) = core.verify_partial(scene, &frame.texture, &frame_view, size, premultiplied_alpha, wgpu::Color::TRANSPARENT) {
++                log::error!("{error:#}");
++            }
++        }
+ 
+         core.resources.queue.present(frame);
++        // the kept frame holds this present only when the frame was drawn into it
++        if core.kept_frame_ready(scene, target_copies, width, height) && (rects.is_some() || !matches!(plan.repaint, Repaint::Nothing)) {
++            core.partial.damage.presented(plan);
++        } else {
++            core.partial.forget();
++        }
+         true
+     }
+ }
+@@ -1728,6 +1792,7 @@
+             adapter_info: context.adapter.get_info(),
+             target_format,
+             max_texture_size,
++            partial: partial::PartialState::default(),
+         }
+     }
+ 
+@@ -1831,6 +1896,7 @@
+         size: Size<DevicePixels>,
+         premultiplied_alpha: bool,
+         clear_color: wgpu::Color,
++        rects: Option<&[DamageRect]>,
+     ) -> Result<wgpu::SubmissionIndex> {
+         anyhow::ensure!(
+             size.width.0 > 0 && size.height.0 > 0,
+@@ -1884,7 +1950,7 @@
+             bytemuck::bytes_of(&gamma_params),
+         );
+ 
+-        self.record_frame(scene, target_texture, target_view, size, clear_color)
++        self.record_frame(scene, target_texture, target_view, size, clear_color, rects)
+             .inspect_err(|_| {
+                 // Queue writes are staged before encoding; flush them even if the frame fails.
+                 self.resources.queue.submit(std::iter::empty());
+@@ -1898,6 +1964,7 @@
+         target_view: &wgpu::TextureView,
+         size: Size<DevicePixels>,
+         clear_color: wgpu::Color,
++        rects: Option<&[DamageRect]>,
+     ) -> Result<wgpu::SubmissionIndex> {
+         let mut instance_offset = 0;
+         let instances = self
+@@ -1917,14 +1984,17 @@
+             })?;
+         self.prepare_texture_bind_groups(scene);
+         self.prepare_video(scene);
+-        self.ensure_backdrop_params_capacity(effect_count(scene));
++        // each repainted rectangle runs the effects it reaches with their own parameter slots
++        let passes = rects.map_or(1, |rects| rects.len().max(1));
++        self.ensure_backdrop_params_capacity(effect_count(scene) * passes);
+         let target_is_copy_source = target_texture
+             .usage()
+             .contains(wgpu::TextureUsages::COPY_SRC);
+-        let backdrop_frame = if scene.backdrop_blurs.is_empty() || target_is_copy_source {
+-            None
+-        } else {
++        // a window keeps its frame for partial repaints, otherwise only a blur that can't read the target needs it
++        let backdrop_frame = if self.partial.keep_frame || (!scene.backdrop_blurs.is_empty() && !target_is_copy_source) {
+             Some(self.ensure_backdrop_frame(size))
++        } else {
++            None
+         };
+         let (frame_texture, frame_view) = match &backdrop_frame {
+             Some((texture, view)) => (texture, view),
+@@ -1939,17 +2009,28 @@
+                 });
+ 
+         let mut slot = 0;
+-        self.draw_scene(
+-            &mut encoder,
+-            scene,
+-            &instances,
+-            frame_texture,
+-            frame_view,
+-            wgpu::LoadOp::Clear(clear_color),
+-            0,
+-            &mut slot,
+-            &mut instance_offset,
+-        )?;
++        match rects.filter(|_| backdrop_frame.is_some()) {
++            Some(rects) => {
++                let drawn = rects.iter().try_for_each(|rect| {
++                    self.partial.clip = Some((frame_view.clone(), partial::as_bounds(rect)));
++                    self.clear_clip(&mut encoder, frame_view);
++                    self.draw_scene(&mut encoder, scene, &instances, frame_texture, frame_view, wgpu::LoadOp::Load, 0, &mut slot, &mut instance_offset)
++                });
++                self.partial.clip = None;
++                drawn?;
++            }
++            None => self.draw_scene(
++                &mut encoder,
++                scene,
++                &instances,
++                frame_texture,
++                frame_view,
++                wgpu::LoadOp::Clear(clear_color),
++                0,
++                &mut slot,
++                &mut instance_offset,
++            )?,
++        }
+ 
+         if let Some((_, view)) = &backdrop_frame
+             && let Some(blitter) = &self.resources().backdrop_frame_blitter
+@@ -1994,6 +2075,10 @@
+             depth_stencil_attachment: None,
+             ..Default::default()
+         });
++        let scissor = self.scissor_for(frame_view);
++        if let Some(clip) = scissor {
++            pass.set_scissor_rect(clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
++        }
+         let mut effects = SceneEffects {
+             blurs: scene.backdrop_blurs.iter().peekable(),
+             groups: scene.filter_groups.iter().zip(&instances.groups).peekable(),
+@@ -2004,7 +2089,10 @@
+             if effects.due_before(batch_order) {
+                 drop(pass);
+                 self.draw_effects(encoder, &mut effects, Some(batch_order), frame_texture, frame_view, depth, slot, instance_offset)?;
+-                pass = Self::begin_continued_main_pass(encoder, frame_view);
++                pass = Self::begin_continued_main_pass(encoder, frame_view, scissor);
++            }
++            if self.batch_clipped_out(frame_view, scene, &batch) {
++                continue;
+             }
+ 
+                 match batch {
+@@ -2033,7 +2121,7 @@
+                         instance_offset,
+                     )?;
+ 
+-                    pass = Self::begin_continued_main_pass(encoder, frame_view);
++                    pass = Self::begin_continued_main_pass(encoder, frame_view, scissor);
+ 
+                     if rasterized {
+                         self.draw_paths_from_intermediate(
+@@ -2122,18 +2210,24 @@
+         while let Some((kind, _)) = effects.next_due(before) {
+             match kind {
+                 EffectKind::Blur => {
+-                    if let Some(blur) = effects.blurs.next() {
++                    if let Some(blur) = effects.blurs.next()
++                        && !self.blur_clipped_out(frame_view, blur)
++                    {
+                         self.draw_backdrop_blur(encoder, blur, *slot, frame_texture, frame_view);
+                         *slot += 1;
+                     }
+                 }
+                 EffectKind::Field => {
+-                    if let Some(field) = effects.fields.next() {
++                    if let Some(field) = effects.fields.next()
++                        && !self.clipped_out(frame_view, &field.bounds.intersect(&field.content_mask.bounds))
++                    {
+                         self.draw_shader_field(encoder, field, frame_texture, frame_view);
+                     }
+                 }
+                 EffectKind::Group => {
+-                    if let Some((group, instances)) = effects.groups.next() {
++                    if let Some((group, instances)) = effects.groups.next()
++                        && !self.clipped_out(frame_view, &group.composite_bounds())
++                    {
+                         self.draw_filter_group(encoder, group, instances, frame_texture, frame_view, depth, slot, instance_offset)?;
+                     }
+                 }
+@@ -2253,7 +2347,7 @@
+             &source_view,
+             &source_view,
+         );
+-        let mut pass = Self::begin_continued_main_pass(encoder, frame_view);
++        let mut pass = Self::begin_continued_main_pass(encoder, frame_view, self.scissor_for(frame_view));
+         pass.set_pipeline(&resources.pipelines.filter_composite);
+         pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+         pass.set_bind_group(1, &composite_group, &[]);
+@@ -2332,8 +2426,8 @@
+             width: (width.div_ceil(downsample) + 1).min(texture_width.div_ceil(downsample)),
+             height: (height.div_ceil(downsample) + 1).min(texture_height.div_ceil(downsample)),
+         };
+-        Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, pipeline, globals, &horizontal_group, Some(extent));
+-        Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, pipeline, globals, &vertical_group, Some(extent));
++        Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, pipeline, globals, &horizontal_group, Some(extent), None);
++        Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, pipeline, globals, &vertical_group, Some(extent), None);
+         let scale = [
+             1. / (texture_width.div_ceil(downsample) * downsample) as f32,
+             1. / (texture_height.div_ceil(downsample) * downsample) as f32,
+@@ -2410,8 +2504,9 @@
+     fn begin_continued_main_pass<'encoder>(
+         encoder: &'encoder mut wgpu::CommandEncoder,
+         frame_view: &wgpu::TextureView,
++        scissor: Option<Bounds<u32>>,
+     ) -> wgpu::RenderPass<'encoder> {
+-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+             label: Some("main_pass_continued"),
+             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                 view: frame_view,
+@@ -2424,7 +2519,11 @@
+             })],
+             depth_stencil_attachment: None,
+             ..Default::default()
+-        })
++        });
++        if let Some(clip) = scissor {
++            pass.set_scissor_rect(clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
++        }
++        pass
+     }
+ 
+     /// Releases the blur resources once enough frames in a row had no blur.
+@@ -2444,7 +2543,12 @@
+         }
+         resources.backdrop_free_frames = resources.backdrop_free_frames.saturating_add(1);
+         if resources.backdrop_free_frames >= BACKDROP_IDLE_FRAMES {
++            let kept = self.partial.keep_frame.then(|| (resources.backdrop_frame.take(), resources.backdrop_frame_blitter.take()));
+             resources.release_backdrop_resources();
++            if let Some((frame, blitter)) = kept {
++                resources.backdrop_frame = frame;
++                resources.backdrop_frame_blitter = blitter;
++            }
+         }
+     }
+ 
+@@ -2605,6 +2709,7 @@
+         frame_texture: &wgpu::Texture,
+         frame_view: &wgpu::TextureView,
+     ) {
++        let scissor = self.scissor_for(frame_view);
+         let sigma = blur.blur_radius.0.clamp(0.5, MAX_BACKDROP_BLUR_SIGMA);
+         // Only what lies under the surface is copied, and the blur clamps at the copy's edges.
+         let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+@@ -2803,10 +2908,10 @@
+         let globals = &resources.globals_bind_group;
+         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+         if blur.replay == 0 {
+-            Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, &pipelines.backdrop_blur, globals, &horizontal_group, None);
+-            Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, &pipelines.backdrop_blur, globals, &vertical_group, None);
++            Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, &pipelines.backdrop_blur, globals, &horizontal_group, None, None);
++            Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, &pipelines.backdrop_blur, globals, &vertical_group, None, None);
+         }
+-        Self::draw_backdrop_pass(encoder, frame_view, wgpu::LoadOp::Load, &pipelines.backdrop_composite, globals, &composite_group, None);
++        Self::draw_backdrop_pass(encoder, frame_view, wgpu::LoadOp::Load, &pipelines.backdrop_composite, globals, &composite_group, None, scissor);
+     }
+ 
+     /// copies `region` of the frame into the capture kept for `key`, sized to the region.
+@@ -2868,6 +2973,7 @@
+         globals: &wgpu::BindGroup,
+         params: &wgpu::BindGroup,
+         extent: Option<Size<u32>>,
++        scissor: Option<Bounds<u32>>,
+     ) {
+         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+             label: Some("backdrop_pass"),
+@@ -2886,6 +2992,9 @@
+         if let Some(extent) = extent {
+             pass.set_scissor_rect(0, 0, extent.width, extent.height);
+         }
++        if let Some(clip) = scissor {
++            pass.set_scissor_rect(clip.origin.x, clip.origin.y, clip.size.width, clip.size.height);
++        }
+         pass.set_pipeline(pipeline);
+         pass.set_bind_group(0, globals, &[]);
+         pass.set_bind_group(1, params, &[]);
+@@ -3835,7 +3944,7 @@
+             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+         let (texture, view) = (target.texture.clone(), target.view.clone());
+         self.core
+-            .render_frame(scene, &texture, &view, size, false, wgpu::Color::BLACK)?;
++            .render_frame(scene, &texture, &view, size, false, wgpu::Color::BLACK, None)?;
+         Ok(())
+     }
+ 
+@@ -4506,6 +4615,7 @@
+         frame_view: &wgpu::TextureView,
+     ) {
+         use wgpu::util::DeviceExt as _;
++        let scissor = self.scissor_for(frame_view);
+         let frame_size = Size { width: frame_texture.width(), height: frame_texture.height() };
+         let (Some(whole), Some(cut)) = (
+             device_rect(field.bounds, Size { width: u32::MAX, height: u32::MAX }),
+@@ -4587,6 +4697,18 @@
+             depth_stencil_attachment: None,
+             ..Default::default()
+         });
++        let cut = match scissor {
++            Some(clip) => {
++                let (left, top) = (cut.origin.x.max(clip.origin.x), cut.origin.y.max(clip.origin.y));
++                let right = (cut.origin.x + cut.size.width).min(clip.origin.x + clip.size.width);
++                let bottom = (cut.origin.y + cut.size.height).min(clip.origin.y + clip.size.height);
++                if right <= left || bottom <= top {
++                    return;
++                }
++                Bounds { origin: Point { x: left, y: top }, size: Size { width: right - left, height: bottom - top } }
++            }
++            None => cut,
++        };
+         pass.set_scissor_rect(cut.origin.x, cut.origin.y, cut.size.width, cut.size.height);
+         pass.set_pipeline(&passes.main);
+         pass.set_bind_group(0, &main_group, &[]);

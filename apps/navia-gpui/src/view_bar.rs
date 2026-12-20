@@ -1,25 +1,15 @@
 //! The floating bottom bar.
 
+use crate::ui::Tipped;
 use crate::i18n::tr;
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, div, point, px};
+use gpui::{AnyElement, Context, MouseButton, div, point, px};
 
 use crate::persist::{DockView, PlayerMode};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::theme::motion;
-
-/// in tokens.
-const PAD_R: f32 = 14.0;
-const GAP: f32 = 18.0;
-const SPACER: f32 = 16.0;
-const SKIP: f32 = 23.0;
-const PLAY: f32 = 32.0;
-const TRANSPORT_GAP: f32 = 6.0;
-/// Shuffle and repeat glyph size. Their box is 12 wider.
-const MODE: f32 = 20.0;
-const MODE_W: f32 = MODE + 12.0;
 
 /// What a bar `width` tokens wide shows. The play controls stay centered with equal sides, so the right group must fit
 /// in half the remaining width. Extras drop in order: Output and More, then heart and volume, then shuffle and repeat,
@@ -35,15 +25,16 @@ pub struct BarFit {
 /// `heart`: the server has favorites, so the optional group holds the heart beside the volume.
 pub fn bar_fit(width: f32, can_dock: bool, heart: bool) -> BarFit {
     let dock = if can_dock { 1.0 } else { 0.0 };
+    let icon = BAR_ICON_BOX + BAR_ICON_GAP;
     // the artwork opens the full screen player.
-    let base = (3.0 + dock) * ICON_W;
+    let base = (3.0 + dock) * icon;
     let right = |extras: bool, optional: bool| {
-        let optional_w = if optional { (if heart { 2.0 } else { 1.0 }) * ICON_W + 2.0 * SPACER } else { 0.0 };
-        let extras_w = if extras { 2.0 * ICON_W } else { 0.0 };
-        base + optional_w + extras_w + PAD_R
+        let optional_w = if optional { (if heart { 2.0 } else { 1.0 }) * icon + 2.0 * BAR_GROUP_GAP } else { 0.0 };
+        let extras_w = if extras { 2.0 * icon } else { 0.0 };
+        base + optional_w + extras_w + BAR_PAD
     };
-    let transport = |modes: bool| SKIP + PLAY + SKIP + 2.0 * TRANSPORT_GAP + if modes { 2.0 * (MODE_W + TRANSPORT_GAP) } else { 0.0 };
-    let fits = |right_w: f32, modes: bool| right_w <= (width - transport(modes) - 2.0 * GAP) / 2.0;
+    let transport = |modes: bool| 2.0 * BAR_TRANSPORT_BOX + BAR_PLAY_BOX + if modes { 2.0 * BAR_TRANSPORT_BOX } else { 0.0 };
+    let fits = |right_w: f32, modes: bool| right_w <= (width - transport(modes) - 2.0 * BAR_PAD) / 2.0;
     let modes = width > 600.0 && fits(right(false, false), true);
     BarFit {
         extras: width > 880.0 && fits(right(true, true), modes),
@@ -91,8 +82,8 @@ impl Shell {
         let (song_swap, song_ticker) = self.song_swap("bar-song", &song);
         let art_of = |this: &mut Self, album_id: &gpui::SharedString| -> AnyElement {
             match this.thumb_faded(album_id, art_px) {
-                Some((image, fade)) => crate::ui::fade_in(crate::ui::image(image).size(t.s(BAR_ART)).rounded(t.s(R_SM)), div().size(t.s(BAR_ART)).rounded(t.s(R_SM)).bg(t.on_art_placeholder()), fade),
-                None => div().size(t.s(BAR_ART)).rounded(t.s(R_SM)).bg(t.on_art_placeholder()).into_any_element(),
+                Some((image, fade)) => crate::ui::fade_in(crate::ui::image(image).size(t.s(BAR_ART)).rounded(t.s(BAR_ART_R)), div().size(t.s(BAR_ART)).rounded(t.s(BAR_ART_R)).bg(t.on_art_placeholder()), fade),
+                None => div().size(t.s(BAR_ART)).rounded(t.s(BAR_ART_R)).bg(t.on_art_placeholder()).into_any_element(),
             }
         };
         let art_el = art_of(self, &song.album_id);
@@ -110,26 +101,28 @@ impl Shell {
         let fg = t.t_on_art();
         let dim: gpui::Hsla = t.bar_ink().into();
         let title_color: gpui::Hsla = t.bar_title().into();
-        let plain_button = |id: &'static str, label: &'static str, name: &'static str, size: f32| crate::ui::player_button(&t, id, tr(label), name, size, fg, t.hover_ink(), crate::ui::Feel::BAR);
-        let transport_button = |id: &'static str, label: &'static str, name: &'static str, size: f32, enabled: bool| crate::ui::transport_button(&t, id, if enabled { tr(label) } else { tr(crate::ui::STATION_NO_SKIP) }, name, size, fg, enabled, crate::ui::Feel::BAR);
+        // the right group's buttons share the bar's box.
+        let sized = |button: gpui::Stateful<gpui::Div>| button.size(t.s(BAR_ICON_BOX));
+        let plain_button = |id: &'static str, label: &'static str, name: &'static str| sized(crate::ui::player_button(&t, id, tr(label), name, BAR_ICON * SYMBOL_TO_ICON, fg, t.hover_ink(), crate::ui::Feel::BAR));
         let starred = self.player.song_ix.map(|i| self.is_starred(i as u32)).unwrap_or(false);
         // The AirPlay glyph while a receiver is the output, in the accent once it plays.
         let (output_glyph, output_accent) = self.output_glyph();
         let (output_rest, output_hover) = if output_accent { (t.accent_hsla(), t.accent_hsla()) } else { (fg, t.hover_ink()) };
-        let output_button = crate::ui::player_menu_button(&t, "bar-output", tr("Output"), output_glyph, 20.0, output_rest, output_hover, crate::ui::Feel::BAR);
-        let more_button = crate::ui::player_menu_button(&t, "bar-more", tr("More"), "dots-three-bold", 20.0, fg, t.hover_ink(), crate::ui::Feel::BAR);
+        let output_button = sized(crate::ui::player_menu_button(&t, "bar-output", tr("Output"), output_glyph, BAR_ICON * SYMBOL_TO_ICON, output_rest, output_hover, crate::ui::Feel::BAR));
+        let more_button = sized(crate::ui::player_menu_button(&t, "bar-more", tr("More"), "dots-three-bold", BAR_ICON * SYMBOL_TO_ICON, fg, t.hover_ink(), crate::ui::Feel::BAR));
         let star_button = |name: &'static str, enabled: bool| {
-            crate::ui::player_button(&t, "bar-star", if enabled { tr("Favorite") } else { tr(crate::ui::STATION_NO_STAR) }, name, 20.0, fg, if enabled { t.hover_ink() } else { fg }, crate::ui::Feel::BAR)
+            sized(crate::ui::player_button(&t, "bar-star", if enabled { tr("Favorite") } else { tr(crate::ui::STATION_NO_STAR) }, name, BAR_ICON * SYMBOL_TO_ICON, fg, if enabled { t.hover_ink() } else { fg }, crate::ui::Feel::BAR))
         };
         let station = self.player.station.is_some();
+        let has_lyrics = self.may_have_lyrics();
         let favorites = self.favorites_on;
         let mode_color = fg;
-        let shuffle = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Shuffle, "bar-shuffle", MODE, mode_color, crate::ui::Feel::BAR, cx));
-        let repeat = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Repeat, "bar-repeat", MODE, mode_color, crate::ui::Feel::BAR, cx));
+        let shuffle = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Shuffle, "bar-shuffle", BAR_MODE, Some(BAR_TRANSPORT_BOX), mode_color, crate::ui::Feel::BAR, cx));
+        let repeat = show_modes.then(|| self.render_mode_button(crate::view_dock::ModeButton::Repeat, "bar-repeat", BAR_MODE, Some(BAR_TRANSPORT_BOX), mode_color, crate::ui::Feel::BAR, cx));
         let volume_name = self.volume_icon();
         let volume = show_optional.then(|| self.render_bar_volume(volume_name, cx));
         // The right half, as wide as the left, with its buttons at the end.
-        let mut side = div().flex().flex_row().items_center().justify_end().w_full().min_w(px(0.0)).pr(t.s(PAD_R));
+        let mut side = div().flex().flex_row().items_center().justify_end().gap(t.s(BAR_ICON_GAP)).w_full().min_w(px(0.0)).pr(t.s(BAR_PAD));
         if show_optional {
             side = side
                 .when(show_extras, |d| d.child(crate::ui::menu_on_press(more_button.stop(&t), cx, |this, at, cx| this.open_player_menu(at - point(px(0.0), this.theme.s(320.0)), true, cx))))
@@ -141,31 +134,35 @@ impl Shell {
                         this.toggle_song_star(song as u32, cx);
                     }
                 }))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_STAR), cx))))))
-                .child(div().w(t.s(SPACER)).flex_none())
+                .child(div().w(t.s(BAR_GROUP_GAP)).flex_none())
                 .when(show_extras, |d| d.child(crate::ui::menu_on_press(output_button.stop(&t), cx, |this, at, cx| this.open_output_menu(at - point(px(0.0), this.theme.s(70.0)), cx))))
                 .children(volume)
-                .child(div().w(t.s(SPACER)).flex_none());
+                .child(div().w(t.s(BAR_GROUP_GAP)).flex_none());
         }
         if show_side {
             side = side
-                .child(plain_button("bar-lyrics", "Lyrics", "nv-lyrics", 20.0).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.open_side_view(DockView::Lyrics, can_dock, cx))))
+                .child(if has_lyrics {
+                    plain_button("bar-lyrics", "Lyrics", "nv-lyrics").stop(&t).on_click(cx.listener(move |this, _, _, cx| this.open_side_view(DockView::Lyrics, can_dock, cx)))
+                } else {
+                    sized(crate::ui::player_button(&t, "bar-lyrics", tr("No lyrics for this song"), "nv-lyrics", BAR_ICON * SYMBOL_TO_ICON, fg, fg, crate::ui::Feel::BAR)).opacity(ICON_DISABLED)
+                })
                 // Songs carried onto the queue button join the end of Next in Queue.
-                .child(div().relative().children(self.drop_mark("bar-queue", crate::song_drop::SongTarget::QueueEnd, R_MD, 0.0)).child(plain_button("bar-queue", "Queue", "list-bullets-regular", 20.0).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.open_side_view(DockView::Queue, can_dock, cx)))))
-                .child(plain_button("bar-mini", "Mini Player", "picture-in-picture-regular", 20.0).stop(&t).on_click(cx.listener(|this, _, _, cx| this.open_mini_player(cx))));
+                .child(div().relative().children(self.drop_mark("bar-queue", crate::song_drop::SongTarget::QueueEnd, R_MD, 0.0)).child(plain_button("bar-queue", "Queue", "list-bullets-regular").stop(&t).on_click(cx.listener(move |this, _, _, cx| this.open_side_view(DockView::Queue, can_dock, cx)))))
+                .child(plain_button("bar-mini", "Mini Player", "nv-mini-player").stop(&t).on_click(cx.listener(|this, _, _, cx| this.open_mini_player(cx))));
             if can_dock {
-                side = side.child(plain_button("bar-dock", "Dock on the right", "nv-dock", 20.0).stop(&t).on_click(cx.listener(|this, _, _, cx| this.set_mode(PlayerMode::Dock, cx))));
+                side = side.child(plain_button("bar-dock", "Dock on the right", "nv-dock").stop(&t).on_click(cx.listener(|this, _, _, cx| this.set_mode(PlayerMode::Dock, cx))));
             }
         }
         // The two sides of the play controls, always equal in width.
         let half = || div().flex().flex_row().items_center().flex_1().flex_basis(px(0.0)).min_w(px(0.0));
         // resting on the line raises it: it thickens, the rows give way to the times, and it stays up
         // while the pointer is over the block.
-        let (shown, raise_ticker) = crate::ui::ease_to("bar-raise", self.bar_raise.raised || matches!(self.dragging, Some(crate::shell::Drag::Seek)), motion::HOVER_IN, motion::HOVER_EASE);
+        let (shown, raise_ticker) = crate::ui::ease_to("bar-raise", !station && (self.bar_raise.raised || matches!(self.dragging, Some(crate::shell::Drag::Seek))), motion::HOVER_IN, motion::HOVER_EASE);
         self.bar_raise.shown = shown;
         let rows_dim = 1.0 - (1.0 - BAR_ROWS_DIM) * shown;
-        let (title, bar_artists) = self.player_names(&song, ("bar-title", "bar-artist"), crate::marquee::Host::Player, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), crate::marquee::Look { opacity: song_swap.shown, blur: t.s(BAR_ROWS_BLUR) * shown, dim: rows_dim, links: shown == 0.0 }, cx);
-        let leaving_names = song_swap.leaving.as_ref().map(|old| self.leaving_names(&old.0, (TEXT_MD, TEXT_SM), 1.3, (title_color, dim), 1.0 - song_swap.shown));
-        let bar_title = crate::ui::titled(&t, div().font_weight(FontWeight::MEDIUM).flex().min_w(px(0.0)).overflow_hidden().text_color(title_color).child(title), song.explicit && !station, TEXT_MD).flex_shrink(1.0).into_any_element();
+        let (title, bar_artists) = self.player_names(&song, ("bar-title", "bar-artist"), crate::marquee::Host::Player, (TEXT_MD, TEXT_SM), BAR_TITLE_WEIGHT, 1.3, (title_color, dim), crate::marquee::Look { opacity: song_swap.shown, blur: t.s(BAR_ROWS_BLUR) * shown, dim: rows_dim, links: shown == 0.0 }, cx);
+        let leaving_names = song_swap.leaving.as_ref().map(|old| self.leaving_names(&old.0, (TEXT_MD, TEXT_SM), BAR_TITLE_WEIGHT, 1.3, (title_color, dim), 1.0 - song_swap.shown));
+        let bar_title = crate::ui::titled(&t, div().font_weight(BAR_TITLE_WEIGHT).flex().min_w(px(0.0)).overflow_hidden().text_color(title_color).child(title), song.explicit && !station, TEXT_MD).flex_shrink(1.0).into_any_element();
         let badge_narrow = width_tokens < OUTPUT_BADGE_NARROW;
         let badge = self.quality_badge(true, width_tokens < QUALITY_BADGE_NARROW, dim, cx);
         let sleep_badge = self.sleep_badge("sleep-badge-bar", dim, cx);
@@ -178,6 +175,7 @@ impl Shell {
             .min_w(px(0.0))
             .text_color(dim)
             .child(div().flex().flex_1().min_w(px(0.0)).child(bar_title))
+            .when(station, |d| d.child(crate::view_dock::live_tag(&t, dim)))
             .when(shown < 1.0, |d| d.children(sleep_badge).children(badge))
             .when_some(self.private_badge(), |d, badge| d.child(badge))
             .when_some(self.output_badge(true, badge_narrow, dim), |d, badge| d.child(badge));
@@ -208,11 +206,11 @@ impl Shell {
             .size(t.s(BAR_ART))
             .child(crate::ui::hover_track("bar-art"))
             .child(art_el)
-            .children(crate::ui::art_overlay(&t, "bar-art", t.s(R_SM), "nv-expand", BAR_ART_EXPAND))
+            .children(crate::ui::art_overlay(&t, "bar-art", t.s(BAR_ART_R), "nv-expand", BAR_ART_EXPAND))
             .paint_scale(1.0 + (BAR_ART_GROW - 1.0) * art_hover)
             .opacity(rows_dim)
             .when(shown > 0.0, |d| d.blur(t.s(BAR_ROWS_BLUR) * shown))
-            .tooltip(crate::ui::tip(&t, tr("Expand player")))
+            .tip(&t, tr("Expand player"))
             .stop(&t)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.expanded = true;
@@ -235,27 +233,27 @@ impl Shell {
             .w_full()
             .h_full()
             .min_w(px(0.0))
-            .pl(t.s(BAR_ART_INSET))
-            .pt(t.s(BAR_ART_INSET))
+            .pl(t.s(BAR_ART_LEAD))
+            .pt(t.s(BAR_ART_TOP))
             .on_hover(cx.listener(|this, on: &bool, _, cx| this.bar_block_hover(*on, cx)))
             .child(raise_ticker)
-            .child(div().relative().flex().flex_row().items_center().gap(t.s(GAP)).w_full().min_w(px(0.0)).child(art_button).child(rows).children(times))
+            .child(div().relative().flex().flex_row().items_center().gap(t.s(BAR_INFO_PAD)).w_full().min_w(px(0.0)).child(art_button).child(rows).children(times))
             .child(line_slot);
 
         div()
             .id("player-bar")
             .absolute()
             .left(px((f32::from(layout.main_width) - f32::from(width)) / 2.0))
-            .map(|bar| crate::animation::at_bottom(bar, t.panel_gap() - (t.s(BAR_H) + t.panel_gap()) * (1.0 - layout.bar_shown), t.panel_gap(), layout.scale))
+            .map(|bar| crate::animation::at_bottom(bar, t.bar_inset() - (t.s(BAR_H) + t.bar_inset()) * (1.0 - layout.bar_shown), t.bar_inset(), layout.scale))
             .w(width)
             .h(t.s(BAR_H))
             .flex()
             .flex_row()
             .items_center()
-            .rounded(t.s(R_LG))
-            .map(|d| crate::ui::glass_layers(d, &t, t.s(R_LG), BAR_BLUR, BAR_SATURATION, t.bar_glass(), t.bar_fill(), crate::ui::edge_and(crate::ui::shadow_float(&t))))
+            .rounded(t.s(BAR_R))
+            .map(|d| crate::ui::glass_surface(d, &t, t.s(BAR_R), BAR_BLUR, BAR_SATURATION, t.bar_glass(), t.bar_fill(), crate::ui::shadow_float(&t)))
             .occlude()
-            .children(self.drop_mark("bar", crate::song_drop::SongTarget::Surface, R_LG, 0.0))
+            .children(self.drop_mark("bar", crate::song_drop::SongTarget::Surface, BAR_R, 0.0))
             .child(half().h_full().child(block))
             .child(
                 div()
@@ -263,18 +261,17 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .flex_none()
-                    .gap(t.s(TRANSPORT_GAP))
                     // The play controls fill the bar's height and carry the player chip above them.
                     .relative()
                     .h_full()
                     .when_some(self.render_player_chip(true, dim, fg, cx), |d, chip| d.child(chip))
-                    .mx(t.s(GAP))
+                    .mx(t.s(BAR_PAD))
                     .when_some(shuffle, |d, b| d.child(b))
-                    .child(transport_button("bar-prev", "Previous", "rewind-fill", SKIP, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.previous(cx)))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)))))
-                    .child(crate::ui::play_button(&t, "bar-play", playing, PLAY, fg, crate::ui::Feel::BAR).stop(&t).on_click(cx.listener(|this, _, _, cx| {
+                    .child(self.skip_button("bar-prev", false, BAR_SKIP, fg, crate::ui::Feel::BAR, cx).size(t.s(BAR_TRANSPORT_BOX)))
+                    .child(crate::ui::play_button(&t, "bar-play", playing, BAR_PLAY, fg, crate::ui::Feel::BAR).size(t.s(BAR_PLAY_BOX)).stop(&t).on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_play(cx);
                     })))
-                    .child(transport_button("bar-next", "Next", "fast-forward-fill", SKIP, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.next(cx)))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)))))
+                    .child(self.skip_button("bar-next", true, BAR_SKIP, fg, crate::ui::Feel::BAR, cx).size(t.s(BAR_TRANSPORT_BOX)))
                     .when_some(repeat, |d, b| d.child(b)),
             )
             .child(half().child(side))
@@ -286,7 +283,8 @@ impl Shell {
         let t = self.theme;
         let panel_w = t.s(170.0);
         let open = self.bar_volume.open;
-        let speaker = crate::ui::player_button_fading(&t, "bar-volume", if self.prefs.muted { tr("Unmute") } else { tr("Mute") }, name, 20.0, t.t_on_art(), t.hover_ink(), crate::ui::Feel::BAR)
+        let speaker = crate::ui::player_button_fading(&t, "bar-volume", if self.prefs.muted { tr("Unmute") } else { tr("Mute") }, name, BAR_ICON * SYMBOL_TO_ICON, t.t_on_art(), t.hover_ink(), crate::ui::Feel::BAR)
+            .size(t.s(BAR_ICON_BOX))
             .stop(&t).on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)))
             .on_hover(cx.listener(|this, on: &bool, _, cx| this.bar_volume_hover(false, *on, cx)));
         let mut wrap = div().relative().flex_none().child(speaker);
@@ -296,8 +294,8 @@ impl Shell {
                 crate::ui::float_panel(&t)
                     .id("bar-volume-panel")
                     .absolute()
-                    .bottom(t.s(34.0 + 14.0))
-                    .left(px((f32::from(t.s(ICON_W)) - f32::from(panel_w)) / 2.0))
+                    .bottom(t.s(BAR_ICON_BOX + 14.0))
+                    .left(px((f32::from(t.s(BAR_ICON_BOX)) - f32::from(panel_w)) / 2.0))
                     .w(panel_w)
                     .px(t.s(16.0))
                     .py(t.s(12.0))
@@ -332,7 +330,7 @@ mod tests {
                 last = Some(fit);
             }
         }
-        // The full width (`BAR_W`, 1010) fits the whole right group and the dock button, but 930 doesn't.
+        // the full width (`BAR_W`, 1010) fits the whole right group and the dock button, but 960 doesn't.
         let all = BarFit { extras: true, optional: true, modes: true, side: true };
         assert_eq!(bar_fit(BAR_W, true, true), all);
         assert_eq!(bar_fit(900.0, true, true), BarFit { extras: false, ..all });
@@ -345,13 +343,13 @@ mod tests {
         let step = |width: f32, dock: bool, pick: fn(BarFit) -> bool| (pick(bar_fit(width, dock, true)), pick(bar_fit(width + 1.0, dock, true)));
         for (width, dock, pick) in [
             (880.0, false, (|f: BarFit| f.extras) as fn(BarFit) -> bool),
-            (901.0, true, |f| f.extras),
+            (967.0, true, |f| f.extras),
             (760.0, false, |f| f.optional),
-            (760.0, true, |f| f.optional),
+            (789.0, true, |f| f.optional),
             (600.0, false, |f| f.modes),
             (600.0, true, |f| f.modes),
             (430.0, false, |f| f.side),
-            (457.0, true, |f| f.side),
+            (510.0, true, |f| f.side),
         ] {
             assert_eq!(step(width, dock, pick), (false, true), "{width} dock={dock}");
         }

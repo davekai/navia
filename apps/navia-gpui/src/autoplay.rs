@@ -16,9 +16,6 @@ use crate::core_player::CoreEvent;
 use crate::persist::DockView;
 use crate::shell::Shell;
 
-/// how many of the context's last songs anchor Autoplay.
-const ANCHOR_TAIL: usize = 12;
-
 impl Shell {
     /// Songs after the current one that the listener queued, not Autoplay's.
     pub fn up_next_len(&self) -> usize {
@@ -47,7 +44,7 @@ impl Shell {
         let has = !self.autoplay_rows.is_empty() || self.player.auto_tail > 0;
         // The sample library has no real player, so there's nothing to wait for.
         let ready = self.autoplay_ready || self.core.is_none();
-        autoplay::state(self.prefs.autoplay, self.player.repeat, self.player.station.is_some(), has, self.list_songs_left(), ready)
+        autoplay::state(self.prefs.account().autoplay, self.player.repeat, self.player.station.is_some(), has, self.list_songs_left(), ready)
     }
 
     /// The Autoplay section's rows. Songs already handed to the player, then the core's offer.
@@ -98,67 +95,74 @@ impl Shell {
     }
 
     /// Recomputes Autoplay's offer off the UI thread. `heard` is a song that just started. The
-    /// server is asked only when the seeds changed and the songs may soon be needed, meaning the
-    /// queue is showing or two or fewer of the listener's songs are left.
+    /// server is asked only when the seeds changed and `autoplay::wants_fetch` says the songs may soon be needed.
     pub fn autoplay_update(&mut self, heard: Option<u32>, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_ref() else { return };
         self.autoplay_generation += 1;
         let generation = self.autoplay_generation;
         // The context and its anchor songs come from the end of the list, never from Autoplay, so an
         // Autoplay song that plays doesn't start a new context.
-        let context = core.pq.context();
-        let chosen: Vec<u32> = core.pq.anchor_tail(ANCHOR_TAIL);
+        let (queue_id, context) = (core.pq.id(), core.pq.context());
+        let chosen: Vec<u32> = core.pq.anchor_tail(autoplay::ANCHORS);
         // A new context, so nothing from the last offer may show or be handed over until the new
         // one is ready.
         if context != self.autoplay_context {
             self.autoplay_context = context;
             self.autoplay_rows.clear();
+            self.autoplay_on_show.clear();
             self.autoplay_ready = false;
         }
         let queue = self.player.queue.clone();
         let playing = self.player.queue.get(self.player.queue_pos).copied();
-        let list_left = self.list_songs_left();
-        let may_fetch = self.prefs.autoplay && self.player.station.is_none() && !self.radio_waiting() && (self.queue_view_showing() || self.own_songs_left() <= 2);
+        let may_fetch = autoplay::wants_fetch(self.prefs.account().autoplay, self.player.repeat, self.player.station.is_some(), self.radio_waiting(), self.queue_view_showing(), self.own_songs_left());
+        let private = self.private_mode;
         let (lib, tx, state) = (core.lib.clone(), core.events.clone(), self.autoplay.clone());
         cx.background_executor()
             .spawn(async move {
                 if let Some(row) = heard
                     && let Some((_, taken)) = lib.autoplay_taken(&[row]).into_iter().next()
                 {
-                    state.lock().unwrap().heard_taken(taken);
+                    let mut s = state.lock().unwrap();
+                    s.set_private(private);
+                    s.heard_taken(taken);
                 }
                 let playing = playing.and_then(|r| lib.autoplay_taken(&[r]).into_iter().next()).map(|(_, t)| t.id);
                 let found = lib.autoplay_taken(&chosen);
                 let ids: Vec<&str> = chosen.iter().filter_map(|r| found.iter().find(|(f, _)| f == r).map(|(_, t)| t.id.as_str())).collect();
-                let (fetch, wants, mode, wait) = {
+                let taken: Vec<_> = lib.autoplay_taken(&queue).into_iter().map(|(_, t)| t).collect();
+                let offer = || {
+                    let mut s = state.lock().unwrap();
+                    let songs = s.songs(&taken, autoplay::SHOWN);
+                    (songs, s.ready(), s.stale(), s.refreshed_from().map(str::to_string), s.wanted_fetch().is_some())
+                };
+                let send = |(songs, ready, stale, from, wants): (Vec<navia_core::client::Song>, bool, bool, Option<String>, bool)| {
+                    let ids: Vec<String> = songs.into_iter().map(|s| s.id).collect();
+                    let rows = lib.rowids_in_order(&ids);
+                    let refreshed_from = from.and_then(|id| lib.rowids_in_order(&[id]).first().copied());
+                    let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows, ready, fetched: false, wants_fetch: wants && !may_fetch, stale, refreshed_from });
+                };
+                {
                     let mut s = state.lock().unwrap();
                     // the Navia mode's setting, play log and song details.
                     s.attach(lib.db.clone());
-                    s.set_context(context, ids.into_iter());
-                    if may_fetch && s.wanted_fetch().is_some() {
-                        s.anchor_on_heard(playing.as_deref());
+                    s.set_context(queue_id, context, ids.into_iter());
+                    if !may_fetch
+                        && let Some(seeds) = s.prefetch_wanted()
+                    {
+                        lib.autoplay_prefetch(seeds, private);
                     }
-                    let wanted = s.wanted_fetch();
-                    if let Some(seeds) = wanted.as_ref().filter(|_| may_fetch) {
-                        s.begin_fetch(seeds);
-                    }
-                    (wanted.clone().filter(|_| may_fetch), wanted.is_some() && !may_fetch, s.mode(), s.fetch_wait(list_left))
-                };
-                if let Some(seeds) = fetch {
-                    let answers = lib.autoplay_answers(&seeds, mode, wait);
-                    state.lock().unwrap().finish_answers(seeds, answers);
-                    let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows: Vec::new(), ready: false, fetched: true, wants_fetch: false, stale: false, refreshed_from: None });
-                    return;
                 }
-                let taken: Vec<_> = lib.autoplay_taken(&queue).into_iter().map(|(_, t)| t).collect();
-                let (songs, ready, stale, from) = {
-                    let mut s = state.lock().unwrap();
-                    (s.songs(&taken, autoplay::SHOWN), s.ready(), s.stale(), s.refreshed_from().map(str::to_string))
-                };
-                let ids: Vec<String> = songs.into_iter().map(|s| s.id).collect();
-                let rows = lib.rowids_in_order(&ids);
-                let refreshed_from = from.and_then(|id| lib.rowids_in_order(&[id]).first().copied());
-                let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows, ready, fetched: false, wants_fetch: wants, stale, refreshed_from });
+                // a standing plan shows first, then what it runs short of is asked for.
+                let standing = offer();
+                let ask = if may_fetch { state.lock().unwrap().next_ask(playing.as_deref(), &taken) } else { None };
+                if ask.as_ref().is_none_or(|a| a.more) {
+                    send(standing);
+                }
+                if let Some(ask) = ask {
+                    let answers = lib.autoplay_answers(&ask, private);
+                    state.lock().unwrap().finish_answers(ask, answers);
+                    let _ = tx.unbounded_send(CoreEvent::Autoplay { generation, rows: Vec::new(), ready: false, fetched: true, wants_fetch: false, stale: false, refreshed_from: None });
+                }
             })
             .detach();
     }
@@ -182,7 +186,7 @@ impl Shell {
 
     pub fn autoplay_refresh(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.core.as_mut() else { return };
-        if !self.prefs.autoplay || self.player.station.is_some() {
+        if !self.prefs.account().autoplay || self.player.station.is_some() {
             return;
         }
         if self.player.auto_tail > 0 {
@@ -193,6 +197,7 @@ impl Shell {
         self.autoplay_generation += 1;
         let generation = self.autoplay_generation;
         self.autoplay_rows.clear();
+        self.autoplay_on_show.clear();
         self.autoplay_ready = false;
         self.autoplay_stale = false;
         let playing = self.player.queue.get(self.player.queue_pos).copied();
@@ -207,18 +212,34 @@ impl Shell {
         cx.notify();
     }
 
-    /// asks about seeds it hasn't yet.
+    /// the queue is drawn: asks about seeds it hasn't yet, and the rows on the screen count as suggested.
     pub fn autoplay_view_shown(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.autoplay_wants_fetch) {
             self.autoplay_update(None, cx);
         }
+        if self.autoplay_on_show == self.autoplay_rows || self.autoplay_state() != AutoplayState::On {
+            return;
+        }
+        self.autoplay_on_show = self.autoplay_rows.clone();
+        self.autoplay_tell(|s| s.on_show(), cx);
+    }
+
+    /// changes Autoplay's state off the UI thread.
+    fn autoplay_tell(&self, tell: impl FnOnce(&mut autoplay::Autoplay) + Send + 'static, cx: &mut Context<Self>) {
+        let (state, private) = (self.autoplay.clone(), self.private_mode);
+        cx.background_executor()
+            .spawn(async move {
+                let mut s = state.lock().unwrap();
+                s.set_private(private);
+                tell(&mut s);
+            })
+            .detach();
     }
 
     /// Hands the player Autoplay's first song once the listener's songs run out, so it joins
     /// without a gap. If the queue already ended, it starts playing.
     pub fn autoplay_maybe_start(&mut self, cx: &mut Context<Self>) {
-        let left = self.own_songs_left() + self.player.auto_tail;
-        if self.player.queue.is_empty() || self.radio_waiting() || !autoplay::starts_now(self.prefs.autoplay, self.player.repeat, self.player.station.is_some(), left) {
+        if self.player.queue.is_empty() || !autoplay::starts_now(self.prefs.account().autoplay, self.player.repeat, self.player.station.is_some(), self.own_songs_left(), self.player.auto_tail, self.radio_waiting()) {
             return;
         }
         let Some(row) = self.autoplay_rows.first().copied() else { return };
@@ -233,6 +254,8 @@ impl Shell {
         // Fetch its BPM from Deezer when it has no tag, for the flow step later.
         let lib = core.lib.clone();
         cx.background_executor().spawn(async move { lib.autoplay_bpm(row) }).detach();
+        let handed = core.lib.clone();
+        self.autoplay_tell(move |s| handed.autoplay_taken(&[row]).iter().for_each(|(_, t)| s.handed_over(&t.id)), cx);
         if ended {
             edits.push(navia_core::play_queue::Edit::JumpTo(self.player.queue.len()));
         }
@@ -269,7 +292,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Removes songs from Autoplay's plan for this session, then updates the offer.
+    /// removes songs from Autoplay's plan for this queue, then updates the offer.
     fn autoplay_forget(&mut self, rows: Vec<u32>, cx: &mut Context<Self>) {
         if rows.is_empty() {
             return;

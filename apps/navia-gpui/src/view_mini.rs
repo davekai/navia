@@ -3,7 +3,7 @@
 
 use crate::i18n::tr;
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, StyledText, Window, canvas, div, point, px, relative};
+use gpui::{AnyElement, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, StyledText, Window, canvas, div, point, px, relative};
 
 use crate::color::{Srgb, player_fg, player_fg_dim, player_vivid};
 use crate::mini_player::MiniKind;
@@ -112,9 +112,9 @@ impl Shell {
 
         // The title and artists link to their pages. The line being sung shows when the song has synced lyrics.
         let title_size = if large { TEXT_LG } else { TEXT_MD };
-        let (title, artists) = self.player_names(&song, ("mini-title", "mini-artist"), crate::marquee::Host::Mini, (title_size, TEXT_SM), 1.3, (t.t_on_art().into(), dim), 1.0.into(), cx);
+        let (title, artists) = self.player_names(&song, ("mini-title", "mini-artist"), crate::marquee::Host::Mini, (title_size, TEXT_SM), PLAYER_TITLE_WEIGHT, 1.3, (t.t_on_art().into(), dim), 1.0.into(), cx);
         let title = crate::ui::titled(&t, div().flex().min_w(px(0.0)).overflow_hidden().child(title), song.explicit, title_size)
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(PLAYER_TITLE_WEIGHT)
             .text_size(t.text(title_size))
             .text_color(t.t_on_art())
             .when(large, |d| d.justify_center());
@@ -137,7 +137,7 @@ impl Shell {
             .child(div().flex().min_w(px(0.0)).max_w_full().text_size(t.text(TEXT_SM)).text_color(dim).child(artists))
             .when_some(third, |d, (line, rtl)| d.child(div().max_w_full().truncate().when(rtl, |d| d.text_right()).text_size(t.text(TEXT_XS)).text_color(dim).child(line)));
 
-        let (skip, play) = if large { (26.0, 38.0) } else { (20.0, 28.0) };
+        let (skip, play) = if large { (MINI_SKIP_LARGE, 38.0) } else { (MINI_SKIP, 28.0) };
         let button = |b: gpui::Stateful<gpui::Div>| if large { b } else { b.size(t.s(MINI_BUTTON)) };
         let transport = div()
             .flex()
@@ -146,9 +146,9 @@ impl Shell {
             .flex_none()
             .occlude()
             .when(large, |d| d.gap(t.s(MINI_GAP * 2.0)))
-            .child(button(crate::ui::transport_button(&t, "mini-prev", if station { tr(crate::ui::STATION_NO_SKIP) } else { tr("Previous") }, "rewind-fill", skip, fg, !station, crate::ui::Feel::PLAIN)).when(!station, |d| d.on_click(cx.listener(|this, _, _, cx| this.previous(cx)))))
+            .child(button(self.skip_button("mini-prev", false, skip, fg, crate::ui::Feel::PLAIN, cx)))
             .child(button(crate::ui::play_button(&t, "mini-play", playing, play, fg, crate::ui::Feel::PLAIN)).on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))))
-            .child(button(crate::ui::transport_button(&t, "mini-next", if station { tr(crate::ui::STATION_NO_SKIP) } else { tr("Next") }, "fast-forward-fill", skip, fg, !station, crate::ui::Feel::PLAIN)).when(!station, |d| d.on_click(cx.listener(|this, _, _, cx| this.next(cx)))));
+            .child(button(self.skip_button("mini-next", true, skip, fg, crate::ui::Feel::PLAIN, cx)));
         let seek = div().w_full().text_color(fg).child(self.render_scrubber(ScrubVariant::Thin, t.player_track(), fg, dim, crate::ui::Feel::PLAIN, cx));
 
         let body = if large {
@@ -345,7 +345,7 @@ impl Shell {
         let item = tr("Always on Top");
         let text = crate::i18n::trf("To keep the mini player above other windows, right-click an empty spot of it and choose {item}.", &[("item", item)]);
         let bold = text.find(item).map(|start| start..start + item.len());
-        let styled = StyledText::new(text.clone()).with_highlights(bold.map(|range| (range, gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), color: Some(t.t1().into()), ..Default::default() })));
+        let styled = StyledText::new(text.clone()).with_highlights(bold.map(|range| (range, gpui::HighlightStyle { font_weight: Some(STRONG_WEIGHT), color: Some(t.t1().into()), ..Default::default() })));
         let measured = self.mini.hint_h.clone();
         let measure = canvas(
             move |bounds, window, _| {

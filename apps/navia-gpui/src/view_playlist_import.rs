@@ -1,8 +1,9 @@
 
+use crate::ui::Tipped;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, ScrollHandle, SharedString, Window, div, px, relative};
+use gpui::{AnyElement, Context, MouseButton, ScrollHandle, SharedString, Window, div, px, relative};
 use navia_core::playlist_import::sync::{Keep, SourceInfo, UpdateError, UpdateReport};
 use navia_core::playlist_import::{Confidence, ImportError, Service, Shortfall, SourcePlaylist, SourceTrack, TrackMatch};
 
@@ -127,17 +128,7 @@ pub struct SourceWatch {
 }
 
 pub fn link_service(text: &str) -> Option<Service> {
-    let t = text.trim().to_lowercase();
-    if t.is_empty() || t.contains(' ') {
-        return None;
-    }
-    if t.starts_with("spotify:") || t.contains("open.spotify.com/") || t.contains("spotify.link/") {
-        return Some(Service::Spotify);
-    }
-    if t.contains("deezer.com/") || t.contains("deezer.page.link/") || t.starts_with("deezer:") || t.contains("link.deezer.com/") {
-        return Some(Service::Deezer);
-    }
-    None
+    navia_core::playlist_import::link::parse(text).ok().map(|l| l.service())
 }
 
 pub fn service_mark(t: &crate::theme::Theme, service: Service) -> gpui::Svg {
@@ -204,7 +195,7 @@ fn sync_hint(on: bool, service: &str) -> String {
 }
 
 fn song_count(n: usize) -> String {
-    trn("{count} Song", "{count} Songs", n)
+    crate::view_cards::song_count(n as u32).to_string()
 }
 
 impl Shell {
@@ -346,7 +337,7 @@ impl Shell {
         self.import = None;
         self.controls.text = None;
         if let Some(library) = self.library.clone() {
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.refresh_sidebar_order();
             self.load_catalog(&library);
         }
@@ -399,7 +390,7 @@ impl Shell {
         if lib.with_sources(|s| s.batch.is_some())
             && let Some(library) = self.library.clone()
         {
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.refresh_sidebar_order();
             self.load_catalog(&library);
         }
@@ -657,7 +648,6 @@ impl Shell {
         }
     }
 
-
     pub fn render_import(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.import.as_ref()?;
         let lib = self.core.as_ref()?.lib.clone();
@@ -712,8 +702,7 @@ impl Shell {
         let t = self.theme;
         let line = self.field_line(&target, value, placeholder, &format!("{id}-text"), t.text(TEXT_MD));
         let focused = self.focused_target() == Some(target.clone());
-        let field = crate::ui::dialog_field_led(&t, id, focused, glyph, line);
-        let field = if invalid { field.shadow(crate::ui_controls::with_invalid_ring(crate::ui::glass_edge())) } else { field };
+        let field = crate::ui::dialog_field_led(&t, id, focused, invalid, glyph, line);
         field.on_click(cx.listener(move |this, _, _, cx| this.focus_field(target.clone(), cx))).into_any_element()
     }
 
@@ -855,7 +844,7 @@ impl Shell {
             .items_center()
             .gap(t.s(IMPORT_STATUS_GAP))
             .mb(t.s(SHEET_LABEL_GAP))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(STRONG_WEIGHT)
             .text_color(t.t1())
             .when(!matched && problem.is_none(), |d| d.child(crate::ui::spinner(&t, "import-status-spin", IMPORT_SPINNER, t.t2())))
             .child(status_text);
@@ -948,14 +937,13 @@ impl Shell {
                 .child(
                     dialog_button(&t, "import-create", DialogButton::Primary, can_create)
                         .child(if creating { tr("Creating\u{2026}") } else { tr("Create Playlist") })
-                        .when(matched && name.trim().is_empty(), |d| d.tooltip(crate::ui::tip(&t, tr("Add a name to create"))))
+                        .when(matched && name.trim().is_empty(), |d| d.tip(&t, tr("Add a name to create")))
                         .stop_top(&t)
                         .on_click(cx.listener(|this, _, _, cx| this.import_create(cx))),
                 );
         }
         crate::ui::dialog_sheet(&t, "import-sheet", window.viewport_size().height).child(head_el).child(body).child(actions).into_any_element()
     }
-
 
     fn render_account_picker(&mut self, phase: Option<ImportPhase>, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -969,8 +957,8 @@ impl Shell {
         };
         let d = self.import.as_ref().expect("the dialog");
         let (link, link_error, find, chosen, modes, said, scroll) = (d.link.clone(), d.error.clone().map(|e| e.to_string()).or(failed), d.find.clone(), d.chosen.clone(), d.modes.clone(), d.said.clone(), d.scroll.clone());
-        let needle = find.trim().to_lowercase();
-        let shown: Vec<crate::view_spotify_account::AccountPlaylist> = lists.clone().unwrap_or_default().into_iter().filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle)).collect();
+        let needle = navia_core::library::text::Needle::new(&find);
+        let shown: Vec<crate::view_spotify_account::AccountPlaylist> = lists.clone().unwrap_or_default().into_iter().filter(|p| needle.matches(&p.name)).collect();
         let imported = |p: &crate::view_spotify_account::AccountPlaylist| lib.imported_from(Service::Spotify, &p.id);
         let open: Vec<String> = shown.iter().filter(|p| !p.liked && imported(p).is_none()).map(|p| p.id.clone()).collect();
         let picks: Vec<BatchPick> = lists.clone().unwrap_or_default().into_iter().filter(|p| !p.liked && chosen.contains(&p.id) && imported(p).is_none()).map(|p| BatchPick { mode: modes.get(&p.id).copied().unwrap_or(ImportMode::Once), id: p.id.clone(), name: p.name.clone(), picture: p.picture.clone() }).collect();
@@ -1080,7 +1068,7 @@ impl Shell {
             .flex_1()
             .min_w(px(0.0))
             .line_height(relative(1.32))
-            .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(p.name.clone()))
+            .child(div().truncate().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(p.name.clone()))
             .when(!line.is_empty(), |d| d.child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(line)));
         let mut row = div().flex().flex_row().items_center().gap(t.s(IMPORT_ROW_GAP)).min_h(t.s(MINI_ROW_H)).py(t.s(8.0)).child(div().flex_none().size(t.s(THUMB)).child(art)).child(text);
         if p.liked {
@@ -1224,11 +1212,11 @@ impl Shell {
                 .min_h(t.s(MINI_ROW_H))
                 .py(t.s(8.0))
                 .child(div().flex_none().size(t.s(THUMB)).child(art))
-                .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.32)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(title)).child(div().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(status)))
+                .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.32)).child(div().truncate().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(title)).child(div().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(status)))
                 .child(mode_mark(&t, pick.mode))
                 .when(i < last, |d| d.border_b_1().border_color(t.line()));
             if let Some(id) = opens {
-                row = row.child(icon(&t, "caret-right-bold", 12.0, t.t3())).rounded(t.s(R_SM)).hover(|s| s.bg(t.row())).stop_top(&t).on_click(cx.listener(move |this, _, _, cx| {
+                row = row.child(icon(&t, "caret-right-bold", ROW_CHEVRON_GLYPH, t.t3())).rounded(t.s(R_SM)).hover(|s| s.bg(t.row())).stop_top(&t).on_click(cx.listener(move |this, _, _, cx| {
                     this.close_import(cx);
                     this.navigate(Route::Playlist(id.clone().into()), cx);
                 }));
@@ -1241,7 +1229,6 @@ impl Shell {
         })));
         crate::ui::dialog_sheet(&t, "import-sheet", window.viewport_size().height).child(head).child(body).child(actions).into_any_element()
     }
-
 
     pub fn render_settings_imported(&mut self, _main_tokens: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
         use crate::view_settings::{SettingRow, settings_card};
@@ -1361,7 +1348,7 @@ pub fn sync_badge(t: &crate::theme::Theme, mode: ImportMode) -> gpui::Div {
         .bg(t.glass())
         .shadow(crate::ui::glass_edge())
         .text_size(t.text(TEXT_XS))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(EMPHASIS_WEIGHT)
         .text_color(t.t1())
         .child(icon(t, mode.glyph(true), SYNC_BADGE_GLYPH, t.t1()))
         .child(tr("Synced"))
@@ -1498,9 +1485,12 @@ mod tests {
     #[test]
     fn a_link_shows_its_service_before_it_is_read() {
         assert_eq!(link_service("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x"), Some(Service::Spotify));
-        assert_eq!(link_service(" spotify:playlist:abc "), Some(Service::Spotify));
+        assert_eq!(link_service(" spotify:playlist:37i9dQZF1DXcBWIGoYBM5M "), Some(Service::Spotify));
         assert_eq!(link_service("https://www.deezer.com/en/playlist/867825522"), Some(Service::Deezer));
         assert_eq!(link_service("https://link.deezer.com/s/abc"), Some(Service::Deezer));
+        assert_eq!(link_service("867825522"), Some(Service::Deezer), "a bare Deezer id");
+        assert_eq!(link_service("https://play.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"), Some(Service::Spotify));
+        assert_eq!(link_service("spotify:track:abc"), None, "a song isn't a playlist");
         assert_eq!(link_service("two words"), None);
         assert_eq!(link_service("https://example.org/playlist/1"), None);
     }

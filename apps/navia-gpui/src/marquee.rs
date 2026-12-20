@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Bounds, ContentMask, Context, CursorStyle, Element, ElementId, Entity, EntityId, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine, SharedString, Style, StyleRefinement, TextRun, UnderlineStyle, WeakEntity, Window, div, point, px, size,
+    AnyElement, AnyView, App, Bounds, Context, CursorStyle, Element, ElementId, Entity, EntityId, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ShapedLine, SharedString, Style, StyleRefinement, TextRun, UnderlineStyle, WeakEntity, Window, div, point, px,
 };
 
 use crate::shell::Shell;
 use crate::slots::Part;
 use crate::song_links::LinkTarget;
 use crate::theme::motion;
-use crate::theme::size::{MARQUEE_FADE, MARQUEE_GAP};
+use crate::theme::size::{MARQUEE_FADE, MARQUEE_GAP, MARQUEE_ROLL_FADE};
 
 /// where a line is drawn: after the dock or bar's slot, after the expanded player's, or in the mini player's window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -230,9 +230,6 @@ impl IntoElement for MarqueeElement {
     }
 }
 
-/// strips each faded edge is painted in, over the few glyphs that cross it.
-const FADE_STEPS: usize = 8;
-
 impl Element for MarqueeElement {
     type RequestLayoutState = ();
     type PrepaintState = Option<Hitbox>;
@@ -264,11 +261,12 @@ impl Element for MarqueeElement {
         };
         let b = hitbox.bounds;
         let entity = self.view.clone();
-        let (gap, fade_w, speed) = {
+        let (gap, fade_w, lead_w, speed) = {
             let shell = self.view.read(cx).shell.upgrade();
             let t = shell.map(|s| s.read(cx).theme);
             match t {
-                Some(t) => (t.s(MARQUEE_GAP), t.s(MARQUEE_FADE), f32::from(t.s(motion::MARQUEE_SPEED))),
+                // the leading edge fades wider while rolling, capped at a third of the box.
+                Some(t) => (t.s(MARQUEE_GAP), t.s(MARQUEE_FADE), t.s(MARQUEE_ROLL_FADE).min(b.size.width / 3.0), f32::from(t.s(motion::MARQUEE_SPEED))),
                 None => return,
             }
         };
@@ -324,9 +322,7 @@ impl Element for MarqueeElement {
         let overflows = shaped.width > b.size.width + px(0.5);
         let hovered = self.view.read(cx).hovered.clone();
         let blur = self.view.read(cx).blur;
-        let paint = |window: &mut Window| window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-            let fade_start = offset < px(0.0);
-            let fade_end = overflows;
+        let glyphs = |window: &mut Window| {
             let copies: &[Pixels] = if running { &[offset, offset + shaped.width + gap] } else { &[px(0.0)] };
             for &x0 in copies {
                 for run in shaped.runs.iter() {
@@ -337,37 +333,7 @@ impl Element for MarqueeElement {
                             continue;
                         }
                         let origin = point(gx, b.top() + baseline);
-                        let paint = |window: &mut Window, alpha: f32| {
-                            let color = Hsla { a: spec.color.a * alpha, ..spec.color };
-                            let _ = if glyph.is_emoji { window.paint_emoji(origin, run.font_id, glyph.id, spec.size) } else { window.paint_glyph(origin, run.font_id, glyph.id, spec.size, color) };
-                        };
-                        let in_start = fade_start && gx < b.left() + fade_w;
-                        let in_end = fade_end && gx + gw > b.right() - fade_w;
-                        if !in_start && !in_end {
-                            paint(window, 1.0);
-                            continue;
-                        }
-                        // a glyph crossing a faded edge is painted strip by strip, each at its strength.
-                        let step = fade_w / FADE_STEPS as f32;
-                        let mut middle_from = b.left();
-                        let mut middle_to = b.right();
-                        if in_start {
-                            middle_from = b.left() + fade_w;
-                            for k in 0..FADE_STEPS {
-                                let x = b.left() + step * k as f32;
-                                strip(window, b, x, step, |w| paint(w, (k as f32 + 0.5) / FADE_STEPS as f32));
-                            }
-                        }
-                        if in_end {
-                            middle_to = b.right() - fade_w;
-                            for k in 0..FADE_STEPS {
-                                let x = b.right() - step * (k + 1) as f32;
-                                strip(window, b, x, step, |w| paint(w, (k as f32 + 0.5) / FADE_STEPS as f32));
-                            }
-                        }
-                        if middle_to > middle_from {
-                            strip(window, b, middle_from, middle_to - middle_from, |w| paint(w, 1.0));
-                        }
+                        let _ = if glyph.is_emoji { window.paint_emoji(origin, run.font_id, glyph.id, spec.size) } else { window.paint_glyph(origin, run.font_id, glyph.id, spec.size, spec.color) };
                     }
                 }
                 // the hovered link is underlined, like links elsewhere.
@@ -378,7 +344,11 @@ impl Element for MarqueeElement {
                     window.paint_underline(point(x_from, y), x_to - x_from, &UnderlineStyle { thickness: px(crate::theme::size::LINK_UNDERLINE), color: Some(spec.color), wavy: false });
                 }
             }
-        });
+        };
+        let end = crate::ui::even_fade(if overflows { fade_w } else { px(0.0) }, false);
+        // it grows as the title sets off and shrinks as the next copy comes to rest, which so never fades.
+        let start = crate::ui::even_fade(lead_w.min(-offset).min(shaped.width + gap + offset).max(px(0.0)), true);
+        let paint = |window: &mut Window| window.with_faded_clip(b, end, |window| window.with_faded_clip(b, start, glyphs));
         if blur > px(0.0) {
             window.paint_filter_group(b, gpui::ElementFilter { blur, ..Default::default() }, paint);
         } else {
@@ -507,10 +477,3 @@ fn leave_clock(id: EntityId, cx: &mut App) {
         cx.notify(other);
     }
 }
-
-/// paints `f` clipped to a vertical strip `w` wide at `x` inside `b`.
-fn strip(window: &mut Window, b: Bounds<Pixels>, x: Pixels, w: Pixels, f: impl FnOnce(&mut Window)) {
-    let strip = Bounds { origin: point(x, b.top()), size: size(w, b.size.height) };
-    window.with_content_mask(Some(ContentMask { bounds: strip }), f);
-}
-

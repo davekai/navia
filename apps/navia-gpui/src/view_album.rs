@@ -4,12 +4,14 @@ use gpui::prelude::*;
 use crate::ui::LinkCursor;
 use navia_core::library::collections::CollectionKind;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, div, px, relative};
 
 use crate::pages::{AlbumScope, Block, CardItem, PageMetrics, RowVariant, Route};
 use crate::shell::{Layout, Shell};
+use crate::song_links::{LinkPiece, LinkTarget};
 use crate::theme::size::*;
 use crate::ui::{divider, glass_pill, icon, icon_button};
+use crate::ui_controls::TextTarget;
 use crate::view_cards::songs_and_length;
 use crate::view_menu::MenuRow;
 use crate::view_about::AboutText;
@@ -49,19 +51,18 @@ impl Shell {
         let tracks = self.library.as_ref().map(|l| l.album_tracks(id)).unwrap_or_default();
         let all: Vec<u32> = tracks.iter().map(|t| t.song).collect();
         let hires = tracks.iter().any(|t| t.hi_res);
-        let needle = self.album_detail.query.trim().to_lowercase();
+        let needle = navia_core::library::text::Needle::new(&self.album_detail.query);
         let filter = self.album_detail.filter;
         let shown: Vec<u32> = all
             .iter()
             .copied()
             .filter(|s| {
-                let song = self.song_peek(*s);
                 let ok = match filter {
                     SongFilter::All => true,
                     SongFilter::Favorites => self.is_starred(*s),
                     SongFilter::Downloaded => self.is_downloaded(*s),
                 };
-                ok && (needle.is_empty() || song.is_some_and(|song| song.title.to_lowercase().contains(&needle)))
+                ok && self.song_matches(&needle, *s)
             })
             .collect();
         self.page_numbers = std::rc::Rc::new(shown.iter().map(|s| tracks.iter().find(|t| t.song == *s).and_then(|t| t.number)).collect());
@@ -104,19 +105,38 @@ impl Shell {
                 blocks.push(Block::Table { list: table, pos, variant: RowVariant::Album });
             }
         }
+        let footer = self.library.as_ref().map(|l| l.album_footer(id)).unwrap_or_default();
+        if !footer.is_empty() {
+            blocks.push(Shell::plain_block(move |this, layout, _, _| this.render_album_footer(&footer, layout)));
+        }
         // "More by <album artist>" goes last. It's hidden for Various Artists or when there's nothing else.
         if let Some(more) = self.library.as_ref().and_then(|l| l.more_by(id))
             && let Some(artist) = self.artists.get(more.artist as usize).cloned()
         {
             let cards: Vec<CardItem> = more.albums.iter().map(|index| CardItem::Album { index: *index, by_artist: true, released: false }).collect();
-            let link = Route::Albums(AlbumScope::Artist(artist.id.clone(), more.section));
-            let shelf = self.shelf_block_more(trf("More by {name}", &[("name", &artist.name)]), tr("See Discography"), link, Some(crate::view_albums::AlbumSort::Year), cards, 2);
+            let discography = Route::Albums(AlbumScope::Artist(artist.id.clone(), None));
+            let shelf = self.shelf_block_more(trf("More by {name}", &[("name", &artist.name)]), None, Some((tr("See Discography"), discography)), Some(crate::view_albums::AlbumSort::Year), cards, 2);
             if !shelf.is_empty() {
                 blocks.push(Block::Spacer(m.section_gap));
                 blocks.extend(shelf);
             }
         }
         blocks
+    }
+
+    fn render_album_footer(&self, lines: &[SharedString], layout: &Layout) -> AnyElement {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap(t.s(ALBUM_FOOTER_LINE_GAP))
+            .px(t.s(PageMetrics::of(layout).gutter))
+            .pt(t.s(ALBUM_FOOTER_TOP))
+            .w(layout.main_width)
+            .text_size(t.text(TEXT_XS))
+            .text_color(t.t3())
+            .children(lines.iter().cloned().map(|line| div().min_w(px(0.0)).child(line)))
+            .into_any_element()
     }
 
     fn render_disc_header(&mut self, disc: u32, title: Option<SharedString>, layout: &Layout) -> AnyElement {
@@ -134,8 +154,8 @@ impl Shell {
             .items_center()
             .gap(t.s(10.0))
             .text_color(t.t2())
-            .font_weight(FontWeight::MEDIUM)
-            .child(icon(&t, "disc-regular", 18.0, t.t2()))
+            .font_weight(EMPHASIS_WEIGHT)
+            .child(icon(&t, "disc-regular", DISC_GLYPH, t.t2()))
             .child(div().min_w(px(0.0)).truncate().child(text))
             .child(div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(px(1.0)).bg(t.line()))
             .into_any_element()
@@ -152,6 +172,7 @@ impl Shell {
                 this.album_detail.query.clear();
                 this.album_detail.filter = SongFilter::All;
                 this.search_active = false;
+                this.controls.text = None;
                 this.invalidate_page();
                 cx.notify();
             }))
@@ -159,18 +180,38 @@ impl Shell {
             .into_any_element()
     }
 
+    /// the album's motion cover over its artwork, where Apple has one and motion may play.
+    fn album_motion_cover(&mut self, id: &SharedString, art: AnyElement, size: f32, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        if !self.prefs.album_art {
+            return art;
+        }
+        let framed = |art: AnyElement, video: AnyElement| div().relative().size(t.s(size)).flex_none().rounded(t.s(R_MD)).overflow_hidden().child(art).child(video).into_any_element();
+        if !crate::motion_video::motion_allowed() {
+            return match self.motion_leaving_faded(&format!("album:{id}")) {
+                Some(video) => framed(art, video),
+                None => art,
+            };
+        }
+        let side = f32::from(t.s(size)) * layout.scale;
+        let Some(video) = self.album_motion(id, side, side, false) else { return art };
+        let Some(element) = self.motion_video(&format!("album:{id}"), &video, crate::motion_video::MotionLook { reveal: true, ..Default::default() }, cx) else { return art };
+        framed(art, div().absolute().inset_0().child(element).into_any_element())
+    }
+
     fn render_album_head(&mut self, album: &crate::model::Album, hires: bool, description: &SharedString, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
         let art = self.hero_artwork(&album.id, "music-notes-fill", m.hero_art, R_MD, layout, cx);
+        let art = self.album_motion_cover(&album.id, art, m.hero_art, layout, cx);
         let tint = self.album_tint(&album.id);
         let tint_fg: gpui::Hsla = crate::color::tint_fg(tint).hsla(1.0);
         let tint_dim: gpui::Hsla = crate::color::tint_fg_dim(tint).hsla(1.0);
-        let artist = self.album_artist_line(&album.artist, tint_fg, cx);
+        let artist = self.album_artist_line(&album.artist, self.album_artist_pieces(album), tint_fg, cx);
         let mut meta = album_meta_line(&t, tint_dim);
         if !album.genre.is_empty() {
             let genre = self.link(("album-genre", 0), album.genre.clone(), Some(crate::song_links::LinkTarget::Genre(album.genre.clone())), tint_fg, cx);
-            meta = meta.child(div().font_weight(FontWeight::SEMIBOLD).child(genre)).child(div().px(t.s(5.0)).child("•"));
+            meta = meta.child(div().child(genre)).child(div().px(t.s(5.0)).child("•"));
         }
         if album.year > 0 {
             meta = meta.child(format!("{} • ", album.year));
@@ -184,7 +225,7 @@ impl Shell {
             meta = meta.child(status);
         }
         if hires {
-            meta = meta.child(div().flex().flex_row().items_center().gap(t.s(5.0)).child(" • ").child(icon(&t, "waveform-regular", 16.0, tint_dim)).child(tr("Hi-res Lossless")));
+            meta = meta.child(div().flex().flex_row().items_center().gap(t.s(5.0)).child(" • ").child(icon(&t, "waveform-regular", HI_RES_GLYPH, tint_dim)).child(tr("Hi-res Lossless")));
         }
         let title = album_title(&t, &m, album.name.clone(), album.explicit);
         let mut info = album_info(&t).child(title).child(artist).child(meta);
@@ -195,16 +236,19 @@ impl Shell {
         album_head(&t, &m, art, info, layout)
     }
 
-    pub fn album_artist_line(&mut self, artist: &SharedString, tint_fg: gpui::Hsla, cx: &mut Context<Self>) -> AnyElement {
+    pub fn album_artist_line(&mut self, artist: &SharedString, pieces: Vec<LinkPiece>, tint_fg: gpui::Hsla, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let known_artist = self.artist_named(artist).map(|a| a.id.clone());
-        let name_row = div().flex().flex_row().items_center().gap(t.s(5.0)).mt(t.s(ALBUM_ARTIST_GAP)).max_w_full().text_size(t.text(TEXT_SUBTITLE)).font_weight(FontWeight::SEMIBOLD).text_color(tint_fg).child(div().id("album-artist").min_w(px(0.0)).truncate().child(artist.clone()).full_text_tip(&t, artist.clone()));
+        let known_artist = match pieces.as_slice() {
+            [(_, Some(LinkTarget::Artist(id)))] => Some(id.clone()),
+            _ => None,
+        };
+        let name_row = div().flex().flex_row().items_center().gap(t.s(5.0)).mt(t.s(ALBUM_ARTIST_GAP)).max_w_full().text_size(t.text(TEXT_SUBTITLE)).font_weight(ALBUM_ARTIST_WEIGHT).text_color(tint_fg).child(div().id("album-artist").min_w(px(0.0)).truncate().child(artist.clone()).full_text_tip(&t, artist.clone()));
         if let Some(id) = known_artist {
-            name_row.id("album-artist").link_cursor().child(icon(&t, "caret-right-bold", 21.0, tint_fg)).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Artist(id.clone()), cx))).into_any_element()
-        } else if crate::song_links::split_credit(artist).iter().any(|(name, is_name)| *is_name && self.artist_named(&SharedString::from(name.clone())).is_some()) {
+            name_row.id("album-artist").link_cursor().child(icon(&t, "caret-right-bold", ALBUM_ARTIST_CHEVRON_GLYPH, tint_fg)).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Artist(id.clone()), cx))).into_any_element()
+        } else if pieces.iter().any(|(_, target)| target.is_some()) {
             // each credited artist the library knows is its own link.
-            let names = self.artist_name_links(("album-artists", 0), artist, tint_fg, cx);
-            div().flex().flex_row().mt(t.s(ALBUM_ARTIST_GAP)).max_w_full().min_w(px(0.0)).text_size(t.text(TEXT_SUBTITLE)).font_weight(FontWeight::SEMIBOLD).child(names).into_any_element()
+            let names = self.joined_links(("album-artists", 0), vec![pieces], tint_fg, cx);
+            div().flex().flex_row().mt(t.s(ALBUM_ARTIST_GAP)).max_w_full().min_w(px(0.0)).text_size(t.text(TEXT_SUBTITLE)).font_weight(ALBUM_ARTIST_WEIGHT).child(names).into_any_element()
         } else {
             name_row.into_any_element()
         }
@@ -233,7 +277,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .text_color(t.t1())
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(LABEL_WEIGHT)
                 .link_cursor()
                 .hover(|s| s.opacity(0.75))
                 .stop(&t)
@@ -289,9 +333,7 @@ impl Shell {
         let has_songs = !songs.is_empty();
         let starred = self.album_starred(&album.id);
         let album_id = album.id.clone();
-        let menu_songs = songs.as_ref().clone();
-        let album_name = album.name.clone();
-        let album_id_info = album.id.clone();
+        let menu_id = album.id.clone();
         let mut actions = Vec::new();
         if self.favorites_on {
             actions.push(
@@ -305,21 +347,20 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        actions.extend([
-            self.download_toggle("album-download", CollectionKind::Album, album.id.clone(), album.name.clone(), has_songs, cx),
+        actions.push(self.download_toggle("album-download", CollectionKind::Album, album.id.clone(), album.name.clone(), has_songs, cx));
+        // beside a split view's list, the way to the whole page.
+        if layout.embedded {
+            let open = album.id.clone();
+            actions.push(icon_button(&t, "album-open", tr("Go to Album"), "arrow-up-right-regular", false).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(Route::Album(open.clone()), cx))).into_any_element());
+        }
+        actions.push(
             icon_button(&t, "album-more", tr("More"), "dots-three-bold", false)
                 .stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let queue_songs = menu_songs.clone();
-                    let rows = vec![
-                        MenuRow::item(tr("Add to Queue"), "queue-regular", move |this, cx| this.add_to_queue(&queue_songs, cx)),
-                        this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), album_name.clone()),
-                        this.share_row(navia_core::shares::ShareKind::Album, album_id_info.clone()),
-                        this.info_row(crate::view_info::InfoTarget::Album(album_id_info.clone())),
-                    ];
+                    let rows = this.album_menu_rows(&menu_id);
                     this.open_toolbar_menu(rows, event, cx);
                 }))
                 .into_any_element(),
-        ]);
+        );
         let filter = self.album_detail.filter;
         let row = div()
             .flex()
@@ -340,7 +381,7 @@ impl Shell {
                 let rows = this.song_filter_rows(filter, &SongFilter::EVERY, |this, f| this.album_detail.filter = f);
                 this.open_toolbar_menu(rows, event, cx);
             }))))
-            .child(self.search_pill(tr("Search Album"), self.album_detail.query.clone(), cx));
+            .child(self.detail_search(tr("Search Album"), self.album_detail.query.clone(), layout, cx));
         row.into_any_element()
     }
 
@@ -375,7 +416,7 @@ impl Shell {
             ShuffleMode::Shuffle
         };
         let lit = playing && mode != ShuffleMode::Off;
-        let rest: gpui::Hsla = if lit { t.accent_soft_hsla() } else { t.t1().into() };
+        let rest: gpui::Hsla = if lit { t.accent_soft_hsla() } else { t.control_ink().into() };
         let hover = if lit { t.accent_soft_hsla() } else { t.hover_ink() };
         let shuffle = crate::ui::ink_button_with(&t, ("page-shuffle", list), mode.label(), rest, hover, |ink| crate::ui::shuffle_glyph(&t, "shuffle-regular", 20.0, ink, mode == ShuffleMode::Smart))
             .when(!enabled, |d| d.opacity(opacity))
@@ -394,13 +435,22 @@ impl Shell {
 
     /// the route decides what it searches.
     pub fn search_pill(&mut self, placeholder: &'static str, query: String, cx: &mut Context<Self>) -> AnyElement {
-        self.fitted_search(["page-search", "page-search-clear", "page-query"], placeholder, query, SEARCH_PILL_W, cx)
+        self.page_search(TextTarget::Page, placeholder, query, cx)
+    }
+
+    /// the search of an album or artist, its own when it's open beside a split view's list.
+    pub fn detail_search(&mut self, placeholder: &'static str, query: String, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+        self.page_search(if layout.embedded { TextTarget::Beside } else { TextTarget::Page }, placeholder, query, cx)
+    }
+
+    fn page_search(&mut self, target: TextTarget, placeholder: &'static str, query: String, cx: &mut Context<Self>) -> AnyElement {
+        self.fitted_search(target, ["page-search", "page-search-clear", "page-query"], placeholder, query, SEARCH_PILL_W, cx)
     }
 }
 
 /// A text button inside a glass pill, with a filled icon and a label. Disabled buttons are dimmed and ignore hover.
 pub fn text_button(t: &crate::theme::Theme, id: impl Into<gpui::ElementId>, icon_name: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<gpui::Div> {
-    text_button_on(t, id, Some(icon_name), label, enabled, t.t1().into())
+    text_button_on(t, id, Some(icon_name), label, enabled, t.control_ink().into())
 }
 
 /// [`text_button`] in another ink, with or without an icon.
@@ -422,7 +472,7 @@ fn text_button_body(t: &crate::theme::Theme, id: gpui::ElementId, button: gpui::
         .gap(t.s(9.0))
         .pl(t.s(pad + 13.0))
         .pr(t.s(pad + 12.0))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(BUTTON_WEIGHT)
         .opacity(if enabled { 1.0 } else { 0.4 })
         .text_size(t.text(crate::theme::size::TEXT_MD))
         .text_color(ink)
@@ -435,7 +485,7 @@ fn text_button_body(t: &crate::theme::Theme, id: gpui::ElementId, button: gpui::
 
 /// How wide [`text_button_on`] draws a label without an icon.
 pub fn text_button_width(t: &crate::theme::Theme, window: &mut gpui::Window, label: &str) -> gpui::Pixels {
-    t.s(13.0 + 12.0) + crate::ui::text_width(window, label, t.text(crate::theme::size::TEXT_MD), FontWeight::MEDIUM)
+    t.s(13.0 + 12.0) + crate::ui::text_width(window, label, t.text(crate::theme::size::TEXT_MD), BUTTON_WEIGHT)
 }
 
 pub fn pill_group(t: &crate::theme::Theme, children: Vec<AnyElement>) -> AnyElement {
@@ -481,7 +531,7 @@ fn third_line_start(lines: &[gpui::WrappedLine]) -> Option<usize> {
 }
 
 pub fn album_head(t: &crate::theme::Theme, m: &PageMetrics, art: AnyElement, info: gpui::Div, layout: &Layout) -> AnyElement {
-    let stack = f32::from(layout.main_width) / t.token_scale() <= 620.0;
+    let stack = f32::from(layout.main_width) / t.token_scale() <= BREAK_STACK;
     let art = crate::ui::hero_art_frame(t, R_MD, art);
     let head = div().flex().gap(t.s(ALBUM_HEAD_GAP)).px(t.s(m.gutter)).w(layout.main_width);
     // stacked, the text spans the column between the gutters; fitted to its content it ran past the right one
@@ -495,11 +545,11 @@ pub fn album_info(t: &crate::theme::Theme) -> gpui::Div {
 
 pub fn album_title(t: &crate::theme::Theme, m: &PageMetrics, name: SharedString, explicit: bool) -> gpui::Stateful<gpui::Div> {
     let title = crate::ui::wrapped_titled(t, name.clone(), explicit, m.title);
-    div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("album-title").child(title).full_text_tip(t, name)
+    div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(TITLE_WEIGHT).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("album-title").child(title).full_text_tip(t, name)
 }
 
 pub fn album_meta_line(t: &crate::theme::Theme, tint_dim: gpui::Hsla) -> gpui::Div {
-    div().flex().flex_row().items_center().flex_wrap().mt(t.s(ALBUM_META_GAP)).text_color(tint_dim).font_weight(FontWeight::MEDIUM)
+    div().flex().flex_row().items_center().flex_wrap().mt(t.s(ALBUM_META_GAP)).text_size(t.text(ALBUM_META_TEXT)).text_color(tint_dim).font_weight(ALBUM_META_WEIGHT)
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
-//! Get Info for a song, album, playlist or artist. Each row shows only when the server sent that field, and empty
-//! sections are left out.
+//! Get Info for a song, album or playlist. each row shows only when the server sent that field, and empty sections are
+//! left out. an artist's opens the About sheet.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, MouseButton, ScrollHandle, SharedString, Window, div, px, relative};
-use navia_core::library::info::{AlbumInfo, ArtistInfo, Credit, CreditName, PlaylistInfo, ReplayGainInfo, SongInfo};
+use gpui::{AnyElement, ClipboardItem, Context, MouseButton, ScrollHandle, SharedString, Window, div, px, relative};
+use navia_core::library::info::{AlbumInfo, Credit, CreditName, PlaylistInfo, ReplayGainInfo, SongInfo};
 
 use crate::focus::FocusStop;
 use crate::i18n::{fmt_dec, fmt_int, fmt_release, tr, trf};
@@ -14,7 +14,7 @@ use crate::theme::size::*;
 use crate::ui::icon;
 use crate::ui_controls::{DialogButton, dialog_button};
 use crate::view_cards::{ArtShape, long_duration};
-use crate::view_downloads::file_size;
+use crate::view_downloads::byte_size;
 use crate::view_menu::MenuRow;
 
 /// What a sheet describes, by server id.
@@ -23,7 +23,6 @@ pub enum InfoTarget {
     Song(SharedString),
     Album(SharedString),
     Playlist(SharedString),
-    Artist(SharedString),
 }
 
 /// The open sheet's item and scroll state.
@@ -144,11 +143,19 @@ impl Shell {
         MenuRow::item(tr("Get Info"), "info-regular", move |this, cx| this.open_info(target.clone(), cx)).with_shortcut("Ctrl+I")
     }
 
+    /// an artist's "Get Info" row, which opens its About sheet.
+    pub fn artist_info_row(&self, id: SharedString) -> MenuRow {
+        MenuRow::item(tr("Get Info"), "info-regular", move |this, cx| this.open_artist_about(id.clone(), cx)).with_shortcut("Ctrl+I")
+    }
+
     pub fn open_info(&mut self, target: InfoTarget, cx: &mut Context<Self>) {
         if self.core.is_none() {
             return;
         }
         self.close_menu(cx);
+        if let (InfoTarget::Playlist(id), Some(core)) = (&target, self.core.as_ref()) {
+            core.lib.read_spotify_public(id, true);
+        }
         self.info = Some(InfoSheet { target, scroll: ScrollHandle::new(), more: false });
         cx.notify();
     }
@@ -163,17 +170,21 @@ impl Shell {
 
     /// Ctrl+I. Closes an open sheet, or opens one for the selected song, the page's item, or the playing song.
     pub fn info_shortcut(&mut self, cx: &mut Context<Self>) {
-        if self.close_info(cx) || self.about.is_some() || self.confirm.is_some() || self.new_playlist.is_some() || self.shares.dialog.is_some() || self.connect.is_some() {
+        if self.close_info(cx) || self.close_artist_about(cx) || self.about.is_some() || self.confirm.is_some() || self.new_playlist.is_some() || self.shares.dialog.is_some() || self.connect.is_some() {
             return;
         }
         let selected = self.selected_song();
+        if selected.is_none()
+            && let Route::Artist(id) = self.route.clone()
+        {
+            return self.open_artist_about(id, cx);
+        }
         let target = selected
             .and_then(|s| self.song_peek(s))
             .map(|s| InfoTarget::Song(s.id))
             .or_else(|| match &self.route {
                 Route::Album(id) => Some(InfoTarget::Album(id.clone())),
                 Route::Playlist(id) => Some(InfoTarget::Playlist(id.clone())),
-                Route::Artist(id) => Some(InfoTarget::Artist(id.clone())),
                 _ => None,
             })
             .or_else(|| self.player.station.is_none().then(|| self.player.current.as_ref().map(|s| InfoTarget::Song(s.id.clone()))).flatten());
@@ -189,6 +200,7 @@ impl Shell {
             ListId::Queue => self.queue_view_list().0,
             ListId::Songs => std::sync::Arc::new(self.order.clone()),
             ListId::Cached => std::sync::Arc::new(self.cached_view.library_rows()),
+            ListId::Downloads => std::sync::Arc::new(self.downloads_view.library_rows()),
         };
         self.selection.first_in(&songs).and_then(|i| songs.get(i).copied())
     }
@@ -217,18 +229,12 @@ impl Shell {
                 (self.info_head(art, tr("Album"), name, Some(sub)), self.album_sections(&info, cx))
             }
             InfoTarget::Playlist(id) => {
-                let info = db.db.playlist_info(id).ok().flatten()?;
+                let info = db.db.playlist_info(id, db.client.credentials().username()).ok().flatten()?;
                 let key = self.playlist_art_key(id);
                 let art = self.artwork(Some(&key), "playlist-regular", INFO_ART, ArtShape::Rounded(R_MD), layout);
                 let kind = if info.smart { tr("Smart Playlist") } else { tr("Playlist") };
                 let sub = info.owner.clone().map(|o| div().child(trf("By {name}", &[("name", &o)])).into_any_element());
                 (self.info_head(art, kind, info.name.clone(), sub), self.playlist_sections(&info, cx))
-            }
-            InfoTarget::Artist(id) => {
-                let info = db.db.artist_info(id).ok().flatten()?;
-                let image = self.artists.iter().find(|a| &a.id == id).and_then(|a| a.image.clone());
-                let art = self.artwork(image.as_ref(), "user-fill", INFO_ART, ArtShape::Circle, layout);
-                (self.info_head(art, tr("Artist"), info.name.clone(), None), self.artist_sections(&info, cx))
             }
         };
         let done = dialog_button(&t, "info-done", DialogButton::Primary, true)
@@ -290,6 +296,10 @@ impl Shell {
 
     fn code(&self, s: impl Into<SharedString>) -> AnyElement {
         div().text_size(self.theme.text(TEXT_SM)).child(s.into()).into_any_element()
+    }
+
+    fn id_field(&self, id: &str) -> Option<Field> {
+        Some(Field { label: tr("ID").into(), value: self.code(id.to_string()), copy: Some(id.to_string()) })
     }
 
     /// A value with a quiet note under it.
@@ -369,7 +379,7 @@ impl Shell {
                 f.bit_depth.map(|b| Field { label: tr("Bit Depth").into(), value: Self::text(trf("{n}-bit", &[("n", &b.to_string())])), copy: None }),
                 f.sample_rate.map(|r| Field { label: tr("Sample Rate").into(), value: Self::text(crate::quality_badge::khz(r)), copy: None }),
                 f.channels.map(|c| Field { label: tr("Channels").into(), value: Self::text(crate::quality_badge::channels(c)), copy: None }),
-                s.size.map(|b| Field { label: tr("Size").into(), value: Self::text(file_size(b)), copy: None }),
+                s.size.map(|b| Field { label: tr("Size").into(), value: Self::text(byte_size(b, true)), copy: None }),
                 s.duration_s.map(|d| Field { label: tr("Length").into(), value: Self::text(crate::ui::clock(d)), copy: None }),
                 s.path.clone().map(|p| Field { label: tr("Path").into(), value: self.code(p.clone()), copy: Some(p) }),
             ];
@@ -396,6 +406,7 @@ impl Shell {
             isrc.map(|i| Field { label: "ISRC".into(), value: self.code(i.clone()), copy: Some(i) }),
             s.comment.clone().map(|c| Field { label: tr("Comment").into(), value: Self::text(c), copy: None }),
             s.music_brainz_id.clone().map(|m| Field { label: tr("MusicBrainz Recording").into(), value: self.code(m.clone()), copy: Some(m) }),
+            self.id_field(&s.id),
         ];
         out.extend(self.info_section(tr("Details"), details, None, cx));
         out.extend(self.listening(s.play_count, s.played.as_deref(), s.created.as_deref(), s.starred.is_some(), cx));
@@ -439,7 +450,7 @@ impl Shell {
             a.song_count.map(|n| Field { label: tr("Songs").into(), value: Self::text(fmt_int(n as i64)), copy: None }),
             a.disc_count.filter(|d| *d > 1).map(|d| Field { label: tr("Discs").into(), value: Self::text(fmt_int(d as i64)), copy: None }),
             a.duration_s.filter(|d| *d > 0).map(|d| Field { label: tr("Length").into(), value: Self::text(long_duration(d as u32)), copy: None }),
-            a.size.map(|b| Field { label: tr("Size").into(), value: Self::text(file_size(b)), copy: None }),
+            a.size.map(|b| Field { label: tr("Size").into(), value: Self::text(byte_size(b, true)), copy: None }),
         ];
         out.extend(self.info_section(tr("Contents"), contents, None, cx));
         out.extend(self.listening(a.play_count, a.played.as_deref(), a.created.as_deref(), a.starred.is_some(), cx));
@@ -448,7 +459,7 @@ impl Shell {
             let more = self.info_more(about, cx);
             out.extend(self.info_section(tr("About"), Vec::new(), Some(more), cx));
         }
-        let ids = vec![a.music_brainz_id.clone().map(|m| Field { label: tr("MusicBrainz Release").into(), value: self.code(m.clone()), copy: Some(m) })];
+        let ids = vec![a.music_brainz_id.clone().map(|m| Field { label: tr("MusicBrainz Release").into(), value: self.code(m.clone()), copy: Some(m) }), self.id_field(&a.id)];
         out.extend(self.info_section(tr("Identifiers"), ids, None, cx));
         out
     }
@@ -459,12 +470,14 @@ impl Shell {
         let fields = vec![
             p.owner.clone().map(|o| Field { label: tr("Owner").into(), value: Self::text(o), copy: None }),
             p.public.map(|on| Field { label: tr("Visibility").into(), value: Self::text(if on { tr("Public") } else { tr("Private") }), copy: None }),
+            self.core.as_ref().and_then(|core| core.lib.spotify_public(&p.id)).map(|on| Field { label: tr("Spotify").into(), value: Self::text(if on { tr("Public") } else { tr("Private") }), copy: None }),
             p.created.as_deref().and_then(moment).map(|d| Field { label: tr("Created").into(), value: Self::text(d), copy: None }),
             p.changed.as_deref().and_then(moment).map(|d| Field { label: tr("Changed").into(), value: Self::text(d), copy: None }),
             p.song_count.map(|n| Field { label: tr("Songs").into(), value: Self::text(fmt_int(n as i64)), copy: None }),
             p.duration_s.filter(|d| *d > 0).map(|d| Field { label: tr("Length").into(), value: Self::text(long_duration(d as u32)), copy: None }),
-            p.size.map(|b| Field { label: tr("Size").into(), value: Self::text(file_size(b)), copy: None }),
+            p.size.map(|b| Field { label: tr("Size").into(), value: Self::text(byte_size(b, true)), copy: None }),
             p.comment.clone().filter(|c| !c.is_empty()).map(|c| Field { label: tr("Comment").into(), value: Self::text(c), copy: None }),
+            self.id_field(&p.id),
         ];
         out.extend(self.info_section(tr("Playlist"), fields, None, cx));
         if p.smart {
@@ -489,37 +502,11 @@ impl Shell {
                     .items_center()
                     .gap(t.s(5.0))
                     .text_color(t.t2())
-                    .child(icon(&t, "lightning-fill", 13.0, t.accent_hsla()))
+                    .child(icon(&t, "lightning-fill", INFO_SMART_GLYPH, t.accent_hsla()))
                     .child(tr("The rules come from the server and aren’t available here."))
                     .into_any_element(),
             };
             out.extend(self.info_section(tr("Smart Playlist"), vec![until], Some(block), cx));
-        }
-        out
-    }
-
-    fn artist_sections(&mut self, a: &ArtistInfo, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out = Vec::new();
-        let mut roles: Vec<&String> = a.roles.iter().filter(|r| r.as_str() != "maincredit").collect();
-        roles.sort_by_key(|r| role_rank(r));
-        let roles: Vec<String> = roles.into_iter().map(|r| role_name(r, 1)).collect();
-        let fields = vec![
-            a.album_count.map(|n| Field { label: tr("Albums").into(), value: Self::text(fmt_int(n as i64)), copy: None }),
-            (a.song_count > 0).then(|| Field { label: tr("Songs").into(), value: Self::text(fmt_int(a.song_count as i64)), copy: None }),
-            (!roles.is_empty()).then(|| Field { label: if roles.len() > 1 { tr("Roles") } else { tr("Role") }.into(), value: Self::text(roles.join(", ")), copy: None }),
-            (a.play_count > 0).then(|| Field { label: tr("Plays").into(), value: Self::text(fmt_int(a.play_count as i64)), copy: None }),
-            self.favorites_on.then(|| Field { label: tr("Favorite").into(), value: Self::text(yes_no(a.starred.is_some())), copy: None }),
-            a.music_brainz_id.clone().map(|m| Field { label: tr("MusicBrainz Artist").into(), value: self.code(m.clone()), copy: Some(m) }),
-        ];
-        out.extend(self.info_section(tr("Artist"), fields, None, cx));
-        // Similar artists come from the server's artist info. The biography stays in the About sheet.
-        let extra = self.library.as_ref().map(|l| l.artist_info(&a.id));
-        if let Some(extra) = extra {
-            if !extra.similar.is_empty() {
-                let items = extra.similar.iter().map(|name| (name.to_string(), self.artist_named(name).map(|x| LinkTarget::Artist(x.id.clone())))).collect();
-                let list = self.info_link_list(items, cx);
-                out.extend(self.info_section(tr("Similar Artists"), Vec::new(), Some(list), cx));
-            }
         }
         out
     }
@@ -566,14 +553,14 @@ impl Shell {
             div()
                 .flex()
                 .flex_col()
-                .child(div().ml(t.s(INFO_ROW_PAD_X)).mb(t.s(7.0)).text_size(t.text(TEXT_SM)).font_weight(FontWeight::SEMIBOLD).text_color(t.t_section()).child(title))
+                .child(div().ml(t.s(INFO_ROW_PAD_X)).mb(t.s(7.0)).text_size(t.text(TEXT_SM)).font_weight(LABEL_WEIGHT).text_color(t.t_section()).child(title))
                 .child(group)
                 .into_any_element(),
         )
     }
 
     /// The copy button at a value's end. It shows a check for a moment after copying.
-    fn copy_button(&mut self, text: String, label: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    pub fn copy_button(&mut self, text: String, label: SharedString, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         self.info_links += 1;
         let done = self.info_copied.as_ref().is_some_and(|(l, at)| *l == label && at.elapsed() < COPIED_FOR);

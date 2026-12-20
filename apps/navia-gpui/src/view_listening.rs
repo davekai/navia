@@ -1,8 +1,9 @@
 //! Listen-along views: Listening Now in the sidebar, the live mark, the Listen Along dialogs, and the queue while
 //! following.
 
+use crate::ui::Tipped;
 use gpui::prelude::*;
-use gpui::{Animation, AnimationExt, AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{Animation, AnimationExt, AnyElement, Context, SharedString, div, px, relative};
 use navia_core::lanyard::FriendNow;
 use navia_core::listen_along::{NowPlaying, SessionState};
 
@@ -35,13 +36,26 @@ pub fn live_mark(t: &Theme, key: &str, state: Option<SessionState>) -> Option<An
                     // Up and back down, eased and shifted by this bar's offset.
                     let phase = (delta + offset) % 1.0;
                     let wave = 1.0 - (2.0 * phase - 1.0).abs();
-                    let eased = wave * wave * (3.0 - 2.0 * wave);
+                    let eased = crate::theme::motion::smoothstep(wave);
                     el.h(h * (0.3 + 0.7 * eased))
                 }));
             }
             Some(bars.into_any_element())
         }
     }
+}
+
+struct ListeningRow {
+    key: &'static str,
+    k: usize,
+    art: AnyElement,
+    name: SharedString,
+    live: Option<SessionState>,
+    line: String,
+    label: String,
+    album: SharedString,
+    button: Option<gpui::Stateful<gpui::Div>>,
+    on: bool,
 }
 
 impl Shell {
@@ -79,7 +93,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .text_size(t.text(FRIEND_INITIALS))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(LABEL_WEIGHT)
                 .text_color(t.t2())
                 .child(navia_core::lanyard::initials(&f.display_name()))
         };
@@ -119,9 +133,29 @@ impl Shell {
         };
         let in_library = f.song.is_some();
         let sub_line = if in_library { song_line } else { format!("{} · {song_line}", tr("Not in the library")) };
-        let group_name = SharedString::from(format!("friend-{k}"));
-        let row = div()
-            .id(("friend-row", k))
+        let tip: SharedString = if on { tr("Stop listening along").into() } else { trf("Listen along with {user}", &[("user", &name)]).into() };
+        let id = f.friend.id.clone();
+        let button = icon_button(&t, ("friend-listen", k), tip, "headphones-regular", on).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+            if this.following_friend_id(&id) {
+                this.stop_listening(false, cx);
+            } else {
+                this.confirm = Some(crate::view_connect::Confirm::ListenAlongFriend { id: id.clone() });
+                cx.notify();
+            }
+        }));
+        let live = in_library.then_some(SessionState::Playing);
+        self.listening_row(ListeningRow { key: "friend", k, art: avatar, name: name.into(), live, line: sub_line, label, album, button: Some(button), on }, cx)
+    }
+
+    /// one listener: art, name with its live mark and song. the row opens the album, and the headphones button shows on
+    /// hover or while following.
+    fn listening_row(&mut self, row: ListeningRow, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let ListeningRow { key, k, art, name, live, line, label, album, button, on } = row;
+        let group_name = SharedString::from(format!("{key}-{k}"));
+        let (row_id, link_id) = if key == "friend" { ("friend-row", "friend-link") } else { ("person-row", "person-link") };
+        div()
+            .id((row_id, k))
             .group(group_name.clone())
             .flex()
             .flex_row()
@@ -134,7 +168,7 @@ impl Shell {
             .hover(|s| s.bg(t.row()))
             .child(
                 div()
-                    .id(("friend-link", k))
+                    .id((link_id, k))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -142,16 +176,13 @@ impl Shell {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .on_click(cx.listener({
-                        let album = album.clone();
-                        move |this, _, _, cx| {
-                            if !album.is_empty() {
-                                this.navigate(Route::Album(album.clone()), cx);
-                                this.sidebar_drawer = false;
-                            }
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !album.is_empty() {
+                            this.navigate(Route::Album(album.clone()), cx);
+                            this.sidebar_drawer = false;
                         }
                     }))
-                    .child(avatar)
+                    .child(div().flex_none().child(art))
                     .child(
                         div()
                             .flex()
@@ -165,28 +196,17 @@ impl Shell {
                                     .items_center()
                                     .gap(t.s(6.0))
                                     .min_w(px(0.0))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(EMPHASIS_WEIGHT)
                                     .text_color(t.t_nav())
-                                    .child(div().truncate().child(name.clone()))
-                                    .children(live_mark(&t, &format!("f{k}"), in_library.then_some(SessionState::Playing))),
+                                    .child(div().truncate().child(name))
+                                    .children(live_mark(&t, &format!("{key}{k}"), live)),
                             )
-                            .child(div().text_size(t.text(TEXT_XS)).text_color(t.t3()).truncate().child(sub_line)),
+                            .child(div().text_size(t.text(TEXT_XS)).text_color(t.t3()).truncate().child(line)),
                     ),
             )
-            .tooltip(crate::ui::tip(&t, label));
-        let tip: SharedString = if on { tr("Stop listening along").into() } else { trf("Listen along with {user}", &[("user", &name)]).into() };
-        let id = f.friend.id.clone();
-        let button = icon_button(&t, ("friend-listen", k), tip, "headphones-regular", on)
-            .flex_none()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.following_friend_id(&id) {
-                    this.stop_listening(false, cx);
-                } else {
-                    this.confirm = Some(crate::view_connect::Confirm::ListenAlongFriend { id: id.clone() });
-                    cx.notify();
-                }
-            }));
-        row.child(div().flex_none().when(!on, |d| d.invisible().group_hover(group_name, |s| s.visible())).child(button)).into_any_element()
+            .tip(&t, label)
+            .children(button.map(|b| div().flex_none().when(!on, |d| d.invisible().group_hover(group_name, |s| s.visible())).child(b)))
+            .into_any_element()
     }
 
     /// The confirmation before following a Spotify friend. It says what they play, whether it's in the listener's
@@ -244,78 +264,19 @@ impl Shell {
         let artist = e.song.artist_line().unwrap_or_default();
         let song_line = format!("{} – {}", e.song.title, artist);
         let label = trf("{user}: {song} by {artist}", &[("user", &e.user), ("song", &e.song.title), ("artist", &artist)]);
-        let row_key = ("person-row", k);
-        let mut row = div()
-            .id(row_key)
-            .group(SharedString::from(format!("person-{k}")))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.s(6.0))
-            .h(t.s(45.0))
-            .pl(t.s(14.0))
-            .pr(t.s(6.0))
-            .rounded(t.s(R_MD))
-            .hover(|s| s.bg(t.row()))
-            .child(
-                div()
-                    .id(("person-link", k))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(t.s(12.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .on_click(cx.listener({
-                        let album = album.clone();
-                        move |this, _, _, cx| {
-                            if !album.is_empty() {
-                                this.navigate(Route::Album(album.clone()), cx);
-                                this.sidebar_drawer = false;
-                            }
-                        }
-                    }))
-                    .child(div().flex_none().child(cover))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(0.0))
-                            .line_height(relative(1.25))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(t.s(6.0))
-                                    .min_w(px(0.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.t_nav())
-                                    .child(div().truncate().child(e.user.clone()))
-                                    .children(live_mark(&t, &format!("p{k}"), e.state)),
-                            )
-                            .child(div().text_size(t.text(TEXT_XS)).text_color(t.t3()).truncate().child(song_line)),
-                    ),
-            )
-            .tooltip(crate::ui::tip(&t, label));
-        if e.can_listen_along() {
+        let button = e.can_listen_along().then(|| {
             let tip: SharedString = if on { tr("Stop listening along").into() } else { trf("Listen along with {user}", &[("user", &e.user)]).into() };
             let user = e.user.clone();
-            let button = icon_button(&t, ("person-listen", k), tip, "headphones-regular", on)
-                .flex_none()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.following_user(&user) {
-                        this.stop_listening(false, cx);
-                    } else {
-                        this.confirm = Some(crate::view_connect::Confirm::ListenAlong { user: user.clone() });
-                        cx.notify();
-                    }
-                }));
-            let group_name = SharedString::from(format!("person-{k}"));
-            row = row.child(div().flex_none().when(!on, |d| d.invisible().group_hover(group_name, |s| s.visible())).child(button));
-        }
-        row.into_any_element()
+            icon_button(&t, ("person-listen", k), tip, "headphones-regular", on).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                if this.following_user(&user) {
+                    this.stop_listening(false, cx);
+                } else {
+                    this.confirm = Some(crate::view_connect::Confirm::ListenAlong { user: user.clone() });
+                    cx.notify();
+                }
+            }))
+        });
+        self.listening_row(ListeningRow { key: "person", k, art: cover, name: e.user.clone().into(), live: e.state, line: song_line, label, album, button, on }, cx)
     }
 
     /// The confirmation before following someone. It says what they're playing and that the listener's queue waits
@@ -395,7 +356,7 @@ impl Shell {
             div()
                 .flex()
                 .flex_col()
-                .child(div().pt(t.s(14.0)).pb(t.s(10.0)).pl(t.s(SIDE_PAD + 8.0)).text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t_on_art()).child(tr("Now Playing")))
+                .child(div().pt(t.s(14.0)).pb(t.s(10.0)).pl(t.s(SIDE_PAD + 8.0)).text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).text_color(t.t_on_art()).child(tr("Now Playing")))
                 .child(
                     div()
                         .flex()
@@ -405,7 +366,7 @@ impl Shell {
                         .px(t.s(SIDE_PAD + 8.0))
                         .py(t.s(8.0))
                         .child(thumb_el)
-                        .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t_on_art()).child(song.title.clone())).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(gpui::Hsla::from(t.t_on_art()).alpha(0.7)).child(song.artist.clone())))
+                        .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(ROW_TITLE_WEIGHT).text_color(t.t_on_art()).child(song.title.clone())).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(gpui::Hsla::from(t.t_on_art()).alpha(0.7)).child(song.artist.clone())))
                         .child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t_on_art()).opacity(0.65).child(crate::ui::clock(song.duration_s))),
                 )
                 .child(
@@ -419,7 +380,7 @@ impl Shell {
                         .text_center()
                         .text_color(t.t2())
                         .child(icon(&t, "headphones-regular", 26.0, t.t3()))
-                        .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(trf("Listening along with {user}", &[("user", &user)])))
+                        .child(div().text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).text_color(t.t1()).child(trf("Listening along with {user}", &[("user", &user)])))
                         .child(hint),
                 )
                 .into_any_element(),

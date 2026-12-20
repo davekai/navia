@@ -1,0 +1,106 @@
+--- a/crates/gpui/src/damage.rs
++++ b/crates/gpui/src/damage.rs
+@@ -459,7 +459,7 @@
+         }
+         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+         for s in &scene.surfaces {
+-            let fade = s.fade.map_or([0.; 2], |(a, b)| [a.0, b.0]);
++            let fade = s.fade.map_or([0., 0., s.opacity], |(a, b)| [a.0, b.0, s.opacity]);
+             self.add(8, &[bytes_of(&s.order), bytes_of(&s.bounds), bytes_of(&s.content_mask), &s.video.source.id().to_le_bytes(), bytes_of(&fade)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
+         }
+         for b in &scene.backdrop_blurs {
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -1467,6 +1467,9 @@
+     /// the picture fades from opaque at the first device y to clear at the second.
+     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     pub fade: Option<(ScaledPixels, ScaledPixels)>,
++    /// the element opacity it was painted under.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub opacity: f32,
+ }
+ 
+ /// a video picture in memory, 4:2:0: full-size luma, then half-size chroma with Cb and Cr interleaved. one byte a
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -6013,6 +6013,7 @@
+             content_mask,
+             video,
+             fade,
++            opacity: self.element_opacity(),
+         });
+     }
+ 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1728,7 +1728,7 @@
+     color: u32,
+     sample_scale: f32,
+     clip_pad0: u32,
+-    // opaque at device y fade.x, clear at fade.y, no fade when equal.
++    // opaque at device y fade.x, clear at fade.y, no fade when equal. fade.z is the opacity.
+     fade: vec4<f32>,
+ }
+ 
+@@ -1782,10 +1782,10 @@
+     } else {
+         rgb = vec3<f32>(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x);
+     }
+-    var alpha = 1.0;
+     let fade = surface_locals.fade;
++    var alpha = fade.z;
+     if (fade.y > fade.x) {
+-        alpha = 1.0 - saturate((input.position.y - fade.x) / (fade.y - fade.x));
++        alpha *= 1.0 - saturate((input.position.y - fade.x) / (fade.y - fade.x));
+     }
+     return blend_color(vec4<f32>(saturate(rgb), 1.0), alpha);
+ }
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -107,7 +107,7 @@
+     color: u32,
+     sample_scale: f32,
+     _clip_padding: u32,
+-    /// opaque at device y `fade[0]`, clear at `fade[1]`, no fade when they're equal.
++    /// opaque at device y `fade[0]`, clear at `fade[1]`, no fade when they're equal. `fade[2]` is the opacity.
+     fade: [f32; 4],
+ }
+ 
+@@ -3271,7 +3271,7 @@
+                 });
+                 textures.bind_group = Some((params_buffer.1, bind_group));
+             }
+-            let fade = surface.fade.map_or([0.0; 4], |(from, to)| [from.0, to.0, 0.0, 0.0]);
++            let fade = surface.fade.map_or([0.0, 0.0, surface.opacity, 0.0], |(from, to)| [from.0, to.0, surface.opacity, 0.0]);
+             let params = SurfaceParams {
+                 bounds: surface.bounds.into(),
+                 content_mask: surface.content_mask.bounds.into(),
+--- a/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
++++ b/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
+@@ -17,7 +17,7 @@
+     uint color;
+     uint video_rounded_clip;
+     float video_pad;
+-    // opaque at target y x, clear at y, no fade when equal.
++    // opaque at target y x, clear at y, no fade when equal. z is the opacity.
+     float4 video_fade;
+     // the picture's size in texels, then its texture's (larger for a decoder's padded surfaces).
+     float4 luma_size;
+@@ -46,7 +46,7 @@
+     float3 rgb = (color & 1u) != 0u
+         ? float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x)
+         : float3(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x);
+-    float alpha = rounded_clip_coverage(video_rounded_clip, position.xy);
++    float alpha = rounded_clip_coverage(video_rounded_clip, position.xy) * video_fade.z;
+     if (video_fade.y > video_fade.x) {
+         alpha *= 1.0 - saturate((position.y - video_fade.x) / (video_fade.y - video_fade.x));
+     }
+@@ -360,7 +360,7 @@
+                 color: u32::from(picture.bt709()) | (u32::from(picture.full_range()) << 1),
+                 rounded_clip: surface.rounded_clip,
+                 pad: 0.0,
+-                fade: surface.fade.map_or([0.0; 4], |(from, to)| [from.0, to.0, 0.0, 0.0]),
++                fade: surface.fade.map_or([0.0, 0.0, surface.opacity, 0.0], |(from, to)| [from.0, to.0, surface.opacity, 0.0]),
+             };
+             update_buffer(context, &params_buffer, slice::from_ref(&params))?;
+             let left = cut.origin.x.0.floor();

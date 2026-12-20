@@ -103,10 +103,38 @@ impl Shell {
             return;
         }
         if self.slots.layout.as_ref().is_some_and(|l| l.player) {
+            // a position that shows nothing new (same labels, the fill ending on the same pixel) draws nothing.
+            if self.position_shown().is_some_and(|shown| self.position_drawn.get() == Some(shown)) {
+                return;
+            }
             self.slots.notify_player(cx);
         } else {
             cx.notify();
         }
+    }
+
+    /// what the side player shows of the position when its scrubber is the only one on screen: the elapsed and end
+    /// labels in whole seconds and the device pixel the fill ends on, as the renderer snaps it. `None` otherwise.
+    pub fn position_shown(&self) -> Option<(u32, u32, i32)> {
+        let layout = self.slots.layout.as_ref()?;
+        if !layout.player || layout.dock_shown < 1.0 || layout.bar_shown > 0.0 || self.expanded || self.mini.window.is_some() {
+            return None;
+        }
+        if self.shown_view() != crate::persist::DockView::Artwork || self.player.station.is_some() || self.dragging.is_some() {
+            return None;
+        }
+        let dur = self.current_song()?.duration_s.max(1) as f32;
+        let pos = self.player.position;
+        let bounds = *self.seek_bounds.borrow();
+        if !(f32::from(bounds.size.width) > 0.0) {
+            return None;
+        }
+        let frac = (pos / dur).clamp(0.0, 1.0);
+        let right = (f32::from(bounds.origin.x) + frac * f32::from(bounds.size.width)) * layout.scale;
+        // the renderer rounds half toward zero
+        let right = (right.abs() - 0.5).ceil().copysign(right) as i32;
+        let end = if self.prefs.time_remaining { (dur as u32).saturating_sub(pos as u32) } else { dur as u32 };
+        Some((pos as u32, end, right))
     }
 
     fn render_slot(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

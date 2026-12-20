@@ -2,12 +2,14 @@
 //! This keeps "Listening Now" fresh, plays the followed song in place of the queue, which waits
 //! untouched, and restores the queue when following ends.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::Context;
 use navia_core::audio::player::{PlayerStatus, QueueItem};
 use navia_core::lanyard::{self as ly, FriendNow};
 use navia_core::listen_along::{self as la, FollowStep, Followed, NowPlaying};
+use navia_core::listen_channel as lc;
 
 use crate::i18n::trf;
 use crate::shell::Shell;
@@ -23,6 +25,10 @@ pub struct ListenState {
     ended_generation: u64,
     next_check: Option<Instant>,
     checking: bool,
+    /// when the last check was asked, so rings keep their gap.
+    checked_at: Option<Instant>,
+    /// the server rang during a check, so another follows it.
+    ring_pending: bool,
     /// Where the listener's own song resumes after following, as its row, queue place and position.
     resume: Option<(u32, usize, u64)>,
     /// Spotify friends as Lanyard last reported them, with songs matched in the library.
@@ -44,14 +50,9 @@ pub struct ListenState {
     /// the listener whose song or place this host took, while it plays it.
     led: Option<la::Led>,
     /// (control, following, session song queued).
-    marks: Option<(bool, bool, bool)>,
-    /// from asking the player to start a song mid-way to it playing, measured on the last start.
-    start_latency_ms: u64,
-    starting_since: Option<Instant>,
-    /// the listening session's hand-over of queued songs at a song's end.
-    pub handover: la::Handover,
-    /// the player ends after the playing song: the other side's session song comes next.
-    holding: bool,
+    flags: Option<(bool, bool, bool)>,
+    /// the listening session's hand-over, hold and catch-up.
+    pub session: la::SessionDriver,
 }
 
 /// The person followed and their song as it plays here.
@@ -89,36 +90,43 @@ impl Shell {
         self.listen.following.as_ref().is_some_and(|f| ly::friend_of(&f.followed.player).is_none() && f.song.allows_control())
     }
 
-    /// Updates the reports' marks for the setting and whether this Navia follows someone.
-    pub fn apply_listen_marks(&mut self) {
+    /// updates the reports' flags for the setting and whether this Navia follows someone.
+    pub fn apply_listen_flags(&mut self) {
         let control = self.listeners_control();
         let following = self.listen.following.as_ref().is_some_and(|f| ly::friend_of(&f.followed.player).is_none());
         let queued = self.session_on() && self.session_mine();
-        if self.listen.marks == Some((control, following, queued)) {
+        if self.listen.flags == Some((control, following, queued)) {
             return;
         }
-        self.listen.marks = Some((control, following, queued));
+        self.listen.flags = Some((control, following, queued));
         if let Some(core) = self.core.as_ref() {
             let lib = core.lib.clone();
-            std::thread::spawn(move || lib.set_listen_marks(control, following, queued));
+            std::thread::spawn(move || lib.set_listen_flags(control, following, queued));
         }
     }
 
-    /// where a song started mid-way should start so it lands where the other side is by then.
-    fn catch_up_ms(&self, position_ms: u64, playing: bool) -> u64 {
-        if playing { position_ms + self.listen.start_latency_ms } else { position_ms }
+    /// a start or seek asked of the player reached the speakers: how long it took is the next catch-up.
+    pub fn note_landing(&mut self) {
+        if self.core.as_ref().is_some_and(|c| !c.player.settling()) {
+            self.listen.session.note_landed(ly::now_ms());
+        }
     }
 
-    /// measures how long a mid-way start takes to play, for the next one.
-    fn note_start(&mut self) {
-        self.listen.starting_since = Some(Instant::now());
-    }
-
-    pub fn note_started(&mut self, status: PlayerStatus) {
-        if status == PlayerStatus::Playing
-            && let Some(at) = self.listen.starting_since.take()
-        {
-            self.listen.start_latency_ms = (at.elapsed().as_millis() as u64).min(la::RESYNC_DRIFT.as_millis() as u64);
+    fn apply_session(&mut self, actions: Vec<la::SessionAction>, cx: &mut Context<Self>) {
+        for action in actions {
+            match action {
+                la::SessionAction::Hold(on) => {
+                    if let Some(core) = self.core.as_ref() {
+                        core.player.set_hold_after_current(on);
+                    }
+                }
+                la::SessionAction::Next => {
+                    if let Some(core) = self.core.as_ref() {
+                        core.player.next();
+                    }
+                }
+                la::SessionAction::CheckNow => self.check_listening(cx),
+            }
         }
     }
 
@@ -240,12 +248,14 @@ impl Shell {
             la::HostAction::Seek(ms) => seek(self, ms),
             la::HostAction::Song { song_id, position_ms, playing } => {
                 let Some(rowid) = core.lib.rowid_for_song(&song_id) else { return };
-                let clash = self.listen.handover.theirs_arrived(ly::now_ms());
-                self.set_session_hold(false);
+                let arrival = self.listen.session.theirs_arrived(ly::now_ms());
+                if arrival.release_hold {
+                    self.apply_session(vec![la::SessionAction::Hold(false)], cx);
+                }
                 // as a queued song; the host's queue carries on after it
                 self.queue_songs_at(&[rowid], 0, true, cx);
-                let at = self.catch_up_ms(position_ms, playing);
-                self.note_start();
+                let at = self.listen.session.catch_up_ms(position_ms, playing);
+                self.listen.session.note_start(ly::now_ms(), playing);
                 let Some(core) = self.core.as_ref() else { return };
                 core.player.next();
                 if at > 0 {
@@ -253,7 +263,7 @@ impl Shell {
                 }
                 if playing { core.player.play() } else { core.player.pause() }
                 // both sides started a session song at once: the listener's plays, the host's waits next
-                if let Some(own) = clash {
+                if let Some(own) = arrival.put_back {
                     self.session_put_back(&own, cx);
                 }
             }
@@ -293,86 +303,41 @@ impl Shell {
 
     /// each check: the turn for the coming end, the host's hold while it's the other side's, and
     /// the bounded wait at the end.
-    fn session_check(&mut self) {
-        if !self.session_on() {
-            self.set_session_hold(false);
-            self.listen.handover = la::Handover::default();
-            return;
-        }
-        let host = self.listen.following.is_none();
-        let (mine, theirs) = (self.session_mine(), !self.session_theirs().is_empty());
-        if self.listen.handover.waiting_since.is_none() {
-            let turn = self.listen.handover.plan(mine, theirs, host);
-            if host {
-                self.set_session_hold(turn == la::Turn::Theirs);
-            }
-        }
-        if self.listen.handover.wait_over(ly::now_ms()) && host {
-            // their song didn't come: the host's own queue carries on
-            self.set_session_hold(false);
-            if let Some(core) = self.core.as_ref() {
-                core.player.next();
-            }
-        }
+    fn session_check(&mut self, cx: &mut Context<Self>) {
+        let (on, host, mine, theirs) = (self.session_on(), self.listen.following.is_none(), self.session_mine(), !self.session_theirs().is_empty());
+        let actions = self.listen.session.check(on, host, mine, theirs, ly::now_ms());
+        self.apply_session(actions, cx);
     }
 
-    fn set_session_hold(&mut self, on: bool) {
-        if self.listen.holding == on {
-            return;
-        }
-        self.listen.holding = on;
-        if let Some(core) = self.core.as_ref() {
-            core.player.set_hold_after_current(on);
-        }
-    }
-
-    /// the host's song ended while holding for the other side's song: wait for it (bounded), or
-    /// carry on when nobody has one any more.
+    /// the host's song ended while holding for the other side's song. false when it wasn't holding.
     pub fn session_queue_ended(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.listen.holding {
+        if !self.listen.session.holding() {
             return false;
         }
-        let (mine, theirs) = (self.session_mine(), !self.session_theirs().is_empty());
-        if self.session_on() && self.listen.handover.at_end(mine, theirs, true, ly::now_ms()) == la::Turn::Theirs {
-            self.check_listening(cx);
-            return true;
-        }
-        self.set_session_hold(false);
-        if let Some(core) = self.core.as_ref() {
-            core.player.next();
-        }
+        let (on, mine, theirs) = (self.session_on(), self.session_mine(), !self.session_theirs().is_empty());
+        let actions = self.listen.session.queue_ended(on, mine, theirs, ly::now_ms());
+        self.apply_session(actions, cx);
         true
     }
 
-    /// the host moved to the next song: its own session song, when that was the turn.
-    pub fn session_track_changed(&mut self) {
-        if self.listen.following.is_some() || !self.session_on() {
-            return;
-        }
-        self.set_session_hold(false);
+    pub fn session_track_changed(&mut self, cx: &mut Context<Self>) {
         let queued = self.core.as_ref().is_some_and(|c| c.pq.current_queued());
         let id = self.player.current.as_ref().map(|s| s.id.to_string()).unwrap_or_default();
-        if queued && self.listen.handover.turn == Some(la::Turn::Mine) {
-            self.listen.handover.started_mine(&id, ly::now_ms());
-        } else if self.listen.handover.waiting_since.is_none() {
-            self.listen.handover.song_changed();
-        }
+        let actions = self.listen.session.track_changed(self.session_on(), self.listen.following.is_some(), queued, &id, ly::now_ms());
+        self.apply_session(actions, cx);
     }
 
     /// the followed song ended here: in a session, this side's turn plays its first queued song.
     pub fn session_followed_ended(&mut self, cx: &mut Context<Self>) {
-        if !self.session_on() {
-            return;
-        }
-        let (mine, theirs) = (self.session_mine(), !self.session_theirs().is_empty());
-        if self.listen.handover.at_end(mine, theirs, false, ly::now_ms()) != la::Turn::Mine {
+        let (on, mine, theirs) = (self.session_on(), self.session_mine(), !self.session_theirs().is_empty());
+        if !self.listen.session.followed_ended(on, mine, theirs, ly::now_ms()) {
             return;
         }
         let Some(rowid) = self.core.as_mut().and_then(|c| c.pq.take_queued_next()) else { return };
         self.mirror_queue();
         if self.along_play_song(rowid, cx) {
             let id = self.player.current.as_ref().map(|s| s.id.to_string()).unwrap_or_default();
-            self.listen.handover.started_mine(&id, ly::now_ms());
+            self.listen.session.started_mine(&id, ly::now_ms());
         }
     }
 
@@ -457,7 +422,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Applies a change to sharing or Private mode. The reports' mark follows the setting, and
+    /// applies a change to sharing or Private mode. the reports' rate follows the setting, and
     /// turning sharing off ends following.
     pub fn apply_sharing(&mut self, cx: &mut Context<Self>) {
         if let Some(core) = self.core.as_ref() {
@@ -475,10 +440,12 @@ impl Shell {
         cx.notify();
     }
 
-    /// Starts the checks for an account. They end with it.
-    pub fn start_listen_checks(&mut self, generation: u64, cx: &mut Context<Self>) {
+    /// starts the checks for an account. they end with it. called before the account's core is in place, so its
+    /// channel comes along.
+    pub fn start_listen_checks(&mut self, generation: u64, channel: Arc<lc::ListenChannel>, cx: &mut Context<Self>) {
         self.listen = ListenState::default();
         self.apply_friends(cx);
+        self.watch_listen_rings(generation, channel, cx);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let alive = this.update(cx, |shell, cx| {
@@ -495,11 +462,84 @@ impl Shell {
         .detach();
     }
 
+    /// a thread waits for the server's rings and hands each one to the UI thread.
+    fn watch_listen_rings(&mut self, generation: u64, channel: Arc<lc::ListenChannel>, cx: &mut Context<Self>) {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        std::thread::spawn(move || {
+            let mut seen = channel.generation();
+            while !tx.is_closed() {
+                let now = channel.wait(seen, Duration::from_secs(1));
+                if now != seen && tx.unbounded_send(()).is_err() {
+                    return;
+                }
+                seen = now;
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while rx.next().await.is_some() {
+                let alive = this.update(cx, |shell, cx| {
+                    if shell.core_generation != generation {
+                        return false;
+                    }
+                    shell.on_listen_ring(cx);
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// following or hosting with control on: changes matter within a second.
+    fn listen_close(&self) -> bool {
+        self.listen.following.is_some() || self.listeners_control()
+    }
+
+    /// how long until the server is asked again without a ring.
+    fn listen_pace(&self) -> Duration {
+        let ring_ok = self.core.as_ref().is_some_and(|c| c.lib.listen_channel().ring_ok());
+        let sending = self.listen.following.as_ref().is_some_and(|f| f.sending);
+        lc::poll_every(ring_ok, self.listen_close(), self.session_on(), self.session_left_ms(), self.listen.session.waiting(), sending)
+    }
+
+    /// someone's session changed: check now, or once the gap since the last check is over.
+    fn on_listen_ring(&mut self, cx: &mut Context<Self>) {
+        if !self.listen_active() || self.following_friend().is_some() {
+            return;
+        }
+        if self.listen.checking {
+            self.listen.ring_pending = true;
+            return;
+        }
+        let Some(gap) = self.core.as_ref().map(|c| c.lib.listen_channel().ring_gap(self.listen_close())) else { return };
+        let now = Instant::now();
+        let due = self.listen.checked_at.map_or(now, |at| at + gap);
+        if due <= now {
+            self.check_listening(cx);
+            return;
+        }
+        self.listen.next_check = Some(self.listen.next_check.map_or(due, |at| at.min(due)));
+        // the 1 s tick is too slow for the gap
+        let generation = self.core_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(due - now).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.core_generation == generation && shell.listen_active() && shell.listen.next_check.is_some_and(|at| Instant::now() >= at) {
+                    shell.check_listening(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn listen_tick(&mut self, cx: &mut Context<Self>) {
         self.friends_tick(cx);
-        self.apply_listen_marks();
+        self.apply_listen_flags();
         if !self.listen_active() {
-            self.session_check();
+            self.session_check(cx);
             if !self.listen.listing.is_empty() {
                 self.listen.listing.clear();
                 cx.notify();
@@ -511,7 +551,9 @@ impl Shell {
             self.listen.listing.clear();
             cx.notify();
         }
-        if self.listen.next_check.is_none_or(|at| Instant::now() >= at) {
+        // the pace changes between checks too: the stream drops, or a session song nears its end
+        let late = self.listen.checked_at.is_some_and(|at| at.elapsed() >= self.listen_pace());
+        if late || self.listen.next_check.is_none_or(|at| Instant::now() >= at) {
             self.check_listening(cx);
         }
     }
@@ -587,14 +629,16 @@ impl Shell {
             lead: f.lead,
             seen: f.seen.clone(),
             ended: self.player.status == PlayerStatus::Stopped,
+            settling: self.core.as_ref().is_some_and(|c| c.player.settling()),
             viewer: self.core.as_ref().map(|c| c.lib.username().to_string()).unwrap_or_default(),
             two_way_since: f.two_way_since,
             now_ms: ly::now_ms(),
         }
     }
 
-    /// Asks the server now. The list refreshes every 15 s, every 5 s while following, and at once
-    /// when the followed song ends. When following a Spotify friend, reads the friends instead.
+    /// asks the server now. the list refreshes when the server rings and every 15 s. while following
+    /// or hosting, without rings, every 5 s (each second at a session song's end), and at once when the
+    /// followed song ends. when following a Spotify friend, reads the friends instead.
     pub fn check_listening(&mut self, cx: &mut Context<Self>) {
         if self.following_friend().is_some() {
             self.refresh_friends(cx);
@@ -605,6 +649,7 @@ impl Shell {
             return;
         }
         self.listen.checking = true;
+        self.listen.checked_at = Some(Instant::now());
         let lib = core.lib.clone();
         let generation = self.core_generation;
         cx.spawn(async move |this, cx| {
@@ -614,12 +659,17 @@ impl Shell {
                 if shell.core_generation != generation {
                     return;
                 }
-                // often enough to notice listeners join and act, and faster at a session song's end
-                let session = la::check_every(shell.session_on(), shell.session_left_ms(), shell.listen.handover.waiting_since.is_some());
-                let every = if shell.listen.following.is_some() || shell.listeners_control() { session } else { la::LIST_POLL };
-                shell.listen.next_check = Some(Instant::now() + every);
+                let Some(core) = shell.core.as_ref() else { return };
+                let hidden = core.lib.now_playing_hidden();
+                shell.listen.next_check = Some(Instant::now() + shell.listen_pace());
+                if hidden == shell.now_playing_on {
+                    shell.core_refresh_server_settings(cx);
+                }
                 if let Some(entries) = found {
                     shell.on_now_playing(entries, cx);
+                }
+                if std::mem::take(&mut shell.listen.ring_pending) {
+                    shell.on_listen_ring(cx);
                 }
             });
         })
@@ -637,7 +687,7 @@ impl Shell {
             let two_way = la::two_way(&f.followed, &entries, &viewer);
             self.apply_follow_step(step, cx);
             if let Some(f) = self.listen.following.as_mut() {
-                f.seen = seen;
+                f.seen = seen.or(f.seen.take());
                 f.two_way_since = if two_way { f.two_way_since.or(Some(now)) } else { None };
             }
         }
@@ -645,10 +695,11 @@ impl Shell {
             && let Some(e) = la::followed_entry(&f.followed, &entries)
         {
             f.song.player = e.player.clone();
+            f.song.rate = e.rate;
         }
         self.host_check(&entries, cx);
-        self.session_check();
-        self.apply_listen_marks();
+        self.session_check(cx);
+        self.apply_listen_flags();
         cx.notify();
     }
 
@@ -656,11 +707,14 @@ impl Shell {
     fn apply_follow_step(&mut self, step: FollowStep, cx: &mut Context<Self>) {
         match step {
             FollowStep::Ended => self.listen_gone(cx),
-            FollowStep::Keep { player, .. } => {
+            FollowStep::Keep { player, drift_ms } => {
                 if let Some(f) = self.listen.following.as_mut() {
                     f.followed.player = player;
                     f.own_change_ms = None;
                     f.sending = false;
+                }
+                if self.listen.session.landed_drift(drift_ms, self.player.playing) {
+                    self.land_again(drift_ms);
                 }
             }
             FollowStep::Sending { player } => {
@@ -672,7 +726,8 @@ impl Shell {
             FollowStep::Resync { entry, player } => self.follow_to(entry, player, cx),
             FollowStep::NotTaken { entry, player } => {
                 let user = entry.user.clone();
-                let mine = self.listen.handover.started.take().map(|(id, _)| id).filter(|id| self.player.current.as_ref().is_some_and(|s| s.id.as_ref() == id.as_str()));
+                let playing = self.player.current.as_ref().map(|s| s.id.to_string());
+                let mine = self.listen.session.not_taken(playing.as_deref());
                 self.follow_to(entry, player, cx);
                 if let Some(id) = mine {
                     self.session_put_back(&id, cx);
@@ -725,7 +780,7 @@ impl Shell {
         self.listen.ended = None;
         let back_ms = self.own_position_ms();
         let song = navia_core::client::Song { title: track.song.clone(), ..Default::default() };
-        let entry = NowPlaying { user: friend.display_name(), player: ly::friend_player(id), song, state: Some(la::SessionState::Playing), position_ms: Some(0), minutes_ago: 0 };
+        let entry = NowPlaying { user: friend.display_name(), player: ly::friend_player(id), song, state: Some(la::SessionState::Playing), position_ms: Some(0), minutes_ago: 0, rate: None };
         let followed = Followed { user: entry.user.clone(), player: entry.player.clone() };
         self.listen.following = Some(Following { followed, song: entry, rowid: None, back_ms, waiting: true, held: false, own_change_ms: None, seen: None, lead: false, sending: false, two_way_since: None });
         // the confirm already said so, so no toast.
@@ -739,6 +794,9 @@ impl Shell {
         if !entry.can_listen_along() || self.core.is_none() {
             return;
         }
+        // Listening Now was read a while ago, up to a list check earlier
+        let age = if ly::friend_of(&entry.player).is_none() { self.listen.listing_at.map_or(0, |at| at.elapsed().as_millis() as u64) } else { 0 };
+        let entry = la::joined(entry, age);
         self.listen.ended = None;
         // The listener's own song resumes from here when following ends, or from the earlier spot
         // when switching from following someone else.
@@ -749,7 +807,8 @@ impl Shell {
         let followed = Followed { user: entry.user.clone(), player: entry.player.clone() };
         self.listen.following = Some(Following { followed, song: entry.clone(), rowid: None, back_ms, waiting: false, held: false, own_change_ms: None, seen: None, lead: false, sending: false, two_way_since: None });
         self.load_followed(&entry, cx);
-        self.listen.next_check = Some(Instant::now() + la::FOLLOW_POLL);
+        let now = Instant::now();
+        (self.listen.checked_at, self.listen.next_check) = (Some(now), Some(now + la::FOLLOW_POLL));
     }
 
     /// Follows a change found by a check. A new song, a pause or resume, or too much drift.
@@ -765,21 +824,38 @@ impl Shell {
         f.song = entry.clone();
         let Some(core) = self.core.as_ref() else { return };
         let playing = entry.playing();
-        let at = self.catch_up_ms(entry.position_ms.unwrap_or(0), playing);
+        let at = self.listen.session.catch_up_ms(entry.position_ms.unwrap_or(0), playing);
         if !same_song {
-            self.listen.handover.theirs_arrived(ly::now_ms());
+            self.listen.session.theirs_arrived(ly::now_ms());
             self.load_followed(&entry, cx);
             return;
         }
         // The same song, so catch up and match play or pause. These go straight to the player, not
-        // through the controls that would end following.
-        if ((self.player.position.max(0.0) * 1000.0) as u64).abs_diff(at) > la::RESYNC_DRIFT.as_millis() as u64 {
+        // through the controls that would end following. a start or seek still on its way isn't
+        // asked again, which would only start it over.
+        if !core.player.settling() && ((self.player.position.max(0.0) * 1000.0) as u64).abs_diff(entry.position_ms.unwrap_or(0)) > la::RESYNC_DRIFT.as_millis() as u64 {
             core.player.seek_ms(at);
             self.player.position = at as f32 / 1000.0;
+            self.listen.session.note_start(ly::now_ms(), playing);
         }
         if playing != self.player.playing {
-            if playing { core.player.play() } else { core.player.pause() }
+            if playing {
+                core.player.play();
+                self.listen.session.note_resumed();
+            } else {
+                core.player.pause();
+            }
         }
+    }
+
+    /// the last start or seek landed `drift_ms` off the followed player, under the resync drift: seek
+    /// once more to where they are, within bytes already here, so it lands at once.
+    fn land_again(&mut self, drift_ms: i64) {
+        let Some(core) = self.core.as_ref() else { return };
+        let at = ((self.player.position.max(0.0) * 1000.0) as i64 - drift_ms).max(0) as u64;
+        core.player.seek_ms(at);
+        self.player.position = at as f32 / 1000.0;
+        self.listen.session.note_start(ly::now_ms(), true);
     }
 
     /// Plays the followed song alone in the player. The listener's queue stays as it is.
@@ -790,8 +866,8 @@ impl Shell {
         let rowid = self.core.as_ref().and_then(|c| c.lib.rowid_for_song(&entry.song.id));
         let duration = entry.song.duration.map(|d| d.max(0) as u64 * 1000);
         let playing = entry.playing();
-        let at = if entry.position_ms.unwrap_or(0) > 0 { self.catch_up_ms(entry.position_ms.unwrap_or(0), playing) } else { 0 };
-        self.note_start();
+        let at = self.listen.session.catch_up_ms(entry.position_ms.unwrap_or(0), playing);
+        self.listen.session.note_start(ly::now_ms(), playing);
         let Some(core) = self.core.as_mut() else { return };
         // no crossfade.
         core.player.set_following(true);

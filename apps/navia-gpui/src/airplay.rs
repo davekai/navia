@@ -77,9 +77,4 @@ impl Shell {
         .detach();
     }
 
-    pub fn airplay_forget(&mut self, id: &str) {
-        if let Some(ap) = self.core.as_ref().and_then(|c| c.airplay.as_ref()) {
-            let _ = ap.forget(id);
-        }
-    }
 }

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, div, px, relative};
 
 use crate::focus::FocusStop;
 use crate::i18n::{tr, trf};
@@ -163,7 +163,7 @@ impl Shell {
                     .flex_1()
                     .min_w(px(0.0))
                     .child(title)
-                    .child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).line_height(relative(1.3)).font_weight(FontWeight::NORMAL).child(tr("Based on the songs in this playlist"))),
+                    .child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).line_height(relative(1.3)).font_weight(BODY_WEIGHT).child(tr("Based on the songs in this playlist"))),
             )
             .child(refresh)
             .into_any_element()
@@ -180,12 +180,12 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_end()
-            .pr(t.s(9.0))
+            .pr(t.s(SONG_ACTIONS_PAD))
             .child(small_glass_action(&t, ("rec-add", pos)).child(tr("Add")).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.recommended_add(song_ix, cx);
             })))
-            .child(crate::ui::icon_button_colored(&t, ("rec-more", pos), tr("More"), "dots-three-bold", false, color, hover).w(t.s(ACTION_W)).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            .child(crate::ui::icon_button_colored(&t, ("rec-more", pos), tr("More"), "dots-three-bold", false, color, hover).w(t.s(ACTION_W)).flex_none().stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.open_list_song_menu(list, vec![pos], event.position(), true, cx);
             })))

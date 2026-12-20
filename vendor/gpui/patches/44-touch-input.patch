@@ -1,0 +1,594 @@
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -3839,7 +3839,11 @@
+             }
+ 
+             match event.phase {
+-                TouchPhase::Started if !window.default_prevented() && check_is_hovered(window) => {
++                TouchPhase::Started
++                    if !window.default_prevented()
++                        && !window.long_press_is_secondary_click()
++                        && check_is_hovered(window) =>
++                {
+                     if show_tooltip(
+                         &active_tooltip,
+                         &build_tooltip,
+--- a/crates/gpui/src/gestures.rs
++++ b/crates/gpui/src/gestures.rs
+@@ -123,6 +123,10 @@
+     /// Minimum release velocity, in pixels per second, required to start
+     /// scroll momentum.
+     pub min_fling_velocity: f32,
++    /// whether a long press no element claims becomes a secondary (right)
++    /// click, which opens context menus on desktop platforms. the rest of that
++    /// touch is then ignored.
++    pub long_press_secondary_click: bool,
+ }
+ 
+ impl Default for GestureTuning {
+@@ -134,6 +138,7 @@
+             long_press_duration: Duration::from_millis(500),
+             scroll_physics: ScrollPhysics::ios(),
+             min_fling_velocity: 50.,
++            long_press_secondary_click: false,
+         }
+     }
+ }
+@@ -571,6 +576,9 @@
+     Caught(ActiveTouch),
+     LongPressing(ActiveTouch),
+     TouchDragging(ActiveTouch),
++    /// the touch's long press became a secondary click, so the rest of it is
++    /// ignored.
++    Spent(TouchId),
+ }
+ 
+ struct ActiveTouch {
+@@ -907,6 +915,7 @@
+                         position: event.position,
+                     }));
+                 }
++                TouchGestureState::Spent(id) if id == event.id => {}
+                 other => self.state = other,
+             },
+             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
+@@ -934,6 +943,7 @@
+                         position: event.position,
+                     }));
+                 }
++                TouchGestureState::Spent(id) if id == event.id => {}
+                 other => self.state = other,
+             },
+         }
+@@ -973,19 +983,49 @@
+         }))
+     }
+ 
+-    pub(crate) fn resolve_long_press(&mut self, claimed: bool) {
+-        if !claimed {
+-            return;
++    /// settles an offered long press. an unclaimed one stays a tap or pan
++    /// candidate, unless the tuning makes it a secondary click, returned for
++    /// dispatch.
++    pub(crate) fn resolve_long_press(&mut self, claimed: bool) -> Option<RecognizedTouchGesture> {
++        if !claimed && !self.tuning.long_press_secondary_click {
++            return None;
+         }
+         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
+-        self.state = match state {
++        let (state, click) = match state {
+             TouchGestureState::Pending {
+                 touch,
+                 long_press_offered: true,
+                 ..
+-            } => TouchGestureState::LongPressing(touch),
+-            other => other,
++            } if claimed => (TouchGestureState::LongPressing(touch), None),
++            TouchGestureState::Pending {
++                touch,
++                long_press_offered: true,
++                ..
++            } => {
++                let position = touch.start_position;
++                (
++                    TouchGestureState::Spent(touch.id),
++                    Some(RecognizedTouchGesture::Tap {
++                        down: MouseDownEvent {
++                            button: MouseButton::Right,
++                            position,
++                            modifiers: Modifiers::default(),
++                            click_count: 1,
++                            first_mouse: false,
++                        },
++                        up: MouseUpEvent {
++                            button: MouseButton::Right,
++                            position,
++                            modifiers: Modifiers::default(),
++                            click_count: 1,
++                        },
++                    }),
++                )
++            }
++            other => (other, None),
+         };
++        self.state = state;
++        click
+     }
+ 
+     pub(crate) fn offer_touch_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
+@@ -1023,6 +1063,10 @@
+         };
+     }
+ 
++    pub(crate) fn long_press_secondary_click(&self) -> bool {
++        self.tuning.long_press_secondary_click
++    }
++
+     pub(crate) fn has_momentum(&self) -> bool {
+         self.momentum.is_some()
+     }
+@@ -2215,6 +2259,44 @@
+     }
+ 
+     #[test]
++    fn unclaimed_long_press_becomes_a_secondary_click_when_tuned() {
++        let mut recognizer = TouchGestureRecognizer::new(GestureTuning {
++            long_press_secondary_click: true,
++            ..GestureTuning::default()
++        });
++        let touch = TouchId(1);
++        let now = Instant::now();
++        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 10., 20.), now);
++        assert!(recognizer.offer_long_press(touch).is_some());
++        let Some(RecognizedTouchGesture::Tap { down, up }) = recognizer.resolve_long_press(false)
++        else {
++            panic!("expected a secondary click");
++        };
++        assert_eq!(down.button, MouseButton::Right);
++        assert_eq!(up.button, MouseButton::Right);
++        assert_eq!(down.position, point(px(10.), px(20.)));
++
++        let moved = recognizer.handle_event_at(
++            &touch_event(touch, TouchPhase::Moved, 60., 20.),
++            now + Duration::from_millis(520),
++        );
++        assert!(moved.is_empty());
++        let ended = recognizer.handle_event_at(
++            &touch_event(touch, TouchPhase::Ended, 60., 20.),
++            now + Duration::from_millis(530),
++        );
++        assert!(ended.is_empty());
++
++        let next = TouchId(2);
++        recognizer.handle_event_at(&touch_event(next, TouchPhase::Started, 10., 20.), now + Duration::from_millis(900));
++        let tapped = recognizer.handle_event_at(
++            &touch_event(next, TouchPhase::Ended, 10., 20.),
++            now + Duration::from_millis(950),
++        );
++        assert!(matches!(tapped.as_slice(), [RecognizedTouchGesture::Tap { .. }]));
++    }
++
++    #[test]
+     fn unclaimed_long_press_can_still_become_a_pan() {
+         let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+         let touch = TouchId(1);
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -6618,6 +6618,12 @@
+         }
+     }
+ 
++    /// whether a long press no element claims becomes a secondary click here, so a press-and-hold
++    /// opens context menus. tooltips then leave the long press alone.
++    pub fn long_press_is_secondary_click(&self) -> bool {
++        self.touch_gestures.long_press_secondary_click()
++    }
++
+     /// Whether recognized touch pans may use the platform's predicted touch
+     /// positions ([`TouchEvent::predicted_position`]) to compensate for input
+     /// latency. Defaults to true.
+@@ -6715,10 +6721,13 @@
+                 self.dispatch_mouse_event(&long_press, cx);
+                 if started {
+                     let claimed = self.default_prevented;
+-                    self.touch_gestures.resolve_long_press(claimed);
++                    let click = self.touch_gestures.resolve_long_press(claimed);
+                     if !claimed {
+                         self.long_press_capture = None;
+                     }
++                    if let Some(click) = click {
++                        self.dispatch_recognized_touch_gesture(click, cx);
++                    }
+                 }
+                 if ended {
+                     self.long_press_capture = None;
+--- a/crates/gpui_linux/src/linux/platform.rs
++++ b/crates/gpui_linux/src/linux/platform.rs
+@@ -562,6 +562,22 @@
+     }
+ }
+ 
++/// touch on Linux: momentum like GTK's kinetic scrolling, whose speed falls as `e^(-4t)`, and a
++/// long press that opens the context menu.
++struct LinuxGestures;
++
++impl gpui::PlatformGestures for LinuxGestures {
++    fn tuning(&self) -> gpui::GestureTuning {
++        gpui::GestureTuning {
++            scroll_physics: gpui::ScrollPhysics::Exponential {
++                decay_per_ms: 0.996,
++            },
++            long_press_secondary_click: true,
++            ..gpui::GestureTuning::default()
++        }
++    }
++}
++
+ impl Platform for LinuxPlatform {
+     fn platform_info(&self) -> gpui::PlatformInfo {
+         gpui::PlatformInfo {
+@@ -578,6 +594,10 @@
+         self.with_common(|common| common.background_executor.clone())
+     }
+ 
++    fn gestures(&self) -> Option<Rc<dyn gpui::PlatformGestures>> {
++        Some(Rc::new(LinuxGestures))
++    }
++
+     fn foreground_executor(&self) -> ForegroundExecutor {
+         self.with_common(|common| common.foreground_executor.clone())
+     }
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -38,7 +38,7 @@
+     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+     protocol::{
+         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+-        wl_shm_pool, wl_surface,
++        wl_shm_pool, wl_surface, wl_touch,
+     },
+ };
+ use wayland_protocols::ext::background_effect::v1::client::{
+@@ -108,8 +108,8 @@
+     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
+-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
+-    WindowParams, point, px, size,
++    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
++    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+ };
+ use gpui_wgpu::{CompositorGpuHint, GpuContext};
+ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+@@ -382,6 +382,9 @@
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
++    wl_touch: Option<wl_touch::WlTouch>,
++    touches: Vec<ActiveTouch>,
++    next_touch_id: u64,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+     data_device: Option<wl_data_device::WlDataDevice>,
+     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+@@ -436,6 +439,14 @@
+     ime_enabled: Option<bool>,
+ }
+ 
++/// a finger on a surface. Wayland reuses ids for later touches, which GPUI's touch ids must not do.
++struct ActiveTouch {
++    wayland_id: i32,
++    id: TouchId,
++    window: WaylandWindowStatePtr,
++    position: Point<Pixels>,
++}
++
+ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
+     data_offer: Option<DataOffer>,
+     window: Option<Window>,
+@@ -1090,6 +1101,9 @@
+             wl_seat: seat,
+             wl_pointer: None,
+             wl_keyboard: None,
++            wl_touch: None,
++            touches: Vec::new(),
++            next_touch_id: 0,
+             pinch_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+@@ -2060,10 +2074,117 @@
+ 
+                 state.wl_pointer = Some(pointer);
+             }
++            if let Some(wl_touch) = state.wl_touch.take() {
++                wl_touch.release();
++            }
++            if capabilities.contains(wl_seat::Capability::Touch) {
++                state.wl_touch = Some(seat.get_touch(qh, ()));
++            }
+         }
+     }
+ }
+ 
++/// raw touches go to GPUI's gesture recognizer, which makes taps, pans with momentum and long
++/// presses of them.
++impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &wl_touch::WlTouch,
++        event: wl_touch::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let client = this.get_client();
++        let mut state = client.borrow_mut();
++        let events: SmallVec<[(WaylandWindowStatePtr, TouchEvent); 4]> = match event {
++            wl_touch::Event::Down {
++                serial,
++                surface,
++                id: wayland_id,
++                x,
++                y,
++                ..
++            } => {
++                let Some(window) = get_window(&mut state, &surface.id()) else {
++                    return;
++                };
++                state.serial_tracker.update_with_focused_surface(
++                    SerialKind::MousePress,
++                    serial,
++                    Some(surface),
++                );
++                let id = TouchId(state.next_touch_id);
++                state.next_touch_id += 1;
++                let position = point(px(x as f32), px(y as f32));
++                state.touches.retain(|touch| touch.wayland_id != wayland_id);
++                state.touches.push(ActiveTouch {
++                    wayland_id,
++                    id,
++                    window: window.clone(),
++                    position,
++                });
++                smallvec::smallvec![(window, touch_event(id, TouchPhase::Started, position))]
++            }
++            wl_touch::Event::Motion {
++                id: wayland_id, x, y, ..
++            } => {
++                let Some(touch) = state
++                    .touches
++                    .iter_mut()
++                    .find(|touch| touch.wayland_id == wayland_id)
++                else {
++                    return;
++                };
++                touch.position = point(px(x as f32), px(y as f32));
++                smallvec::smallvec![(
++                    touch.window.clone(),
++                    touch_event(touch.id, TouchPhase::Moved, touch.position)
++                )]
++            }
++            wl_touch::Event::Up { id: wayland_id, .. } => {
++                let Some(index) = state
++                    .touches
++                    .iter()
++                    .position(|touch| touch.wayland_id == wayland_id)
++                else {
++                    return;
++                };
++                let touch = state.touches.remove(index);
++                smallvec::smallvec![(
++                    touch.window,
++                    touch_event(touch.id, TouchPhase::Ended, touch.position)
++                )]
++            }
++            wl_touch::Event::Cancel => state
++                .touches
++                .drain(..)
++                .map(|touch| {
++                    (
++                        touch.window,
++                        touch_event(touch.id, TouchPhase::Cancelled, touch.position),
++                    )
++                })
++                .collect(),
++            _ => return,
++        };
++        drop(state);
++        for (window, event) in events {
++            window.handle_input(PlatformInput::Touch(event));
++        }
++    }
++}
++
++fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> TouchEvent {
++    TouchEvent {
++        id,
++        phase,
++        position,
++        predicted_position: None,
++        force: None,
++    }
++}
++
+ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -1,4 +1,8 @@
+-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
++use std::{
++    cell::{Cell, RefCell},
++    rc::Rc,
++    sync::atomic::Ordering,
++};
+ 
+ use anyhow::Context as _;
+ use gpui_util::ResultExt;
+@@ -10,7 +14,7 @@
+         UI::{
+             Controls::*,
+             HiDpi::*,
+-            Input::{Ime::*, KeyboardAndMouse::*},
++            Input::{Ime::*, KeyboardAndMouse::*, Pointer::*},
+             WindowsAndMessaging::*,
+         },
+     },
+@@ -187,6 +191,10 @@
+             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
++            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
++                self.handle_touch_msg(handle, msg, wparam)
++            }
++            WM_POINTERCAPTURECHANGED => self.handle_touch_capture_lost(wparam),
+             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
+             WM_GPUI_CURSOR_STYLE_CHANGED
+             | WM_GPUI_FORCE_UPDATE_WINDOW
+@@ -1550,6 +1558,59 @@
+         Some(0)
+     }
+ 
++    /// touches go to GPUI's gesture recognizer as raw touch events instead of the mouse
++    /// messages Windows would make of them, so a drag pans and a long press opens a menu.
++    /// pen and touchpad keep their default handling.
++    fn handle_touch_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
++        let pointer_id = wparam.loword() as u32;
++        let mut kind = POINTER_INPUT_TYPE::default();
++        if unsafe { GetPointerType(pointer_id, &mut kind) }.is_err() || kind != PT_TOUCH {
++            return None;
++        }
++        let mut info = POINTER_INFO::default();
++        unsafe { GetPointerInfo(pointer_id, &mut info) }.ok()?;
++        let touches = &self.state.touches;
++        let (id, phase) = match msg {
++            WM_POINTERDOWN => (touches.start(pointer_id), TouchPhase::Started),
++            WM_POINTERUP => {
++                let canceled = info.pointerFlags.contains(POINTER_FLAG_CANCELED);
++                let phase = if canceled { TouchPhase::Cancelled } else { TouchPhase::Ended };
++                (touches.end(pointer_id)?, phase)
++            }
++            _ if info.pointerFlags.contains(POINTER_FLAG_INCONTACT) => {
++                (touches.get(pointer_id)?, TouchPhase::Moved)
++            }
++            _ => return Some(0),
++        };
++        let mut point = info.ptPixelLocation;
++        unsafe { ScreenToClient(handle, &mut point).ok().log_err() };
++        let position = logical_point(point.x as f32, point.y as f32, self.state.scale_factor.get());
++        self.dispatch_touch(id, phase, position);
++        Some(0)
++    }
++
++    fn handle_touch_capture_lost(&self, wparam: WPARAM) -> Option<isize> {
++        let pointer_id = wparam.loword() as u32;
++        if let Some(id) = self.state.touches.end(pointer_id) {
++            self.dispatch_touch(id, TouchPhase::Cancelled, self.state.mouse_position.get());
++        }
++        None
++    }
++
++    fn dispatch_touch(&self, id: TouchId, phase: TouchPhase, position: Point<Pixels>) {
++        let Some(mut func) = self.state.callbacks.input.take() else {
++            return;
++        };
++        func(PlatformInput::Touch(TouchEvent {
++            id,
++            phase,
++            position,
++            predicted_position: None,
++            force: None,
++        }));
++        self.state.callbacks.input.set(Some(func));
++    }
++
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+         None
+@@ -2102,3 +2163,32 @@
+         );
+     }
+ }
++
++/// Windows reuses pointer ids for later touches, which GPUI's touch ids must not do.
++#[derive(Default)]
++pub(crate) struct WindowsTouches {
++    active: RefCell<Vec<(u32, TouchId)>>,
++    next: Cell<u64>,
++}
++
++impl WindowsTouches {
++    fn start(&self, pointer_id: u32) -> TouchId {
++        let id = TouchId(self.next.get());
++        self.next.set(id.0 + 1);
++        let mut active = self.active.borrow_mut();
++        active.retain(|(pointer, _)| *pointer != pointer_id);
++        active.push((pointer_id, id));
++        id
++    }
++
++    fn get(&self, pointer_id: u32) -> Option<TouchId> {
++        let active = self.active.borrow();
++        active.iter().find(|(pointer, _)| *pointer == pointer_id).map(|(_, id)| *id)
++    }
++
++    fn end(&self, pointer_id: u32) -> Option<TouchId> {
++        let mut active = self.active.borrow_mut();
++        let index = active.iter().position(|(pointer, _)| *pointer == pointer_id)?;
++        Some(active.remove(index).1)
++    }
++}
+--- a/crates/gpui_windows/src/platform.rs
++++ b/crates/gpui_windows/src/platform.rs
+@@ -519,6 +519,22 @@
+     OsString::from_wide(&encoded)
+ }
+ 
++/// touch on Windows: momentum like the system's own scrolling, whose inertia loses 95% of its speed
++/// each second, and a long press that opens the context menu.
++struct WindowsGestures;
++
++impl PlatformGestures for WindowsGestures {
++    fn tuning(&self) -> GestureTuning {
++        GestureTuning {
++            scroll_physics: ScrollPhysics::Exponential {
++                decay_per_ms: 0.997,
++            },
++            long_press_secondary_click: true,
++            ..GestureTuning::default()
++        }
++    }
++}
++
+ impl Platform for WindowsPlatform {
+     fn platform_info(&self) -> gpui::PlatformInfo {
+         gpui::PlatformInfo {
+@@ -531,6 +547,10 @@
+         self.background_executor.clone()
+     }
+ 
++    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
++        Some(Rc::new(WindowsGestures))
++    }
++
+     fn foreground_executor(&self) -> ForegroundExecutor {
+         self.foreground_executor.clone()
+     }
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -64,6 +64,7 @@
+     pub hovered: Cell<bool>,
+     pub last_visibility: Cell<Option<WindowVisibility>>,
+     pub direct_manipulation: DirectManipulationHandler,
++    pub(crate) touches: WindowsTouches,
+ 
+     pub renderer: RefCell<DirectXRenderer>,
+     /// Set when the next `draw_window` call must be treated as a forced
+@@ -193,6 +194,7 @@
+             invalidate_devices,
+             draw_coordinator,
+             direct_manipulation,
++            touches: WindowsTouches::default(),
+             a11y: RefCell::new(None),
+             mouse_position: Cell::new(Point::default()),
+         })

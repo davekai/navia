@@ -1,10 +1,11 @@
 //! Share links: Share… in item menus, its dialog, and the Share Links page with Copy, Edit and Delete. The server work
 //! is in `navia_core::shares`.
 
+use crate::ui::Tipped;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, px, relative};
 use navia_core::shares::{DAY_MS, EXPIRY_PRESETS, ShareChoice, ShareKind, ShareLink, ShareTarget};
 
 use crate::focus::FocusStop;
@@ -62,13 +63,11 @@ pub struct SharesState {
     pub dialog: Option<ShareDialog>,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
+use navia_core::lanyard::now_ms;
 
 fn day(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
-    fmt_date(secs + navia_core::library::taste::utc_offset(secs))
+    fmt_date(secs)
 }
 
 /// A date typed as YYYY-MM-DD, as the end of that local day.
@@ -120,9 +119,36 @@ impl Shell {
     /// "Share…" (or `label`) for `target`. Disabled with the reason when sharing is off on the server.
     pub fn share_row_as(&self, label: impl Into<SharedString>, target: ShareTarget, subject: ShareSubject) -> MenuRow {
         if !self.sharing_on() || self.core.is_none() {
-            return MenuRow::disabled(label, "share-network-regular", tr("Sharing is turned off on this server"));
+            return MenuRow::disabled(label, "export-regular", tr("Sharing is turned off on this server"));
         }
-        MenuRow::item(label, "share-network-regular", move |this, cx| this.open_share(target.clone(), subject.clone(), cx))
+        MenuRow::item(label, "export-regular", move |this, cx| this.open_share(target.clone(), subject.clone(), cx))
+    }
+
+    /// a playlist's share rows, grouped under Share once there are several.
+    pub fn playlist_share_row(&self, id: &str) -> MenuRow {
+        let mut rows = self.playlist_share_rows(id);
+        if rows.len() == 1 {
+            return rows.remove(0);
+        }
+        MenuRow::submenu(tr("Share"), "export-regular", crate::view_menu::Submenu { lead: Vec::new(), items: rows, find: None, empty: None })
+    }
+
+    /// the server's link copied at once, the link of the playlist it was imported from, then Share….
+    pub fn playlist_share_rows(&self, id: &str) -> Vec<MenuRow> {
+        let target = ShareTarget { kind: ShareKind::Playlist, ids: vec![id.to_string()] };
+        let mut rows = Vec::new();
+        if self.sharing_on() && self.core.is_some() {
+            let target = target.clone();
+            rows.push(MenuRow::item(tr("Copy Share Link"), "link-simple-regular", move |this, _| this.copy_share_link_for(target.clone())));
+        }
+        let source = self.core.as_ref().and_then(|c| c.lib.playlist_source(id));
+        if let Some(source) = source.filter(|s| s.source_id != navia_core::playlist_import::spotify::LIKED_SONGS) {
+            let link = source.service.playlist_link(&source.source_id);
+            rows.push(MenuRow::item(trf("Copy {service} Link", &[("service", source.service.name())]), "link-simple-regular", move |this, cx| this.copy_link(link.clone(), cx)));
+        }
+        let subject = self.share_subject(&target, &[]);
+        rows.push(self.share_row_as(tr("Share\u{2026}"), target, subject));
+        rows
     }
 
     pub fn share_row(&self, kind: ShareKind, id: SharedString) -> MenuRow {
@@ -147,7 +173,7 @@ impl Shell {
             let one_album = list.iter().all(|s| Some(&s.album) == first.map(|f| &f.album));
             let one_artist = list.iter().all(|s| Some(&s.artist) == first.map(|f| &f.artist));
             let detail = first.map(|f| if one_album { f.album.clone() } else if one_artist { f.artist.clone() } else { SharedString::default() }).unwrap_or_default();
-            return ShareSubject { title: trn("{count} Song", "{count} Songs", list.len()).into(), kind: tr("Songs"), detail, art, shape: ArtShape::Rounded(R_SM) };
+            return ShareSubject { title: crate::view_cards::song_count(list.len() as u32), kind: tr("Songs"), detail, art, shape: ArtShape::Rounded(R_SM) };
         }
         ShareSubject { title: first.map(|s| s.title.clone()).unwrap_or_default(), kind: tr("Song"), detail: first.map(|s| s.artist.clone()).unwrap_or_default(), art, shape: ArtShape::Rounded(R_SM) }
     }
@@ -184,7 +210,7 @@ impl Shell {
                     let one_album = entries.iter().all(|e| e.album == first.and_then(|f| f.album.clone()));
                     let one_artist = entries.iter().all(|e| e.artist == first.and_then(|f| f.artist.clone()));
                     let detail = first.and_then(|f| if one_album { f.album.clone() } else if one_artist { f.artist.clone() } else { None }).unwrap_or_default();
-                    return ShareSubject { title: trn("{count} Song", "{count} Songs", n).into(), kind: tr("Songs"), detail: detail.into(), art, shape: rounded };
+                    return ShareSubject { title: crate::view_cards::song_count(n as u32), kind: tr("Songs"), detail: detail.into(), art, shape: rounded };
                 }
                 ShareSubject {
                     title: first.and_then(|e| e.title.clone()).unwrap_or_default().into(),
@@ -254,8 +280,26 @@ impl Shell {
     }
 
     pub fn copy_share_link(&mut self, link: &ShareLink, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(link.url.clone()));
+        self.copy_link(link.url.clone(), cx);
+    }
+
+    pub fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
         self.show_toast(tr("Link copied"), cx);
+    }
+
+    fn copy_share_link_for(&self, target: ShareTarget) {
+        if let Some(core) = self.core.as_ref() {
+            core.lib.share_link_for(target);
+        }
+    }
+
+    pub fn on_share_link_found(&mut self, result: Result<ShareLink, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(link) => self.copy_share_link(&link, cx),
+            Err(message) => self.show_toast(message, cx),
+        }
+        self.refresh_shares();
     }
 
     pub fn delete_share(&mut self, id: String, cx: &mut Context<Self>) {
@@ -341,7 +385,7 @@ impl Shell {
                 div()
                     .min_w(px(0.0))
                     .line_height(relative(1.35))
-                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(subject.title.clone()))
+                    .child(div().truncate().font_weight(ROW_TITLE_WEIGHT).child(subject.title.clone()))
                     .child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(kind_line))
                     .children(note.filter(|n| !n.is_empty()).map(|n| div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(trf("\u{201c}{text}\u{201d}", &[("text", &n)])))),
             )
@@ -447,7 +491,7 @@ impl Shell {
                 .child(label)
                 .stop_top(&t)
                 .on_click(cx.listener(|this, _, _, cx| this.share_submit(cx)));
-            let submit = submit.when(invalid, |d| d.tooltip(crate::ui::tip(&t, tr("Pick a day after today"))));
+            let submit = submit.when(invalid, |d| d.tip(&t, tr("Pick a day after today")));
             actions = actions.child(cancel).child(submit);
         }
         Some(
@@ -527,7 +571,7 @@ impl Shell {
         let key = |part: &str| gpui::ElementId::Name(format!("share-{part}-{id}").into());
         let (copy_link, edit_link, title) = (link.clone(), link.clone(), subject.title.clone());
         let copy = crate::ui::icon_button(&t, key("copy"), if ended { tr("This link has expired") } else { tr("Copy Link") }, "copy-regular", false)
-            .when(ended, |d| d.opacity(0.35))
+            .when(ended, |d| d.opacity(ICON_DISABLED))
             .when(!ended, |d| d.stop(&t).on_click(cx.listener(move |this, _, _, cx| this.copy_share_link(&copy_link, cx))));
         let edit = crate::ui::icon_button(&t, key("edit"), tr("Edit"), "pencil-simple-regular", false)
             .stop(&t)

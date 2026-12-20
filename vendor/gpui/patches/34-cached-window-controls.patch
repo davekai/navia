@@ -1,0 +1,62 @@
+diff -ruN a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1120,6 +1120,7 @@
+     mouse_listeners_index: usize,
+     input_handlers_index: usize,
+     cursor_styles_index: usize,
++    window_control_hitboxes_index: usize,
+     accessed_element_states_index: usize,
+     tab_handle_index: usize,
+     line_layout_index: LineLayoutIndex,
+@@ -4398,6 +4399,7 @@
+             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+             input_handlers_index: self.next_frame.input_handlers.len(),
+             cursor_styles_index: self.next_frame.cursor_styles.len(),
++            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
+             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
+             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+             line_layout_index: self.text_system.layout_index(),
+@@ -4419,6 +4421,12 @@
+                 .iter()
+                 .cloned(),
+         );
++        self.next_frame.window_control_hitboxes.extend(
++            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
++                ..range.end.window_control_hitboxes_index]
++                .iter()
++                .cloned(),
++        );
+         self.next_frame.input_handlers.extend(
+             self.rendered_frame.input_handlers
+                 [range.start.input_handlers_index..range.end.input_handlers_index]
+diff -ruN a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -539,6 +539,9 @@
+         lparam: LPARAM,
+     ) -> Option<isize> {
+         unsafe { SetCapture(handle) };
++        if button == MouseButton::Left && std::env::var_os("GPUI_NC_LOG").is_some() {
++            self.log_control_areas(lparam);
++        }
+ 
+         let Some(mut func) = self.state.callbacks.input.take() else {
+             return Some(1);
+@@ -1323,7 +1326,15 @@
+     }
+ 
+     /// a client press means the hit test found no window control area there. says which areas
+-    /// the last frame has, since a frame tha    fn handle_nc_mouse_up_msg(
++    /// the last frame has, since a frame that reused cached paint used to have none.
++    fn log_control_areas(&self, lparam: LPARAM) {
++        let Some(mut callback) = self.state.callbacks.window_control_bounds.take() else { return };
++        let areas: Vec<_> = callback().into_iter().map(|(area, _)| area).collect();
++        self.state.callbacks.window_control_bounds.set(Some(callback));
++        eprintln!("gpui: client press at {},{}, no control area there, the last frame has {areas:?}", lparam.signed_loword(), lparam.signed_hiword());
++    }
++
++    fn handle_nc_mouse_up_msg(
+         &self,
+         handle: HWND,
+         button: MouseButton,

@@ -455,6 +455,33 @@ fn shows_default_image_then_found_art_once_per_album() {
     assert_eq!(third["assets"]["large_image"], "https://art.example/cover.jpg");
 }
 
+#[test]
+fn a_station_shows_its_homepage_icon_and_private_mode_hides_it() {
+    let fake = FakeDiscord::start();
+    let config = DiscordConfig { default_image: Some("navia_default".into()), ..fake.config() };
+    let dead = "http://127.0.0.1:9";
+    let art = navia_integrations::art::PublicArt::with_bases(dead, dead, dead, dead).unwrap();
+    let client = DiscordPresence::new(config, Arc::new(art)).unwrap();
+    let mut station = playing("station:https://radio.example/live", 0);
+    if let Some(track) = station.track.as_mut() {
+        track.title = "City FM".into();
+        track.artist = "Artist - Song".into();
+        track.album = String::new();
+        track.duration = None;
+        track.station = Some(navia_integrations::StationPicture { url: Some("https://radio.example/icon.png".into()) });
+    }
+    client.set_snapshot(&station);
+    assert_eq!(fake.command(0)["assets"]["large_image"], "navia_default");
+    client.set_snapshot(&station);
+    let shown = fake.command(1);
+    assert_eq!(shown["details"], "City FM");
+    assert_eq!(shown["assets"]["large_image"], "https://radio.example/icon.png");
+    client.set_snapshot(&with_private(station));
+    settle();
+    let count = fake.command_count();
+    assert!(fake.command(count - 1).get("assets").is_none(), "private mode shows nothing");
+}
+
 /// Answers with whichever cover is set now. A new cover is a new generation, like a new public address for `PublicArt`.
 struct SwitchingArt(Mutex<(&'static str, u64)>);
 

@@ -34,9 +34,7 @@ pub struct ArtistsView {
     counts: Option<Arc<navia_core::artist_filters::ArtistFilterIndex>>,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
+use navia_core::lanyard::now_ms;
 
 impl Shell {
     /// The search or filters changed. Asks the core for matches in the background, or matches names by substring with
@@ -45,21 +43,23 @@ impl Shell {
         let needle = self.artists_view.query.trim().to_string();
         let filters = self.artist_filters.state.clone();
         let Some(core) = self.core.as_ref() else {
-            let needle = needle.to_lowercase();
-            self.artists_view.matches = (!needle.is_empty()).then(|| self.artists.iter().filter(|a| a.name.to_lowercase().contains(&needle)).map(|a| a.id.clone()).collect());
+            let needle = navia_core::library::text::Needle::new(&needle);
+            self.artists_view.matches = (!needle.is_empty()).then(|| self.artists.iter().filter(|a| needle.matches(&a.name)).map(|a| a.id.clone()).collect());
             self.count_shown_artists();
             return;
         };
         self.artists_view.generation += 1;
         let (lib, tx, generation) = (core.lib.clone(), core.events.clone(), self.artists_view.generation);
         let want_index = self.artist_filters.wants_index();
-        self.artist_filters.requested |= want_index;
+        if want_index {
+            self.artist_filters.ask();
+        }
         std::thread::spawn(move || {
             let matches = (!needle.is_empty() || !filters.is_empty()).then(|| {
                 let query = (!needle.is_empty()).then_some(needle.as_str());
                 lib.db.filtered_artists(query, &filters, now_ms()).unwrap_or_default().into_iter().map(|a| SharedString::from(a.artist.id)).collect()
             });
-            let index = if want_index { lib.db.artist_filters().ok() } else { None };
+            let index = if want_index { lib.db.artist_filters().map_err(|e| eprintln!("navia: artist filters: {e}")).ok() } else { None };
             let _ = tx.unbounded_send(crate::core_player::CoreEvent::ArtistMatches { generation, matches, index });
         });
     }

@@ -23,7 +23,7 @@ impl Shell {
     pub fn page_title(&self) -> Option<SharedString> {
         match &self.route {
             Route::Albums(AlbumScope::All) => Some(tr("Albums").into()),
-            Route::Albums(AlbumScope::Artist(_, section)) => Some(crate::view_artist::section_title(*section).into()),
+            Route::Albums(AlbumScope::Artist(_, section)) => Some(section.map_or_else(|| tr("Discography"), crate::view_artist::section_title).into()),
             Route::Artists => Some(tr("Artists").into()),
             Route::Playlists => Some(tr("Playlists").into()),
             Route::Genres => Some(tr("Genres").into()),
@@ -58,9 +58,9 @@ impl Shell {
     }
 
     pub fn search_field_own(main_tokens: f32, tokens_w: f32) -> f32 {
-        if main_tokens <= 620.0 {
+        if main_tokens <= BREAK_STACK {
             SEARCH_FIELD_W_MID.min(main_tokens * 0.45)
-        } else if main_tokens <= 1000.0 {
+        } else if main_tokens <= BREAK_FULL {
             SEARCH_FIELD_W_MID
         } else {
             SEARCH_FIELD_W.min(tokens_w * SEARCH_FIELD_MAX_SHARE)
@@ -147,7 +147,7 @@ impl Shell {
                     let rows = this.new_playlist_rows();
                     this.open_toolbar_menu(rows, event, cx);
                 }));
-                self.toolbar(vec![new_button.into_any_element(), glass_pill(&t).occlude().child(sort).child(divider(&t)).child(filter).into_any_element(), glass_pill(&t).occlude().child(list_btn).child(grid_btn).into_any_element(), search])
+                self.toolbar(vec![glass_pill(&t).occlude().child(sort).child(divider(&t)).child(filter).into_any_element(), glass_pill(&t).occlude().child(list_btn).child(grid_btn).into_any_element(), search, new_button.into_any_element()])
             }
             Route::Artists if !self.artists.is_empty() => {
                 let query = self.artists_view.query.clone();
@@ -231,23 +231,24 @@ impl Shell {
     }
 
     fn toolbar_search(&mut self, placeholder: &'static str, query: String, step: f32, cx: &mut Context<Self>) -> AnyElement {
-        self.fitted_search(["toolbar-search", "toolbar-search-clear", "toolbar-query"], placeholder, query, step, cx)
+        self.fitted_search(TextTarget::Page, ["toolbar-search", "toolbar-search-clear", "toolbar-query"], placeholder, query, step, cx)
     }
 
     /// a page's search field ([field, clear button, text line] ids): as wide as its placeholder, at least `step`;
     /// narrowed by a full bar, it says plain "Search" rather than a cut placeholder.
-    pub fn fitted_search(&mut self, ids: [&'static str; 3], placeholder: &'static str, query: String, step: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn fitted_search(&mut self, target: TextTarget, ids: [&'static str; 3], placeholder: &'static str, query: String, step: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let size = crate::ui::SearchSize::Toolbar;
         let fit = size.fit(&t, cx, placeholder).max(t.s(step));
         let store = self.bounds_store(ids[0]);
         let room = store.borrow().size.width;
         let fits = room <= px(0.0) || room + px(0.5) >= fit;
-        let line = self.field_line(&TextTarget::Page, &query, if fits { placeholder } else { tr("Search") }, ids[2], t.text(TEXT_MD));
-        let clear = self.search_clear(TextTarget::Page, ids[1], &query, size.clear(), cx);
-        crate::ui::search_field(&t, ids[0], size, crate::ui::SearchWidth::Fit { step, fit }, self.search_active, line, clear)
+        let line = self.field_line(&target, &query, if fits { placeholder } else { tr("Search") }, ids[2], t.text(TEXT_MD));
+        let clear = self.search_clear(target.clone(), ids[1], &query, size.clear(), cx);
+        let focused = self.focused_target().as_ref() == Some(&target);
+        crate::ui::search_field(&t, ids[0], size, crate::ui::SearchWidth::Fit { step, fit }, focused, line, clear)
             .child(crate::ui::watch_fit(store, fit, fits))
-            .on_click(cx.listener(|this, _, _, cx| this.focus_field(TextTarget::Page, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.focus_field(target.clone(), cx)))
             .into_any_element()
     }
 }

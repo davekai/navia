@@ -5,9 +5,14 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# motion art video through FFmpeg (crates/navia-video), which needs FFmpeg's libraries to build: see docs/building.md.
+video = ["dep:navia-video"]
+
 # GPUI is pinned to one revision of Zed, vendored by vendor/gpui/fetch-gpui.sh.
 # Wayland only: the X11 backend is compiled out, so libxcb and libxkbcommon-x11 are not linked.
 [dependencies]
+navia-video = { path = "../../crates/navia-video", optional = true }
 keyring = "4.2"
 gpui = { path = "../../vendor/gpui/zed/crates/gpui", default-features = false, features = ["font-kit", "wayland"] }
 gpui_platform = { path = "../../vendor/gpui/zed/crates/gpui_platform", features = ["font-kit", "wayland"] }
@@ -57,7 +62,7 @@ navia-core = { path = "../../crates/navia-core", features = ["opus-bundled"] }
 # The tray icon in the notification area (tray-icon, MIT or Apache-2.0), with muda's menu.
 tray-icon = { version = "=0.26.1", default-features = false }
 # Open at login: the per-user Run key (autostart.rs).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Media", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Performance", "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 # The main window's HWND, which Windows' media controls (SMTC through souvlaki) require.
 raw-window-handle = "0.6"
 

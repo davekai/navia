@@ -3,13 +3,13 @@ use crate::i18n::{tr, trf, trn};
 use gpui::prelude::*;
 use navia_core::library::collections::CollectionKind;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, ScrollHandle, SharedString, div, point, px, relative};
+use gpui::{AnyElement, Context, ScrollHandle, SharedString, div, point, px, relative};
 
 use crate::model::PlaylistDetails;
 use crate::pages::{Block, PageMetrics, RowVariant};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
-use crate::ui::{divider, glass_edge, glass_pill, icon, icon_button};
+use crate::ui::{divider, glass_pill, icon, icon_button};
 use crate::view_album::{SongFilter, pill_group};
 use crate::view_cards::songs_and_length;
 use crate::view_menu::{MenuPanel, MenuRow};
@@ -53,7 +53,7 @@ impl Shell {
         let column_sort = self.playlist_sort(id);
         let sorted = column_sort.is_some();
         let complete = all.len() == stored_count && !saving;
-        let needle = self.playlist_detail.query.trim().to_lowercase();
+        let needle = navia_core::library::text::Needle::new(&self.playlist_detail.query);
         let filter = self.playlist_detail.filter;
         // Each row keeps its stored index, so removing works while sorted or filtered.
         let mut shown: Vec<(usize, u32)> = all
@@ -61,13 +61,12 @@ impl Shell {
             .copied()
             .enumerate()
             .filter(|(_, s)| {
-                let song = self.song_peek(*s);
                 let ok = match filter {
                     SongFilter::All => true,
                     SongFilter::Favorites => self.is_starred(*s),
                     SongFilter::Downloaded => self.is_downloaded(*s),
                 };
-                ok && (needle.is_empty() || song.is_some_and(|song| format!("{} {} {}", song.title, song.artist, song.album).to_lowercase().contains(&needle)))
+                ok && self.song_matches(&needle, *s)
             })
             .collect();
         if let Some(sort) = column_sort {
@@ -95,6 +94,10 @@ impl Shell {
             blocks.push(Block::Spacer(ACTIONS_LIST_GAP));
         }
         let missing = if sorted || narrowed { Vec::new() } else { self.spotify_missing_rows(id) };
+        // read ahead, so the edit dialog opens with every switch in place.
+        if let Some(core) = self.core.as_ref().filter(|_| editable) {
+            core.lib.read_spotify_public(id, false);
+        }
         if shown.is_empty() && loading {
             blocks.push(Shell::plain_block(move |this, _, _, _| this.loading_state(true)));
         } else if shown.is_empty() {
@@ -239,13 +242,14 @@ impl Shell {
 
     /// This playlist's column sort, remembered across visits and launches.
     pub fn playlist_sort(&self, id: &SharedString) -> Option<crate::view_rows::ColumnSort> {
-        self.prefs.playlist_sorts.get(id.as_ref()).and_then(|k| crate::view_rows::ColumnSort::from_key(k))
+        self.prefs.account().list_sorts.get(id.as_ref()).and_then(|k| crate::view_rows::ColumnSort::from_key(k))
     }
 
     pub fn set_playlist_sort(&mut self, id: &SharedString, sort: Option<crate::view_rows::ColumnSort>, cx: &mut Context<Self>) {
+        let sorts = &mut self.prefs.account_mut().list_sorts;
         match sort {
-            Some(s) => self.prefs.playlist_sorts.insert(id.to_string(), s.key()),
-            None => self.prefs.playlist_sorts.remove(id.as_ref()),
+            Some(s) => sorts.insert(id.to_string(), s.key()),
+            None => sorts.remove(id.as_ref()),
         };
         self.prefs.save();
         self.invalidate_page();
@@ -314,7 +318,7 @@ impl Shell {
         let t = self.theme;
         let m = PageMetrics::of(layout);
         let cover = crate::ui::hero_art_frame(&t, R_MD, art);
-        let info = div().flex().flex_col().flex_1().min_w(px(0.0)).child(div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("playlist-title").child(title.clone()).full_text_tip(&t, title)).child(below);
+        let info = div().flex().flex_col().flex_1().min_w(px(0.0)).child(div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(TITLE_WEIGHT).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("playlist-title").child(title.clone()).full_text_tip(&t, title)).child(below);
         let main = f32::from(layout.main_width) / t.token_scale();
         let mut head = div().flex().gap(t.s(25.0)).px(t.s(m.gutter)).w(layout.main_width).items_center();
         head = if main <= 620.0 { head.flex_col().items_start() } else { head.flex_row() };
@@ -335,24 +339,23 @@ impl Shell {
             .h(t.s(26.0))
             .pl(t.s(9.0))
             .pr(t.s(10.0))
+            .relative()
             .rounded_full()
-            .bg(t.glass())
-            .shadow(glass_edge())
+            .map(|d| crate::ui::system_glass(d, &t, crate::ui::ROUND_FULL, None))
             .text_size(t.text(TEXT_SM))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(BUTTON_WEIGHT)
             .text_color(t.t1())
-            .child(icon(&t, "lightning-fill", 13.0, t.accent_hsla()))
+            .child(icon(&t, "lightning-fill", SMART_PILL_GLYPH, t.accent_hsla()))
             .child(tr("Smart"));
         let Some(summary) = summary else { return pill.into_any_element() };
         let store = self.bounds_store("smart-rules-pill");
         let open = self.menu.as_ref().is_some_and(|m| m.panel.is_some());
         let (id, owned) = (p.id.clone(), p.owned);
         pill.id("smart-rules-pill")
-            .relative()
-            .when(open, |d| d.bg(t.glass_hover()))
-            .hover(|s| s.bg(t.glass_hover()))
-            .child(div().font_weight(FontWeight::NORMAL).text_color(t.t2()).child(format!("· {}", trn("{count} rule", "{count} rules", summary.rules.len()))))
-            .child(icon(&t, "caret-down-bold", 11.0, t.t2()))
+            .when(open, |d| d.child(div().absolute().inset_0().rounded_full().bg(t.glass_hover())))
+            .child(crate::ui::hover_fill(crate::ui::HoverShape::Pill, t.glass_hover(), t.glass_press()))
+            .child(div().font_weight(BODY_WEIGHT).text_color(t.t2()).child(format!("· {}", trn("{count} rule", "{count} rules", summary.rules.len()))))
+            .child(icon(&t, "caret-down-bold", SMART_PILL_CARET_GLYPH, t.t2()))
             .child(track_bounds(store.clone()))
             .stop(&t)
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
@@ -386,8 +389,6 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let songs = self.page.lists.get(list).cloned().unwrap_or_default();
         let has_songs = !songs.is_empty();
-        let menu_songs = songs.as_ref().clone();
-        let name = p.name.clone();
         let owned = p.owned;
         let (smart, id) = (p.smart, p.id.clone());
         let share_id = p.id.clone();
@@ -401,7 +402,7 @@ impl Shell {
                         let id = share_id.clone();
                         rows.push(MenuRow::toggle(tr("Public on this server"), "users-regular", public, move |this, cx| this.toggle_playlist_public(id.clone(), cx)));
                     }
-                    rows.push(this.share_row(navia_core::shares::ShareKind::Playlist, share_id.clone()));
+                    rows.extend(this.playlist_share_rows(&share_id));
                     this.open_toolbar_menu(rows, event, cx);
                 }))
                 .into_any_element(),
@@ -425,13 +426,11 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        let info_id = p.id.clone();
+        let menu_id = p.id.clone();
         action_list.push(
             icon_button(&t, "playlist-more", tr("More"), "dots-three-bold", false)
                 .stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    let mut rows = this.playlist_source_rows(&info_id, &name, owned);
-                    rows.extend([this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone()), this.info_row(crate::view_info::InfoTarget::Playlist(info_id.clone()))]);
-                    rows.extend(this.pin_row(&info_id));
+                    let rows = this.playlist_menu_rows(&menu_id);
                     this.open_toolbar_menu(rows, event, cx);
                 }))
                 .into_any_element(),

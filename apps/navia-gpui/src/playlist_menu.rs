@@ -9,15 +9,20 @@ use crate::i18n::{tr, trf};
 use crate::pages::Route;
 use crate::shell::Shell;
 use crate::view_connect::Confirm;
-use crate::view_menu::{MenuIcon, MenuRow, PickedSongs, SongList, Submenu};
+use crate::view_menu::{MenuIcon, MenuRow, PickedSongs, SongList};
 
 impl Shell {
-    pub fn playlist_menu_rows(&self, id: &SharedString) -> Vec<MenuRow> {
+    pub fn playlist_menu_rows(&mut self, id: &SharedString) -> Vec<MenuRow> {
         let Some(p) = self.playlists_full.iter().find(|p| &p.id == id).cloned() else { return Vec::new() };
         let has_songs = p.song_count > 0;
         let play_id = p.id.clone();
         let fetch_id = p.id.clone();
         let mut tail: Vec<MenuRow> = self.pin_row(&p.id).into_iter().collect();
+        let sync = if p.owned { self.source_sync_rows(&p.id, &p.name, None) } else { Vec::new() };
+        if !sync.is_empty() {
+            tail.push(MenuRow::Divider);
+            tail.extend(sync);
+        }
         if p.owned {
             tail.push(MenuRow::Divider);
             tail.push(self.edit_details_row(&p.id));
@@ -38,7 +43,7 @@ impl Shell {
                 fetch: Some(fetch),
                 play: Some(Rc::new(move |this, shuffle, cx| this.play_playlist(play_id.clone(), shuffle, cx))),
                 playable: Some(has_songs),
-                share: Some(self.share_row(navia_core::shares::ShareKind::Playlist, p.id.clone())),
+                share: Some(self.playlist_share_row(&p.id)),
                 info: Some(self.info_row(crate::view_info::InfoTarget::Playlist(p.id.clone()))),
                 tail,
                 ..SongList::new(QueueSource { name: p.name.to_string(), radio: false, link: Some(SourceLink::Playlist(p.id.to_string())) })
@@ -100,7 +105,7 @@ impl Shell {
                 playable: Some(true),
                 radio: radios,
                 share: Some(self.share_row(navia_core::shares::ShareKind::Artist, artist.id.clone())),
-                info: Some(self.info_row(crate::view_info::InfoTarget::Artist(artist.id.clone()))),
+                info: Some(self.artist_info_row(artist.id.clone())),
                 ..SongList::new(QueueSource { name: artist.name.to_string(), radio: false, link: Some(SourceLink::Artist(artist.id.to_string())) })
             },
         )
@@ -114,23 +119,25 @@ impl Shell {
     }
 
     fn album_artist_row(&self, album: &crate::model::Album) -> MenuRow {
-        let mut credited: Vec<(SharedString, SharedString)> = match self.artist_named(&album.artist) {
-            Some(a) => vec![(a.name.clone(), a.id.clone())],
-            None => crate::song_links::split_credit(&album.artist)
-                .into_iter()
-                .filter(|(_, is_name)| *is_name)
-                .filter_map(|(piece, _)| self.artist_named(&SharedString::from(piece)).map(|a| (a.name.clone(), a.id.clone())))
-                .collect(),
-        };
-        credited.dedup_by(|a, b| a.1 == b.1);
-        if credited.len() > 1 {
-            let items = credited.into_iter().map(|(name, id)| MenuRow::plain(name, move |this, cx| this.navigate(Route::Artist(id.clone()), cx))).collect();
-            return MenuRow::submenu(tr("Go to Artist"), "microphone-stage-regular", Submenu { lead: Vec::new(), items, find: None, empty: None });
+        let credited = self.linked_artists(&self.album_artist_pieces(album));
+        self.go_to_artist_row(credited, album.artist_id.clone()).unwrap_or_else(|| MenuRow::plain_off(tr("Go to Artist")).with_icon("microphone-stage-regular"))
+    }
+
+    pub fn liked_menu_rows(&mut self, songs: &[u32]) -> Vec<MenuRow> {
+        let mut tail = self.liked_source_rows();
+        if !tail.is_empty() {
+            tail.pop();
+            tail.insert(0, MenuRow::Divider);
         }
-        match credited.into_iter().next().map(|(_, id)| id).or_else(|| album.artist_id.clone()) {
-            Some(id) => MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx)),
-            None => MenuRow::plain_off(tr("Go to Artist")).with_icon("microphone-stage-regular"),
-        }
+        self.list_rows(
+            songs,
+            SongList {
+                download: Some(self.collection_download_row(CollectionKind::Liked, &navia_core::library::collections::LIKED_ID.into(), &tr("Liked Songs").into(), !songs.is_empty())),
+                shares: false,
+                tail,
+                ..SongList::new(QueueSource { name: tr("Liked Songs").to_string(), radio: false, link: Some(SourceLink::Liked) })
+            },
+        )
     }
 
     fn collection_download_row(&self, kind: CollectionKind, id: &SharedString, name: &SharedString, has_songs: bool) -> MenuRow {
@@ -234,7 +241,7 @@ impl Shell {
             self.prefs.save();
         }
         if let Some(library) = self.library.clone() {
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.playlists_full = library.playlist_details();
             self.refresh_sidebar_order();
         }

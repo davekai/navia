@@ -73,7 +73,7 @@ impl Catalog {
             }
             albums.push(album);
         }
-        albums.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| a.name.as_ref().cmp(b.name.as_ref())));
+        albums.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| navia_core::library::text::sort_key(&a.name).cmp(&navia_core::library::text::sort_key(&b.name))));
 
         let mut info = HashMap::new();
         let mut artists: Vec<Artist> = Vec::with_capacity(raw_artists.len());
@@ -83,7 +83,7 @@ impl Catalog {
             info.insert(artist.id.clone(), ArtistInfo { biography: raw.biography, similar: raw.similar });
             artists.push(artist);
         }
-        artists.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| a.name.as_ref().cmp(b.name.as_ref())));
+        artists.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| navia_core::library::text::sort_key(&a.name).cmp(&navia_core::library::text::sort_key(&b.name))));
         artists.retain(|a| artist_songs_by_name.contains_key(&a.name));
 
         let artist_by_name: HashMap<SharedString, u32> = artists.iter().enumerate().map(|(i, a)| (a.name.clone(), i as u32)).collect();
@@ -107,7 +107,7 @@ impl Catalog {
             .collect();
 
         let mut genres: Vec<Genre> = genre_songs.into_iter().map(|(name, count)| Genre { name, song_count: count }).collect();
-        genres.sort_by(|a, b| b.song_count.cmp(&a.song_count).then_with(|| a.name.as_ref().cmp(b.name.as_ref())));
+        genres.sort_by(|a, b| b.song_count.cmp(&a.song_count).then_with(|| navia_core::library::text::sort_key(&a.name).cmp(&navia_core::library::text::sort_key(&b.name))));
 
         Self { albums: Arc::new(albums), artists: Arc::new(artists), genres, album_tracks, artist_albums, artist_songs, descriptions, info, artist_by_name }
     }
@@ -123,6 +123,7 @@ pub fn derive_raw(songs: &[Song]) -> (Vec<RawAlbum>, Vec<RawArtist>) {
             name: song.album.clone(),
             artist: song.artist.clone(),
             artist_id: Some(song.artist.clone()),
+            credits: Vec::new(),
             year: song.year,
             song_count: 0,
             duration_s: 0,

@@ -1,0 +1,448 @@
+diff -ruN a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -710,6 +710,12 @@
+     /// How much more of the effect a colorful backdrop takes: its opacity is scaled by one plus
+     /// this times the frosted color's chroma, up to fully opaque.
+     pub vivid: f32,
++    /// nonzero: copies what is drawn under `bounds` so far for a later replay with this key, and
++    /// draws nothing.
++    pub capture: u32,
++    /// nonzero: the effect is the copy captured with this key, unblurred, instead of a blur. the
++    /// capture's bounds must hold this one's.
++    pub replay: u32,
+ }
+ 
+ /// how many floats a [`ShaderField`]'s uniform block holds: 256 bytes. the renderer fills the
+diff -ruN a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5236,6 +5236,60 @@
+             reach: reach.scale(scale_factor),
+             keep_alpha,
+             vivid,
++            capture: 0,
++            replay: 0,
++        });
++    }
++
++    /// copies what has been painted under `bounds` so far, for [`Self::paint_backdrop_replay`]
++    /// with the same `key` later in the frame. it draws nothing. renderers without backdrop
++    /// support skip it.
++    ///
++    /// this method should only be called as part of the paint phase of element drawing.
++    pub fn paint_backdrop_capture(&mut self, bounds: Bounds<Pixels>, key: u32) {
++        self.invalidator.debug_assert_paint();
++        self.next_frame.scene.insert_backdrop_blur(crate::BackdropBlur {
++            order: 0,
++            blur_radius: ScaledPixels(0.),
++            saturation: 1.,
++            opacity: 1.,
++            fades: Edges::default(),
++            bounds: self.cover_bounds(bounds),
++            content_mask: self.snapped_content_mask(),
++            corner_radii: Corners::default(),
++            rounded_clip: 0,
++            reach: Edges::default(),
++            keep_alpha: false,
++            vivid: 0.,
++            capture: key,
++            replay: 0,
++        });
++    }
++
++    /// paints the copy taken by [`Self::paint_backdrop_capture`] with `key` back over `bounds`,
++    /// which must lie inside the captured bounds: what was beneath at the capture shows over
++    /// what was painted since, at `opacity`, thinning to nothing over `fades` from each edge.
++    /// nothing is drawn when the frame has no such capture.
++    ///
++    /// this method should only be called as part of the paint phase of element drawing.
++    pub fn paint_backdrop_replay(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, key: u32, opacity: f32, fades: Edges<Pixels>) {
++        self.invalidator.debug_assert_paint();
++        let scale_factor = self.scale_factor();
++        self.next_frame.scene.insert_backdrop_blur(crate::BackdropBlur {
++            order: 0,
++            blur_radius: ScaledPixels(0.),
++            saturation: 1.,
++            opacity: opacity * self.element_opacity(),
++            fades: fades.scale(scale_factor),
++            bounds: self.cover_bounds(bounds),
++            content_mask: self.snapped_content_mask(),
++            corner_radii: corner_radii.scale(scale_factor),
++            rounded_clip: 0,
++            reach: Edges::default(),
++            keep_alpha: false,
++            vivid: 0.,
++            capture: 0,
++            replay: key,
+         });
+     }
+ 
+diff -ruN a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -279,6 +279,8 @@
+     path_msaa_view: Option<wgpu::TextureView>,
+     /// Most recently used last.
+     backdrop_textures: Vec<BackdropTextures>,
++    /// copies taken by backdrop captures this frame, for the replays that follow.
++    backdrop_captures: Vec<BackdropCapture>,
+     backdrop_params_buffer: Option<wgpu::Buffer>,
+     backdrop_frame: Option<BackdropFrame>,
+     backdrop_frame_blitter: Option<wgpu::util::TextureBlitter>,
+@@ -311,9 +313,20 @@
+     backdrop: wgpu::Texture,
+     backdrop_view: wgpu::TextureView,
+     horizontal_view: wgpu::TextureView,
++    blurred: wgpu::Texture,
+     blurred_view: wgpu::TextureView,
+ }
+ 
++/// what a backdrop capture copied out of the frame: `texture` holds the frame's pixels from
++/// `origin`, as large as the texture.
++struct BackdropCapture {
++    key: u32,
++    /// taken this frame: a replay never shows an older frame's copy.
++    fresh: bool,
++    origin: Point<u32>,
++    texture: wgpu::Texture,
++}
++
+ /// Where a frame with a blur draws when its target cannot be a copy source (OpenGL): the frame is
+ /// drawn here and blitted to the target once complete.
+ struct BackdropFrame {
+@@ -328,12 +341,14 @@
+         self.path_msaa_texture = None;
+         self.path_msaa_view = None;
+         self.backdrop_textures.clear();
++        self.backdrop_captures.clear();
+         self.backdrop_frame = None;
+         self.filter_targets.clear();
+     }
+ 
+     fn release_backdrop_resources(&mut self) {
+         self.backdrop_textures.clear();
++        self.backdrop_captures.clear();
+         self.backdrop_params_buffer = None;
+         self.backdrop_frame = None;
+         self.backdrop_frame_blitter = None;
+@@ -1654,6 +1669,7 @@
+                 path_msaa_texture: None,
+                 path_msaa_view: None,
+                 backdrop_textures: Vec::new(),
++                backdrop_captures: Vec::new(),
+                 backdrop_params_buffer: None,
+                 backdrop_frame: None,
+                 backdrop_frame_blitter: None,
+@@ -1794,6 +1810,9 @@
+         self.atlas.before_frame();
+         self.ensure_intermediate_textures(size);
+         self.retire_idle_backdrop_resources(scene);
++        for capture in &mut self.resources.backdrop_captures {
++            capture.fresh = false;
++        }
+         self.retire_shader_fields(scene);
+ 
+         let gamma_params = GammaParams {
+@@ -2501,10 +2520,11 @@
+                     blurred_size,
+                     wgpu::TextureUsages::RENDER_ATTACHMENT,
+                 );
++                // a replay copies its capture in here in place of the blur passes
+                 let blurred = create_texture(
+                     "backdrop_blurred",
+                     blurred_size,
+-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
++                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                 );
+                 let view = |texture: &wgpu::Texture| {
+                     texture.create_view(&wgpu::TextureViewDescriptor::default())
+@@ -2516,6 +2536,7 @@
+                     backdrop_view: view(&backdrop),
+                     horizontal_view: view(&horizontal),
+                     blurred_view: view(&blurred),
++                    blurred,
+                     backdrop,
+                 }
+             }
+@@ -2554,8 +2575,12 @@
+         }
+         let width = (right - left) as u32;
+         let height = (bottom - top) as u32;
++        if blur.capture != 0 {
++            self.capture_backdrop(encoder, blur.capture, frame_texture, Bounds { origin: Point { x: left as u32, y: top as u32 }, size: Size { width, height } });
++            return;
++        }
+         let mut downsample = 1u32;
+-        while sigma / downsample as f32 > MAX_BACKDROP_TEXEL_SIGMA {
++        while blur.replay == 0 && sigma / downsample as f32 > MAX_BACKDROP_TEXEL_SIGMA {
+             downsample *= 2;
+         }
+         let texel_sigma = sigma / downsample as f32;
+@@ -2595,6 +2620,34 @@
+                 depth_or_array_layers: 1,
+             },
+         );
++        if blur.replay != 0 {
++            let Some(capture) = resources.backdrop_captures.iter().find(|capture| capture.fresh && capture.key == blur.replay) else {
++                return;
++            };
++            let (left, top) = (left as u32, top as u32);
++            let inside = left >= capture.origin.x
++                && top >= capture.origin.y
++                && left + width <= capture.origin.x + capture.texture.width()
++                && top + height <= capture.origin.y + capture.texture.height();
++            if !inside {
++                return;
++            }
++            encoder.copy_texture_to_texture(
++                wgpu::TexelCopyTextureInfo {
++                    texture: &capture.texture,
++                    mip_level: 0,
++                    origin: wgpu::Origin3d { x: left - capture.origin.x, y: top - capture.origin.y, z: 0 },
++                    aspect: wgpu::TextureAspect::All,
++                },
++                wgpu::TexelCopyTextureInfo {
++                    texture: &textures.blurred,
++                    mip_level: 0,
++                    origin: wgpu::Origin3d::ZERO,
++                    aspect: wgpu::TextureAspect::All,
++                },
++                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
++            );
++        }
+ 
+         let horizontal = BackdropBlurPassParams {
+             direction: [1., 0.],
+@@ -2699,11 +2752,64 @@
+         let pipelines = &resources.pipelines;
+         let globals = &resources.globals_bind_group;
+         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+-        Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, &pipelines.backdrop_blur, globals, &horizontal_group, None);
+-        Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, &pipelines.backdrop_blur, globals, &vertical_group, None);
++        if blur.replay == 0 {
++            Self::draw_backdrop_pass(encoder, &textures.horizontal_view, clear, &pipelines.backdrop_blur, globals, &horizontal_group, None);
++            Self::draw_backdrop_pass(encoder, &textures.blurred_view, clear, &pipelines.backdrop_blur, globals, &vertical_group, None);
++        }
+         Self::draw_backdrop_pass(encoder, frame_view, wgpu::LoadOp::Load, &pipelines.backdrop_composite, globals, &composite_group, None);
+     }
+ 
++    /// copies `region` of the frame into the capture kept for `key`, sized to the region.
++    fn capture_backdrop(&mut self, encoder: &mut wgpu::CommandEncoder, key: u32, frame_texture: &wgpu::Texture, region: Bounds<u32>) {
++        let format = self.target_format;
++        let resources = &mut self.resources;
++        let fits = |capture: &BackdropCapture| capture.texture.width() == region.size.width && capture.texture.height() == region.size.height;
++        let index = match resources.backdrop_captures.iter().position(|capture| capture.key == key) {
++            Some(index) if fits(&resources.backdrop_captures[index]) => index,
++            found => {
++                let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
++                    label: Some("backdrop_capture"),
++                    size: wgpu::Extent3d { width: region.size.width, height: region.size.height, depth_or_array_layers: 1 },
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
++                    view_formats: &[],
++                });
++                let capture = BackdropCapture { key, fresh: true, origin: region.origin, texture };
++                match found {
++                    Some(index) => {
++                        resources.backdrop_captures[index] = capture;
++                        index
++                    }
++                    None => {
++                        resources.backdrop_captures.push(capture);
++                        resources.backdrop_captures.len() - 1
++                    }
++                }
++            }
++        };
++        let capture = &mut resources.backdrop_captures[index];
++        capture.origin = region.origin;
++        capture.fresh = true;
++        encoder.copy_texture_to_texture(
++            wgpu::TexelCopyTextureInfo {
++                texture: frame_texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d { x: region.origin.x, y: region.origin.y, z: 0 },
++                aspect: wgpu::TextureAspect::All,
++            },
++            wgpu::TexelCopyTextureInfo {
++                texture: &capture.texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d::ZERO,
++                aspect: wgpu::TextureAspect::All,
++            },
++            wgpu::Extent3d { width: region.size.width, height: region.size.height, depth_or_array_layers: 1 },
++        );
++    }
++
+     fn draw_backdrop_pass(
+         encoder: &mut wgpu::CommandEncoder,
+         target: &wgpu::TextureView,
+diff -ruN a/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs b/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
+--- a/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
++++ b/crates/gpui_windows/src/directx_renderer/backdrop_blur.rs
+@@ -235,9 +235,21 @@
+     pipeline: Option<BackdropBlurPipeline>,
+     /// Least recently used first.
+     textures: Vec<BackdropTextures>,
++    /// copies taken by backdrop captures, for the replays later in the frame.
++    captures: Vec<BackdropCapture>,
+     idle_frames: u32,
+ }
+ 
++/// what a backdrop capture copied out of the frame: `texture` holds the frame's pixels from
++/// `origin`, as large as the texture.
++struct BackdropCapture {
++    key: u32,
++    /// taken this frame: a replay never shows an older frame's copy.
++    fresh: bool,
++    origin: (u32, u32),
++    texture: BackdropTexture,
++}
++
+ impl BackdropBlurs {
+     pub(super) fn new(device: &ID3D11Device) -> Self {
+         let pipeline = match BackdropBlurPipeline::new(device) {
+@@ -249,7 +261,7 @@
+                 None
+             }
+         };
+-        Self { pipeline, textures: Vec::new(), idle_frames: 0 }
++        Self { pipeline, textures: Vec::new(), captures: Vec::new(), idle_frames: 0 }
+     }
+ 
+     pub(super) fn available(&self) -> bool {
+@@ -263,6 +275,9 @@
+     /// Counts a drawn frame against the scratch textures, releasing them once enough frames
+     /// have gone by without a blur. The pipeline is kept: it holds no window-sized memory.
+     pub(super) fn note_frame(&mut self, frame_had_blurs: bool) {
++        for capture in &mut self.captures {
++            capture.fresh = false;
++        }
+         if frame_had_blurs {
+             self.idle_frames = 0;
+             return;
+@@ -273,11 +288,13 @@
+         self.idle_frames = self.idle_frames.saturating_add(1);
+         if self.idle_frames >= BACKDROP_BLUR_IDLE_FRAMES {
+             self.textures.clear();
++            self.captures.clear();
+         }
+     }
+ 
+     pub(super) fn release_textures(&mut self) {
+         self.textures.clear();
++        self.captures.clear();
+     }
+ 
+     /// A scratch set for a `width` × `height` region, created on demand; it becomes the most
+@@ -335,9 +352,24 @@
+         }
+         let width = right - left;
+         let height = bottom - top;
++        if blur.capture != 0 {
++            return self.capture_backdrop(blur.capture, D3D11_BOX { left, top, front: 0, right, bottom, back: 1 });
++        }
++        let replayed = if blur.replay == 0 {
++            None
++        } else {
++            let Some(capture) = self.backdrop_blurs.captures.iter().find(|capture| capture.fresh && capture.key == blur.replay) else {
++                return Ok(());
++            };
++            let (x, y) = capture.origin;
++            if left < x || top < y || right > x + capture.texture.width || bottom > y + capture.texture.height {
++                return Ok(());
++            }
++            Some((capture.texture.texture.clone(), D3D11_BOX { left: left - x, top: top - y, front: 0, right: right - x, bottom: bottom - y, back: 1 }))
++        };
+         // A wide gaussian has nothing left at the sampling rate of a downsampled texture, so
+         // wide blurs keep every Nth texel and the composite upsamples them bilinearly.
+-        let downsample = ((sigma / 8.) as u32).clamp(1, 4);
++        let downsample = if replayed.is_some() { 1 } else { ((sigma / 8.) as u32).clamp(1, 4) };
+         let blurred_width = width.div_ceil(downsample);
+         let blurred_height = height.div_ceil(downsample);
+ 
+@@ -391,20 +423,23 @@
+         }
+ 
+         let result = (|| {
+-            params.center_weight = center_weight;
+-            params.tap_pair_count = tap_pair_count;
+-            params.source_size = [textures.source.width as f32, textures.source.height as f32];
+-            params.source_extent = [width as f32, height as f32];
+-            params.direction = [1., 0.];
+-            params.scale = [downsample as f32, 1.];
+-            pipeline.draw_pass(device_context, &textures.horizontal, (blurred_width, height), &textures.source, &params)?;
+-
+-            params.source_size = [textures.horizontal.width as f32, textures.horizontal.height as f32];
+-            params.source_extent = [blurred_width as f32, height as f32];
+-            params.direction = [0., 1.];
+-            params.scale = [1., downsample as f32];
+-            pipeline.draw_pass(device_context, &textures.blurred, (blurred_width, blurred_height), &textures.horizontal, &params)?;
+-
++            if let Some((capture, region)) = &replayed {
++                unsafe { device_context.CopySubresourceRegion(&textures.blurred.texture, 0, 0, 0, 0, capture, 0, Some(region)) };
++            } else {
++                params.center_weight = center_weight;
++                params.tap_pair_count = tap_pair_count;
++                params.source_size = [textures.source.width as f32, textures.source.height as f32];
++                params.source_extent = [width as f32, height as f32];
++                params.direction = [1., 0.];
++                params.scale = [downsample as f32, 1.];
++                pipeline.draw_pass(device_context, &textures.horizontal, (blurred_width, height), &textures.source, &params)?;
++
++                params.source_size = [textures.horizontal.width as f32, textures.horizontal.height as f32];
++                params.source_extent = [blurred_width as f32, height as f32];
++                params.direction = [0., 1.];
++                params.scale = [1., downsample as f32];
++                pipeline.draw_pass(device_context, &textures.blurred, (blurred_width, blurred_height), &textures.horizontal, &params)?;
++            }
+             params.source_size = [textures.blurred.width as f32, textures.blurred.height as f32];
+             params.source_extent = [blurred_width as f32, blurred_height as f32];
+             params.scale = [downsample as f32; 2];
+@@ -437,4 +472,42 @@
+         }
+         result
+     }
++
++    /// copies `region` of the frame into the capture kept for `key`, sized to the region.
++    fn capture_backdrop(&mut self, key: u32, region: D3D11_BOX) -> Result<()> {
++        let (width, height) = (region.right - region.left, region.bottom - region.top);
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let (render_target, render_target_view) = self.current_target(resources)?;
++        if !self.backdrop_blurs.available() {
++            return Ok(());
++        }
++        let captures = &mut self.backdrop_blurs.captures;
++        let index = match captures.iter().position(|capture| capture.key == key) {
++            Some(index) if captures[index].texture.width == width && captures[index].texture.height == height => index,
++            found => {
++                let capture = BackdropCapture { key, fresh: false, origin: (0, 0), texture: BackdropTexture::new(&devices.device, width, height)? };
++                match found {
++                    Some(index) => {
++                        captures[index] = capture;
++                        index
++                    }
++                    None => {
++                        captures.push(capture);
++                        captures.len() - 1
++                    }
++                }
++            }
++        };
++        let capture = &mut captures[index];
++        capture.origin = (region.left, region.top);
++        capture.fresh = true;
++        let device_context = &devices.device_context;
++        unsafe {
++            device_context.OMSetRenderTargets(None, None);
++            device_context.CopySubresourceRegion(&capture.texture.texture, 0, 0, 0, 0, &render_target, 0, Some(&region));
++            device_context.OMSetRenderTargets(Some(slice::from_ref(&render_target_view)), None);
++        }
++        Ok(())
++    }
+ }

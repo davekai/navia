@@ -5,7 +5,7 @@ use crate::ui::FullTextTip;
 use crate::i18n::{tr, trf};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, div, px, relative};
 
 use crate::model::{MixInfo, TopRange, TopRows};
 use crate::pages::{Block, CardItem, PageMetrics, RowVariant};
@@ -13,6 +13,7 @@ use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::ui_controls::segmented_glass;
 use crate::view_cards::{ArtShape, songs_and_length};
+use crate::song_links::{LinkPiece, LinkTarget, names_pieces, pieces_text};
 
 fn top_range_label(range: TopRange) -> &'static str {
     match range {
@@ -26,11 +27,6 @@ pub fn mix_title(mix: &MixInfo) -> SharedString {
     trf("{name} Mix", &[("name", &mix.name)]).into()
 }
 
-/// The artists a mix holds: "A, B, C and more".
-pub fn mix_artists_line(mix: &MixInfo) -> SharedString {
-    let names = mix.artists.iter().take(3).map(|a| a.as_ref()).collect::<Vec<_>>().join(", ");
-    if mix.artists.len() > 3 { trf("{names} and more", &[("names", &names)]).into() } else { names.into() }
-}
 
 /// The art key for a mix's cover, a grid of its albums (`art::make_album_grid`).
 pub fn mix_art_key(mix: &MixInfo) -> SharedString {
@@ -38,6 +34,11 @@ pub fn mix_art_key(mix: &MixInfo) -> SharedString {
 }
 
 impl Shell {
+    /// the artists a mix holds, "A, B, C and more", each one the library knows a link to its page.
+    pub fn mix_artist_pieces(&self, mix: &MixInfo) -> Vec<LinkPiece> {
+        names_pieces(&mix.artists, "{names}", tr("{names} and more"), |name| (name.clone(), self.artist_named(name).map(|a| LinkTarget::Artist(a.id.clone()))))
+    }
+
     pub fn build_for_you(&mut self, m: PageMetrics, layout: &Layout) -> Vec<Block> {
         let page = self.library.as_ref().map(|l| l.for_you()).unwrap_or_default();
         self.for_you = page.clone();
@@ -98,7 +99,7 @@ impl Shell {
                 div()
                     .flex()
                     .px(t.s(m.gutter))
-                    .child(segmented_glass(&t, "top-range", current, &options, cx, |this, next, cx| {
+                    .child(segmented_glass(&t, "top-range", current, &options, true, cx, |this, next, cx| {
                         this.top_range = Some(next);
                         this.invalidate_page();
                         cx.notify();
@@ -181,9 +182,9 @@ impl Shell {
             .flex_col()
             .flex_1()
             .min_w(px(0.0))
-            .child(div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(FontWeight::BOLD).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("mix-title").child(mix_title(mix)).full_text_tip(&t, mix_title(mix)))
+            .child(div().text_size(t.text(m.title)).text_color(t.t_em()).font_weight(TITLE_WEIGHT).line_height(relative(1.1)).line_clamp(3).text_ellipsis().id("mix-title").child(mix_title(mix)).full_text_tip(&t, mix_title(mix)))
             .child(div().mt(t.s(HEAD_META_GAP)).child(meta))
-            .child(self.header_more_text("mix-artists", crate::view_about::AboutText { title: mix_title(mix), subtitle: Some(tr("Mix").into()), art: Some(mix_art_key(mix)), text: mix_artists_line(mix) }, cx));
+            .child(self.header_more_text("mix-artists", crate::view_about::AboutText { title: mix_title(mix), subtitle: Some(tr("Mix").into()), art: Some(mix_art_key(mix)), text: pieces_text(&self.mix_artist_pieces(mix)) }, cx));
         let main = f32::from(layout.main_width) / t.token_scale();
         let mut head = div().flex().gap(t.s(25.0)).px(t.s(m.gutter)).w(layout.main_width).items_center();
         head = if main <= 620.0 { head.flex_col().items_start() } else { head.flex_row() };

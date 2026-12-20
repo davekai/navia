@@ -42,6 +42,8 @@ pub enum ScriptAction {
     /// as the desktop setting would.
     Reduce(bool),
     LowPower(String),
+    /// a thermal level (`0` to `4`, 2 is heavy) standing in for the system's, or `system`.
+    Thermal(String),
     /// `core=pause`, `core=seek+90`; see `Shell::core_script`.
     Core(String),
     Back,
@@ -84,6 +86,7 @@ pub fn parse_script(text: &str) -> Vec<(u64, ScriptAction)> {
             "hidden" => ScriptAction::Hidden(value != "0"),
             "reduce" => ScriptAction::Reduce(value != "0"),
             "lowpower" => ScriptAction::LowPower(value.to_string()),
+            "thermal" => ScriptAction::Thermal(value.to_string()),
             "core" => ScriptAction::Core(value.to_string()),
             "maximize" => ScriptAction::Maximize,
             "fullscreen" => ScriptAction::Fullscreen,
@@ -94,6 +97,7 @@ pub fn parse_script(text: &str) -> Vec<(u64, ScriptAction)> {
             "account" => ScriptAction::Toggle("account"),
             "update" => ScriptAction::Toggle("update"),
             "update-later" => ScriptAction::Toggle("update-later"),
+            "mini" => ScriptAction::Toggle("mini"),
             "roundup" => ScriptAction::Toggle("roundup"),
             "roundup-next" => ScriptAction::Toggle("roundup-next"),
             "roundup-pause" => ScriptAction::Toggle("roundup-pause"),

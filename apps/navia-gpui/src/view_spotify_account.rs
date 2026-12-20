@@ -16,21 +16,23 @@ use crate::pages::Block;
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::ui::icon;
-use crate::ui_controls::{DialogButton, dialog_button, switch};
+use crate::ui_controls::{DialogButton, dialog_button};
 use crate::view_menu::{MenuRow, Submenu};
 use crate::view_playlist_import::{ImportMode, service_mark};
-use crate::view_settings::{SettingRow, needs, settings_card};
+use crate::view_settings::{SettingRow, settings_card};
 
-pub const AUTOPLAY_NAVIA_SPOTIFY_HINT: &str = n_("Picks from the server's suggestions, your plays and favorites, Spotify, and Deezer and ListenBrainz when they're on.");
-const LAST_FM_LEAD: &str = n_("Similar songs from Last.fm aren't free anymore. Connect Spotify to keep Autoplay, radios and mixes as good as before.");
+/// the Connect Spotify question over Home. `shown` stands in for the sign-in's state in check runs.
+#[derive(Default)]
+pub struct SpotifyAsk {
+    pub shown: Option<SpotifySignIn>,
+}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// where the question is asked: the sign-in card, or a dialog over Home.
+#[derive(Clone, Copy)]
 enum AskHost {
     Card,
     Dialog,
 }
-
-const RECOMMEND_HINT: &str = n_("Adds Spotify's song radio to Autoplay, Song Radio and your mixes. Sends song names to Spotify from this computer.");
 
 pub fn signed_out_text() -> &'static str {
     tr("Spotify signed you out. Connect again.")
@@ -62,7 +64,7 @@ impl AccountPlaylist {
 
     pub fn whose(&self) -> String {
         match self.kind {
-            Kind::Liked => [self.count.map(|n| trn("{count} Song", "{count} Songs", n as usize)), Some(tr("Merges with your favorites").to_string())].into_iter().flatten().collect::<Vec<_>>().join(" • "),
+            Kind::Liked => [self.count.map(|n| crate::view_cards::song_count(n as u32).to_string()), Some(tr("Merges with your favorites").to_string())].into_iter().flatten().collect::<Vec<_>>().join(" • "),
             Kind::Collaborative => format!("{} • {}", self.owner, tr("Collaborative")),
             Kind::Followed => self.owner.clone(),
             Kind::Own => String::new(),
@@ -142,7 +144,7 @@ fn library_error_text(e: &LibraryError) -> String {
     }
 }
 
-fn sync_error_text(e: &SyncError) -> String {
+pub(crate) fn sync_error_text(e: &SyncError) -> String {
     match e {
         SyncError::Spotify(e) => library_error_text(e),
         SyncError::Partial => tr("Spotify sent only part of the playlist. Try again later.").to_string(),
@@ -208,10 +210,6 @@ impl Shell {
 
     fn spotify_busy_until(&self) -> Option<i64> {
         self.core.as_ref().and_then(|c| c.lib.with_spotify(|s| s.busy_until()))
-    }
-
-    pub fn recommends_with_spotify(&self) -> bool {
-        self.spotify_connected() && self.core.as_ref().is_some_and(|c| c.lib.spotify_recommendations())
     }
 
     pub fn spotify_connect(&mut self, cx: &mut Context<Self>) {
@@ -443,76 +441,93 @@ impl Shell {
         self.invalidate_page();
     }
 
-    /// the first-run step shows once per account, `key` being its `account_key`.
+    /// the question shows once per account, `key` being its `account_key`.
     pub fn asks_spotify_account(&self, key: &str, connected: bool) -> bool {
-        !connected && !self.prefs.spotify_step_asked.contains(key)
+        !connected && !self.prefs.spotify_asked.contains(key)
+    }
+
+    fn note_spotify_asked(&mut self) {
+        if let Some(key) = self.spotify_step_key()
+            && self.prefs.spotify_asked.insert(key)
+        {
+            self.prefs.save();
+        }
     }
 
     pub(crate) fn spotify_step_key(&self) -> Option<String> {
-        self.core.as_ref().map(|c| crate::account::account_key(c.lib.server_url(), c.lib.username()))
+        self.core.as_ref().map(|c| c.lib.data_key().to_string())
     }
 
-    fn answer_spotify_step(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.spotify_step_key() {
-            self.prefs.spotify_step_asked.insert(key);
-            self.prefs.save();
-        }
+    pub(crate) fn answer_spotify_step(&mut self, cx: &mut Context<Self>) {
+        self.note_spotify_asked();
         if let Some(core) = self.core.as_ref() {
             core.lib.cancel_spotify_sign_in();
         }
         self.connect = None;
-        self.spotify_ask_open = false;
+        self.spotify_ask = None;
         self.controls.text = None;
         cx.notify();
     }
 
+    /// opens the question over Home once nothing else is there, for people who were signed in already and never see the
+    /// sign-in step. an account with Spotify connected has nothing left to be asked. Autoplay takes its suggestions only
+    /// while recommendations are on, so it isn't asked before.
     fn consider_spotify_ask(&mut self) {
-        if !self.spotify_ask_open && self.connect.is_none() && self.core.is_some() && self.library_state == crate::shell::LibraryState::Ready && self.spotify_step_key().is_some_and(|key| self.asks_spotify_account(&key, self.spotify_connected())) {
-            self.spotify_ask_open = true;
+        if self.spotify_connected() {
+            self.note_spotify_asked();
         }
-    }
-
-    pub fn render_spotify_step(&mut self, layout: &Layout, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
-        let parts = self.spotify_ask_parts(AskHost::Card, layout, cx);
-        div().flex().flex_col().gap(t.s(CONNECT_GAP)).children(parts)
+        let free = self.connect.is_none() && self.route == crate::pages::Route::Home && self.library_state == crate::shell::LibraryState::Ready && !self.expanded && !self.dialog_open();
+        if self.spotify_ask.is_some() || !free || self.is_offline() || self.private_mode || self.deezer.choice != Some(true) {
+            return;
+        }
+        if self.spotify_step_key().is_some_and(|key| self.asks_spotify_account(&key, self.spotify_connected())) {
+            self.spotify_ask = Some(SpotifyAsk::default());
+        }
     }
 
     pub fn render_spotify_ask(&mut self, layout: &Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.consider_spotify_ask();
-        if !self.spotify_ask_open {
+        if self.spotify_ask.is_none() || self.connect.is_some() {
             return None;
         }
         let t = self.theme;
-        let title = if self.spotify_sign_in_shown() == SpotifySignIn::SignedIn { tr("Spotify is connected") } else { tr("Have a Spotify account?") };
-        let parts = self.spotify_ask_parts(AskHost::Dialog, layout, cx);
-        Some(
-            crate::ui::dialog_scrim(&t, "spotify-ask-scrim")
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.answer_spotify_step(cx)))
-                .child(crate::ui::dialog_panel(&t, "spotify-ask").child(crate::ui::dialog_title(&t, title)).children(parts))
-                .into_any_element(),
-        )
+        let title = if self.spotify_sign_in_shown() == SpotifySignIn::SignedIn { tr("Spotify is connected") } else { tr("Connect Spotify?") };
+        let parts = self.spotify_step_parts(AskHost::Dialog, layout, cx);
+        let scrim = crate::ui::dialog_scrim(&t, "spotify-ask-scrim").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.answer_spotify_step(cx)));
+        Some(scrim.child(crate::ui::dialog_panel(&t, "spotify-ask").child(crate::ui::dialog_title(&t, title)).children(parts)).into_any_element())
+    }
+
+    pub fn render_spotify_step(&mut self, layout: &Layout, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let parts = self.spotify_step_parts(AskHost::Card, layout, cx);
+        div().flex().flex_col().gap(t.s(CONNECT_GAP)).children(parts)
+    }
+
+    /// a check run's stand-in state, in the step or the dialog.
+    fn spotify_shown(&self) -> Option<SpotifySignIn> {
+        self.connect.as_ref().and_then(|c| c.sign_in_shown.clone()).or_else(|| self.spotify_ask.as_ref()?.shown.clone())
     }
 
     fn spotify_sign_in_shown(&self) -> SpotifySignIn {
-        let shown = self.connect.as_ref().and_then(|c| c.sign_in_shown.clone()).or_else(|| self.spotify_ask_shown.clone());
-        shown.or_else(|| self.core.as_ref().map(|c| c.lib.spotify_sign_in_state())).unwrap_or(SpotifySignIn::SignedOut)
+        self.spotify_shown().or_else(|| self.core.as_ref().map(|c| c.lib.spotify_sign_in_state())).unwrap_or(SpotifySignIn::SignedOut)
     }
 
-    fn spotify_ask_parts(&mut self, host: AskHost, layout: &Layout, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn spotify_step_parts(&mut self, host: AskHost, layout: &Layout, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme;
-        let card = host == AskHost::Card;
-        let shown = self.connect.as_ref().and_then(|c| c.sign_in_shown.clone()).or_else(|| self.spotify_ask_shown.clone());
+        let shown = self.spotify_shown();
         let lib = self.core.as_ref().map(|c| c.lib.clone());
         let state = self.spotify_sign_in_shown();
+        // the dialog has its own title.
         let heading = |this: &Self, title: &'static str, lead: &'static str| -> AnyElement {
-            if card { this.connect_heading(tr(title).into(), tr(lead).into()).into_any_element() } else { crate::ui::dialog_text(&t, tr(lead)).into_any_element() }
+            match host {
+                AskHost::Card => this.connect_heading(tr(title).into(), tr(lead).into()).into_any_element(),
+                AskHost::Dialog => crate::ui::dialog_text(&t, tr(lead)).into_any_element(),
+            }
         };
         let actions = |buttons: Vec<gpui::Stateful<gpui::Div>>| -> AnyElement {
-            if card {
-                div().flex().flex_row().gap(t.s(DIALOG_ACTIONS_GAP)).mt(t.s(DIALOG_ACTIONS_TOP)).children(buttons.into_iter().map(|b| b.flex_1())).into_any_element()
-            } else {
-                crate::ui::dialog_actions(&t).children(buttons).into_any_element()
+            match host {
+                AskHost::Card => div().flex().flex_row().gap(t.s(DIALOG_ACTIONS_GAP)).mt(t.s(DIALOG_ACTIONS_TOP)).children(buttons.into_iter().map(|b| b.flex_1())).into_any_element(),
+                AskHost::Dialog => crate::ui::dialog_actions(&t).children(buttons).into_any_element(),
             }
         };
         let mut parts = Vec::new();
@@ -537,14 +552,19 @@ impl Shell {
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().font_weight(gpui::FontWeight::MEDIUM).text_color(t.t_em()).child(name))
+                        .child(div().font_weight(EMPHASIS_WEIGHT).text_color(t.t_em()).child(name))
                         .when(account.is_some(), |d| d.child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(tr("Spotify account")))),
                 )
-                .child(icon(&t, "check-circle-fill", 20.0, gpui::rgb(crate::theme::SPOTIFY_FILL)));
+                .child(icon(&t, "check-circle-fill", SPOTIFY_CONNECTED_GLYPH, gpui::rgb(crate::theme::SPOTIFY_FILL)));
             let next = crate::ui_controls::primary_action(&t, "spotify-step-continue", true).child(tr("Continue")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.answer_spotify_step(cx)));
-            parts.push(heading(self, n_("Spotify is connected"), n_("Autoplay, radios and mixes now get suggestions from Spotify too.")));
+            // with recommendations off, Autoplay doesn't ask Spotify.
+            let feeds_autoplay = self.deezer.choice == Some(true);
+            let playlists = n_("Bring over your playlists any time from Settings > Spotify.");
+            parts.push(heading(self, n_("Spotify is connected"), if feeds_autoplay { n_("Autoplay now uses Spotify's own suggestions.") } else { playlists }));
             parts.push(row.into_any_element());
-            parts.push(crate::ui::dialog_note(&t, tr("Bring over your playlists any time from Settings > Spotify.")).into_any_element());
+            if feeds_autoplay {
+                parts.push(crate::ui::dialog_note(&t, tr(playlists)).into_any_element());
+            }
             parts.push(actions(vec![next]));
             return parts;
         }
@@ -560,23 +580,14 @@ impl Shell {
         }));
         let label = if waiting { tr("Waiting for Spotify…") } else { tr("Connect Spotify") };
         let connect = service_button(&t, "spotify-step-connect", !waiting && !busy, label.into(), waiting).when(!waiting && !busy, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.spotify_connect(cx))));
-        let lead = if card { n_("Connect it and Navia gets to know your taste better.") } else { LAST_FM_LEAD };
-        parts.push(heading(self, n_("Have a Spotify account?"), lead));
-        parts.push(
-            self.connect_facts(&[
-                ("sparkle-regular", n_("Better Autoplay, radios, mixes and Recommended.")),
-                ("playlist-regular", n_("Your playlists, private ones too, ready to import.")),
-                ("magnifying-glass-regular", n_("Public playlists in Search.")),
-            ])
-            .into_any_element(),
-        );
+        parts.push(heading(self, n_("Connect Spotify?"), n_("Connect your account for better Autoplay recommendations, and sync your private and Spotify-generated playlists if you'd like.")));
         if waiting {
             parts.push(self.connect_fact("globe-hemisphere-west-regular", tr("Finish signing in in your browser…").into()).px(t.s(STATUS_PAD_X)).into_any_element());
         }
         if let Some(text) = problem {
             parts.push(self.connect_status(crate::view_connect::StatusKind::Bad, text.into(), None));
         }
-        parts.push(crate::ui::dialog_note(&t, tr("Sends song names to Spotify from this computer. You sign in on Spotify’s own page. Change it any time in Settings > Spotify.")).into_any_element());
+        parts.push(crate::ui::dialog_note(&t, tr("Sends your queue data to Spotify to generate suggestions.")).into_any_element());
         parts.push(actions(vec![not_now, connect]));
         parts
     }
@@ -601,7 +612,8 @@ impl Shell {
                 let show = crate::view_album::text_button_on(&t, "spotify-show", None, tr("Show Playlists"), true, t.t1().into()).stop(&t).on_click(cx.listener(|this, _, _, cx| this.open_import(cx)));
                 let disconnect = crate::view_album::text_button_on(&t, "spotify-disconnect", None, tr("Disconnect"), true, t.t1().into()).stop(&t).on_click(cx.listener(|this, _, _, cx| this.spotify_ask_disconnect(cx)));
                 let busy = self.spotify_busy_until().map(busy_text);
-                let hint = busy.clone().unwrap_or_else(|| tr("Connected. Used for your playlists, private ones too, Liked Songs and two-way sync.").to_string());
+                let used = if self.deezer.choice == Some(true) { tr("Connected. Used for Autoplay, your playlists, private ones too, Liked Songs and two-way sync.") } else { tr("Connected. Used for your playlists, private ones too, Liked Songs and two-way sync.") };
+                let hint = busy.clone().unwrap_or_else(|| used.to_string());
                 SettingRow::led(&t, name, Some(hint.into()), busy.is_some(), lead, vec![show.into_any_element(), disconnect.into_any_element()]).terms(&[n_("Spotify account")])
             }
             SpotifySignIn::SignedOut | SpotifySignIn::Failed(_) => {
@@ -611,18 +623,7 @@ impl Shell {
                 SettingRow::led(&t, tr("Spotify account"), Some(hint.into()), problem.is_some(), vec![service_mark(&t, Service::Spotify).into_any_element()], vec![connect.into_any_element()])
             }
         };
-        let connected = self.spotify_connected();
-        let on = lib.spotify_recommendations();
-        let recommend = SettingRow::gated(&t, tr("Use for recommendations"), Some(tr(RECOMMEND_HINT).into()), needs(connected, tr("Connect Spotify first.")), |enabled| {
-            switch(&t, "spotify-recommend", enabled && on, enabled, cx, move |this, cx| {
-                if let Some(core) = this.core.as_ref() {
-                    let _ = core.lib.set_spotify_recommendations(!on);
-                }
-                cx.notify();
-            })
-            .into_any_element()
-        });
-        settings_card(&t, &self.settings_words(), tr("Spotify"), vec![account, recommend])
+        settings_card(&t, &self.settings_words(), tr("Spotify"), vec![account])
     }
 
     pub fn spotify_ask_disconnect(&mut self, cx: &mut Context<Self>) {
@@ -664,7 +665,6 @@ impl Shell {
             .into_any_element()
     }
 
-
     pub fn render_spotify_offer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme;
         let lib = self.core.as_ref()?.lib.clone();
@@ -694,7 +694,6 @@ impl Shell {
         };
         crate::ui::sheet_head(&t, "import-account-title", art, INFO_ART, Some(service_mark(&t, Service::Spotify).into_any_element()), tr("Your Spotify"), name, sub.map(|s| div().child(s).into_any_element())).into_any_element()
     }
-
 
     pub fn spotify_missing_rows(&self, playlist_id: &str) -> Vec<(usize, navia_core::playlist_import::two_way::BaseEntry)> {
         let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return Vec::new() };
@@ -756,5 +755,5 @@ pub fn not_in_library_row(title: &str, artists: &[String], album: &str, duration
 }
 
 pub fn spotify_link(source_id: &str) -> String {
-    if source_id == navia_core::playlist_import::spotify::LIKED_SONGS { "https://open.spotify.com/collection/tracks".into() } else { format!("https://open.spotify.com/playlist/{source_id}") }
+    navia_core::playlist_import::Service::Spotify.playlist_link(source_id)
 }

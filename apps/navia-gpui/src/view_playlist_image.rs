@@ -64,17 +64,33 @@ impl Shell {
     /// The server has a new cover for this playlist. Drops the decoded copies so they reload. The core has already
     /// stored the new cover id.
     pub fn on_playlist_image_changed(&mut self, id: String, removed: bool, cx: &mut Context<Self>) {
-        self.thumbs.forget(&format!("pl:{id}"));
-        self.forget_playlist_tint(&format!("pl:{id}"));
-        if let Some(library) = self.library.clone() {
-            self.playlists = library.playlists();
-            self.playlists_full = library.playlist_details();
-        }
-        self.invalidate_page();
+        self.show_new_playlist_art(&id);
         if self.take_cover_upload(Some(&id)) {
             cx.notify();
             return;
         }
         self.show_toast(if removed { tr("Removed the image") } else { tr("Updated the cover") }, cx);
+    }
+
+    /// the rename itself was already confirmed, so only a failure is told.
+    pub fn on_playlist_cover_redrawn(&mut self, id: String, result: Result<(), String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => {
+                self.show_new_playlist_art(&id);
+                cx.notify();
+            }
+            Err(message) => self.show_toast(message, cx),
+        }
+    }
+
+    fn show_new_playlist_art(&mut self, id: &str) {
+        let key = self.playlist_art_key(id);
+        self.thumbs.forget(&key);
+        self.forget_playlist_tint(&key);
+        if let Some(library) = self.library.clone() {
+            self.set_playlists(library.playlists());
+            self.playlists_full = library.playlist_details();
+        }
+        self.invalidate_page();
     }
 }

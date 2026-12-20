@@ -1,0 +1,77 @@
+--- a/crates/gpui/src/damage.rs
++++ b/crates/gpui/src/damage.rs
+@@ -22,6 +22,13 @@
+ /// past this share of the target (in tenths), one whole pass costs less than the scissored ones.
+ const PARTIAL_LIMIT_TENTHS: i64 = 9;
+ 
++/// past this many rectangles, sweeps merge neighbors before the pairwise merge, whose cost grows
++/// with the cube of the count (a scrolled list changes thousands of primitives).
++const COARSEN_FROM: usize = 32;
++
++/// how many of the rectangles kept last the sweep tries to merge each one into.
++const COARSEN_REACH: usize = 8;
++
+ /// what a backdrop blur needs of a partial repaint: the pass of any rectangle it draws into reads
+ /// all of `reads` (what lies under it and its reach), so that rectangle must hold it whole, and
+ /// when anything in `reads` changes, what it draws (`writes`) changes too.
+@@ -248,7 +255,7 @@
+ /// drops rectangles inside others, merges those whose box costs little more, and the cheapest
+ /// pairs past [`MAX_DAMAGE_RECTS`]. returns whether anything changed.
+ fn tidy(rects: &mut Vec<DamageRect>) -> bool {
+-    let mut changed = false;
++    let mut changed = coarsen(rects);
+     loop {
+         let found = (0..rects.len()).find_map(|a| {
+             (0..rects.len()).find(|&b| b != a && (rects[a].contains(&rects[b]) || (a < b && rects[a].merges_with(&rects[b])))).map(|b| (a, b))
+@@ -265,6 +272,30 @@
+     }
+ }
+ 
++/// merges each rectangle, top to bottom, into one of the last few kept that it overlaps or nearly
++/// touches, until a sweep merges nothing. returns whether anything changed.
++fn coarsen(rects: &mut Vec<DamageRect>) -> bool {
++    let before = rects.len();
++    while rects.len() > COARSEN_FROM {
++        let count = rects.len();
++        rects.sort_unstable();
++        let mut kept: Vec<DamageRect> = Vec::with_capacity(count);
++        for rect in rects.drain(..) {
++            let reach = DamageRect { left: rect.left - MERGE_GAP, top: rect.top - MERGE_GAP, right: rect.right + MERGE_GAP, bottom: rect.bottom + MERGE_GAP };
++            let mut near = kept.iter_mut().rev().take(COARSEN_REACH);
++            match near.find(|k| k.intersects(&reach)) {
++                Some(k) => *k = k.union(rect),
++                None => kept.push(rect),
++            }
++        }
++        *rects = kept;
++        if rects.len() == count {
++            break;
++        }
++    }
++    rects.len() != before
++}
++
+ fn cheapest_pair(rects: &[DamageRect]) -> (usize, usize) {
+     let mut cheapest = (0, 1);
+     let mut cost = i64::MAX;
+@@ -638,6 +669,20 @@
+     }
+ 
+     #[test]
++    fn thousands_of_changed_glyphs_settle_into_a_few_covering_rectangles() {
++        let mut glyphs = Vec::new();
++        for row in 0..40 {
++            for glyph in 0..40 {
++                let (left, top) = (glyph * 9 + glyph % 2, row * 24 + row % 3);
++                glyphs.push(rect(left, top, left + 10, top + 15 + glyph % 3));
++            }
++        }
++        let settled = settle(glyphs.iter().copied(), &[], DamageRect::target(1000, 1000)).unwrap();
++        assert!(settled.len() <= MAX_DAMAGE_RECTS);
++        assert!(glyphs.iter().all(|g| settled.iter().any(|r| r.contains(g))));
++    }
++
++    #[test]
+     fn a_video_inside_a_filter_group_needs_a_whole_repaint() {
+         let mut tracker = DamageTracker::new(1);
+         present(&mut tracker, &[], &[]);

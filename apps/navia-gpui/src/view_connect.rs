@@ -1,11 +1,12 @@
 //! The sign-in screen for first run and Change Server, including the one-time Deezer step. It replaces the whole shell.
 //! Also the confirmation dialogs shared by Settings and Downloads.
 
+use crate::ui::Tipped;
 use crate::i18n::{n_, tr, trf, trn, trnf, tr_dyn};
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, MouseButton, SharedString, div, px, relative};
 use navia_core::connect::{Probe, parse_address, probe};
 
 use crate::account::{self, NO_KEYRING, SavedAccount, SignInPrompt};
@@ -15,7 +16,7 @@ use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::ui::icon;
 use crate::ui_controls::{DialogButton, TextTarget, dialog_button, glass_action, primary_action};
-use crate::view_downloads::format_size;
+use crate::view_downloads::byte_size;
 use crate::view_window_buttons::Side;
 
 /// Which field a problem is about. Its message shows under that field.
@@ -100,6 +101,9 @@ pub enum Confirm {
     /// `removed` downloaded songs leave the device with it.
     DeletePlaylist { id: SharedString, name: SharedString, removed: usize },
     SpotifyDisconnect { two_way: usize },
+    /// loading settings from a file called `name`.
+    /// `own`: saved by this account, so everything in it comes across.
+    ImportSettings { file: std::sync::Arc<navia_core::settings_transfer::SettingsFile>, name: SharedString, own: bool },
 }
 
 fn describe(result: Probe) -> Outcome {
@@ -280,7 +284,8 @@ impl Shell {
                     account::forget_secret(&old.url, &old.user);
                 }
                 let saved = account::write_secret(&url, &user, &password);
-                let opened = CoreLibrary::open(Connection::saved(url, user, password));
+                let signed_in = account::find_data(&url, &user, &password);
+                let opened = CoreLibrary::open(Connection { signed_in, ..Connection::saved(url, user, password) });
                 // Show the Deezer step after a first sign-in if this account hasn't chosen yet.
                 let ask = first && opened.as_ref().is_ok_and(|lib| lib.deezer_recommendations().is_none());
                 let connected = opened.as_ref().is_ok_and(|lib| lib.spotify_sign_in_state() == crate::core_library::spotify_connect::SpotifySignIn::SignedIn);
@@ -293,7 +298,7 @@ impl Shell {
                     Ok(lib) => {
                         let step = if ask {
                             Some(ConnectStep::Deezer)
-                        } else if first && this.asks_spotify_account(&crate::account::account_key(lib.server_url(), lib.username()), connected) {
+                        } else if first && this.asks_spotify_account(lib.data_key(), connected) {
                             Some(ConnectStep::SpotifyAccount)
                         } else {
                             None
@@ -378,7 +383,7 @@ impl Shell {
             .when(kind == StatusKind::Bad, |d| d.bg(crate::theme::danger_fill()))
             .when(kind != StatusKind::Bad, |d| d.bg(gpui::rgba(crate::theme::STATUS_FILL)))
             .child(div().mt(t.s(1.0)).flex_none().child(icon(&t, name, 20.0, color)))
-            .child(div().flex().flex_col().min_w(px(0.0)).child(div().font_weight(FontWeight::MEDIUM).child(title)).when_some(detail, |d, detail| d.child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(detail))))
+            .child(div().flex().flex_col().min_w(px(0.0)).child(div().font_weight(EMPHASIS_WEIGHT).child(title)).when_some(detail, |d, detail| d.child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(detail))))
             .into_any_element()
     }
 
@@ -393,7 +398,7 @@ impl Shell {
             .flex_col()
             .gap(t.s(CONNECT_HEADING_GAP))
             .mb(t.s(CONNECT_HEADING_GAP))
-            .child(div().text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::SEMIBOLD).text_color(t.t_em()).child(title))
+            .child(div().text_size(t.text(TEXT_SECTION)).font_weight(SECTION_WEIGHT).text_color(t.t_em()).child(title))
             .child(div().text_color(t.t2()).line_height(relative(1.4)).child(lead))
     }
 
@@ -404,19 +409,18 @@ impl Shell {
             "waiting" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::Waiting)),
             "failed" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::Failed(navia_core::spotify_connect::ConnectError::TimedOut))),
             "connected" => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::SignedIn)),
+            "ask" | "ask-waiting" | "ask-connected" => {
+                let shown = match which {
+                    "ask-waiting" => SpotifySignIn::Waiting,
+                    "ask-connected" => SpotifySignIn::SignedIn,
+                    _ => SpotifySignIn::SignedOut,
+                };
+                self.spotify_ask = Some(crate::view_spotify_account::SpotifyAsk { shown: Some(shown) });
+                cx.notify();
+                return;
+            }
             _ => (ConnectStep::SpotifyAccount, Some(SpotifySignIn::SignedOut)),
         };
-        if let Some(which) = which.strip_prefix("ask-") {
-            self.spotify_ask_open = true;
-            self.spotify_ask_shown = Some(match which {
-                "waiting" => SpotifySignIn::Waiting,
-                "failed" => SpotifySignIn::Failed(navia_core::spotify_connect::ConnectError::TimedOut),
-                "connected" => SpotifySignIn::SignedIn,
-                _ => SpotifySignIn::SignedOut,
-            });
-            cx.notify();
-            return;
-        }
         if self.connect.is_none() {
             self.show_sign_in(SignInPrompt::default(), cx);
         }
@@ -458,7 +462,6 @@ impl Shell {
         div().flex().flex_row().gap(t.s(STATUS_GAP)).child(div().flex_none().child(icon(&t, glyph, 20.0, t.t2()))).child(div().flex_1().min_w(px(0.0)).child(text))
     }
 
-
     fn render_deezer_step(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let not_now = glass_action(&t, "deezer-not-now").flex_1().child(tr("Not Now")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.connect_deezer_choice(false, cx)));
@@ -467,10 +470,10 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(t.s(CONNECT_GAP))
-            .child(self.connect_heading(tr("Use Deezer and ListenBrainz for recommendations?").into(), tr("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server\u{2019}s, and a Heat column showing each album\u{2019}s most popular songs.").into()))
+            .child(self.connect_heading(tr("Use Spotify and Deezer for recommendations?").into(), tr("Better Autoplay and Artist Radio, with suggestions from Spotify and Deezer, and a Heat column showing each album\u{2019}s most popular songs.").into()))
             .child(self.connect_facts(&[
-                ("paper-plane-tilt-regular", n_("Sends artist and song names to Deezer and ListenBrainz from this computer.")),
-                ("key-regular", n_("No Deezer account needed. Your login is never sent.")),
+                ("paper-plane-tilt-regular", n_("Sends artist and song names to Spotify and Deezer from this computer.")),
+                ("key-regular", n_("No account needed. Your login is never sent.")),
             ]))
             .child(crate::ui::dialog_note(&t, tr("You can change this any time in Settings > Playback.")))
             .child(div().flex().flex_row().gap(t.s(DIALOG_ACTIONS_GAP)).mt(t.s(DIALOG_ACTIONS_TOP)).child(not_now).child(turn_on))
@@ -511,7 +514,7 @@ impl Shell {
                 .when(test_enabled, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.connect_test(cx))))
                 .into_any_element();
             let reveal = crate::ui::field_action(&t, "connect-reveal", true)
-                .tooltip(crate::ui::tip(&t, if reveal_on { tr("Hide password") } else { tr("Show password") }))
+                .tip(&t, if reveal_on { tr("Hide password") } else { tr("Show password") })
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(icon(&t, if reveal_on { "eye-slash-regular" } else { "eye-regular" }, 18.0, crate::ui::ink("connect-reveal").color(gpui::Hsla::from(t.t2()), t.hover_ink())))
@@ -631,7 +634,7 @@ impl Shell {
         let (title, body, action): (SharedString, String, &'static str) = match confirm {
             Confirm::SignOut { host } => (tr("Sign out?").into(), trf("You'll need to sign in to {host} again. Your downloads stay on this device.", &[("host", host)]), tr("Sign Out")),
             Confirm::ClearDownloads { count, total, collections } => {
-                let mut body = trnf("{count} song and {size} will be removed from this device. Nothing changes on the server.", "{count} songs and {size} will be removed from this device. Nothing changes on the server.", *count, &[("size", &format_size(*total))]);
+                let mut body = trnf("{count} song and {size} will be removed from this device. Nothing changes on the server.", "{count} songs and {size} will be removed from this device. Nothing changes on the server.", *count, &[("size", &byte_size(*total, false))]);
                 if *collections > 0 {
                     body.push(' ');
                     body.push_str(&trn("{count} playlist or album stops downloading.", "{count} playlists and albums stop downloading.", *collections));
@@ -639,6 +642,7 @@ impl Shell {
                 (tr("Clear all downloads?").into(), body, tr("Clear All"))
             }
             Confirm::StopDownload { .. } | Confirm::Duplicates { .. } | Confirm::ListenAlong { .. } | Confirm::ListenAlongFriend { .. } | Confirm::SpotifyDisconnect { .. } => return None,
+            Confirm::ImportSettings { file, name, own } => (tr("Replace your settings?").into(), crate::settings_file::import_text(file, name, *own), tr("Import and Restart")),
             Confirm::DeletePlaylist { name, removed, .. } => {
                 let (title, body) = Shell::delete_playlist_text(name, *removed);
                 (title.into(), body, tr("Delete"))
@@ -646,7 +650,7 @@ impl Shell {
             Confirm::DeleteShare { title, .. } => (tr("Delete this link?").into(), trf("The link to \u{201c}{title}\u{201d} stops working for everyone who has it.", &[("title", title)]), tr("Delete")),
             Confirm::ClearSongCache { count, total } => (
                 tr("Clear cached songs?").into(),
-                trnf("{count} song and {size} will be removed from this device. Downloads stay, and the song streams from the server the next time it plays.", "{count} songs and {size} will be removed from this device. Downloads stay, and the songs stream from the server the next time they play.", *count, &[("size", &format_size(*total))]),
+                trnf("{count} song and {size} will be removed from this device. Downloads stay, and the song streams from the server the next time it plays.", "{count} songs and {size} will be removed from this device. Downloads stay, and the songs stream from the server the next time they play.", *count, &[("size", &byte_size(*total, false))]),
                 tr("Clear Cache"),
             ),
             Confirm::ClearCache => (tr("Clear the cache?").into(), tr("Cached songs, artwork and lyrics are removed from this device. Downloads and the library stay, and anything removed comes from the server again when it's needed.").to_string(), tr("Clear Cache")),
@@ -656,6 +660,7 @@ impl Shell {
         let sign_out = matches!(confirm, Confirm::SignOut { .. });
         let delete_share = if let Confirm::DeleteShare { id, .. } = confirm { Some(id.clone()) } else { None };
         let delete_playlist = if let Confirm::DeletePlaylist { id, .. } = confirm { Some(id.clone()) } else { None };
+        let import = if let Confirm::ImportSettings { file, .. } = confirm { Some(file.clone()) } else { None };
         let cancel = dialog_button(&t, "confirm-cancel", DialogButton::Ghost, true)
             .child(tr("Cancel"))
             .stop_top(&t)
@@ -671,6 +676,8 @@ impl Shell {
                     this.delete_share(id, cx);
                 } else if let Some(id) = delete_playlist.clone() {
                     this.delete_playlist(id, cx);
+                } else if let Some(file) = import.clone() {
+                    this.import_settings(file, cx);
                 } else if clear_songs {
                     this.confirm = None;
                     this.clear_song_cache(cx);

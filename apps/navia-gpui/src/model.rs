@@ -8,16 +8,20 @@ use gpui::SharedString;
 pub use navia_core::library::discography::ReleaseSection;
 pub use navia_core::library::top::TopRange;
 
-/// An artist's albums by section, as indexes into `Library::albums`.
-pub type Discography = Vec<(ReleaseSection, Vec<u32>)>;
+/// an artist's albums by section and the Latest Release, as indexes into `Library::albums`.
+#[derive(Clone, Debug, Default)]
+pub struct Discography {
+    pub sections: Vec<(ReleaseSection, Vec<u32>)>,
+    /// every album of every section in one list, newest first.
+    pub newest: Vec<u32>,
+    pub latest: Option<u32>,
+}
 
-/// "More by <album artist>" under an album. The artist and their other albums, newest first, as
-/// indexes, and the discography section "See Discography" opens.
+/// "More by <album artist>" under an album. The artist and their other albums, newest first, as indexes.
 #[derive(Clone, Debug)]
 pub struct MoreBy {
     pub artist: u32,
     pub albums: Vec<u32>,
-    pub section: ReleaseSection,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -36,6 +40,8 @@ pub struct Song {
     pub downloaded: bool,
     pub has_lyrics: bool,
     pub artists: Vec<SharedString>,
+    /// the server's ids of `artists`, in the same order. empty when it names none.
+    pub artist_ids: Vec<SharedString>,
     /// Cover ids of artist photos, in the same order as `artists`. Empty without photos.
     pub artist_art: Vec<SharedString>,
     /// The server flags it explicit (OpenSubsonic `explicitStatus`).
@@ -130,6 +136,8 @@ pub struct PlaylistSummary {
     pub public: bool,
     /// The signed-in user owns it, or the owner is unknown. Admin rights don't count.
     pub mine: bool,
+    /// the server's cover id, empty when it has none. it changes with the image.
+    pub cover: SharedString,
 }
 
 /// Where a playlist is listed, by its owner.
@@ -161,16 +169,6 @@ impl PlaylistSummary {
     }
 }
 
-/// Navidrome compares usernames without regard to case.
-pub fn same_user(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-/// Whether `owner` is `me` for sectioning. An unknown owner counts as yours.
-pub fn owner_is(owner: Option<&str>, me: &str) -> bool {
-    owner.is_none_or(|o| o.is_empty() || same_user(o, me))
-}
-
 /// Who is signed in, so the UI can show edit controls only where they'd work.
 #[derive(Clone, Debug)]
 pub struct Account {
@@ -185,6 +183,8 @@ pub struct Album {
     pub name: SharedString,
     pub artist: SharedString,
     pub artist_id: Option<SharedString>,
+    /// each album artist's name and id, for an album with more than one.
+    pub credits: Vec<(SharedString, SharedString)>,
     pub year: u32,
     pub song_count: u32,
     pub duration_s: u32,
@@ -356,6 +356,18 @@ pub struct RadioStation {
     pub id: SharedString,
     pub name: SharedString,
     pub url: SharedString,
+    pub home_page_url: Option<SharedString>,
+    /// the homepage's host without `www.`.
+    pub home_host: Option<SharedString>,
+    /// the server's cover id for it.
+    pub cover_art: Option<SharedString>,
+}
+
+impl RadioStation {
+    /// the thumb key of its picture: the server's cover, else its homepage's icon.
+    pub fn art(&self) -> Option<SharedString> {
+        (self.cover_art.is_some() || self.home_page_url.is_some()).then(|| format!("{}{}", crate::core_library::STATION_ART, self.id).into())
+    }
 }
 
 /// The Home rows that follow recent taste. Artists and albums are indexes into the library's
@@ -484,12 +496,23 @@ pub trait Library: Send + Sync + 'static {
         let _ = id;
         false
     }
+    /// the field of colors an artist's photo fills its page with. `None` for a placeholder.
+    fn photo_field(&self, id: &str) -> Option<navia_core::artwork::PhotoField> {
+        let bytes = self.album_thumbnail(id, navia_core::artwork::COVER_STEPS[0]).filter(|_| !self.artwork_is_placeholder(id))?;
+        navia_core::artwork::page::photo_field(&image::load_from_memory(&bytes).ok()?.into_rgba8())
+    }
 
     /// the frames of an animated cover; `key` is an album id or `pl:<playlist id>`. `None` for a still cover.
     fn animated_cover(&self, key: &str, px: u32) -> Option<navia_core::artwork::AnimatedArt> {
         let _ = (key, px);
         None
     }
+
+    /// the window was put away: the search and filter indexes go and the database hands back its caches.
+    fn release_hidden(&self) {}
+
+    /// builds the search index ahead of a search, off the caller's thread.
+    fn warm_search(&self) {}
     /// The cover for a playlist, about `px` pixels square.
     fn playlist_cover(&self, id: &str, _px: u32) -> PlaylistCover {
         let details = self.playlist_details();
@@ -585,23 +608,21 @@ pub trait Library: Send + Sync + 'static {
     /// sections. `None` while it's being worked out. Sample data puts everything under Albums.
     fn artist_discography(&self, artist_id: &str) -> Option<Discography> {
         let own = self.artist_albums(artist_id);
-        Some(if own.is_empty() { Vec::new() } else { vec![(ReleaseSection::Albums, own)] })
+        let latest = own.first().copied();
+        Some(Discography { sections: if own.is_empty() { Vec::new() } else { vec![(ReleaseSection::Albums, own.clone())] }, newest: own, latest })
     }
-    /// The artist's best-known songs, with duplicates removed, as indexes into `songs`.
-    fn artist_top_songs(&self, _artist_id: &str) -> Vec<u32> {
-        Vec::new()
+    /// the artist's best-known songs, with duplicates removed, as indexes into `songs`. `None` while they're asked.
+    fn artist_top_songs(&self, _artist_id: &str) -> Option<Vec<u32>> {
+        Some(Vec::new())
     }
+    /// asks for an artist's top songs ahead and keeps them for the day, for an artist about to be opened.
+    fn artist_top_prefetch(&self, _artist_id: &str) {}
     fn essential_songs(&self, artist_id: &str) -> Vec<u32> {
-        self.artist_top_songs(artist_id)
+        self.artist_top_songs(artist_id).unwrap_or_default()
     }
     /// All the artist's songs, when there are no top songs to play.
     fn artist_songs(&self, _artist_id: &str) -> Vec<u32> {
         Vec::new()
-    }
-    /// What's known about an artist's similar songs without asking the server. `None` means the
-    /// server hasn't been asked yet, since the first request can take seconds.
-    fn similar_known(&self, artist_id: &str) -> Option<Vec<u32>> {
-        Some(self.similar_songs(artist_id))
     }
     fn similar_songs(&self, _artist_id: &str) -> Vec<u32> {
         Vec::new()
@@ -624,6 +645,54 @@ pub trait Library: Send + Sync + 'static {
     }
     /// an empty answer (offline, or no match) is asked again each time the album opens, not kept for the session
     fn reask_missing_heat(&self, _album_id: &str) {}
+    /// copyright lines or record labels, empty until the answer lands.
+    fn album_footer(&self, _album_id: &str) -> Vec<SharedString> {
+        Vec::new()
+    }
+    /// Apple Music's art for an artist or album at a size (`navia_core::apple_music::art`), asked for in the background.
+    /// `None` until the answer lands, and when there's none to show.
+    fn apple_art(&self, _ask: &navia_core::apple_music::art::ArtAsk) -> Option<navia_core::apple_music::art::AppleArt> {
+        None
+    }
+    /// what shows for an artist or album, from memory only, for a page's first frame. `None` when nothing is known
+    /// yet.
+    fn apple_art_known(&self, _kind: navia_core::apple_music::art::ArtKind, _id: &str, _motion: bool, _tall: bool) -> Option<navia_core::apple_music::art::KnownArt> {
+        None
+    }
+    /// looks an artist or album up in the background, without images, if nothing is known of it. the page is drawn
+    /// again when it's done.
+    fn apple_art_look_up(&self, _kind: navia_core::apple_music::art::ArtKind, _id: &str) {}
+    fn apple_art_looking_up(&self, _kind: navia_core::apple_music::art::ArtKind, _id: &str) -> bool {
+        false
+    }
+    /// keeps an artist's or album's record ready, without images, behind lookups someone is waiting for.
+    fn apple_art_record_prefetch(&self, _kind: navia_core::apple_music::art::ArtKind, _id: &str) {}
+    /// looks the art up and keeps its stills on disk in the background, behind lookups someone is waiting for.
+    fn apple_art_prefetch(&self, _ask: &navia_core::apple_music::art::ArtAsk) {}
+    /// keeps the records and playlists of the playing song's album and the next one's ready. a newer call replaces the
+    /// ones still waiting.
+    fn apple_art_ready_albums(&self, _playing: &str, _next: Option<&str>) {}
+    /// `ask` has come back empty.
+    fn apple_art_missed(&self, _ask: &navia_core::apple_music::art::ArtAsk) -> bool {
+        false
+    }
+    /// whether Apple has the artist's own picture, from memory only, with its tone once read.
+    fn apple_portrait_known(&self, _id: &str) -> Option<navia_core::apple_music::art::Portrait> {
+        None
+    }
+    /// the artist's own picture filling a square `side` pixels a side, asked for in the background. `None` until it lands.
+    fn apple_portrait(&self, _id: &str, _side: u32) -> Option<navia_core::apple_music::art::Portrait> {
+        None
+    }
+    /// the artist's logo for a page without a banner, asked for in the background. `None` until it lands.
+    fn apple_logo(&self, _id: &str, _side: u32) -> Option<navia_core::apple_music::art::ArtImage> {
+        None
+    }
+    /// a motion video's kept file, or the download that keeps it, started when there's neither. ask when it starts
+    /// playing, so only the variant played is kept. `None` until the download has begun.
+    fn apple_motion_file(&self, _video: &navia_core::apple_music::art::MotionVideo) -> Option<navia_core::apple_music::motion::MotionFile> {
+        None
+    }
     /// empty until the answer lands.
     fn upcoming_for_artist(&self, _artist_id: &str) -> Vec<Upcoming> {
         Vec::new()
@@ -690,7 +759,7 @@ pub trait Library: Send + Sync + 'static {
             .iter()
             .copied()
             .take(navia_core::library::essentials::LOOK_AT)
-            .filter(|i| self.artist_top_songs(&artists[*i as usize].id).len() >= navia_core::library::essentials::ESSENTIALS_MIN)
+            .filter(|i| self.artist_top_songs(&artists[*i as usize].id).unwrap_or_default().len() >= navia_core::library::essentials::ESSENTIALS_MIN)
             .take(navia_core::library::essentials::ESSENTIALS)
             .collect();
         HomeTaste { albums: (0..albums.len() as u32).filter(|i| albums[*i as usize].plays > 0).collect(), artists: played_artists, world_of, stations, essentials, ..Default::default() }

@@ -2,6 +2,7 @@
 //! bar. In priority order it shows a lost AirPlay receiver, listen-along status, listeners on the host, a listener who
 //! stopped, and the offer to continue another device's queue.
 
+use crate::ui::Tipped;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Hsla, SharedString, div, px};
 
@@ -119,7 +120,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .rounded_full()
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(BUTTON_WEIGHT)
                     .child(hover_track(end_key))
                     .text_color(e.color(rest, hover))
                     .child(text)
@@ -145,7 +146,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .rounded_full()
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(BUTTON_WEIGHT)
                         .child(hover_track(k))
                         .text_color(e.color(rest, hover))
                         .child(text)
@@ -166,12 +167,12 @@ impl Shell {
             .py(px(2.0))
             .rounded_full()
             .text_size(t.text(TEXT_SM))
-            .when_some(tip, |d, tip| d.tooltip(crate::ui::tip(&t, tip)))
+            .when_some(tip, |d, tip| d.tip(&t, tip))
             .map(|d| {
                 if above_bar {
-                    crate::ui::glass_layers(d, &t, t.s(14.0), BAR_BLUR, BAR_SATURATION, t.bar_glass(), t.bar_fill(), crate::ui::edge_and(crate::ui::shadow_float(&t)))
+                    crate::ui::system_glass_on(d, &t, crate::ui::GlassGround::Bar, t.s(14.0), vec![crate::ui::shadow_float(&t)])
                 } else {
-                    crate::ui::glass_layers(d, &t, t.s(14.0), GLASS_BLUR, GLASS_SATURATION, t.switcher_glass(), t.switcher_glass(), vec![crate::ui::inset_ring(t.switcher_edge())])
+                    crate::ui::system_glass_on(d, &t, crate::ui::GlassGround::Player, t.s(14.0), Vec::new())
                 }
             })
             .child(content)

@@ -18,6 +18,7 @@ mod anim_art;
 mod animation;
 mod autoplay;
 mod marquee;
+mod motion_video;
 mod heat;
 mod catalog;
 mod chrome;
@@ -33,6 +34,7 @@ mod deezer_choice;
 mod queue_bridge;
 mod lyrics;
 mod low_power;
+mod thermal;
 mod mini_player;
 mod view_mini;
 mod model;
@@ -103,7 +105,9 @@ mod slots;
 mod view_sidebar;
 mod listen_along;
 mod view_listening;
+mod settings_file;
 mod view_settings;
+mod view_shortcuts;
 mod view_storage;
 mod view_equalizer;
 mod view_smart;
@@ -152,6 +156,12 @@ fn main() {
     i18n::apply(persist::Prefs::load().language.as_deref());
     chrome::require_wayland_session();
     let Some(instance) = single_instance::claim() else { return };
+    let mut prefs = persist::Prefs::load();
+    if prefs.migrate() {
+        prefs.save();
+    }
+    settings_file::apply_staged(&mut prefs);
+    i18n::apply(prefs.language.as_deref());
     desktop::start_session();
     testing::mark_process_start();
     audio_log::start();
@@ -166,16 +176,14 @@ fn main() {
         cx.set_window_appearance(Some(WindowAppearance::Dark));
         // closing the window may leave Navia playing in the tray.
         cx.set_quit_mode(QuitMode::Explicit);
-        let mut prefs = persist::Prefs::load();
-        if prefs.migrate_lyric_sweep() | prefs.migrate_zoom() {
-            prefs.save();
-        }
+        prefs.apply_apple_art();
         let support = chrome::support();
         chrome::watch_double_click();
         chrome::watch_reduce_motion(cx);
         let shell = shell::Shell::new(prefs, support, cx);
         cx.set_global(KeepShell(shell.clone()));
         low_power::watch(shell.downgrade(), cx);
+        thermal::watch(shell.downgrade(), cx);
         listen_for_activations(shell.clone(), instance, cx);
         if autostart::started_hidden() {
             show_unless_tray(shell, cx);
@@ -183,6 +191,7 @@ fn main() {
             open_main_window(shell, None, cx);
         }
     });
+    persist::finish_saves();
 }
 
 fn listen_for_activations(shell: Entity<shell::Shell>, instance: single_instance::Instance, cx: &mut App) {
@@ -227,7 +236,7 @@ fn show_unless_tray(shell: Entity<shell::Shell>, cx: &mut App) {
 pub fn open_main_window(shell: Entity<shell::Shell>, was: Option<WindowBounds>, cx: &mut App) {
     let (support, prefs) = {
         let s = shell.read(cx);
-        (chrome::Support { blur: s.blur_detected, system_frame: s.system_frame_available, layer_shell: s.layer_shell_available }, s.prefs.clone())
+        (chrome::Support { blur: s.blur_detected, system_frame: s.system_frame_available, layer_shell: s.layer_shell_available, ..Default::default() }, s.prefs.clone())
     };
     let decorations = chrome::decorations(support, prefs.system_title_bar);
     // A maximized window comes back maximized over its own restore size, or restoring it
@@ -254,6 +263,8 @@ pub fn open_main_window(shell: Entity<shell::Shell>, was: Option<WindowBounds>, 
         icon: desktop::window_icon(),
         session_name: Some(desktop::MAIN_WINDOW.to_string()),
         window_background: chrome::window_background(prefs.translucent_on(support.blur)),
+        // beside another app it moves as smoothly as in front.
+        inactive_frame_interval: None,
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {

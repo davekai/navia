@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub use state::{Integration, LoopMode, PlaybackState, PlayerCommand, PlayerControl, PlayerSnapshot, PlayerState, TrackInfo};
+pub use state::{Integration, LoopMode, PlaybackState, PlayerCommand, PlayerControl, PlayerSnapshot, PlayerState, StationPicture, TrackInfo};
 
 /// Polls a [`PlayerState`] and feeds the integrations from a background thread.
 pub struct Runner {

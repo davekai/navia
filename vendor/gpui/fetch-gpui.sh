@@ -16,16 +16,19 @@ fetch() { # owner/repo rev dest
     fi
 }
 
+fresh=
+[ -d zed ] || fresh=1
 fetch zed-industries/zed "$ZED_REV" zed
 fetch gfx-rs/wgpu "$WGPU_REV" wgpu
 
 # Point Zed's git dependencies on wgpu at the vendored tree, so Cargo never clones it.
 sed -i -E "s#wgpu = \{ git = \"https://github.com/gfx-rs/wgpu\", rev = \"$WGPU_REV\"#wgpu = { path = \"../wgpu/wgpu\"#" zed/Cargo.toml
 sed -i -E "s#naga = \{ git = \"https://github.com/gfx-rs/wgpu\", rev = \"$WGPU_REV\"#naga = { path = \"../../../wgpu/naga\"#" zed/crates/gpui_wgpu/Cargo.toml
-# Local fixes to the vendored GPUI that can't be expressed in app code. Safe to re-run: a patch
-# that's already applied is skipped.
+# local fixes to the vendored GPUI that can't be expressed in app code. safe to re-run: a patch that's already applied
+# is skipped. on a fresh copy every one has to apply.
 for p in patches/*.patch; do
-    patch -d zed -p1 -N --forward --silent -r - < "$p" || true
+    patch -d zed -p1 -N --forward --silent -r - < "$p" && continue
+    [ -z "$fresh" ] || { rm -rf zed; echo "fetch-gpui: $p doesn't apply to zed" >&2; exit 1; }
 done
 # wgpu's patches don't stack, so one already applied reverses cleanly and any other failure stops the build.
 for p in patches/wgpu/*.patch; do

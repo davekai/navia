@@ -2,6 +2,7 @@
 //! (`ui::fold_chips`). The catalogs and matching live in the core (`navia_core::song_filters`,
 //! `navia_core::artist_filters`).
 
+use crate::ui::Tipped;
 use crate::i18n::{fmt_int, tr, trf};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -40,8 +41,10 @@ pub struct LibraryFilters {
     /// What the filters know about every song or artist, from the core. None until loaded, and in sample mode.
     index: Option<Arc<dyn FilterSource>>,
     /// The Artists index was requested and is loading.
-    pub requested: bool,
+    requested: bool,
     stale: bool,
+    /// let go of while the window was hidden, so the next draw asks for it again.
+    released: bool,
     /// The filters this library has data for, in chip order.
     available: Vec<FilterId>,
     /// A list filter's choices with song counts, read once per index.
@@ -57,9 +60,7 @@ pub struct LibraryFilters {
 
 pub type ChoicePick = Rc<dyn Fn(&mut Shell, usize, &mut Context<Shell>)>;
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
+use navia_core::lanyard::now_ms;
 
 /// Whether a filter is in the page's main set. Date Added is main on Songs but under More on Artists, so this reads the
 /// page's own catalog.
@@ -129,6 +130,14 @@ impl LibraryFilters {
 
     pub fn renew(&mut self) {
         self.stale = true;
+    }
+
+    /// lets go of what the core can read again. the chips stay as they are, and an open popover keeps its choices.
+    pub fn release(&mut self) {
+        if self.open.is_none() && self.index.take().is_some() {
+            self.options.borrow_mut().clear();
+            self.released = true;
+        }
     }
 
     pub fn ask(&mut self) {
@@ -202,6 +211,9 @@ impl Shell {
         let f = self.filters_mut(page);
         f.requested = false;
         if f.index.as_ref().is_some_and(|i| std::ptr::addr_eq(Arc::as_ptr(i), Arc::as_ptr(&index))) {
+            // the albums index comes again once it knows its qualities.
+            f.options.borrow_mut().clear();
+            cx.notify();
             return;
         }
         f.available = index.available();
@@ -370,6 +382,13 @@ impl Shell {
     /// The chip line. It starts at the page gutter and never wraps or overflows, folding what doesn't fit into More
     /// Filters. Songs places it over its table.
     pub fn render_filter_row(&mut self, page: FilterPage, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if std::mem::take(&mut self.filters_mut(page).released) {
+            match page {
+                FilterPage::Songs => self.request_song_filters(),
+                FilterPage::Albums => self.request_album_filters(),
+                FilterPage::Artists => {}
+            }
+        }
         let t = self.theme;
         if self.filters(page).available.is_empty() {
             return None;
@@ -446,7 +465,7 @@ impl Shell {
                         .child(chip_value(&t, summary))
                         .stop(&t)
                         .on_click(open);
-                    let remove = filter_chip_remove(&t, ("filter-chip-x", id as usize)).tooltip(crate::ui::tip(&t, trf("Clear {filter}", &[("filter", label)]))).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                    let remove = filter_chip_remove(&t, ("filter-chip-x", id as usize)).tip(&t, trf("Clear {filter}", &[("filter", label)])).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.set_page_filter(page, id, None, cx);
                     }));
@@ -532,15 +551,7 @@ impl Shell {
         let (query, title, none) = match page {
             FilterPage::Songs => (self.query.clone(), tr("No songs match"), tr("No songs fit these filters.")),
             FilterPage::Artists => (self.artists_view.query.clone(), tr("No artists match"), tr("No artists fit these filters.")),
-            FilterPage::Albums => {
-                let state = &self.album_filters.state;
-                let none = match (state.is_set(FilterId::Favorite), state.is_set(FilterId::Genre)) {
-                    (true, true) => tr("No favorite albums here are in this genre."),
-                    (true, false) => tr("No favorite albums here."),
-                    _ => tr("No albums here are in this genre."),
-                };
-                (self.albums_view.query.clone(), tr("No albums match"), none)
-            }
+            FilterPage::Albums => (self.albums_view.query.clone(), tr("No albums match"), tr("No albums fit these filters.")),
         };
         let hint = if query.is_empty() { none.to_string() } else { trf("Nothing matches \u{201c}{query}\u{201d} with these filters.", &[("query", &query)]) };
         self.empty_state("magnifying-glass-regular", title, hint, false)
@@ -589,11 +600,8 @@ impl Shell {
             .id("filter-pop-scrim")
             .absolute()
             .inset_0()
-            .block_mouse_except_scroll()
+            .occlude()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.close_filter_pop(cx);
-            }))
-            .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
                 this.close_filter_pop(cx);
             }))
             .child(anchored().position(point(x, anchor.bottom() + gap)).child(panel));
@@ -619,12 +627,12 @@ impl Shell {
         }
         let placeholder = find.unwrap_or(crate::i18n::n_("Find"));
         let query = self.filters(page).find.clone();
-        let needle = query.trim().to_lowercase();
+        let needle = navia_core::library::text::Needle::new(&query);
         let line = self.text_line_sized(&TextTarget::FilterFind, &query, tr(placeholder), "filter-find-text", t.text(MENU_TEXT), window);
         let clear = self.search_clear(TextTarget::FilterFind, "filter-find-clear", &query, SEARCH_CLEAR_SM, cx);
         let field = crate::ui::float_filter(&t, "filter-find", line, clear).stop_field(&t, TextTarget::FilterFind).on_click(cx.listener(|this, _, _, cx| this.focus_field(TextTarget::FilterFind, cx)));
         // Picked ones stay on top so they can be unpicked without scrolling.
-        let shown: Vec<&FilterOption> = options.iter().filter(|o| picked.contains(&o.value)).chain(options.iter().filter(|o| !picked.contains(&o.value) && (needle.is_empty() || option_label(o).to_lowercase().contains(&needle)))).collect();
+        let shown: Vec<&FilterOption> = options.iter().filter(|o| picked.contains(&o.value)).chain(options.iter().filter(|o| !picked.contains(&o.value) && needle.matches(&option_label(o)))).collect();
         let mut list = div().id("filter-list").flex().flex_col().max_h(t.s(FILTER_LIST_MAX_H)).overflow_y_scroll().track_scroll(&self.filters(page).list_scroll);
         if shown.is_empty() {
             list = list.child(div().px(t.s(MENU_ROW_PAD_X)).py(t.s(MENU_EMPTY_PAD_Y)).text_size(t.text(MENU_TEXT)).text_color(t.t2()).child(tr("No matches")));
@@ -633,7 +641,7 @@ impl Shell {
         for (i, o) in shown.into_iter().enumerate() {
             let value = o.value.clone();
             let row = MenuRow::check(option_label(o), picked.contains(&o.value), |_, _| {}).with_count(fmt_int(o.count as i64));
-            if let Some(el) = self.menu_row(("filter-option", i), &row, false, false, checks) {
+            if let Some(el) = self.menu_row_look(("filter-option", i), &row, false, false, checks, crate::view_menu::RowLook::List) {
                 list = list.child(el.stop(&t).on_click(cx.listener(move |this, _, _, cx| this.pick_filter_choice(page, id, &value, cx))));
             }
         }

@@ -45,11 +45,11 @@ pub fn into_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
 
 /// A thumbnail with the same center crop as CSS `object-fit: cover`.
 pub fn thumbnail(src: &RgbaImage, size: u32) -> Arc<RenderImage> {
-    let (w, h) = src.dimensions();
-    let side = w.min(h).max(1);
-    let (x, y) = ((w - side) / 2, (h - side) / 2);
-    let crop = image::imageops::crop_imm(src, x, y, side, side).to_image();
-    into_render_image(resize_rgba(&crop, size, size, FilterType::Lanczos3))
+    into_render_image(cover_crop_at(src, size, size, 0.5))
+}
+
+pub fn library_pixels(library: &dyn Library, id: &str, px: u32) -> Option<RgbaImage> {
+    library.album_thumbnail(id, px).and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8())
 }
 
 pub struct Rng(u32);
@@ -103,16 +103,6 @@ pub struct DockBake {
     pub art_peaks: Arc<PeakGrid>,
 }
 
-fn cover_crop(src: &RgbaImage, w: u32, h: u32, anchor_bottom: bool) -> RgbaImage {
-    let (sw, sh) = (src.width() as f32, src.height() as f32);
-    let scale = (w as f32 / sw).max(h as f32 / sh);
-    let (rw, rh) = ((sw * scale).ceil() as u32, (sh * scale).ceil() as u32);
-    let resized = resize_rgba(src, rw, rh, FilterType::Lanczos3);
-    let x = (rw - w.min(rw)) / 2;
-    let y = if anchor_bottom { rh - h.min(rh) } else { 0 };
-    image::imageops::crop_imm(&resized, x, y, w, h).to_image()
-}
-
 fn saturate(px: [f32; 3], amount: f32) -> [f32; 3] {
     let luma = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
     [luma + (px[0] - luma) * amount, luma + (px[1] - luma) * amount, luma + (px[2] - luma) * amount]
@@ -163,7 +153,7 @@ pub fn bake_dock(src: &RgbaImage, g: DockGeometry, tint: Srgb) -> DockBake {
     let mut buf = vec![[0f32; 4]; w * h];
 
     // The reflection is the bottom of the cover, flipped and blurred at low resolution.
-    let reflect_src = cover_crop(src, g.width, g.reflect_h, true);
+    let reflect_src = cover_crop_at(src, g.width, g.reflect_h, 1.0);
     let small_w = (g.width / 4).max(8);
     let small_h = (g.reflect_h / 4).max(8);
     let small = resize_rgba(&reflect_src, small_w, small_h, FilterType::Bilinear);
@@ -195,7 +185,7 @@ pub fn bake_dock(src: &RgbaImage, g: DockGeometry, tint: Srgb) -> DockBake {
     }
 
     // Artwork on top, faded out over its last 20%.
-    let art = cover_crop(src, g.width, g.art_h, false);
+    let art = cover_crop_at(src, g.width, g.art_h, 0.0);
     let art_h = g.art_h as usize;
     let mut art_peaks = PeakGrid::sized(g.width, g.art_h);
     let cells = resize_rgba(&art, art_peaks.cols.max(1), art_peaks.rows.max(1), FilterType::Box);
@@ -368,7 +358,7 @@ fn collage_cells(count: usize) -> &'static [usize] {
 
 /// A 2x2 grid of covers, or one cover filling the square when there's only one.
 fn collage(tiles: &[RgbaImage], size: u32) -> RgbaImage {
-    collage_fill(tiles, size, size, crop_fill)
+    collage_fill(tiles, size, size, |tile, w, h| cover_crop_at(tile, w, h, 0.5))
 }
 
 /// the collage stretched to `width` by `height`, each cell cropped by `crop` to fill its share.
@@ -390,16 +380,6 @@ fn collage_fill(tiles: &[RgbaImage], width: u32, height: u32, crop: impl Fn(&Rgb
         image::imageops::replace(&mut out, &cell, i64::from(column * half_w), i64::from(row * half_h));
     }
     out
-}
-
-/// Center-crops `src` to the aspect of `width` by `height` and scales it to fit exactly.
-fn crop_fill(src: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let (sw, sh) = (src.width().max(1), src.height().max(1));
-    let scale = (width as f32 / sw as f32).max(height as f32 / sh as f32);
-    let (cw, ch) = (((width as f32 / scale) as u32).clamp(1, sw), ((height as f32 / scale) as u32).clamp(1, sh));
-    let (x, y) = ((sw - cw) / 2, (sh - ch) / 2);
-    let cropped = image::imageops::crop_imm(src, x, y, cw, ch).to_image();
-    image::imageops::resize(&cropped, width, height, image::imageops::FilterType::Triangle)
 }
 
 /// The cover a playlist shows. The server's, a grid from its albums, or `None` for the
@@ -430,7 +410,7 @@ fn playlist_cover_pixels(library: &dyn Library, id: &str, size: u32) -> Option<C
         PlaylistCover::Server(bytes) => image::load_from_memory(&bytes).ok().map(|i| CoverPixels::Server(i.into_rgba8())),
         PlaylistCover::Albums(albums) => {
             let cell = (size / 2).max(1);
-            let tiles: Vec<RgbaImage> = albums.iter().filter_map(|a| library.album_thumbnail(a, cell)).filter_map(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8()).collect();
+            let tiles: Vec<RgbaImage> = albums.iter().filter_map(|a| library_pixels(library, a, cell)).collect();
             (!tiles.is_empty()).then(|| CoverPixels::Grid(collage(&tiles, size)))
         }
         PlaylistCover::Empty => None,
@@ -446,7 +426,7 @@ fn make_album_grid(library: &dyn Library, ids: &str, size: u32) -> Option<Arc<Re
 fn album_grid_tiles(library: &dyn Library, ids: &str, size: u32) -> Option<Vec<RgbaImage>> {
     let ids: Vec<&str> = ids.split('|').filter(|s| !s.is_empty()).collect();
     let cell = (size / 2).max(1);
-    let tiles: Vec<RgbaImage> = ids.iter().filter_map(|id| library.album_thumbnail(id, cell)).filter_map(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8()).collect();
+    let tiles: Vec<RgbaImage> = ids.iter().filter_map(|id| library_pixels(library, id, cell)).collect();
     (!tiles.is_empty() && tiles.len() == ids.len()).then_some(tiles)
 }
 
@@ -459,7 +439,7 @@ fn bake_source(library: &dyn Library, id: &str, width: u32, height: u32, size: u
             PlaylistCover::Server(bytes) => image::load_from_memory(&bytes).ok().map(|i| i.into_rgba8()),
             PlaylistCover::Albums(albums) => {
                 let cell = (size / 2).max(1);
-                let tiles: Vec<RgbaImage> = albums.iter().filter_map(|a| library.album_thumbnail(a, cell)).filter_map(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8()).collect();
+                let tiles: Vec<RgbaImage> = albums.iter().filter_map(|a| library_pixels(library, a, cell)).collect();
                 (!tiles.is_empty()).then(|| collage_fill(&tiles, width, height, crop))
             }
             PlaylistCover::Empty => None,
@@ -471,7 +451,7 @@ fn bake_source(library: &dyn Library, id: &str, width: u32, height: u32, size: u
     if id == LIKED_COVER {
         return liked_cover_pixels();
     }
-    library.album_thumbnail(id, size).and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8())
+    library_pixels(library, id, size)
 }
 
 /// the art key of Navia's own Liked Songs cover, served like any thumbnail through the art cache.
@@ -499,17 +479,17 @@ fn playlist_tint(library: &dyn Library, key: &str) -> Option<Srgb> {
         let pixels = navia_core::lanyard::watch::fetch_image(url).and_then(|bytes| image::load_from_memory(&bytes).ok())?;
         return Some(tint_of(&pixels.into_rgba8()));
     }
+    // the artist page's tone, its photo field's color.
     if let Some(photo) = key.strip_prefix("photo:") {
-        let pixels = library.album_thumbnail(photo, 128).and_then(|bytes| image::load_from_memory(&bytes).ok())?;
-        return (!library.artwork_is_placeholder(photo)).then(|| tint_of(&pixels.into_rgba8()));
+        let [r, g, b] = library.photo_field(photo)?.color;
+        return Some(Srgb::hex(u32::from_be_bytes([0, r, g, b])));
+    }
+    if let Some(photo) = key.strip_prefix("photo-mean:") {
+        let [r, g, b] = library.photo_field(photo)?.mean();
+        return Some(Srgb::hex(u32::from_be_bytes([0, r, g, b])));
     }
     let id = key.strip_prefix("pl:")?;
     playlist_cover_pixels(library, id, 256).map(|pixels| tint_of(pixels.image()))
-}
-
-pub fn cover_fan_key(mix: bool, pose: u32, px_per_token: f32, album_ids: &[SharedString]) -> SharedString {
-    let ids: Vec<&str> = album_ids.iter().map(|s| s.as_ref()).collect();
-    format!("{}:{}:{}:{}", if mix { "mfan" } else { "gfan" }, pose, (px_per_token * 1000.0).round() as u32, ids.join("|")).into()
 }
 
 pub fn vivid_key(picture: &str) -> SharedString {
@@ -517,16 +497,7 @@ pub fn vivid_key(picture: &str) -> SharedString {
 }
 
 fn vivid(library: &dyn Library, picture: &str) -> Option<Srgb> {
-    use crate::theme::size::ROUNDUP_COLOR_SIDE as SIDE;
-    let pixels = library.album_thumbnail(picture, 128).and_then(|bytes| image::load_from_memory(&bytes).ok())?.into_rgba8();
-    if library.artwork_is_placeholder(picture) {
-        return None;
-    }
-    let px: Vec<[f32; 3]> = image::imageops::resize(&pixels, SIDE, SIDE, image::imageops::FilterType::Triangle)
-        .pixels()
-        .map(|p| crate::color::oklab(Srgb { r: f32::from(p[0]) / 255.0, g: f32::from(p[1]) / 255.0, b: f32::from(p[2]) / 255.0 }))
-        .collect();
-    crate::color::vivid(&px)
+    crate::color::vivid(&crate::color::picture_clusters(library, picture)?)
 }
 
 pub fn mix_wash_key(bottom: Srgb, photo: &str) -> SharedString {
@@ -539,8 +510,8 @@ fn make_mix_wash(library: &dyn Library, key: &str, size: u32) -> Option<Arc<Rend
     let bottom = Srgb::hex(u32::from_str_radix(hex, 16).ok()?);
     let top = crate::color::vivid_top(bottom);
     let side = size.max(1);
-    let src = library.album_thumbnail(photo, side).and_then(|bytes| image::load_from_memory(&bytes).ok())?.into_rgba8();
-    let src = crop_fill(&src, side, side);
+    let src = library_pixels(library, photo, side)?;
+    let src = cover_crop_at(&src, side, side, 0.5);
     let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
     // W3C SetLum with ClipColor: the gradient's color at the photo's lightness.
     let set_lum = |c: [f32; 3], l: f32| {
@@ -569,6 +540,11 @@ pub fn photo_tint_key(photo: &str) -> SharedString {
     format!("photo:{photo}").into()
 }
 
+/// the mean color of the artist page's photo field, for the logo over it.
+pub fn photo_mean_key(photo: &str) -> SharedString {
+    format!("photo-mean:{photo}").into()
+}
+
 pub fn grid_tint_key(album_ids: &[SharedString]) -> SharedString {
     let ids: Vec<&str> = album_ids.iter().map(|s| s.as_ref()).collect();
     format!("gtint:{}", ids.join("|")).into()
@@ -576,136 +552,45 @@ pub fn grid_tint_key(album_ids: &[SharedString]) -> SharedString {
 
 fn grid_tint(library: &dyn Library, ids: &str) -> Option<Srgb> {
     let ids: Vec<&str> = ids.split('|').filter(|s| !s.is_empty()).collect();
-    let tiles: Vec<RgbaImage> = ids.iter().filter_map(|id| library.album_thumbnail(id, 128)).filter_map(|bytes| image::load_from_memory(&bytes).ok()).map(|i| i.into_rgba8()).collect();
+    let tiles: Vec<RgbaImage> = ids.iter().filter_map(|id| library_pixels(library, id, 128)).collect();
     (!tiles.is_empty() && tiles.len() == ids.len()).then(|| tint_of(&collage(&tiles, 256)))
 }
 
-fn make_cover_fan(library: &dyn Library, key: &str, width: u32) -> Option<Arc<RenderImage>> {
-    use crate::theme::size::{FanCard, GENRE_FAN, GENRE_FAN_BOTTOM, GENRE_FAN_HOVER, GENRE_FAN_RIGHT, GENRE_FAN_SINGLE, GENRE_FAN_SIZE, GENRE_FAN_STEPS, GENRE_TILE_RATIO, MIX_FAN, MIX_FAN_HOVER, MIX_FAN_MID, MIX_FAN_SINGLE, MIX_FAN_SIZE, R_SM, SHADOW_ART};
-    let (kind, rest_key) = key.split_once(':')?;
-    let mix = kind == "mfan";
-    let mut parts = rest_key.splitn(3, ':');
-    let pose = (parts.next()?.parse::<f32>().ok()? / GENRE_FAN_STEPS as f32).clamp(0.0, 1.0);
+/// the drop shadow under a fanned cover, by the cover's side and the device pixels per token.
+pub fn card_shadow_key(side_px: u32, px_per_token: f32) -> SharedString {
+    format!("cshadow:{side_px}:{}", (px_per_token * 1000.0).round() as u32).into()
+}
+
+/// how far a fanned cover's shadow picture reaches past the cover on each side, and how far down its middle sits,
+/// in device pixels.
+pub fn card_shadow_reach(px_per_token: f32) -> (f32, f32) {
+    let (_, y, blur, _) = crate::theme::size::SHADOW_ART;
+    ((blur * px_per_token / 2.0 * 3.0).ceil(), y * px_per_token)
+}
+
+/// a fanned cover's shadow without its offset: the cover's rounded square grown by the shadow's spread and blurred,
+/// in the shadow's color, on a square `card_shadow_reach` larger on each side. turned with the cover as it moves.
+fn make_card_shadow(key: &str) -> Option<Arc<RenderImage>> {
+    use crate::theme::size::{R_SM, SHADOW_ART};
+    let mut parts = key.strip_prefix("cshadow:")?.split(':');
+    let side = parts.next()?.parse::<f32>().ok()?.max(1.0);
     let scale = parts.next()?.parse::<f32>().ok()? / 1000.0;
-    let ids: Vec<&str> = parts.next()?.split('|').filter(|s| !s.is_empty()).take(3).collect();
-    let ratio = if mix { 1.0 } else { GENRE_TILE_RATIO };
-    let (w, h) = (width.max(1), ((width as f32 / ratio).round() as u32).max(1));
-    let side = w as f32 * if mix { MIX_FAN_SIZE } else { GENRE_FAN_SIZE };
-    let px_side = side.ceil().max(1.0) as u32;
-    let covers: Vec<RgbaImage> = ids.iter().filter_map(|id| library.album_thumbnail(id, px_side)).filter_map(|b| image::load_from_memory(&b).ok()).map(|i| crop_fill(&i.into_rgba8(), px_side, px_side)).collect();
-    if covers.is_empty() || covers.len() != ids.len() {
-        return None;
-    }
-    let (fan, spread, single) = if mix { (MIX_FAN, MIX_FAN_HOVER, MIX_FAN_SINGLE) } else { (GENRE_FAN, GENRE_FAN_HOVER, GENRE_FAN_SINGLE) };
-    let rest = if covers.len() == 1 { [single; 3] } else { fan };
-    let between = |a: f32, b: f32| a + (b - a) * pose;
-    let cards: [FanCard; 3] = std::array::from_fn(|i| FanCard { x: between(rest[i].x, spread[i].x), y: between(rest[i].y, spread[i].y), deg: between(rest[i].deg, spread[i].deg) });
-    let (shadow_color, shadow_y, shadow_blur, shadow_spread) = SHADOW_ART;
-    let shadow = CardShadow { alpha: (shadow_color & 0xff) as f32 / 255.0, y: shadow_y * scale, sigma: shadow_blur * scale / 2.0, spread: shadow_spread * scale };
-    let radius = R_SM * scale;
-    let origin = if mix { (w as f32 / 2.0, h as f32 * MIX_FAN_MID + side / 2.0) } else { (w as f32 * (1.0 - GENRE_FAN_RIGHT) - side / 2.0, h as f32 * (1.0 - GENRE_FAN_BOTTOM)) };
-    let mut canvas = Canvas::new(w, h);
-    for i in (0..covers.len()).rev() {
-        let card = cards[i];
-        let (sin, cos) = card.deg.to_radians().sin_cos();
-        let center = (origin.0 + card.x * side + side / 2.0 * sin, origin.1 + card.y * side - side / 2.0 * cos);
-        canvas.card(&covers[i], center, side, card.deg, radius, shadow);
-    }
-    Some(canvas.finish())
-}
-
-#[derive(Clone, Copy)]
-struct CardShadow {
-    alpha: f32,
-    y: f32,
-    sigma: f32,
-    spread: f32,
-}
-
-struct Canvas {
-    w: usize,
-    h: usize,
-    acc: Vec<[f32; 4]>,
-}
-
-impl Canvas {
-    fn new(w: u32, h: u32) -> Self {
-        let (w, h) = (w.max(1) as usize, h.max(1) as usize);
-        Self { w, h, acc: vec![[0f32; 4]; w * h] }
-    }
-
-    fn card(&mut self, cover: &RgbaImage, center: (f32, f32), side: f32, deg: f32, radius: f32, shadow: CardShadow) {
-        let (wi, hi) = (self.w, self.h);
-        // signed distance to a rounded box centered at 0 with half size `b`, in pixels.
-        let rounded = |qx: f32, qy: f32, b: f32, r: f32| gpui::corner_sdf((b - qx.abs(), b - qy.abs()), r, (b, b), 0.5);
-        let (sin, cos) = deg.to_radians().sin_cos();
-        let local = |px: f32, py: f32| {
-            let (dx, dy) = (px - center.0, py - center.1);
-            (dx * cos + dy * sin, -dx * sin + dy * cos)
-        };
-        let pad = (shadow.sigma * 3.0).ceil() as usize;
-        let (mw, mh) = (wi + pad * 2, hi + pad * 2);
-        let mut mask = image::GrayImage::new(mw as u32, mh as u32);
-        let half = side / 2.0 + shadow.spread;
-        for my in 0..mh {
-            for mx in 0..mw {
-                let (lx, ly) = local(mx as f32 - pad as f32 + 0.5, my as f32 - pad as f32 + 0.5);
-                let d = rounded(lx, ly - shadow.y, half.max(0.0), (radius + shadow.spread).max(0.0));
-                let cover = (0.5 - d).clamp(0.0, 1.0);
-                if cover > 0.0 {
-                    mask.put_pixel(mx as u32, my as u32, image::Luma([(cover * 255.0).round() as u8]));
-                }
-            }
-        }
-        let mask = if shadow.sigma > 0.3 { image::imageops::blur(&mask, shadow.sigma) } else { mask };
-        for y in 0..hi {
-            for x in 0..wi {
-                let m = f32::from(mask.get_pixel((x + pad) as u32, (y + pad) as u32).0[0]) / 255.0 * shadow.alpha;
-                if m > 0.0 {
-                    let p = &mut self.acc[y * wi + x];
-                    for c in p.iter_mut().take(3) {
-                        *c *= 1.0 - m;
-                    }
-                    p[3] = m + p[3] * (1.0 - m);
-                }
-            }
-        }
-        let n = cover.width() as f32;
-        let k = n / side;
-        for y in 0..hi {
-            for x in 0..wi {
-                let (lx, ly) = local(x as f32 + 0.5, y as f32 + 0.5);
-                let a = (0.5 - rounded(lx, ly, side / 2.0, radius)).clamp(0.0, 1.0);
-                if a <= 0.0 {
-                    continue;
-                }
-                let (u, v) = (((lx + side / 2.0) * k - 0.5).clamp(0.0, n - 1.0), ((ly + side / 2.0) * k - 0.5).clamp(0.0, n - 1.0));
-                let (u0, v0) = (u.floor() as u32, v.floor() as u32);
-                let (u1, v1) = ((u0 + 1).min(cover.width() - 1), (v0 + 1).min(cover.height() - 1));
-                let (fu, fv) = (u - u0 as f32, v - v0 as f32);
-                let p = &mut self.acc[y * wi + x];
-                for c in 0..3 {
-                    let s = |xx: u32, yy: u32| f32::from(cover.get_pixel(xx, yy).0[c]) / 255.0;
-                    let top = s(u0, v0) * (1.0 - fu) + s(u1, v0) * fu;
-                    let bottom = s(u0, v1) * (1.0 - fu) + s(u1, v1) * fu;
-                    p[c] = (top * (1.0 - fv) + bottom * fv) * a + p[c] * (1.0 - a);
-                }
-                p[3] = a + p[3] * (1.0 - a);
-            }
-        }
-    }
-
-    fn finish(self) -> Arc<RenderImage> {
-        let mut out = RgbaImage::new(self.w as u32, self.h as u32);
-        for (i, p) in self.acc.iter().enumerate() {
-            if p[3] <= 0.0 {
-                continue;
-            }
-            let to = |v: f32| (v / p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.put_pixel((i % self.w) as u32, (i / self.w) as u32, Rgba([to(p[0]), to(p[1]), to(p[2]), (p[3] * 255.0).round().clamp(0.0, 255.0) as u8]));
-        }
-        into_render_image(out)
-    }
+    let (color, _, blur, spread) = SHADOW_ART;
+    let (reach, _) = card_shadow_reach(scale);
+    let n = (side + 2.0 * reach).round().max(1.0) as u32;
+    let (half, radius) = ((side / 2.0 + spread * scale).max(0.0), (R_SM * scale + spread * scale).max(0.0));
+    let mid = n as f32 / 2.0;
+    let mask = image::GrayImage::from_fn(n, n, |x, y| {
+        let (qx, qy) = (x as f32 + 0.5 - mid, y as f32 + 0.5 - mid);
+        let d = gpui::corner_sdf((half - qx.abs(), half - qy.abs()), radius, (half, half), 0.5);
+        image::Luma([((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8])
+    });
+    let sigma = blur * scale / 2.0;
+    let mask = if sigma > 0.3 { image::imageops::blur(&mask, sigma) } else { mask };
+    let alpha = (color & 0xff) as f32 / 255.0;
+    let [r, g, b, _] = color.to_be_bytes();
+    let out = RgbaImage::from_fn(n, n, |x, y| Rgba([r, g, b, (f32::from(mask.get_pixel(x, y).0[0]) * alpha).round() as u8]));
+    Some(into_render_image(out))
 }
 
 /// The artist header's photo, `h` device pixels tall and as wide as its aspect, up to `max_w`.
@@ -731,6 +616,235 @@ pub fn bake_cover_fade(src: &RgbaImage, w: u32, h: u32) -> Arc<RenderImage> {
         }
     }
     into_render_image(out)
+}
+
+/// the banner's file and the foot blur in device pixels.
+pub fn apple_banner_key(path: &std::path::Path, blur_px: u32) -> SharedString {
+    format!("{blur_px}|{}", path.display()).into()
+}
+
+/// the logo's file, the banner picture under it and the page tone, which decide whether it keeps its own color.
+pub fn apple_logo_key(logo: &std::path::Path, picture: &std::path::Path, page: Srgb) -> SharedString {
+    format!("{:06x}|{}|{}", crate::color::to_hex(page), picture.display(), logo.display()).into()
+}
+
+/// the art cache's files have no image extension, so the format comes from the bytes.
+fn file_pixels(path: &str) -> Option<RgbaImage> {
+    image::load_from_memory(&std::fs::read(path).ok()?).ok().map(|i| i.into_rgba8())
+}
+
+/// Apple's art `w` wide and `h` tall with its stretched foot, the artist page's banner or the About sheet's picture:
+/// the art fills the top `h / FADE_TO` from its center, its last row carries on below, blurred toward its foot and
+/// faded evenly into what's under it, as the Mac draws it. the blur grows row by row over the stretched image, so the
+/// stretched columns melt rather than showing through a cross-fade.
+fn bake_apple_banner(key: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
+    use crate::theme::size::*;
+    let (blur, path) = key.split_once('|')?;
+    let blur_px: f32 = blur.parse().ok()?;
+    let src = file_pixels(path)?;
+    let (w, h) = (w.max(1), h.max(1));
+    let sharp = cover_crop_at(&src, w, ((h as f32 / APPLE_BANNER_FADE_TO).round() as u32).clamp(1, h), 0.5);
+    drop(src);
+    let (w, art_h) = (sharp.width(), sharp.height());
+    let h = h.max(art_h);
+    let row_of = |y: u32| y.min(art_h - 1);
+    let radius = |y: u32| {
+        let t = (y as f32 + 0.5) / art_h as f32;
+        blur_px * ((t - APPLE_BANNER_FOOT_BLUR_FROM) / (APPLE_BANNER_FOOT_BLUR_FULL - APPLE_BANNER_FOOT_BLUR_FROM)).clamp(0.0, 1.0)
+    };
+    // the blurred band starts where the blur does, with room above for the widest blur to read from.
+    let blur_top = (0..h).find(|y| radius(*y) > 0.0).unwrap_or(h);
+    let band_top = blur_top.saturating_sub((blur_px * BANNER_BLUR_REACH).ceil() as u32);
+    let levels = BannerBlurLevels::of(&sharp, band_top, h, blur_px);
+    let mut out = RgbaImage::new(w, h);
+    for y in 0..h {
+        let t = (y as f32 + 0.5) / art_h as f32;
+        let alpha = (((APPLE_BANNER_FADE_TO - t) / (APPLE_BANNER_FADE_TO - APPLE_BANNER_FADE_FROM)).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let r = radius(y);
+        for x in 0..w {
+            let sharp_px = sharp.get_pixel(x, row_of(y)).0;
+            let c = if r > 0.0 { levels.at(x, y, r, sharp_px) } else { [sharp_px[0], sharp_px[1], sharp_px[2]] };
+            out.put_pixel(x, y, Rgba([c[0], c[1], c[2], alpha]));
+        }
+    }
+    Some(into_render_image(out))
+}
+
+/// how far above the blurred rows the blur reads, in blur radii.
+const BANNER_BLUR_REACH: f32 = 3.0;
+/// the blurred copies a foot blur picks between: the full radius, then halved this many times.
+const BANNER_BLUR_LEVELS: usize = 5;
+/// the blurred copies are made at this fraction of the picture's size.
+const BANNER_BLUR_SCALE: u32 = 4;
+
+/// the stretched picture from `top` down, blurred at radii halving from the full one, kept small. a row's blur is the
+/// two copies around its radius mixed, so nothing of the sharp picture shows once the blur has grown.
+struct BannerBlurLevels {
+    top: u32,
+    /// radius in full-size pixels, image at `1 / BANNER_BLUR_SCALE`, smallest radius first.
+    levels: Vec<(f32, Rgba16)>,
+    scale: (f32, f32),
+}
+
+impl BannerBlurLevels {
+    fn of(sharp: &RgbaImage, top: u32, h: u32, blur_px: f32) -> Self {
+        let (w, art_h) = (sharp.width(), sharp.height());
+        let rows = h.saturating_sub(top).max(1);
+        let band = RgbaImage::from_fn(w, rows, |x, y| *sharp.get_pixel(x, (top + y).min(art_h - 1)));
+        let (small_w, small_h) = ((w / BANNER_BLUR_SCALE).max(8), (rows / BANNER_BLUR_SCALE).max(8));
+        let small = resize_rgba(&band, small_w, small_h, FilterType::Bilinear);
+        drop(band);
+        let small16: Rgba16 = ImageBuffer::from_fn(small_w, small_h, |x, y| Rgba(small.get_pixel(x, y).0.map(|c| u16::from(c) * 257)));
+        let levels = (0..BANNER_BLUR_LEVELS)
+            .rev()
+            .map(|k| {
+                let r = blur_px / (1u32 << k) as f32;
+                (r, image::imageops::blur(&small16, (r / BANNER_BLUR_SCALE as f32).max(0.5)))
+            })
+            .collect();
+        Self { top, levels, scale: (small_w as f32 / w as f32, small_h as f32 / rows as f32) }
+    }
+
+    /// the color at full-size `(x, y)` blurred by `r`, from the sharp pixel under the smallest copy's radius.
+    fn at(&self, x: u32, y: u32, r: f32, sharp: [u8; 4]) -> [u8; 3] {
+        let sample = |image: &Rgba16| -> [f32; 3] {
+            let fx = ((x as f32 + 0.5) * self.scale.0 - 0.5).clamp(0.0, (image.width() - 1) as f32);
+            let fy = ((y.saturating_sub(self.top) as f32 + 0.5) * self.scale.1 - 0.5).clamp(0.0, (image.height() - 1) as f32);
+            let (x0, y0) = (fx.floor() as u32, fy.floor() as u32);
+            let (x1, y1) = ((x0 + 1).min(image.width() - 1), (y0 + 1).min(image.height() - 1));
+            let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
+            let p = |x, y| image.get_pixel(x, y).0;
+            let mut c = [0.0; 3];
+            for (k, v) in c.iter_mut().enumerate() {
+                let top = f32::from(p(x0, y0)[k]) * (1.0 - ax) + f32::from(p(x1, y0)[k]) * ax;
+                let bottom = f32::from(p(x0, y1)[k]) * (1.0 - ax) + f32::from(p(x1, y1)[k]) * ax;
+                *v = (top * (1.0 - ay) + bottom * ay) / 257.0;
+            }
+            c
+        };
+        let mix = |a: [f32; 3], b: [f32; 3], m: f32| [0, 1, 2].map(|k| a[k] * (1.0 - m) + b[k] * m);
+        let (first_r, first) = &self.levels[0];
+        let c = if r <= *first_r {
+            mix([0, 1, 2].map(|k| f32::from(sharp[k])), sample(first), r / first_r)
+        } else {
+            let i = self.levels.iter().rposition(|(lr, _)| *lr <= r).unwrap_or(0);
+            match self.levels.get(i + 1) {
+                Some((next_r, next)) => mix(sample(&self.levels[i].1), sample(next), (r - self.levels[i].0) / (next_r - self.levels[i].0)),
+                None => sample(&self.levels[i].1),
+            }
+        };
+        [0, 1, 2].map(|k| c[k].round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+/// what the page needs to know of a banner's picture.
+#[derive(Clone, Copy, Default)]
+pub struct BannerRead {
+    /// see [`bar_band`].
+    pub band: Option<[f32; 4]>,
+    /// its lightest part beside the sidebar, which it's mirrored under, and under the top bar's right end, 0 to 1.
+    pub side: f32,
+    pub top: f32,
+}
+
+pub fn read_banner(path: &std::path::Path) -> Option<BannerRead> {
+    use crate::theme::size::{APPLE_LIGHT_COLUMNS, APPLE_LIGHT_ROWS, APPLE_LIGHT_SIDE, APPLE_LIGHT_TOP};
+    let picture = file_pixels(path.to_str()?)?;
+    let small = resize_rgba(&picture, APPLE_LIGHT_COLUMNS, APPLE_LIGHT_ROWS, FilterType::Bilinear);
+    let light = |x: u32, y: u32| {
+        let [r, g, b, _] = small.get_pixel(x, y).0.map(|c| f32::from(c) / 255.0);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let side = (0..APPLE_LIGHT_SIDE).flat_map(|x| (0..APPLE_LIGHT_ROWS - 1).map(move |y| (x, y))).map(|(x, y)| light(x, y)).fold(0.0, f32::max);
+    let top = (APPLE_LIGHT_COLUMNS - APPLE_LIGHT_TOP..APPLE_LIGHT_COLUMNS).map(|x| light(x, 0)).fold(0.0, f32::max);
+    Some(BannerRead { band: bar_band(&picture), side, top })
+}
+
+/// where a motion frame's art sits inside black bars (x, y, width, height as shares of the frame), as the Mac's
+/// `BarBand` reads it: rows, then columns, almost all dark from each edge, the widest bar facing another one. `None`
+/// for a frame with no bars, or a photo whose dark backdrop runs off one edge.
+fn bar_band(picture: &RgbaImage) -> Option<[f32; 4]> {
+    use crate::theme::size::{APPLE_BAR_INK, APPLE_BAR_LEAST, APPLE_BAR_SAMPLE, APPLE_BAR_SHARE};
+    let side = APPLE_BAR_SAMPLE as usize;
+    let small = resize_rgba(picture, APPLE_BAR_SAMPLE, APPLE_BAR_SAMPLE, FilterType::Bilinear);
+    let dark = |x: usize, y: usize| small.get_pixel(x as u32, y as u32).0[..3].iter().all(|c| *c <= APPLE_BAR_INK);
+    let least = (side as f32 * APPLE_BAR_SHARE).ceil() as usize;
+    let row = |y: usize| (0..side).filter(|x| dark(*x, y)).count() >= least;
+    let mut top = 0;
+    while top < side && row(top) {
+        top += 1;
+    }
+    if top == side {
+        return None;
+    }
+    let mut bottom = 0;
+    while row(side - 1 - bottom) {
+        bottom += 1;
+    }
+    let rows = top..side - bottom;
+    let row_least = (rows.len() as f32 * APPLE_BAR_SHARE).ceil() as usize;
+    let column = |x: usize| rows.clone().filter(|y| dark(x, *y)).count() >= row_least;
+    let mut left = 0;
+    while left < side && column(left) {
+        left += 1;
+    }
+    if left == side {
+        return None;
+    }
+    let mut right = 0;
+    while column(side - 1 - right) {
+        right += 1;
+    }
+    let unit = 1.0 / side as f32;
+    if top.max(bottom).max(left).max(right) as f32 * unit < APPLE_BAR_LEAST {
+        return None;
+    }
+    // a letterbox's widest bar faces another one, where a photo's dark backdrop runs off one edge.
+    let faced = if top.max(bottom) >= left.max(right) { top.min(bottom) > 0 } else { left.min(right) > 0 };
+    if !faced {
+        return None;
+    }
+    // one sample in from each bar, so the bar's soft edge never shows as a rim.
+    let inset = |n: usize| n + usize::from(n > 0);
+    let (top, bottom, left, right) = (inset(top), inset(bottom), inset(left), inset(right));
+    Some([left as f32 * unit, top as f32 * unit, side.saturating_sub(left + right) as f32 * unit, side.saturating_sub(top + bottom) as f32 * unit])
+}
+
+/// the alpha-weighted average color from `from` (a share of the height, top down) to the bottom.
+fn average_below(src: &RgbaImage, from: f32) -> Option<Srgb> {
+    let small = resize_rgba(src, 64, 64, FilterType::Bilinear);
+    let (mut sum, mut weight) = ([0f32; 3], 0f32);
+    for (_, y, p) in small.enumerate_pixels() {
+        if (y as f32) < from * 64.0 {
+            continue;
+        }
+        let a = f32::from(p.0[3]) / 255.0;
+        for k in 0..3 {
+            sum[k] += f32::from(p.0[k]) / 255.0 * a;
+        }
+        weight += a;
+    }
+    (weight > 0.0).then(|| Srgb { r: sum[0] / weight, g: sum[1] / weight, b: sum[2] / weight })
+}
+
+/// Apple's logo at `w` by `h`, in its own color where that reads over the banner's lower part and over the
+/// page, else white.
+fn bake_apple_logo(key: &str, w: u32, h: u32) -> Option<Arc<RenderImage>> {
+    use crate::theme::size::*;
+    let mut parts = key.splitn(3, '|');
+    let page = Srgb::hex(u32::from_str_radix(parts.next()?, 16).ok()?);
+    let picture = parts.next()?;
+    let logo = resize_rgba(&file_pixels(parts.next()?)?, w.max(1), h.max(1), FilterType::Lanczos3);
+    let ink = average_below(&logo, 0.0)?;
+    let below = file_pixels(picture).and_then(|p| average_below(&p, APPLE_LOGO_SAMPLE_FROM)).unwrap_or(page);
+    let own = crate::color::contrast(ink, below) >= APPLE_LOGO_CONTRAST_MIN && crate::color::contrast(ink, page) >= APPLE_LOGO_CONTRAST_MIN;
+    let mut out = logo;
+    if !own {
+        for p in out.pixels_mut() {
+            p.0 = [255, 255, 255, p.0[3]];
+        }
+    }
+    Some(into_render_image(out))
 }
 
 const PAGE_GLOW_SOURCE_PX: u32 = 256;
@@ -762,14 +876,27 @@ fn glow_peak(src: &RgbaImage) -> Srgb {
     peak
 }
 
-pub fn bake_page_glow(src: &RgbaImage, w: u32, h: u32, toned: bool) -> Arc<RenderImage> {
+/// a photo's field of colors stretched over a page, dithered so it doesn't band.
+fn bake_photo_field(field: &navia_core::artwork::PhotoField, w: u32, h: u32) -> Arc<RenderImage> {
+    let side = navia_core::artwork::page::FIELD_SIDE;
+    let small: Rgba16 = ImageBuffer::from_fn(side, side, |x, y| {
+        let [r, g, b] = field.cells[(y * side + x) as usize];
+        Rgba([r, g, b, u16::MAX])
+    });
+    let mut large = resize_rgba16(&small, w.max(1), h.max(1), FilterType::CatmullRom);
+    let mut rng = Rng::new();
+    let out = RgbaImage::from_fn(large.width(), large.height(), |x, y| {
+        let n = rng.tri();
+        let p = large.get_pixel_mut(x, y).0;
+        let c = |v: u16| (f32::from(v) / 257.0 + n).round().clamp(0.0, 255.0) as u8;
+        Rgba([c(p[0]), c(p[1]), c(p[2]), 255])
+    });
+    into_render_image(out)
+}
+
+pub fn bake_page_glow(src: &RgbaImage, w: u32, h: u32) -> Arc<RenderImage> {
     let (w, h) = (w.max(1), h.max(1));
-    let brightness = if toned {
-        let tone = crate::page_tone::PageTone::of(tint_of(src));
-        tone.legibility.glow_brightness(glow_peak(src), tone.lift)
-    } else {
-        crate::page_tone::PageLegibility::NEUTRAL.glow_brightness(glow_peak(src), Srgb::hex(crate::theme::BG))
-    };
+    let brightness = crate::page_tone::PageLegibility::NEUTRAL.glow_brightness(glow_peak(src), Srgb::hex(crate::theme::BG));
     let cover = cover_crop_at(src, w.min(PAGE_GLOW_SOURCE_PX).max(16), h.min(160).max(16), 0.3);
     let small = resize_rgba(&cover, 48, 32, FilterType::Bilinear);
     let small16: Rgba16 = ImageBuffer::from_fn(48, 32, |x, y| {
@@ -795,6 +922,36 @@ pub fn bake_page_glow(src: &RgbaImage, w: u32, h: u32, toned: bool) -> Arc<Rende
     into_render_image(out)
 }
 
+/// rows the glow is blurred at. it's smooth, so it loses nothing scaled up from there.
+const HERO_GLOW_ROWS: u32 = 48;
+
+/// a card's picture blurred over the whole card, dithered so it doesn't band.
+pub fn bake_hero_glow(src: &RgbaImage, w: u32, h: u32) -> Arc<RenderImage> {
+    use crate::theme::size::{HERO_GLOW_BLUR, HERO_GLOW_OVERSIZE, HERO_GLOW_SATURATION};
+    let (w, h) = (w.max(1), h.max(1));
+    let across = (HERO_GLOW_ROWS * w / h).max(HERO_GLOW_ROWS / 4);
+    let over = |v: u32| (v as f32 * HERO_GLOW_OVERSIZE).round() as u32;
+    let art = cover_crop_at(src, over(across), over(HERO_GLOW_ROWS), 0.5);
+    // clear parts of a logo mustn't bleed their own color in.
+    let deep: Rgba16 = ImageBuffer::from_fn(art.width(), art.height(), |x, y| {
+        let [r, g, b, a] = art.get_pixel(x, y).0.map(u32::from);
+        Rgba([r * a, g * a, b * a, a * 255].map(|v| (v * 257 / 255) as u16))
+    });
+    let blurred = image::imageops::blur(&deep, HERO_GLOW_ROWS as f32 * HERO_GLOW_BLUR);
+    let card = image::imageops::crop_imm(&blurred, (art.width() - across) / 2, (art.height() - HERO_GLOW_ROWS) / 2, across, HERO_GLOW_ROWS).to_image();
+    let large = resize_rgba16(&card, w, h, FilterType::CatmullRom);
+    let mut rng = Rng::new();
+    into_render_image(RgbaImage::from_fn(w, h, |x, y| {
+        let n = rng.tri();
+        let [r, g, b, a] = large.get_pixel(x, y).0.map(|v| f32::from(v) / 65535.0);
+        let solid = a.max(1.0 / 255.0);
+        let [r, g, b] = saturate([r / solid, g / solid, b / solid], HERO_GLOW_SATURATION).map(|c| (c * 255.0 + n).round().clamp(0.0, 255.0) as u8);
+        Rgba([r, g, b, (a * 255.0).round() as u8])
+    }))
+}
+
+/// `src` scaled to cover `w` by `h` and cropped there, centered across and `anchor_y` of the way down (0 the top, 1
+/// the bottom), like CSS `object-fit: cover`.
 fn cover_crop_at(src: &RgbaImage, w: u32, h: u32, anchor_y: f32) -> RgbaImage {
     let (sw, sh) = (src.width() as f32, src.height() as f32);
     let scale = (w as f32 / sw).max(h as f32 / sh);
@@ -822,7 +979,17 @@ pub enum BakeKind {
     /// A cover sheet's picture fading out.
     CoverFade,
     PageGlow,
-    PageGlowNeutral,
+    /// a card's own picture blurred behind it (Discover, Radio).
+    HeroGlow,
+    PhotoField,
+    /// Apple's still artist banner, from a file, keyed by [`apple_banner_key`].
+    AppleBanner,
+    /// Apple's own picture of the artist at the top of the About sheet, keyed the same way.
+    ApplePortrait,
+    /// Apple's artist logo, from a file, keyed by [`apple_logo_key`].
+    AppleLogo,
+    /// a letterboxed motion frame drawn whole, as it is, keyed by its path.
+    AppleBannerBand,
 }
 
 pub enum ArtEvent {
@@ -912,12 +1079,12 @@ impl ArtWorkers {
         self.queue.signal.notify_all();
     }
 
-    /// Queues a job, newest first. When full, the oldest job is dropped and returned so the caller
-    /// can forget it and ask again if still needed.
+    /// queues a job, newest first. when full, the oldest thumbnail is dropped and returned so the
+    /// caller can forget it and ask again if still needed. other jobs are asked for once, so they stay.
     pub fn request(&self, job: Job) -> Option<Job> {
         let mut jobs = self.queue.jobs.lock().unwrap();
         jobs.push_front(job);
-        let dropped = if jobs.len() > Self::MAX_QUEUED { jobs.pop_back() } else { None };
+        let dropped = if jobs.len() > Self::MAX_QUEUED { jobs.iter().rposition(|j| matches!(j, Job::Thumb { .. })).and_then(|at| jobs.remove(at)) } else { None };
         drop(jobs);
         self.queue.signal.notify_one();
         dropped
@@ -929,8 +1096,7 @@ fn decode(library: &dyn Library, cache: &Mutex<DecodeCache>, album_id: &SharedSt
     if let Some(img) = cache.lock().unwrap().get(&key) {
         return Some(img);
     }
-    let bytes = library.album_thumbnail(album_id, px)?;
-    let img = Arc::new(image::load_from_memory(&bytes).ok()?.into_rgba8());
+    let img = Arc::new(library_pixels(library, album_id, px)?);
     if !library.artwork_is_placeholder(album_id) {
         cache.lock().unwrap().put(key, img.clone());
     }
@@ -972,26 +1138,39 @@ fn worker_loop(queue: &Queue, library: Arc<dyn Library>, events: &UnboundedSende
                 let image = navia_core::lanyard::watch::fetch_image(&album_id[AVATAR_PREFIX.len()..]).and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|i| thumbnail(&i.into_rgba8(), size));
                 ArtEvent::Thumb { album_id, size, image, placeholder: false }
             }
-            Job::Thumb { album_id, size } if album_id.starts_with("gfan:") || album_id.starts_with("mfan:") => {
-                let image = make_cover_fan(&*library, &album_id, size);
+            Job::Thumb { album_id, size } if album_id.starts_with("cshadow:") => {
+                let image = make_card_shadow(&album_id);
                 ArtEvent::Thumb { album_id, size, image, placeholder: false }
             }
             Job::Thumb { album_id, size } if album_id.starts_with("mwash:") => {
                 let image = make_mix_wash(&*library, &album_id, size);
                 ArtEvent::Thumb { album_id, size, image, placeholder: false }
             }
+            Job::Bake { kind: kind @ (BakeKind::AppleBanner | BakeKind::ApplePortrait | BakeKind::AppleLogo | BakeKind::AppleBannerBand), id, width, height } => {
+                let image = match kind {
+                    BakeKind::AppleBanner | BakeKind::ApplePortrait => bake_apple_banner(&id, width, height),
+                    BakeKind::AppleBannerBand => file_pixels(&id).map(|src| into_render_image(cover_crop_at(&src, width.max(1), height.max(1), 0.5))),
+                    _ => bake_apple_logo(&id, width, height),
+                };
+                ArtEvent::Bake { kind, id, width, height, image }
+            }
+            Job::Bake { kind: BakeKind::PhotoField, id, width, height } => {
+                let image = library.photo_field(&id).map(|field| bake_photo_field(&field, width, height));
+                ArtEvent::Bake { kind: BakeKind::PhotoField, id, width, height, image }
+            }
             Job::Bake { kind, id, width, height } => {
-                let size = if matches!(kind, BakeKind::PageGlow | BakeKind::PageGlowNeutral) { PAGE_GLOW_SOURCE_PX } else { width.max(height) };
+                let size = if matches!(kind, BakeKind::PageGlow | BakeKind::HeroGlow) { PAGE_GLOW_SOURCE_PX } else { width.max(height) };
                 let image = bake_source(&*library, &id, width, height, size).map(|img| match kind {
                     BakeKind::ArtistArt => bake_artist_art(&img, width, height),
                     BakeKind::CoverFade => bake_cover_fade(&img, width, height),
-                    BakeKind::PageGlow => bake_page_glow(&img, width, height, true),
-                    BakeKind::PageGlowNeutral => bake_page_glow(&img, width, height, false),
+                    BakeKind::PageGlow => bake_page_glow(&img, width, height),
+                    BakeKind::HeroGlow => bake_hero_glow(&img, width, height),
+                    BakeKind::AppleBanner | BakeKind::ApplePortrait | BakeKind::AppleLogo | BakeKind::AppleBannerBand | BakeKind::PhotoField => unreachable!("baked above"),
                 });
                 ArtEvent::Bake { kind, id, width, height, image }
             }
             Job::Thumb { album_id, size } => {
-                let image = library.album_thumbnail(&album_id, size).and_then(|bytes| image::load_from_memory(&bytes).ok()).map(|i| thumbnail(&i.into_rgba8(), size));
+                let image = library_pixels(library.as_ref(), &album_id, size).map(|i| thumbnail(&i, size));
                 let placeholder = library.artwork_is_placeholder(&album_id);
                 ArtEvent::Thumb { album_id, size, image, placeholder }
             }
@@ -1028,6 +1207,29 @@ fn worker_loop(queue: &Queue, library: Arc<dyn Library>, events: &UnboundedSende
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_letterboxed_frame_is_a_band_and_a_dark_backdrop_is_not() {
+        // bars on all four sides around the art.
+        let framed = RgbaImage::from_fn(640, 360, |x, y| if (32..608).contains(&x) && (12..190).contains(&y) { Rgba([120, 90, 80, 255]) } else { Rgba([0, 0, 0, 255]) });
+        // a photo dark down its left side and along its top, with nothing facing either.
+        let photo = RgbaImage::from_fn(640, 360, |x, y| if x < 120 || y < 60 { Rgba([3, 3, 3, 255]) } else { Rgba([160, 140, 120, 255]) });
+        let [x, y, w, h] = bar_band(&framed).expect("a band");
+        assert!((x - 0.05).abs() < 0.01 && (y - 12.0 / 360.0).abs() < 0.01, "band at {x}, {y}");
+        assert!((w - 0.9).abs() < 0.01 && (h - 178.0 / 360.0).abs() < 0.01, "band size {w} x {h}");
+        assert_eq!(bar_band(&photo), None);
+    }
+
+    #[test]
+    fn a_banners_light_is_read_where_the_sidebar_and_the_buttons_are() {
+        let path = std::env::temp_dir().join(format!("navia-banner-{}.png", std::process::id()));
+        // white down the left side, dark elsewhere.
+        RgbaImage::from_fn(640, 320, |x, _| if x < 160 { Rgba([255, 255, 255, 255]) } else { Rgba([20, 20, 20, 255]) }).save(&path).unwrap();
+        let read = read_banner(&path);
+        let _ = std::fs::remove_file(&path);
+        let read = read.expect("a picture");
+        assert!(read.side > 0.95 && read.top < 0.2, "side {} top {}", read.side, read.top);
+    }
+
     #[test]
     fn the_liked_cover_decodes() {
         assert_eq!(liked_cover_pixels().map(|p| p.dimensions()), Some((512, 512)));

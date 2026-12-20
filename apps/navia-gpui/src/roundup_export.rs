@@ -408,8 +408,7 @@ pub fn pixmap(img: &RgbaImage) -> Option<Pixmap> {
 }
 
 pub fn cover_image(library: &dyn Library, key: Option<&str>, side_px: u32) -> Option<RgbaImage> {
-    let bytes = library.album_thumbnail(key?, side_px.max(64))?;
-    Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
+    crate::art::library_pixels(library, key?, side_px.max(64))
 }
 
 fn cover(library: &dyn Library, key: Option<&str>, side_px: u32) -> Option<Pixmap> {
@@ -437,12 +436,7 @@ pub fn to_image(px: &Pixmap) -> RgbaImage {
 }
 
 pub fn picture_colors(library: &dyn Library, key: &str) -> Option<([Srgb; 4], f32)> {
-    let img = cover_image(library, Some(key), 64)?;
-    let side = ROUNDUP_COLOR_SIDE;
-    let small = image::imageops::resize(&img, side, side, image::imageops::FilterType::Triangle);
-    let px: Vec<[f32; 3]> = small.pixels().map(|p| crate::color::oklab(Srgb { r: f32::from(p[0]) / 255.0, g: f32::from(p[1]) / 255.0, b: f32::from(p[2]) / 255.0 })).collect();
-    let total = px.len().max(1) as f32;
-    let clusters: Vec<(f32, f32, f32, f32)> = crate::color::picture_clusters(&px).into_iter().map(|(p, share)| (p[0], p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0), share / total)).collect();
+    let clusters: Vec<(f32, f32, f32, f32)> = crate::color::picture_clusters(library, key)?.into_iter().map(|(p, share)| (p[0], p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0), share)).collect();
     crate::roundup_slides::picture_ring(&clusters)
 }
 

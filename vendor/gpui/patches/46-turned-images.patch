@@ -1,0 +1,335 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -206,6 +206,7 @@
+             Primitive::PolychromeSprite(p) => {
+                 p.bounds = self.bounds(p.bounds);
+                 p.corner_radii = self.corners(p.corner_radii);
++                p.transformation = self.matrix(p.transformation);
+                 p.content_mask = self.mask(p.content_mask.clone());
+             }
+             Primitive::Surface(p) => {
+@@ -831,16 +832,16 @@
+ 
+ #[expect(missing_docs)]
+ impl Primitive {
+-    pub fn bounds(&self) -> &Bounds<ScaledPixels> {
++    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+         match self {
+-            Primitive::Shadow(shadow) => &shadow.bounds,
+-            Primitive::Quad(quad) => &quad.bounds,
+-            Primitive::Path(path) => &path.bounds,
+-            Primitive::Underline(underline) => &underline.bounds,
+-            Primitive::MonochromeSprite(sprite) => &sprite.bounds,
+-            Primitive::SubpixelSprite(sprite) => &sprite.bounds,
+-            Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+-            Primitive::Surface(surface) => &surface.bounds,
++            Primitive::Shadow(shadow) => shadow.bounds,
++            Primitive::Quad(quad) => quad.bounds,
++            Primitive::Path(path) => path.bounds,
++            Primitive::Underline(underline) => underline.bounds,
++            Primitive::MonochromeSprite(sprite) => sprite.bounds,
++            Primitive::SubpixelSprite(sprite) => sprite.bounds,
++            Primitive::PolychromeSprite(sprite) => sprite.painted_bounds(),
++            Primitive::Surface(surface) => surface.bounds,
+         }
+     }
+ 
+@@ -1423,6 +1424,25 @@
+     pub bounds: Bounds<ScaledPixels>,
+     pub content_mask: ContentMask<ScaledPixels>,
+     pub corner_radii: Corners<ScaledPixels>,
++    /// moves the sprite's device points, as on a monochrome sprite. its corners are rounded and
++    /// its edges smoothed before the move, so a turned image keeps clean edges.
++    pub transformation: TransformationMatrix,
++}
++
++impl PolychromeSprite {
++    /// the device rect the sprite can touch once moved, with the pixel its smoothed edges reach.
++    pub fn painted_bounds(&self) -> Bounds<ScaledPixels> {
++        if self.transformation == TransformationMatrix::unit() {
++            return self.bounds;
++        }
++        let m = &self.transformation;
++        let (o, s) = (self.bounds.origin, self.bounds.size);
++        let corners = [(o.x.0, o.y.0), (o.x.0 + s.width.0, o.y.0), (o.x.0, o.y.0 + s.height.0), (o.x.0 + s.width.0, o.y.0 + s.height.0)];
++        let moved = corners.map(|(x, y)| (m.rotation_scale[0][0] * x + m.rotation_scale[0][1] * y + m.translation[0], m.rotation_scale[1][0] * x + m.rotation_scale[1][1] * y + m.translation[1]));
++        let (left, right) = moved.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
++        let (top, bottom) = moved.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
++        Bounds { origin: point(ScaledPixels(left), ScaledPixels(top)), size: Size { width: ScaledPixels(right - left), height: ScaledPixels(bottom - top) } }.dilate(ScaledPixels(1.))
++    }
+ }
+ 
+ impl From<PolychromeSprite> for Primitive {
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5724,6 +5724,7 @@
+                 content_mask,
+                 tile,
+                 opacity,
++                transformation: TransformationMatrix::unit(),
+             });
+         }
+         Ok(())
+@@ -5896,6 +5897,50 @@
+             corner_radii,
+             tile: sub_tile,
+             opacity,
++            transformation: TransformationMatrix::unit(),
++        });
++        Ok(())
++    }
++
++    /// paints the whole image into `bounds` with `corner_radii` at `opacity`, then moves it by `transformation`, in
++    /// device pixels, as a monochrome sprite's. `bounds` aren't snapped to device pixels, so a moving image glides.
++    /// only call it while painting.
++    pub fn paint_image_transformed(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        data: Arc<RenderImage>,
++        frame_index: usize,
++        opacity: f32,
++        transformation: TransformationMatrix,
++    ) -> Result<()> {
++        self.invalidator.debug_assert_paint();
++        if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
++            return Ok(());
++        }
++        let params = RenderImageParams { image_id: data.id, frame_index };
++        let tile = self
++            .sprite_atlas
++            .get_or_insert_with(params.into(), &mut || {
++                Ok(Some((
++                    data.size(frame_index),
++                    Cow::Borrowed(data.as_bytes(frame_index).expect("It's the caller's job to pass a valid frame index")),
++                )))
++            })?
++            .expect("Callback above only returns Some");
++        let content_mask = self.snapped_content_mask();
++        let corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size).scale(self.scale_factor());
++        let opacity = self.element_opacity() * opacity;
++        self.next_frame.scene.insert_primitive(PolychromeSprite {
++            order: 0,
++            rounded_clip: 0,
++            grayscale: false.into(),
++            bounds: bounds.scale(self.scale_factor()),
++            content_mask,
++            corner_radii,
++            tile,
++            opacity,
++            transformation,
+         });
+         Ok(())
+     }
+--- a/crates/gpui/src/damage.rs
++++ b/crates/gpui/src/damage.rs
+@@ -451,7 +451,7 @@
+             self.add(5, &[bytes_of(s)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
+         }
+         for s in &scene.polychrome_sprites {
+-            self.add(6, &[bytes_of(s)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
++            self.add(6, &[bytes_of(s)], s.rounded_clip, s.painted_bounds(), &s.content_mask.bounds);
+         }
+         for p in &scene.paths {
+             let vertices: Vec<u8> = p.vertices.iter().flat_map(|v| [v.xy_position.x.0, v.xy_position.y.0, v.st_position.x, v.st_position.y, v.content_mask.bounds.origin.x.0, v.content_mask.bounds.origin.y.0, v.content_mask.bounds.size.width.0, v.content_mask.bounds.size.height.0]).flat_map(f32::to_le_bytes).collect();
+@@ -563,7 +563,7 @@
+             B::Underlines(range) => self.underlines[range.clone()].iter().any(|u| touches(u.bounds, &u.content_mask.bounds)),
+             B::MonochromeSprites { range, .. } => self.monochrome_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
+             B::SubpixelSprites { range, .. } => self.subpixel_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
+-            B::PolychromeSprites { range, .. } => self.polychrome_sprites[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
++            B::PolychromeSprites { range, .. } => self.polychrome_sprites[range.clone()].iter().any(|s| touches(s.painted_bounds(), &s.content_mask.bounds)),
+             B::Surfaces(range) => self.surfaces[range.clone()].iter().any(|s| touches(s.bounds, &s.content_mask.bounds)),
+         }
+     }
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1467,6 +1467,7 @@
+     bounds: Bounds,
+     content_mask: Bounds,
+     corner_radii: Corners,
++    transformation: TransformationMatrix,
+ }
+ 
+ 
+@@ -1475,6 +1476,7 @@
+     @location(0) tile_position: vec2<f32>,
+     @location(1) @interpolate(flat) sprite_id: u32,
+     @location(3) clip_distances: vec4<f32>,
++    @location(4) local_position: vec2<f32>,
+     @location(9) @interpolate(flat) rounded_clip: u32,
+ }
+ 
+@@ -1484,11 +1486,19 @@
+     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+     let sprite = load_poly_sprite(instance_id);
+ 
++    // one device pixel past the bounds, so a turned or unsnapped edge is smoothed by the sdf, not
++    // cut by the rasterizer. those texels read the tile's gutter and come out clear.
++    let grown = Bounds(sprite.bounds.origin - vec2<f32>(1.0), sprite.bounds.size + vec2<f32>(2.0));
++    let local = unit_vertex * grown.size + grown.origin;
++    let inner = (local - sprite.bounds.origin) / sprite.bounds.size;
++    let moved = transpose(sprite.transformation.rotation_scale) * local + sprite.transformation.translation;
++
+     var out = PolySpriteVarying();
+-    out.position = to_device_position(unit_vertex, sprite.bounds);
+-    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
++    out.position = to_device_position_impl(moved);
++    out.tile_position = to_tile_position(inner, sprite.tile);
+     out.sprite_id = instance_id;
+-    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
++    out.clip_distances = distance_from_clip_rect_impl(moved, sprite.content_mask);
++    out.local_position = local;
+     out.rounded_clip = sprite.rounded_clip;
+     return out;
+ }
+@@ -1506,7 +1516,7 @@
+     }
+ 
+     let sprite = load_poly_sprite(input.sprite_id);
+-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
++    let distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
+ 
+     var color = sample;
+     if (sprite.grayscale != 0u) {
+--- a/crates/gpui_wgpu/src/shaders_webgl.wgsl
++++ b/crates/gpui_wgpu/src/shaders_webgl.wgsl
+@@ -268,7 +268,7 @@
+ }
+ 
+ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
+-    var cursor = instance_cursor(instance_id * 24u);
++    var cursor = instance_cursor(instance_id * 30u);
+     return PolychromeSprite(
+         read_word(&cursor),
+         read_word(&cursor),
+@@ -278,5 +278,6 @@
+         read_bounds(&cursor),
+         read_bounds(&cursor),
+         read_corners(&cursor),
++        read_transformation(&cursor),
+     );
+ }
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -307,6 +307,8 @@
+     path_intermediate_view: Option<wgpu::TextureView>,
+     path_msaa_texture: Option<wgpu::Texture>,
+     path_msaa_view: Option<wgpu::TextureView>,
++    /// frames in a row with no paths, to let the path textures go.
++    path_free_frames: u32,
+     /// Most recently used last.
+     backdrop_textures: Vec<BackdropTextures>,
+     /// copies taken by backdrop captures this frame, for the replays that follow.
+@@ -1766,6 +1768,7 @@
+                 path_intermediate_view: None,
+                 path_msaa_texture: None,
+                 path_msaa_view: None,
++                path_free_frames: 0,
+                 backdrop_textures: Vec::new(),
+                 backdrop_captures: Vec::new(),
+                 backdrop_params_buffer: None,
+@@ -1805,6 +1808,27 @@
+         &mut self.resources
+     }
+ 
++    /// the path textures are frame-sized, the multisampled one 4 samples a pixel, so they exist only while scenes
++    /// have paths: made for the first, let go after `BACKDROP_IDLE_FRAMES` frames without any.
++    fn prepare_path_textures(&mut self, scene: &Scene, size: Size<DevicePixels>) {
++        if !scene.paths.is_empty() {
++            self.resources.path_free_frames = 0;
++            self.ensure_intermediate_textures(size);
++            return;
++        }
++        let resources = &mut self.resources;
++        if resources.path_intermediate_texture.is_none() {
++            return;
++        }
++        resources.path_free_frames = resources.path_free_frames.saturating_add(1);
++        if resources.path_free_frames >= BACKDROP_IDLE_FRAMES {
++            resources.path_intermediate_texture = None;
++            resources.path_intermediate_view = None;
++            resources.path_msaa_texture = None;
++            resources.path_msaa_view = None;
++        }
++    }
++
+     /// Path rendering goes through an intermediate texture that must match the frame
+     /// target's dimensions, so the textures are keyed by size and rebuilt on mismatch.
+     fn ensure_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+@@ -1912,7 +1936,7 @@
+ 
+         self.upload_rounded_clips(scene)?;
+         self.atlas.before_frame();
+-        self.ensure_intermediate_textures(size);
++        self.prepare_path_textures(scene, size);
+         self.retire_idle_backdrop_resources(scene);
+         for capture in &mut self.resources.backdrop_captures {
+             capture.fresh = false;
+@@ -4421,7 +4445,7 @@
+         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
+         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
+         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
+-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
++        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 30 * 4);
+     }
+ 
+     #[test]
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -1440,12 +1440,14 @@
+     Bounds bounds;
+     Bounds content_mask;
+     Corners corner_radii;
++    TransformationMatrix transformation;
+ };
+ 
+ struct PolychromeSpriteVertexOutput {
+     nointerpolation uint sprite_id: TEXCOORD0;
+     float4 position: SV_Position;
+     float2 tile_position: POSITION;
++    float2 local_position: TEXCOORD1;
+     float4 clip_distance: SV_ClipDistance;
+ };
+ 
+@@ -1453,6 +1455,7 @@
+     nointerpolation uint sprite_id: TEXCOORD0;
+     float4 position: SV_Position;
+     float2 tile_position: POSITION;
++    float2 local_position: TEXCOORD1;
+ };
+ 
+ StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
+@@ -1461,23 +1464,25 @@
+     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+     uint sprite_id = batch_start_index + instance_id;
+     PolychromeSprite sprite = poly_sprites[sprite_id];
+-    float4 device_position = to_device_position(unit_vertex, sprite.bounds);
+-    float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
+-                                                    sprite.content_mask);
+-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
++    // one device pixel past the bounds, so a turned or unsnapped edge is smoothed by the sdf, not
++    // cut by the rasterizer. those texels read the tile's gutter and come out clear.
++    float2 local = unit_vertex * (sprite.bounds.size + 2.0) + sprite.bounds.origin - 1.0;
++    float2 inner = (local - sprite.bounds.origin) / sprite.bounds.size;
++    float2 moved = mul(local, sprite.transformation.rotation_scale) + sprite.transformation.translation;
+ 
+     PolychromeSpriteVertexOutput output;
+-    output.position = device_position;
+-    output.tile_position = tile_position;
++    output.position = to_device_position_impl(moved);
++    output.tile_position = to_tile_position(inner, sprite.tile);
++    output.local_position = local;
+     output.sprite_id = sprite_id;
+-    output.clip_distance = clip_distance;
++    output.clip_distance = distance_from_clip_rect_impl(moved, sprite.content_mask);
+     return output;
+ }
+ 
+ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+     PolychromeSprite sprite = poly_sprites[input.sprite_id];
+     float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
++    float distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
+ 
+     float4 color = sample;
+     if (sprite.grayscale != 0u) {

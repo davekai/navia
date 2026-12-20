@@ -3,6 +3,7 @@
 //! and turns keys, mouse and clipboard into edits. Typed text comes through the platform's
 //! input handler, so IME composition works the same way.
 
+use crate::ui::Tipped;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -434,7 +435,7 @@ impl Shell {
             .child(crate::ui::hover_track(id))
             .opacity(ink.opacity(1.0))
             .child(crate::ui::icon(&t, "x-circle-fill", size, ink.color(t.t3(), t.t1())))
-            .tooltip(crate::ui::tip(&t, tr("Clear Search")))
+            .tip(&t, tr("Clear Search"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();

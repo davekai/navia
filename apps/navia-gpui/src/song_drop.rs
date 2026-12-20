@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, FontWeight, Pixels, Point, SharedString, anchored, canvas, deferred, div, point, px, relative};
+use gpui::{AnyElement, Bounds, Context, Pixels, Point, SharedString, anchored, canvas, deferred, div, point, px, relative};
 
 use crate::focus::FocusStop;
 use crate::i18n::{tr, trn, trnf};
@@ -441,7 +441,7 @@ impl Shell {
             .shadow(vec![crate::ui::shadow_lift(&t)])
             .text_size(t.text(TEXT_MD))
             .child(div().flex_none().child(thumb))
-            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(title)).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(line)));
+            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(title)).child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(line)));
         let card = if count > 1 {
             // For several songs, a second card under the first with the count on its corner.
             div()

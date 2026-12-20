@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use crate::ui::LinkCursor;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, RenderImage, ScrollHandle, SharedString, div, point, px, relative};
+use gpui::{AnyElement, Context, RenderImage, ScrollHandle, SharedString, div, point, px, relative};
 
 use crate::color::Srgb;
 use crate::pages::{Block, CardItem, PageMetrics, Route, Shelf};
@@ -54,7 +54,7 @@ impl Shell {
         let placeholder = || round(div().size(dim).flex_none().bg(gpui::rgb(crate::theme::PANEL_2)).flex().items_center().justify_center()).child(icon(&t, kind, size * ART_GLYPH, t.t3()));
         match image {
             Some((image, fade)) => {
-                let el = crate::ui::image(image).size(dim);
+                let el = crate::ui::image(image).size(dim).flex_none();
                 let el = match shape {
                     ArtShape::Circle => el.rounded_full(),
                     ArtShape::Rounded(r) => el.rounded(t.s(r)),
@@ -66,8 +66,8 @@ impl Shell {
     }
 
     pub fn card_text_lines(subtitle: bool, sub_lines: u32) -> f32 {
-        let title = CARD_TEXT_GAP + TEXT_MD * 1.3;
-        if subtitle { title + TEXT_MD * 1.3 * sub_lines as f32 } else { title }
+        let title = CARD_TEXT_GAP + CARD_TEXT * CARD_LINE_HEIGHT;
+        if subtitle { title + CARD_TEXT * CARD_LINE_HEIGHT * sub_lines as f32 } else { title }
     }
 
     /// A card's column: its art, then whatever the caller adds. `under` is drawn beneath the whole card, for a drop
@@ -80,6 +80,7 @@ impl Shell {
             .flex_col()
             .flex_none()
             .w(t.s(width))
+            .text_size(t.text(CARD_TEXT))
             .line_height(relative(CARD_LINE_HEIGHT))
             .children(under)
             .child(children)
@@ -104,7 +105,7 @@ impl Shell {
                 // Artist names are links. A click anywhere else opens the album.
                 let download = self.download_mark(navia_core::library::collections::CollectionKind::Album, &album.id).map(|m| div().flex_none().mr(t.s(DOWNLOAD_MARK_GAP)).child(m));
                 let when = match album.release_day.filter(|_| *released) {
-                    Some(day) => Some(crate::i18n::fmt_date(day * 86_400)),
+                    Some(day) => Some(crate::i18n::fmt_day(day)),
                     None => (album.year > 0).then(|| album.year.to_string()),
                 };
                 let sub: AnyElement = if *by_artist {
@@ -113,7 +114,7 @@ impl Shell {
                     let text = div().min_w(px(0.0)).line_clamp(2).text_ellipsis().child([when, edition, Some(song_count(album.song_count).to_string())].into_iter().flatten().collect::<Vec<_>>().join(" • "));
                     div().flex().flex_row().items_center().text_color(t.t2()).children(download).child(text).into_any_element()
                 } else {
-                    let names = self.artist_name_links(("card-artist", ix), &album.artist, t.t2().into(), cx);
+                    let names = self.album_artist_links(("card-artist", ix), &album, t.t2().into(), cx);
                     let edition = album.edition.clone().filter(|_| album.edition_on_card);
                     div().flex().flex_row().items_center().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_color(t.t2()).children(download).child(names).when_some(when, |d, when| d.child(div().flex_none().child(format!("\u{00a0}• {when}")))).when_some(edition, |d, e| d.child(div().flex_none().child(format!("\u{00a0}• {e}")))).into_any_element()
                 };
@@ -121,7 +122,7 @@ impl Shell {
                 let (album_id, menu_id) = (album.id.clone(), album.id.clone());
                 let carried = album_drag(&album);
                 self.card_shell(("card", ix), width, group, None, art)
-                    .child(crate::ui::titled(&t, div().id("name").truncate().font_weight(FontWeight::MEDIUM).child(album.name.clone()).full_text_tip(&t, album.name.clone()), album.explicit, TEXT_MD).mt(t.s(CARD_TEXT_GAP)))
+                    .child(crate::ui::titled(&t, div().id("name").truncate().font_weight(CARD_TITLE_WEIGHT).child(album.name.clone()).full_text_tip(&t, album.name.clone()), album.explicit, CARD_TEXT).mt(t.s(CARD_TEXT_GAP)))
                     .child(sub)
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.collection_press(carried.clone(), event, cx)))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
@@ -139,10 +140,16 @@ impl Shell {
                 let art = self.artwork(artist.image.as_ref(), "user-fill", width, ArtShape::Circle, layout);
                 let art = self.lift(group.clone(), art);
                 let route = Route::Artist(artist.id.clone());
-                let (artist_id, menu_id) = (artist.id.clone(), artist.id.clone());
+                let (artist_id, menu_id, hovered_id) = (artist.id.clone(), artist.id.clone(), artist.id.clone());
                 self.card_shell(("card", ix), width, group, None, art)
                     .items_center()
-                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).w_full().text_center().truncate().font_weight(FontWeight::MEDIUM).child(artist.name.clone()).full_text_tip(&t, artist.name.clone()))
+                    // a pointer resting on the card is the best sign the page opens next.
+                    .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                        let layout = this.layout_ref(window);
+                        let ids = if *hovered { vec![hovered_id.clone()] } else { Vec::new() };
+                        this.prefetch_after(crate::view_artist::PrefetchSlot::Hover, ids, crate::theme::size::HOVER_PREFETCH_WAIT, &layout, cx);
+                    }))
+                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).w_full().text_center().truncate().font_weight(CARD_TITLE_WEIGHT).child(artist.name.clone()).full_text_tip(&t, artist.name.clone()))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                         this.opened_from_search(navia_core::library::search_history::OpenedKind::Artist, &artist_id, cx);
                         this.navigate(route.clone(), cx)
@@ -161,7 +168,7 @@ impl Shell {
                 let drop = self.drop_mark(format!("card:{}", p.id), self.playlist_drop(&p.id, &p.name), R_MD, DROP_PAD_CARD);
                 let carried = self.playlist_drag(&p);
                 self.card_shell(("card", ix), width, group, drop, art)
-                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(FontWeight::MEDIUM).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
+                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(CARD_TITLE_WEIGHT).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
                     .child(div().flex().flex_row().items_center().min_w(px(0.0)).text_color(t.t2()).children(self.download_mark(navia_core::library::collections::CollectionKind::Playlist, &p.id).map(|m| div().flex_none().mr(t.s(DOWNLOAD_MARK_GAP)).child(m))).child(div().min_w(px(0.0)).truncate().child(playlist_subtitle(&p))))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.collection_press(carried.clone(), event, cx)))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
@@ -181,7 +188,7 @@ impl Shell {
                 let menu = p.clone();
                 let by = SharedString::from(trf("By {name}", &[("name", &p.owner_name)]));
                 self.card_shell(("card", ix), width, group, None, art)
-                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(FontWeight::MEDIUM).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
+                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(CARD_TITLE_WEIGHT).child(p.name.clone()).full_text_tip(&t, p.name.clone()))
                     .child(div().id("sub").text_color(t.t2()).truncate().child(by.clone()).full_text_tip(&t, by))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_public_playlist_menu(&menu, event.position, cx)))
@@ -197,7 +204,7 @@ impl Shell {
                 let title = SharedString::from(trf("{name} Essentials", &[("name", &artist.name)]));
                 let sub = if genre.is_empty() { SharedString::from(tr("Music")) } else { genre };
                 self.card_shell(("card", ix), width, group, None, art)
-                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(FontWeight::MEDIUM).child(title.clone()).full_text_tip(&t, title))
+                    .child(div().id("name").mt(t.s(CARD_TEXT_GAP)).truncate().font_weight(CARD_TITLE_WEIGHT).child(title.clone()).full_text_tip(&t, title))
                     .child(div().id("sub").text_color(t.t2()).truncate().child(sub.clone()).full_text_tip(&t, sub))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.play_essentials(&artist_id, cx)))
                     .into_any_element()
@@ -212,7 +219,7 @@ impl Shell {
                 let field = self.roundup_year_field(year, t.s(width), layout.scale);
                 let label = year.to_string();
                 let full = t.text(ROUNDUP_YEAR_TILE);
-                let natural = crate::ui::text_width_app(cx, &label, full, FontWeight::EXTRA_BOLD);
+                let natural = crate::ui::text_width_app(cx, &label, full, DISPLAY_WEIGHT);
                 let size = full * (f32::from(t.s(width) - pad * 2.0) / f32::from(natural).max(1.0)).clamp(ROUNDUP_FIT_MIN, 1.0);
                 let tile = div()
                     .relative()
@@ -229,8 +236,8 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .text_color(gpui::white())
-                            .child(div().text_size(t.text(TEXT_MD)).font_weight(FontWeight::SEMIBOLD).opacity(0.85).child(tr("Roundup")))
-                            .child(div().text_size(size).font_weight(FontWeight::EXTRA_BOLD).line_height(relative(1.0)).whitespace_nowrap().child(label)),
+                            .child(div().text_size(t.text(TEXT_MD)).font_weight(LABEL_WEIGHT).opacity(0.85).child(tr("Roundup")))
+                            .child(div().text_size(size).font_weight(DISPLAY_WEIGHT).line_height(relative(1.0)).whitespace_nowrap().child(label)),
                     );
                 let art = self.lift(group.clone(), tile.into_any_element());
                 let title = SharedString::from(trf("Your {year} Roundup", &[("year", &year.to_string())]));
@@ -251,7 +258,7 @@ impl Shell {
                 let sub = crate::view_upcoming::release_line(album, &left, true);
                 let menu = album.clone();
                 self.card_shell(("card", ix), width, group, None, art)
-                    .child(crate::ui::titled(&t, div().id("name").truncate().font_weight(FontWeight::MEDIUM).child(album.title.clone()).full_text_tip(&t, album.title.clone()), album.explicit, TEXT_MD).mt(t.s(CARD_TEXT_GAP)))
+                    .child(crate::ui::titled(&t, div().id("name").truncate().font_weight(CARD_TITLE_WEIGHT).child(album.title.clone()).full_text_tip(&t, album.title.clone()), album.explicit, CARD_TEXT).mt(t.s(CARD_TEXT_GAP)))
                     .child(div().id("sub").text_color(t.t2()).truncate().child(sub))
                     .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu_rows(this.upcoming_rows(&menu), event.position, cx)))
@@ -288,7 +295,7 @@ impl Shell {
                     .min_w(px(0.0))
                     .line_height(relative(1.32))
                     .text_size(t.text(TEXT_MD))
-                    .child(crate::ui::titled(&t, div().id("title").truncate().font_weight(FontWeight::SEMIBOLD).text_color(t.t_em()).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD))
+                    .child(crate::ui::titled(&t, div().id("title").truncate().font_weight(ROW_TITLE_WEIGHT).text_color(t.t_em()).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD))
                     .child(artists),
             )
             .stop(&t)
@@ -365,7 +372,7 @@ impl Shell {
             .right(pad)
             .bottom(t.s(width * STATION_NAME_BOTTOM))
             .text_size(t.s(width * STATION_NAME))
-            .font_weight(FontWeight::BOLD)
+            .font_weight(TITLE_WEIGHT)
             .line_height(relative(1.05))
             .text_color(t.t_em())
             .truncate()
@@ -387,10 +394,11 @@ impl Shell {
             .when(!named.is_empty(), |d| d.child(faces))
             .child(name);
         let tile = self.lift(group.clone(), tile.into_any_element());
-        let line = station_line(&named);
+        let line = station_pieces(&named);
+        let line = (!line.is_empty()).then(|| div().mt(t.s(CARD_TEXT_GAP)).child(self.wrapped_links(("station-line", ix), line, t.t2().into(), TILE_LINES as usize, cx)));
         let (artist_id, menu_id) = (artist.id.clone(), artist.id.clone());
         self.card_shell(("card", ix), width, group, None, tile)
-            .when(!line.is_empty(), |d| d.child(div().id("sub").mt(t.s(CARD_TEXT_GAP)).text_color(t.t2()).line_clamp(TILE_LINES as usize).text_ellipsis().child(line.clone()).full_text_tip(&t, line)))
+            .children(line)
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| this.start_artist_radio(&artist_id, cx)))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -400,22 +408,52 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(crate) fn cover_fan(&mut self, mix: bool, ids: &[SharedString], hover: f32, width: f32, layout: &Layout) -> (Option<gpui::Div>, Option<gpui::Div>) {
+    /// up to three covers fanned in a tile `width` tokens wide, each with its shadow, turned about its bottom middle
+    /// and moved from the rest pose toward the spread one by `hover`, drawn turned by the GPU each frame. covers fade
+    /// in as they load. a lone cover keeps its own pose.
+    pub(crate) fn cover_fan(&mut self, mix: bool, ids: &[SharedString], hover: f32, width: f32, layout: &Layout) -> Option<AnyElement> {
         let t = self.theme;
-        let device_w = (f32::from(t.s(width)) * layout.scale).round() as u32;
+        let ids = &ids[..ids.len().min(GENRE_FAN.len())];
+        if ids.is_empty() {
+            return None;
+        }
+        let w = f32::from(t.s(width));
+        let h = if mix { w } else { w / GENRE_TILE_RATIO };
+        let side = w * if mix { MIX_FAN_SIZE } else { GENRE_FAN_SIZE };
         let px_per_token = f32::from(t.s(1.0)) * layout.scale;
-        let at = hover * GENRE_FAN_STEPS as f32;
-        let (low, high) = (at.floor() as u32, at.ceil() as u32);
-        let mut pose = |step: u32| if ids.is_empty() { None } else { self.thumb_faded(&crate::art::cover_fan_key(mix, step, px_per_token, ids), device_w) };
-        let rest = pose(0);
-        let poses: Vec<Option<(Arc<gpui::RenderImage>, f32)>> = if hover > 0.0 { (1..=GENRE_FAN_STEPS).map(&mut pose).collect() } else { Vec::new() };
-        let shown = |step: u32| if step == 0 { rest.clone() } else { poses.get(step as usize - 1).cloned().flatten().map(|(image, _)| (image, 1.0)).or_else(|| rest.clone()) };
-        let fan = |image: Option<(Arc<gpui::RenderImage>, f32)>, opacity: f32| {
-            image.map(|(image, fade)| div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(opacity).child(crate::ui::image(image).size_full().opacity(fade)))
-        };
-        let rest_el = fan(shown(low), 1.0);
-        let hover_el = if high > low { fan(shown(high), at - low as f32) } else { None };
-        (rest_el, hover_el)
+        let side_px = (side * layout.scale).round().max(1.0) as u32;
+        let (reach, drop) = crate::art::card_shadow_reach(px_per_token);
+        let shadow = self.thumb_faded(&crate::art::card_shadow_key(side_px, px_per_token), side_px + 2 * reach as u32);
+        let covers: Vec<_> = ids.iter().map(|id| self.thumb_faded(id, side_px)).collect();
+        let (rest, spread, single) = if mix { (MIX_FAN, MIX_FAN_HOVER, MIX_FAN_SINGLE) } else { (GENRE_FAN, GENRE_FAN_HOVER, GENRE_FAN_SINGLE) };
+        let pivot = if mix { (w / 2.0, h * MIX_FAN_MID + side / 2.0) } else { (w * (1.0 - GENRE_FAN_RIGHT) - side / 2.0, h * (1.0 - GENRE_FAN_BOTTOM)) };
+        let between = |a: f32, b: f32| a + (b - a) * hover;
+        let cards: Vec<FanCard> = (0..covers.len())
+            .map(|i| if covers.len() == 1 { single } else { FanCard { x: between(rest[i].x, spread[i].x), y: between(rest[i].y, spread[i].y), deg: between(rest[i].deg, spread[i].deg) } })
+            .collect();
+        let radius = t.s(R_SM);
+        let fan = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let scale = window.scale_factor();
+                let (reach, drop) = (px(reach / scale), px(drop / scale));
+                let side = px(side);
+                for (card, cover) in cards.iter().zip(&covers).rev() {
+                    let Some((image, fade)) = cover else { continue };
+                    let foot = bounds.origin + point(px(pivot.0) + side * card.x, px(pivot.1) + side * card.y);
+                    let (fx, fy) = (f32::from(foot.x) * scale, f32::from(foot.y) * scale);
+                    let at = |x: f32, y: f32| gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y));
+                    let turn = gpui::TransformationMatrix::unit().translate(at(fx, fy)).rotate(gpui::radians(card.deg.to_radians())).translate(at(-fx, -fy));
+                    let face = gpui::Bounds::new(point(foot.x - side / 2.0, foot.y - side), gpui::size(side, side));
+                    if let Some((shadow, shadow_fade)) = &shadow {
+                        let around = gpui::Bounds::new(face.origin + point(-reach, drop - reach), gpui::size(side + reach * 2.0, side + reach * 2.0));
+                        let _ = window.paint_image_transformed(around, gpui::Corners::default(), shadow.clone(), 0, fade * shadow_fade, turn);
+                    }
+                    let _ = window.paint_image_transformed(face, gpui::Corners::all(radius), image.clone(), 0, *fade, turn);
+                }
+            },
+        );
+        Some(fan.absolute().top(px(0.0)).left(px(0.0)).size_full().into_any_element())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -448,8 +486,7 @@ impl Shell {
             tile = tile.child(washed).child(top_scrim).child(bottom_scrim);
         } else {
             let spread = if motion::reduced() { 0.0 } else { hover };
-            let (rest, spreading) = self.cover_fan(true, &mix.covers, spread, width, layout);
-            tile = tile.children(rest).children(spreading);
+            tile = tile.children(self.cover_fan(true, &mix.covers, spread, width, layout));
         }
         let pad = t.s(width * STATION_PAD);
         let title = crate::view_for_you::mix_title(&mix);
@@ -459,7 +496,7 @@ impl Shell {
             .right(pad)
             .bottom(t.s(width * STATION_NAME_BOTTOM))
             .text_size(t.s(width * STATION_NAME))
-            .font_weight(FontWeight::BOLD)
+            .font_weight(TITLE_WEIGHT)
             .line_height(relative(1.05))
             .text_color(t.t_em())
             .truncate()
@@ -471,13 +508,14 @@ impl Shell {
             .child(crate::ui::cover_label(&t, tr("Mix"), crate::ui::LabelAt::Top, crate::ui::LabelStyle::Mark { glyph: "shuffle-regular", width }))
             .child(crate::ui::brand_corner(&t, width, t.t_on_art()));
         let tile = self.lift(group.clone(), tile.into_any_element());
-        let line = crate::view_for_you::mix_artists_line(&mix);
+        let line = self.mix_artist_pieces(&mix);
+        let line = self.wrapped_links(("mix-line", ix), line, t.t2().into(), TILE_LINES as usize, cx);
         let route = Route::Mix(mix.id.clone());
         let source = navia_core::queue_order::QueueSource { name: title.to_string(), radio: false, link: Some(navia_core::queue_order::SourceLink::Mix(mix.id.to_string())) };
         let (kind, songs) = (SongMenuFor::List(SongList { saves: true, ..SongList::new(source) }), mix.songs.clone());
         let carried = DragCollection { carried: Carried::Mix(Rc::new(mix.songs.clone())), name: title.clone().into(), line: tr("Mix").into(), art: drag_art, count: mix.songs.len() };
         self.card_shell(("card", ix), width, group, None, tile)
-            .child(div().id("sub").mt(t.s(CARD_TEXT_GAP)).text_color(t.t2()).line_clamp(TILE_LINES as usize).text_ellipsis().child(line.clone()).full_text_tip(&t, line))
+            .child(div().mt(t.s(CARD_TEXT_GAP)).child(line))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.collection_press(carried.clone(), event, cx)))
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -522,7 +560,7 @@ impl Shell {
                     .pb(relative(0.03))
                     .bg(band_color.hsla(1.0))
                     .text_size(t.s(width * 0.136))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(LABEL_WEIGHT)
                     .line_height(relative(1.0))
                     .text_color(t.essentials_ink())
                     .child(band),
@@ -544,13 +582,13 @@ impl Shell {
         vec![Block::Shelf(Rc::new(Shelf { id, title: title.into(), link, link_sort, items: Rc::new(items), tiles, scroll: ScrollHandle::new(), sub_lines, note: None, more: None, head: true, paged: false, pick: None }))]
     }
 
-    /// A shelf with a plain title and a `more` button that opens `link`.
-    pub fn shelf_block_more(&mut self, title: impl Into<SharedString>, more: &'static str, link: Route, link_sort: Option<crate::view_albums::AlbumSort>, items: Vec<CardItem>, sub_lines: u32) -> Vec<Block> {
-        let mut blocks = self.shelf_block_sorted(title, Some(link), link_sort, items, false, sub_lines);
+    /// a shelf with a `more` button at its heading's right. `link_sort` is for the title's link and the button's page.
+    pub fn shelf_block_more(&mut self, title: impl Into<SharedString>, link: Option<Route>, more: Option<(&'static str, Route)>, link_sort: Option<crate::view_albums::AlbumSort>, items: Vec<CardItem>, sub_lines: u32) -> Vec<Block> {
+        let mut blocks = self.shelf_block_sorted(title, link, link_sort, items, false, sub_lines);
         if let Some(Block::Shelf(shelf)) = blocks.first_mut()
             && let Some(shelf) = Rc::get_mut(shelf)
         {
-            shelf.more = Some(more);
+            shelf.more = more;
         }
         blocks
     }
@@ -580,11 +618,11 @@ impl Shell {
     }
 
     fn title_row(t: &crate::theme::Theme, title: &SharedString) -> gpui::Div {
-        div().flex().flex_row().items_center().gap(t.s(6.0)).text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.2)).child(title.clone())
+        div().flex().flex_row().items_center().gap(t.s(6.0)).text_size(t.text(TEXT_SECTION)).font_weight(SECTION_WEIGHT).line_height(relative(1.2)).child(title.clone())
     }
 
     fn linked_title(t: &crate::theme::Theme, title: &SharedString) -> gpui::Stateful<gpui::Div> {
-        Self::title_row(t, title).id(SharedString::from(format!("section-{title}"))).link_cursor().child(icon(t, "caret-right-bold", 19.0, t.t2()))
+        Self::title_row(t, title).id(SharedString::from(format!("section-{title}"))).link_cursor().child(icon(t, "caret-right-bold", SECTION_CHEVRON_GLYPH, t.t2()))
     }
 
     pub fn render_shelf(&mut self, shelf: &Rc<Shelf>, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
@@ -601,7 +639,10 @@ impl Shell {
         let count = shelf.items.len();
         let offset = (-f32::from(shelf.scroll.offset().x)) / t.token_scale();
         let view = main_tokens + under;
-        let grid = shelf.paged.then(|| ShelfPage::of(view - left_pad - right_pad, m.tile_gap));
+        // a paged grid lays out for the panels at rest, so its tiles reflow once, not with every frame of a slide.
+        let docked = if layout.player && layout.mode == crate::persist::PlayerMode::Dock { 1.0 } else { 0.0 };
+        let settled_view = f32::from(layout.settled_width) / t.token_scale() + under;
+        let grid = shelf.paged.then(|| ShelfPage::of(settled_view - left_pad - m.gutter - SHELF_FADE * docked, m.tile_gap));
         let (card, gap, height) = match grid {
             Some(g) => (g.cell, m.tile_gap, g.height),
             None => Self::shelf_card(shelf, &m),
@@ -682,12 +723,11 @@ impl Shell {
         if gliding {
             row = row.child(gpui::canvas(|_, _, _| {}, |_, _, window, _| window.request_animation_frame()).absolute().size_0());
         }
-        let title_link = if shelf.more.is_some() { None } else { shelf.link.clone() };
         let title = match shelf.pick.clone() {
             Some(pick) => self.section_title_pick(shelf.title.clone(), pick, cx),
-            None => self.section_title_sorted(shelf.title.clone(), title_link, shelf.link_sort, cx),
+            None => self.section_title_sorted(shelf.title.clone(), shelf.link.clone(), shelf.link_sort, cx),
         };
-        let more = shelf.more.zip(shelf.link.clone()).map(|(label, route)| {
+        let more = shelf.more.clone().map(|(label, route)| {
             let sort = shelf.link_sort;
             crate::ui_controls::small_glass_action(&t, ("shelf-more", shelf.id)).flex_none().child(label).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 this.albums_sort_on_open = sort;
@@ -710,7 +750,7 @@ impl Shell {
             return (m.grid_card, m.tile_gap, m.grid_card / GENRE_TILE_RATIO);
         }
         if matches!(shelf.items.first(), Some(CardItem::ArtistStation { .. } | CardItem::Mix(_))) {
-            return (m.card_w, m.card_gap, m.card_w + CARD_TEXT_GAP + TEXT_MD * 1.3 * TILE_LINES as f32);
+            return (m.card_w, m.card_gap, m.card_w + CARD_TEXT_GAP + CARD_TEXT * CARD_LINE_HEIGHT * TILE_LINES as f32);
         }
         let gap = if shelf.tiles { m.tile_gap } else { m.card_gap };
         let card = if shelf.tiles { m.grid_card.min(m.card_w) } else { m.card_w };
@@ -780,7 +820,7 @@ impl Shell {
             .text_center()
             .text_color(t.t2())
             .child(icon(&t, icon_name, if compact { 26.0 } else { 34.0 }, t.t3()))
-            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(title))
+            .child(div().text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).text_color(t.t1()).child(title))
             .when(!hint.is_empty(), |d| d.child(div().max_w(t.s(440.0)).line_height(relative(1.45)).child(hint)))
     }
 }
@@ -840,14 +880,9 @@ impl ShelfPage {
     }
 }
 
-const TILE_LINES: u32 = 2;
-
-fn station_line(neighbors: &[crate::model::Artist]) -> String {
-    if neighbors.is_empty() {
-        return String::new();
-    }
-    let names = neighbors.iter().take(3).map(|a| a.name.as_ref()).collect::<Vec<_>>().join(", ");
-    if neighbors.len() > 3 { trf("With {names} and more", &[("names", &names)]) } else { trf("With {names}", &[("names", &names)]) }
+/// "With A, B, C and more", each neighbor a link to its page.
+fn station_pieces(neighbors: &[crate::model::Artist]) -> Vec<crate::song_links::LinkPiece> {
+    crate::song_links::names_pieces(neighbors, tr("With {names}"), tr("With {names} and more"), |a| (a.name.clone(), Some(crate::song_links::LinkTarget::Artist(a.id.clone()))))
 }
 
 fn labeled_art(t: &crate::theme::Theme, art: AnyElement, label: impl Into<SharedString>) -> AnyElement {

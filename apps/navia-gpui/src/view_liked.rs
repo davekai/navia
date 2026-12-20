@@ -56,7 +56,7 @@ impl Shell {
     }
 
     pub fn liked_sort(&self) -> LikedSort {
-        match self.prefs.playlist_sorts.get(SORT_KEY).map(String::as_str) {
+        match self.prefs.account().list_sorts.get(SORT_KEY).map(String::as_str) {
             Some(OLDEST_FIRST) => LikedSort { column: None, oldest_first: true },
             Some(key) => LikedSort { column: ColumnSort::from_key(key), oldest_first: false },
             None => LikedSort { column: None, oldest_first: false },
@@ -64,10 +64,11 @@ impl Shell {
     }
 
     fn set_liked_sort(&mut self, sort: LikedSort, cx: &mut Context<Self>) {
+        let sorts = &mut self.prefs.account_mut().list_sorts;
         match (sort.column, sort.oldest_first) {
-            (Some(c), _) => self.prefs.playlist_sorts.insert(SORT_KEY.to_string(), c.key()),
-            (None, true) => self.prefs.playlist_sorts.insert(SORT_KEY.to_string(), OLDEST_FIRST.to_string()),
-            (None, false) => self.prefs.playlist_sorts.remove(SORT_KEY),
+            (Some(c), _) => sorts.insert(SORT_KEY.to_string(), c.key()),
+            (None, true) => sorts.insert(SORT_KEY.to_string(), OLDEST_FIRST.to_string()),
+            (None, false) => sorts.remove(SORT_KEY),
         };
         self.prefs.save();
         self.invalidate_page();
@@ -87,13 +88,13 @@ impl Shell {
 
     pub fn build_liked(&mut self, _layout: &Layout) -> Vec<Block> {
         let all = self.liked_rows();
-        let needle = self.liked_view.query.trim().to_lowercase();
+        let needle = navia_core::library::text::Needle::new(&self.liked_view.query);
         let filter = self.liked_view.filter;
         let mut shown: Vec<u32> = all
             .iter()
             .copied()
             .filter(|s| filter != SongFilter::Downloaded || self.is_downloaded(*s))
-            .filter(|s| needle.is_empty() || self.song_peek(*s).is_some_and(|song| format!("{} {} {}", song.title, song.artist, song.album).to_lowercase().contains(&needle)))
+            .filter(|s| self.song_matches(&needle, *s))
             .collect();
         let order = self.liked_sort();
         match order.column {
@@ -171,8 +172,8 @@ impl Shell {
             .child(pill_group(&t, vec![
                 self.download_toggle("liked-download", CollectionKind::Liked, LIKED_ID.into(), tr("Liked Songs").into(), has_songs, cx),
                 icon_button(&t, "liked-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                    let mut rows = this.liked_source_rows();
-                    rows.push(this.add_to_playlist_row(tr("Add to Playlist"), this.liked_rows(), tr("Liked Songs").into()));
+                    let songs = this.liked_rows();
+                    let rows = this.liked_menu_rows(&songs);
                     this.open_toolbar_menu(rows, event, cx);
                 })).into_any_element(),
             ]))

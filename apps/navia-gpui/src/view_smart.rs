@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px, relative};
+use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, px, relative};
 
 use crate::model::{Album, PlaylistDetails, Song};
 use crate::pages::{Block, PageMetrics, Route, RowVariant};
 use crate::shell::{Layout, Shell};
 use crate::smart_model::{EditorState, Evaluator, FIELDS, FieldKind, favors, rates, Issue, LimitUnit, PlaylistMembers, Preview, PreviewSong, Row, RuleValue, SORT_RANDOM, Say, Shape, SimpleRule, Source, album_hint_at, directions, editor_sentence, field_by_id, flatten, has_rules, iso_from_unix, op_label, ops_for, parse_criteria, playlist_ids, rows_complete, rule_issue, shape_of, to_criteria, today_days, MAX_GROUP_DEPTH};
 use crate::theme::size::*;
-use crate::ui::{glass_edge, icon};
-use crate::ui_controls::{PillWidth, SelectOption, TextTarget, glass_action, pill_shell, primary_action, round_button, segmented_glass, small_glass_action, with_invalid_ring, with_ring};
+use crate::ui::icon;
+use crate::ui_controls::{PillWidth, SelectOption, TextTarget, field_ring, glass_action, pill_shell, primary_action, round_button, segmented_glass, small_glass_action};
 use crate::view_menu::MenuRow;
 
 /// Most songs the preview lists. The count still covers every match.
@@ -232,7 +232,7 @@ impl Shell {
     pub fn on_smart_saved(&mut self, id: String, name: String, created: bool, cx: &mut Context<Self>) {
         let save_as = self.new_playlist.as_ref().is_some_and(|d| d.smart.is_some());
         if let Some(library) = self.library.clone() {
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.refresh_sidebar_order();
             self.load_catalog(&library);
         }
@@ -397,7 +397,7 @@ impl Shell {
         self.smart_run_if_dirty(cx);
         let size = t.text(TEXT_TITLE);
         let others = self.smart.existing.clone().filter(|p| !p.owned);
-        let title = div().pb(t.s(8.0)).border_b_1().text_size(size).font_weight(FontWeight::BOLD).line_height(relative(1.15));
+        let title = div().pb(t.s(8.0)).border_b_1().text_size(size).font_weight(TITLE_WEIGHT).line_height(relative(1.15));
         let name = match &others {
             Some(p) => title.border_color(t.line()).child(p.name.clone()).into_any_element(),
             None => {
@@ -429,7 +429,7 @@ impl Shell {
             .gap(t.s(8.0))
             .text_size(t.text(TEXT_LG))
             .text_color(if empty { t.t3() } else { t.t1() })
-            .child(div().flex_none().h(t.text(TEXT_LG) * 1.3).flex().items_center().child(icon(&t, "lightning-fill", 16.0, t.accent_hsla())))
+            .child(div().flex_none().h(t.text(TEXT_LG) * 1.3).flex().items_center().child(icon(&t, "lightning-fill", SMART_HEAD_GLYPH, t.accent_hsla())))
             .child(div().min_w(px(0.0)).line_height(relative(1.3)).child(if empty { tr("Add rules and they are summed up here.").to_string() } else { sentence }));
         let note = others.map(|p| div().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(trf("This playlist belongs to {owner}. Change the rules and use Save As to keep a copy of your own; the original stays as it is.", &[("owner", &p.owner)])));
         let error = self.smart.error.clone();
@@ -439,9 +439,9 @@ impl Shell {
     fn render_smart_rules(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let main_tokens = f32::from(layout.main_width) / t.token_scale();
-        let narrow = main_tokens <= 720.0;
-        let match_pill = segmented_glass(&t, "smart-match", self.smart.state.match_any, &[(false, tr("All of these")), (true, tr("Any of these"))], cx, |this, value, cx| this.smart_edit(cx, |st| st.set_any(None, value)));
-        let heading = div().flex().flex_row().flex_wrap().items_center().gap_x(t.s(16.0)).gap_y(t.s(8.0)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::BOLD).child(tr("Rules"))).child(match_pill);
+        let narrow = main_tokens <= BREAK_FORM;
+        let match_pill = segmented_glass(&t, "smart-match", self.smart.state.match_any, &[(false, tr("All of these")), (true, tr("Any of these"))], true, cx, |this, value, cx| this.smart_edit(cx, |st| st.set_any(None, value)));
+        let heading = div().flex().flex_row().flex_wrap().items_center().gap_x(t.s(16.0)).gap_y(t.s(8.0)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(EDITOR_SECTION_WEIGHT).child(tr("Rules"))).child(match_pill);
         let state = self.smart.state.clone();
         let mut col = div().flex().flex_col().gap(t.s(14.0)).child(heading);
         if state.rows.is_empty() {
@@ -473,7 +473,7 @@ impl Shell {
             st.add_group(None);
         })));
         let note = self.smart.dropped.clone().map(|what| {
-            div().flex().flex_row().items_center().gap(t.s(6.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(icon(&t, "warning-fill", 15.0, t.t2())).child(trf("Not carried over: {what}. The server has no field for it.", &[("what", &what)]))
+            div().flex().flex_row().items_center().gap(t.s(6.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(icon(&t, "warning-fill", SMART_WARNING_GLYPH, t.t2())).child(trf("Not carried over: {what}. The server has no field for it.", &[("what", &what)]))
         });
         col = col.child(div().flex().flex_row().flex_wrap().items_center().gap(t.s(SMART_ROW_GAP)).child(add_rule).child(add_group)).children(note);
         self.smart_frame(layout, col)
@@ -554,7 +554,7 @@ impl Shell {
                         .rounded(t.s(R_MD))
                         .bg(t.row())
                         .text_size(t.text(TEXT_SM))
-                        .child(div().flex_none().text_size(t.text(TEXT_XS)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).child(tr_dyn(reason)))
+                        .child(div().flex_none().text_size(t.text(TEXT_XS)).font_weight(LABEL_WEIGHT).text_color(t.t2()).child(tr_dyn(reason)))
                         .child(text.clone()),
                 )
                 .child(remove)
@@ -602,7 +602,7 @@ impl Shell {
             Shape::None => None,
             Shape::Bool => {
                 let value = matches!(rule.value, RuleValue::Flag(true));
-                Some(segmented_glass(&t, "rule-bool", value, &[(true, tr("Yes")), (false, tr("No"))], cx, move |this, v, cx| this.smart_edit(cx, |st| st.set_flag(key, v))).into_any_element())
+                Some(segmented_glass(&t, "rule-bool", value, &[(true, tr("Yes")), (false, tr("No"))], true, cx, move |this, v, cx| this.smart_edit(cx, |st| st.set_flag(key, v))).into_any_element())
             }
             Shape::Genre | Shape::Playlist => {
                 let v = if let RuleValue::One(v) = &rule.value { v.clone() } else { String::new() };
@@ -629,7 +629,7 @@ impl Shell {
                         this.focus_text(target.clone(), cx);
                     })).child(line)
                 };
-                let pair = pill_shell(&t, ("rule-pair", key)).flex_1().w_full().pl(t.s(4.0)).pr(t.s(14.0)).gap(t.s(6.0)).shadow(shadow_for(&t, focused, issue)).child(cell(format!("rule-a-cell-{key}"), 0, line_a, &t, cx)).child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(tr("to"))).child(cell(format!("rule-b-cell-{key}"), 1, line_b, &t, cx)).when_some(unit, |d, u| d.child(unit_text(&t, u)));
+                let pair = pill_shell(&t, ("rule-pair", key), field_ring(&t, focused, issue)).flex_1().w_full().pl(t.s(4.0)).pr(t.s(14.0)).gap(t.s(6.0)).child(cell(format!("rule-a-cell-{key}"), 0, line_a, &t, cx)).child(div().flex_none().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(tr("to"))).child(cell(format!("rule-b-cell-{key}"), 1, line_b, &t, cx)).when_some(unit, |d, u| d.child(unit_text(&t, u)));
                 Some(pair.into_any_element())
             }
             _ => {
@@ -639,12 +639,11 @@ impl Shell {
                 let line = self.text_line(&target, &v, hint.unwrap_or(placeholder), &format!("rule-v-{key}"), window);
                 let unit = if shape == Shape::Days { Some(tr("days")) } else { unit };
                 Some(
-                    pill_shell(&t, ("rule-value", key))
+                    pill_shell(&t, ("rule-value", key), field_ring(&t, focused, issue))
                         .w_full()
                         .px(t.s(16.0))
                         .gap(t.s(6.0))
                         .cursor_text()
-                        .shadow(shadow_for(&t, focused, issue))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.focus_text(target.clone(), cx);
@@ -664,7 +663,7 @@ impl Shell {
         let st = self.smart.state.clone();
         let random = st.sorts.first().is_some_and(|s| s.field == SORT_RANDOM);
         let label = |text: &'static str| div().w(t.s(SMART_SORT_LABEL_W)).flex_none().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(text);
-        let mut col = div().flex().flex_col().gap(t.s(14.0)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::BOLD).child(tr("Order")));
+        let mut col = div().flex().flex_col().gap(t.s(14.0)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(EDITOR_SECTION_WEIGHT).child(tr("Order")));
         let mut sorts = div().flex().flex_col().gap(t.s(SMART_ROW_GAP));
         for (i, s) in st.sorts.iter().enumerate() {
             let base = if i == 0 { self.smart.sort_options.clone() } else { self.smart.next_sort_options.clone() };
@@ -674,7 +673,7 @@ impl Shell {
             let mut row = div().id(("sort-row", s.key)).flex().flex_row().flex_wrap().items_center().gap(t.s(SMART_ROW_GAP)).child(label(if i == 0 { tr("Sort by") } else { tr("Then by") })).child(select);
             if s.field != SORT_RANDOM {
                 let options: Vec<(bool, &'static str)> = directions(&s.field).iter().map(|d| (d.desc, tr(d.label))).collect();
-                row = row.child(segmented_glass(&t, if i == 0 { "smart-dir-0" } else { "smart-dir-n" }, s.desc, &options, cx, move |this, desc, cx| this.smart_edit(cx, |st| st.set_sort_desc(i, desc))));
+                row = row.child(segmented_glass(&t, if i == 0 { "smart-dir-0" } else { "smart-dir-n" }, s.desc, &options, true, cx, move |this, desc, cx| this.smart_edit(cx, |st| st.set_sort_desc(i, desc))));
             }
             if st.sorts.len() > 1 {
                 row = row.child(round_button(&t, ("sort-remove", s.key), tr("Remove sort field"), "x-regular").stop(&t).on_click(cx.listener(move |this, _, _, cx| this.smart_edit(cx, |st| st.remove_sort(i)))));
@@ -683,7 +682,7 @@ impl Shell {
         }
         if let Some(at) = album_hint_at(&st.sorts) {
             let add = small_glass_action(&t, "sort-add-album").child(tr("Add Album")).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.smart_edit(cx, |st| st.add_sort(at + 1, Some("album")))));
-            sorts = sorts.child(div().flex().flex_row().flex_wrap().items_center().gap(t.s(SMART_ROW_GAP)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(icon(&t, "lightbulb-fill", 15.0, t.t2())).child(tr("Songs added together share a date. Add Album next to keep albums together.")).child(add));
+            sorts = sorts.child(div().flex().flex_row().flex_wrap().items_center().gap(t.s(SMART_ROW_GAP)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(icon(&t, "lightbulb-fill", SMART_HINT_GLYPH, t.t2())).child(tr("Songs added together share a date. Add Album next to keep albums together.")).child(add));
         }
         if !random {
             let add = glass_action(&t, "sort-add").pl(t.s(13.0)).child(icon(&t, "plus-regular", 16.0, t.t1())).child(tr("Add Sort Field")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.smart_edit(cx, |st| st.add_sort(usize::MAX, None))));
@@ -693,11 +692,11 @@ impl Shell {
         let limit_target = TextTarget::SmartLimit;
         let focused = self.controls.text == Some(limit_target.clone());
         let line = self.text_line(&limit_target, &st.limit, tr("all"), "smart-limit-text", window);
-        let limit_pill = pill_shell(&t, "smart-limit").w(t.s(SMART_LIMIT_W)).px(t.s(16.0)).gap(t.s(6.0)).cursor_text().shadow(if focused { with_ring(glass_edge(), t.accent_hsla()) } else { glass_edge() }).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+        let limit_pill = pill_shell(&t, "smart-limit", field_ring(&t, focused, false)).w(t.s(SMART_LIMIT_W)).px(t.s(16.0)).gap(t.s(6.0)).cursor_text().on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.focus_text(TextTarget::SmartLimit, cx);
         })).child(unit_text(&t, tr("Top"))).child(line);
-        let unit = segmented_glass(&t, "smart-limit-unit", st.unit, &[(LimitUnit::Songs, tr("songs")), (LimitUnit::Percent, tr("% of matches"))], cx, |this, unit, cx| this.smart_edit(cx, |st| st.set_unit(unit)));
+        let unit = segmented_glass(&t, "smart-limit-unit", st.unit, &[(LimitUnit::Songs, tr("songs")), (LimitUnit::Percent, tr("% of matches"))], true, cx, |this, unit, cx| this.smart_edit(cx, |st| st.set_unit(unit)));
         col = col.child(div().flex().flex_row().flex_wrap().items_center().gap(t.s(SMART_ROW_GAP)).child(label(tr("Limit"))).child(limit_pill).child(unit));
         self.smart_frame(layout, col)
     }
@@ -728,7 +727,7 @@ impl Shell {
             let label = p.sort_unchecked.iter().map(|f| tr_dyn(f)).collect::<Vec<_>>().join(", ");
             caveat.push(trf("Sorting by {label} isn't applied here.", &[("label", &label)]));
         }
-        let note = |text: String, t: &crate::theme::Theme| div().flex().flex_row().items_start().gap(t.s(8.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(div().flex_none().mt(t.s(2.0)).child(icon(t, "lightning-fill", 14.0, t.t2()))).child(div().min_w(px(0.0)).child(text));
+        let note = |text: String, t: &crate::theme::Theme| div().flex().flex_row().items_start().gap(t.s(8.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(div().flex_none().mt(t.s(2.0)).child(icon(t, "lightning-fill", SMART_NOTE_GLYPH, t.t2()))).child(div().min_w(px(0.0)).child(text));
         let mut col = div().flex().flex_col().gap(t.s(14.0)).child(
             div()
                 .flex()
@@ -737,7 +736,7 @@ impl Shell {
                 .items_center()
                 .gap_x(t.s(16.0))
                 .gap_y(t.s(8.0))
-                .child(div().text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::BOLD).child(tr("Preview")))
+                .child(div().text_size(t.text(TEXT_SECTION)).font_weight(EDITOR_SECTION_WEIGHT).child(tr("Preview")))
                 .child(div().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(count)),
         );
         if !caveat.is_empty() {
@@ -882,16 +881,6 @@ impl Shell {
         }
         self.smart_changed(cx);
         true
-    }
-}
-
-fn shadow_for(t: &crate::theme::Theme, focused: bool, invalid: bool) -> Vec<gpui::BoxShadow> {
-    if focused {
-        with_ring(glass_edge(), t.accent_hsla())
-    } else if invalid {
-        with_invalid_ring(glass_edge())
-    } else {
-        glass_edge()
     }
 }
 

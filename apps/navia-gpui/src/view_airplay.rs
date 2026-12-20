@@ -1,6 +1,7 @@
 //! AirPlay in the player: the Output menu section, the PIN dialog, the Linux firewall prompt, and the lost-receiver
 //! chip. The service and pairing calls are in `airplay.rs`.
 
+use crate::ui::Tipped;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -138,7 +139,7 @@ impl Shell {
             return Vec::new();
         }
         let rank = |o: &AirPlayOutput| if unsupported(&o.support).is_some() { 2 } else if !o.found { 1 } else { 0 };
-        list.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        list.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| navia_core::library::text::sort_key(&a.name).cmp(&navia_core::library::text::sort_key(&b.name))));
         let searching = self.airplay_searching();
         let mut rows = vec![MenuRow::Divider, MenuRow::Heading { label: tr("AirPlay").into(), icon: Some("nv-airplay"), busy: searching && !list.is_empty() }];
         if list.is_empty() {
@@ -315,6 +316,8 @@ impl Shell {
     /// the firewall.
     pub fn on_airplay_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh_output_menu(cx);
+        let receivers: Vec<(String, String)> = self.core.as_ref().and_then(|c| c.airplay.as_ref()).map(|a| a.outputs().into_iter().map(|o| (o.id, o.name)).collect()).unwrap_or_default();
+        self.note_outputs(&receivers);
         let Some(active) = self.active_airplay() else {
             cx.notify();
             return;
@@ -461,7 +464,7 @@ impl Shell {
             .min_w(px(0.0))
             .text_size(t.text(if compact { TEXT_XS } else { TEXT_SM }))
             .text_color(color)
-            .tooltip(crate::ui::tip(&t, text.clone()))
+            .tip(&t, text.clone())
             .child(div().flex_none().child(glyph))
             .when(!(compact && narrow), |d| d.child(div().min_w(px(0.0)).truncate().child(text)));
         Some(if compact { badge.flex_none().max_w(t.s(OUTPUT_BADGE_MAX_W)).into_any_element() } else { badge.mt(t.s(2.0)).into_any_element() })

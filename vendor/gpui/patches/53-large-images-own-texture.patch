@@ -1,0 +1,213 @@
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -2025,6 +2025,16 @@
+ /// the tile packed next to it.
+ pub const ATLAS_GUTTER: i32 = 1;
+ 
++/// the side of an atlas texture that small images share.
++pub const ATLAS_PAGE: i32 = 1024;
++
++/// whether an image is large enough for a texture to itself, just its size. in a shared one, the small images that fill
++/// the space beside it would keep all of it once the large one is gone.
++pub fn atlas_own_texture(size: Size<DevicePixels>) -> bool {
++    let (width, height) = (size.width.0, size.height.0);
++    width > ATLAS_PAGE || height > ATLAS_PAGE || i64::from(width) * i64::from(height) * 4 > i64::from(ATLAS_PAGE) * i64::from(ATLAS_PAGE)
++}
++
+ /// the size an atlas allocates for content of `size`: the content plus its gutter on each side.
+ pub fn atlas_gutter_size(size: Size<DevicePixels>) -> Size<DevicePixels> {
+     Size {
+--- a/crates/gpui_wgpu/src/wgpu_atlas.rs
++++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
+@@ -181,7 +181,9 @@
+         size: Size<DevicePixels>,
+         texture_kind: AtlasTextureKind,
+     ) -> Option<AtlasTile> {
+-        {
++        let outer = gpui::atlas_gutter_size(size);
++        let own = gpui::atlas_own_texture(outer);
++        if !own {
+             let textures = &mut self.storage[texture_kind];
+ 
+             if let Some(tile) = textures
+@@ -193,7 +195,7 @@
+             }
+         }
+ 
+-        let texture = self.push_texture(gpui::atlas_gutter_size(size), texture_kind);
++        let texture = self.push_texture(outer, texture_kind, own);
+         texture.allocate(size)
+     }
+ 
+@@ -201,10 +203,11 @@
+         &mut self,
+         min_size: Size<DevicePixels>,
+         kind: AtlasTextureKind,
++        own: bool,
+     ) -> &mut WgpuAtlasTexture {
+         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+-            width: DevicePixels(1024),
+-            height: DevicePixels(1024),
++            width: DevicePixels(gpui::ATLAS_PAGE),
++            height: DevicePixels(gpui::ATLAS_PAGE),
+         };
+         let max_texture_size = self.max_texture_size as i32;
+         let max_atlas_size = Size {
+@@ -212,7 +215,8 @@
+             height: DevicePixels(max_texture_size),
+         };
+ 
+-        let size = min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE);
++        let size = min_size.min(&max_atlas_size);
++        let size = if own { size } else { size.max(&DEFAULT_ATLAS_SIZE) };
+         let format = match kind {
+             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
+             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
+@@ -251,6 +255,7 @@
+             texture,
+             view,
+             live_atlas_keys: 0,
++            own,
+         };
+ 
+         if let Some(ix) = index {
+@@ -360,10 +365,15 @@
+     view: wgpu::TextureView,
+     format: wgpu::TextureFormat,
+     live_atlas_keys: u32,
++    /// made for one large image.
++    own: bool,
+ }
+ 
+ impl WgpuAtlasTexture {
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
++        if self.own && self.live_atlas_keys > 0 {
++            return None;
++        }
+         let allocation = self
+             .allocator
+             .allocate(device_size_to_etagere(gpui::atlas_gutter_size(size)))?;
+@@ -491,8 +501,8 @@
+             height: DevicePixels(64),
+         };
+         let big = Size {
+-            width: DevicePixels(700),
+-            height: DevicePixels(700),
++            width: DevicePixels(500),
++            height: DevicePixels(500),
+         };
+ 
+         let make_key = |image_id: usize| {
+@@ -525,6 +535,39 @@
+         Ok(())
+     }
+ 
++    #[test]
++    fn a_large_image_has_a_texture_to_itself() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let make_key = |image_id| {
++            AtlasKey::Image(RenderImageParams {
++                image_id: ImageId(image_id),
++                frame_index: 0,
++            })
++        };
++        let insert = |key: AtlasKey, width: i32, height: i32| {
++            let size = Size {
++                width: DevicePixels(width),
++                height: DevicePixels(height),
++            };
++            atlas
++                .get_or_insert_with(key, &mut || {
++                    Ok(Some((size, Cow::Owned(vec![0; (width * height * 4) as usize]))))
++                })
++                .expect("allocation should succeed")
++                .expect("callback returns Some")
++        };
++
++        let large = insert(make_key(1), 700, 1500);
++        let small = insert(make_key(2), 64, 64);
++        assert_ne!(large.texture_id, small.texture_id);
++
++        atlas.remove(&make_key(1));
++        assert!(atlas.get_texture_info(large.texture_id).is_none());
++        assert!(atlas.get_texture_info(small.texture_id).is_some());
++        Ok(())
++    }
++
+     #[test]
+     fn reused_texture_id_has_new_generation() -> anyhow::Result<()> {
+         let (device, queue) = test_device_and_queue()?;
+--- a/crates/gpui_windows/src/directx_atlas.rs
++++ b/crates/gpui_windows/src/directx_atlas.rs
+@@ -30,6 +30,8 @@
+     texture: ID3D11Texture2D,
+     view: [Option<ID3D11ShaderResourceView>; 1],
+     live_atlas_keys: u32,
++    /// made for one large image.
++    own: bool,
+ }
+ 
+ impl DirectXAtlas {
+@@ -149,7 +151,9 @@
+         size: Size<DevicePixels>,
+         texture_kind: AtlasTextureKind,
+     ) -> Option<AtlasTile> {
+-        {
++        let outer = gpui::atlas_gutter_size(size);
++        let own = gpui::atlas_own_texture(outer);
++        if !own {
+             let textures = match texture_kind {
+                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+@@ -165,7 +169,7 @@
+             }
+         }
+ 
+-        let texture = self.push_texture(gpui::atlas_gutter_size(size), texture_kind)?;
++        let texture = self.push_texture(outer, texture_kind, own)?;
+         texture.allocate(size)
+     }
+ 
+@@ -173,10 +177,11 @@
+         &mut self,
+         min_size: Size<DevicePixels>,
+         kind: AtlasTextureKind,
++        own: bool,
+     ) -> Option<&mut DirectXAtlasTexture> {
+         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+-            width: DevicePixels(1024),
+-            height: DevicePixels(1024),
++            width: DevicePixels(gpui::ATLAS_PAGE),
++            height: DevicePixels(gpui::ATLAS_PAGE),
+         };
+         // Max texture size for DirectX. See:
+         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
+@@ -184,7 +189,8 @@
+             width: DevicePixels(16384),
+             height: DevicePixels(16384),
+         };
+-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
++        let size = min_size.min(&MAX_ATLAS_SIZE);
++        let size = if own { size } else { size.max(&DEFAULT_ATLAS_SIZE) };
+         let pixel_format;
+         let bind_flag;
+         let bytes_per_pixel;
+@@ -253,6 +259,7 @@
+             texture,
+             view,
+             live_atlas_keys: 0,
++            own,
+         };
+         if let Some(ix) = index {
+             texture_list.textures[ix] = Some(atlas_texture);
+@@ -275,6 +282,9 @@
+ 
+ impl DirectXAtlasTexture {
+     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
++        if self.own && self.live_atlas_keys > 0 {
++            return None;
++        }
+         let allocation = self
+             .allocator
+             .allocate(device_size_to_etagere(gpui::atlas_gutter_size(size)))?;

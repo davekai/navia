@@ -1,6 +1,7 @@
-# Linux packaging
+# Packaging
 
-Builds `.rpm` and `.deb` packages with nFPM, an Arch package from a PKGBUILD, and an AppImage.
+Builds `.rpm` and `.deb` packages with nFPM, an Arch package from a PKGBUILD, and an AppImage. The Windows
+installer is built by `windows/build-installer.sh`, whose top lists what it needs.
 
 The AppImage (`Navia-<version>-<arch>.AppImage`, with its `.zsync`) is made from the same binary by
 appimagetool, pinned with the type2 runtime and patchelf by version and sha256 in `build-release.sh`
@@ -11,6 +12,17 @@ as the AppImage exclude list says. Its update information points at the GitHub r
 release.
 
 Navia runs on Wayland only. Outside a Wayland session it says so and exits.
+
+## FFmpeg
+
+Loop videos are decoded by a small FFmpeg 9.1 that `ffmpeg/build.sh` builds from the pinned source, checked by
+sha256. It's linked into the binary, so no package ships or needs FFmpeg's libraries and a distro's own FFmpeg is
+never touched. It has the mp4 and mpeg-ts readers, the H.264 and HEVC decoders and hardware decoding: NVDEC, VA-API
+and Vulkan on Linux, D3D11VA and D3D12VA on Windows. The driver libraries are opened at run time, libva through
+`ffmpeg/va.c`. Without them Navia starts as usual and plays the H.264 videos in software. `build-release.sh`, `build-installer.sh` and the COPR spec run the
+script themselves and build with `--features video,navia-video/static`.
+
+## Scripts
 
 - `build-release.sh` builds in an Ubuntu 22.04 container, for glibc 2.35 and newer, and writes to
   `packaging/dist/<arch>/`. `--binary` or `--package` runs only one half. `--arch aarch64` cross-compiles

@@ -1,0 +1,121 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -232,19 +232,21 @@
+     pub corner_radii: Corners<ScaledPixels>,
+     /// The enclosing mask, one-based, or 0.
+     pub parent: u32,
+-    /// how far in from the right edge the mask fades out to clear, or 0 for a hard edge.
+-    pub fade_right: ScaledPixels,
++    /// how far in from the right edge the mask fades out to clear, from the left edge when negative, or 0 for a hard edge.
++    pub fade_width: ScaledPixels,
+     /// [`ClipFade::stops`], each a place (low half) and an opacity (high half) as 16-bit unorms.
+     pub fade_stops: [u32; 2],
+ }
+ 
+-/// a mask's right edge fading out over `width`: clear at the edge, through `stops`, opaque at
++/// a mask's right edge, or its left one, fading out over `width`: clear at the edge, through `stops`, opaque at
+ /// `width` in. each stop is a place in the fade (0 at the clear edge, 1 at the opaque end) and
+ /// the opacity there; between them it's linear.
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ pub struct ClipFade {
+-    /// how far in from the right edge the fade reaches.
++    /// how far in from the edge the fade reaches.
+     pub width: Pixels,
++    /// the left edge fades instead of the right one.
++    pub left: bool,
+     /// two points on the way from clear to opaque, in order.
+     pub stops: [(f32, f32); 2],
+ }
+@@ -371,7 +373,9 @@
+                 w.0 > 0. && !Bounds { origin: point(x, y), size: Size { width: w, height: h } }.intersect(&bounds).is_empty()
+             };
+             let (right, bottom) = (b.right(), b.bottom());
+-            if corner(right - node.fade_right, b.top(), node.fade_right, b.size.height)
++            let fade = ScaledPixels(node.fade_width.0.abs());
++            let fade_x = if node.fade_width.0 < 0. { b.left() } else { right - fade };
++            if corner(fade_x, b.top(), fade, b.size.height)
+                 || corner(b.left(), b.top(), r.top_left, r.top_left)
+                 || corner(right - r.top_right, b.top(), r.top_right, r.top_right)
+                 || corner(right - r.bottom_right, bottom - r.bottom_right, r.bottom_right, r.bottom_right)
+@@ -389,17 +393,18 @@
+         self.push_clip(RoundedClipNode { bounds, corner_radii, parent, ..Default::default() })
+     }
+ 
+-    /// [`Self::push_rounded_clip`] whose right edge fades out (`fade.width` already scaled).
++    /// [`Self::push_rounded_clip`] with an edge that fades out (`fade.width` already scaled).
+     pub fn push_faded_clip(&mut self, bounds: Bounds<ScaledPixels>, corner_radii: Corners<ScaledPixels>, fade: ClipFade, parent: u32) -> u32 {
+-        let fade_right = ScaledPixels(f32::from(fade.width));
+-        self.push_clip(RoundedClipNode { bounds, corner_radii, parent, fade_right, fade_stops: fade.packed_stops() })
++        let width = f32::from(fade.width);
++        let fade_width = ScaledPixels(if fade.left { -width } else { width });
++        self.push_clip(RoundedClipNode { bounds, corner_radii, parent, fade_width, fade_stops: fade.packed_stops() })
+     }
+ 
+     fn push_clip(&mut self, mut node: RoundedClipNode) -> u32 {
+         if let Some(transform) = self.transform {
+             node.bounds = transform.bounds(node.bounds);
+             node.corner_radii = transform.corners(node.corner_radii);
+-            node.fade_right = transform.len(node.fade_right);
++            node.fade_width = transform.len(node.fade_width);
+         }
+         self.rounded_clips.push(node);
+         self.rounded_clips.len() as u32
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -4615,7 +4615,7 @@
+         self.with_clip_region(RoundedClipRegion { bounds, corners, fade: None, parent: None }, f)
+     }
+ 
+-    /// clips what `f` draws to `bounds`, fading out towards the right edge as `fade` says: what's
++    /// clips what `f` draws to `bounds`, fading out towards the right or left edge as `fade` says: what's
+     /// under the fade is drawn partly transparent, so whatever is behind shows through. hit tests
+     /// take the whole rect. nested clips intersect.
+     pub fn with_faded_clip<R>(
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1806,7 +1806,7 @@
+ // --- rounded clips --- //
+ 
+ // `Scene::rounded_clips`, three texels a clip: its bounds, its corner radii, and its parent
+-// (one-based, 0 for none), right fade width and two packed fade stops in the third.
++// (one-based, 0 for none), fade width (right edge, left when negative) and two packed fade stops in the third.
+ @group(0) @binding(2) var t_rounded_clips: texture_2d<u32>;
+ 
+ fn rounded_clip_texel(index: u32) -> vec4<u32> {
+@@ -1828,8 +1828,9 @@
+         coverage = min(coverage, saturate(0.5 - distance));
+         let link = rounded_clip_texel(offset + 2u);
+         let fade = bitcast<f32>(link.y);
+-        if (fade > 0.0) {
+-            let along = saturate((rectangle.x + rectangle.z - position.x) / fade);
++        if (fade != 0.0) {
++            let inside = select(position.x - rectangle.x, rectangle.x + rectangle.z - position.x, fade > 0.0);
++            let along = saturate(inside / abs(fade));
+             coverage *= clip_fade(along, unpack2x16unorm(link.z), unpack2x16unorm(link.w));
+         }
+         index = link.x;
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -404,8 +404,8 @@
+     Bounds bounds;
+     Corners corner_radii;
+     uint parent;
+-    // the right fade width, then two stops as (place, opacity) 16-bit unorm pairs.
+-    float fade_right;
++    // the fade width (right edge, left when negative), then two stops as (place, opacity) 16-bit unorm pairs.
++    float fade_width;
+     uint2 fade_stops;
+ };
+ 
+@@ -431,8 +431,9 @@
+     for (uint depth = 0u; depth < 64u && index != 0u; depth++) {
+         RoundedClip clip = rounded_clips[index - 1u];
+         coverage = min(coverage, saturate(0.5 - quad_sdf(position, clip.bounds, clip.corner_radii)));
+-        if (clip.fade_right > 0.0) {
+-            float along = saturate((clip.bounds.origin.x + clip.bounds.size.x - position.x) / clip.fade_right);
++        if (clip.fade_width != 0.0) {
++            float from_left = position.x - clip.bounds.origin.x;
++            float along = saturate((clip.fade_width > 0.0 ? clip.bounds.size.x - from_left : from_left) / abs(clip.fade_width));
+             coverage *= clip_fade(along, unpack_unorm2x16(clip.fade_stops.x), unpack_unorm2x16(clip.fade_stops.y));
+         }
+         index = clip.parent;

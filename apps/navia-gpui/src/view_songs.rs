@@ -8,7 +8,7 @@ use crate::view_filters::FilterPage;
 use gpui::prelude::*;
 use crate::ui::LinkCursor;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, Pixels, Window, div, px, uniform_list};
+use gpui::{AnyElement, Context, Hsla, MouseButton, Pixels, Window, div, px, uniform_list};
 
 use crate::persist::PlayerMode;
 use crate::shell::{Layout, Route, Shell};
@@ -56,7 +56,7 @@ impl Shell {
         let t = self.theme;
         // a new page fades in rising, or falling after Back.
         let (entry, entry_ticker) = crate::ui::swap("page-entry", &self.page_entry.0, motion::PAGE_FADE);
-        let content = if entry.leaving.is_some() {
+        let content = if entry.leaving.is_some() && !self.page_switched {
             div().relative().size_full().top(t.s(motion::PAGE_RISE) * self.page_entry.1 * (1.0 - entry.shown)).opacity(entry.shown).child(content).into_any_element()
         } else {
             content
@@ -65,32 +65,17 @@ impl Shell {
         let mut col = div().relative().flex_1().min_w(px(0.0)).h_full().ml(sidebar_margin).child(entry_ticker).children(self.land_ticker()).child(content);
         if self.content_scrolled() {
             let page = self.page_tone.map_or(gpui::rgb(crate::theme::BG), |tone| gpui::Rgba { r: tone.page.r, g: tone.page.g, b: tone.page.b, a: 1.0 });
-            if crate::ui::has_backdrop_blur() {
-                let height = t.s(TOPBAR_H + 20.0);
-                let right = -layout.dock_room;
-                let corners = self.edge_band_corners(layout);
-                col = col
-                    .child(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(height).child(crate::ui::backdrop_blur(corners, t.s(EDGE_BLUR), EDGE_SATURATION, height * EDGE_FADE)))
-                    .child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(height), corners).bg(gpui::linear_gradient(
-                        180.0,
-                        gpui::linear_color_stop(gpui::Rgba { a: EDGE_TINT, ..page }, 0.3),
-                        gpui::linear_color_stop(gpui::Rgba { a: 0.0, ..page }, 1.0),
-                    )));
-            } else {
-            let right = -layout.dock_room;
-            col = col.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).left(px(0.0)).right(right).h(t.s(TOPBAR_H + 12.0)), self.edge_band_corners(layout)).bg(gpui::linear_gradient(
-                180.0,
-                gpui::linear_color_stop(page, 0.5),
-                gpui::linear_color_stop(gpui::Rgba { a: 0.0, ..page }, 1.0),
-            )));
-            }
+            let band = div().absolute().top(px(0.0)).left(px(0.0)).right(-layout.dock_room).h(t.s(TOPBAR_H + SCROLL_EDGE_REACH));
+            col = col.child(band.child(crate::ui::scroll_edge(&t, self.edge_band_corners(layout), page)));
         }
         crate::focus::set_section(crate::focus::SECTION_TOPBAR);
+        self.theme.over_bright = self.banner_over_bright(layout);
         let topbar = self.render_topbar(layout, cx);
+        self.theme.over_bright = 0.0;
         crate::focus::set_section(crate::focus::SECTION_PAGE);
         let mut col = col.child(topbar);
         let t = self.theme;
-        let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.panel_gap() + t.s(12.0) } else { px(0.0) };
+        let bottom = t.s(6.0) + if layout.mode == PlayerMode::Bar && layout.player { t.s(BAR_H) + t.bar_inset() + t.s(12.0) } else { px(0.0) };
         col = col.child(self.render_scrollbar("page", self.page_scroll_source(), t.s(TOPBAR_H), bottom, cx));
         col.into_any_element()
     }
@@ -114,7 +99,7 @@ impl Shell {
     }
 
     /// The main content has moved from its resting position.
-    fn content_scrolled(&self) -> bool {
+    pub fn content_scrolled(&self) -> bool {
         f32::from(self.list_scroll.0.borrow().base_handle.offset().y) < -0.5 && self.route == Route::Songs || self.page_scrolled()
     }
 
@@ -127,7 +112,7 @@ impl Shell {
             Some(h) => chips_top + h + t.s(FILTER_ROW_GAP),
             None => t.s(TOPBAR_H) + t.s(CONTENT_TOP),
         };
-        let bottom = t.s(48.0) + if layout.mode == PlayerMode::Bar { t.s(BAR_H) + t.panel_gap() + t.s(24.0) } else { px(0.0) };
+        let bottom = t.s(48.0) + if layout.mode == PlayerMode::Bar { t.s(BAR_H) + t.bar_inset() + t.s(24.0) } else { px(0.0) };
         // uniform_list renders only `height - padding` of rows, so bottom space comes from blank rows at the end.
         self.trailing_rows = (f32::from(bottom) / f32::from(self.row_height())).ceil() as usize;
         // The chips follow the table's scroll. GPUI adds scroll deltas unclamped and only clamps at layout, after this
@@ -312,7 +297,7 @@ impl Shell {
                 let count = this.order.len();
                 this.row_press(crate::row_drag::DragList::Songs, order_ix, count, event, cx);
             })).child(if self.compact {
-                crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(FontWeight::MEDIUM).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)
+                crate::ui::titled(&t, div().id("title").truncate().text_color(name_color).font_weight(ROW_TITLE_WEIGHT).child(song.title.clone()).full_text_tip(&t, song.title.clone()), song.explicit, TEXT_MD)
             } else {
                 let artists = self.artist_links(("songs-artist", order_ix), &song, dim_color, cx);
                 crate::view_rows::two_line_title(&t, &song, name_color, dim_color, artists)

@@ -1,0 +1,70 @@
+--- a/crates/gpui/src/util.rs
++++ b/crates/gpui/src/util.rs
+@@ -160,6 +160,15 @@
+     (logical * scale_factor).ceil()
+ }
+ 
++/// the device pixels covered from `start` to `end`: the first, and the one past the last. an edge a rounding error past a
++/// pixel doesn't take it, so of two neighbors with a shared edge only one covers each pixel.
++#[inline]
++pub(crate) fn covered_device_pixels(start: f32, end: f32, scale_factor: f32) -> (f32, f32) {
++    const SLACK: f32 = 0.01;
++    let first = floor_to_device_pixel(start + SLACK / scale_factor, scale_factor);
++    (first, ceil_to_device_pixel(end - SLACK / scale_factor, scale_factor).max(first))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::TestAppContext;
+@@ -189,6 +198,27 @@
+     }
+ 
+     #[test]
++    fn neighbors_with_a_shared_edge_cover_each_pixel_once() {
++        for scale in [1.0_f32, 1.1, 1.2, 1.25, 1.333, 1.5, 1.75, 2.0, 2.25, 3.0] {
++            for top in 0..2000 {
++                // a row of strips one device pixel high, placed by adding up logical lengths as nested elements do
++                let origin = 52.0_f32 / scale + top as f32 / scale;
++                let strip = |k: i32| {
++                    let start = origin + k as f32 / scale;
++                    covered_device_pixels(start, start + 1.0 / scale, scale)
++                };
++                for k in -3..24 {
++                    let (first, past) = strip(k);
++                    assert_eq!(past - first, 1.0, "scale {scale} top {top} strip {k}");
++                    assert_eq!(past, strip(k + 1).0, "scale {scale} top {top} strip {k}");
++                }
++            }
++        }
++        assert_eq!(covered_device_pixels(0.3, 1.2, 2.0), (0.0, 3.0));
++        assert_eq!(covered_device_pixels(1.0, 1.0, 2.0), (2.0, 2.0));
++    }
++
++    #[test]
+     fn test_device_pixel_helpers() {
+         // Snap uses half-toward-zero: 1.0 * 1.5 = 1.5 ties toward 1.0.
+         assert_eq!(round_to_device_pixel(1.0, 1.5), 1.0);
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -77,7 +77,7 @@
+ #[cfg(not(target_family = "wasm"))]
+ use self::a11y::ROOT_NODE_ID;
+ use crate::util::{
+-    atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
++    atomic_incr_if_not_zero, covered_device_pixels, round_half_toward_zero,
+     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+ };
+ pub use prompts::*;
+@@ -3651,10 +3651,8 @@
+     #[inline]
+     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+         let scale_factor = self.scale_factor();
+-        let left = floor_to_device_pixel(bounds.left().0, scale_factor);
+-        let top = floor_to_device_pixel(bounds.top().0, scale_factor);
+-        let right = ceil_to_device_pixel(bounds.right().0, scale_factor).max(left);
+-        let bottom = ceil_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
++        let (left, right) = covered_device_pixels(bounds.left().0, bounds.right().0, scale_factor);
++        let (top, bottom) = covered_device_pixels(bounds.top().0, bounds.bottom().0, scale_factor);
+         Bounds::from_corners(
+             point(ScaledPixels(left), ScaledPixels(top)),
+             point(ScaledPixels(right), ScaledPixels(bottom)),

@@ -11,6 +11,9 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde_json::Value;
 
+use navia_core::lanyard::matching::{first_credited, key, names};
+use navia_core::playlist_import::version::{Tag, Version};
+
 use crate::TrackInfo;
 
 #[derive(Debug)]
@@ -76,6 +79,10 @@ pub trait ServerLookup: Send + Sync {
     fn album_image_link(&self, album_id: &str) -> Result<Option<String>, ArtError>;
     /// The song's ISRC, when the app's own copy of the song lacks it.
     fn song_isrc(&self, song_id: &str) -> Result<Option<String>, ArtError>;
+    /// the public address of a playing station's homepage icon, by its track id, looked up now when it isn't cached.
+    fn station_image(&self, _track_id: &str) -> Result<Option<String>, ArtError> {
+        Ok(None)
+    }
 }
 
 /// Why a public server address can't be used.
@@ -508,7 +515,7 @@ impl CoverArtArchive {
             return Ok(None);
         }
         for mbid in self
-            .search_release_groups(first_artist(&track.artist), &track.album)?
+            .search_release_groups(first_credited(&track.artist), &track.album)?
             .iter()
             .take(MAX_SEARCH_CANDIDATES)
         {
@@ -586,6 +593,19 @@ impl ArtSource for PublicArt {
     }
 
     fn find_art(&self, track: &TrackInfo) -> Result<Option<Art>, ArtError> {
+        // a station's stream title names no album, so only its own picture fits.
+        // the homepage icon isn't the server's, so "Covers from: Server" leaves it out, as the server has no public link
+        // for a station's own cover.
+        if let Some(station) = &track.station {
+            if self.cover.as_ref().is_some_and(|c| c.address.source() == CoverSource::Server) {
+                return Ok(None);
+            }
+            let url = match &station.url {
+                Some(url) => Some(url.clone()),
+                None => self.server.as_ref().map(|s| s.station_image(&track.id)).transpose()?.flatten(),
+            };
+            return Ok(url.as_deref().and_then(station_image).map(|url| Art { url, album_wide: false }));
+        }
         // A failing source is skipped so the next can still answer. The error only surfaces when nothing was found, so
         // a later song can try again.
         let mut failure = None;
@@ -637,6 +657,12 @@ impl ArtSource for PublicArt {
         }
         failure.map_or(Ok(None), Err)
     }
+}
+
+/// a station picture Discord can load: `https`, with no login in it, short enough to send.
+fn station_image(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none() && url.len() <= MAX_IMAGE_URL_LEN).then(|| url.to_string())
 }
 
 /// Short timeouts, since a slow service only delays the cover and Discord shows the default image meanwhile.
@@ -708,7 +734,7 @@ impl ArtSource for ItunesArt {
             return Ok(None);
         }
         self.pacer.wait();
-        let term = format!("{} {}", first_artist(&track.artist), strip_edition(&track.album));
+        let term = format!("{} {}", first_credited(&track.artist), strip_edition(&track.album));
         let url = Url::parse_with_params(&format!("{}/search", self.base), &[("term", term.as_str()), ("entity", "album"), ("limit", "15")])
             .map_err(|error| ArtError(error.to_string()))?;
         let body = get_json(&self.client, url, "iTunes")?;
@@ -776,7 +802,7 @@ impl ArtSource for DeezerArt {
             return Ok(None);
         }
         self.pacer.wait();
-        let q = format!("artist:\"{}\" album:\"{}\"", escape_lucene(first_artist(&track.artist)), escape_lucene(&strip_edition(&track.album)));
+        let q = format!("artist:\"{}\" album:\"{}\"", escape_lucene(first_credited(&track.artist)), escape_lucene(&strip_edition(&track.album)));
         let url = Url::parse_with_params(&format!("{}/search/album", self.base), &[("q", q.as_str()), ("limit", "15")])
             .map_err(|error| ArtError(error.to_string()))?;
         let body = get_json(&self.client, url, "Deezer")?;
@@ -828,7 +854,7 @@ impl DeezerArt {
 }
 
 fn deezer_isrc_match(body: &Value, track: &TrackInfo) -> Option<IsrcHit> {
-    let first = normalize(first_artist(&track.artist));
+    let first = normalize(first_credited(&track.artist));
     let main = body["artist"]["name"].as_str().unwrap_or("");
     let contributor = || body["contributors"].as_array().is_some_and(|all| all.iter().any(|c| c["name"].as_str().is_some_and(|n| !first.is_empty() && normalize(n) == first)));
     if !artists_match(&track.artist, main) && !contributor() {
@@ -946,138 +972,34 @@ fn artists_match(wanted: &str, found: &str) -> bool {
     if w.is_empty() || f.is_empty() {
         return false;
     }
-    w == f || normalize(first_artist(wanted)) == normalize(first_artist(found)) && !normalize(first_artist(wanted)).is_empty()
+    w == f || normalize(first_credited(wanted)) == normalize(first_credited(found)) && !normalize(first_credited(wanted)).is_empty()
 }
-
-fn first_artist(credit: &str) -> &str {
-    let lower = credit.to_lowercase();
-    let mut cut = credit.len();
-    // " • " is Navidrome's default artist joiner (`Scanner.ArtistJoiner`), so multi-artist songs arrive that way.
-    for sep in [" • ", " · ", " feat. ", " feat ", " ft. ", " featuring ", " & ", " and ", " x ", ", ", "; ", " / "] {
-        if let Some(at) = lower.find(sep) {
-            cut = cut.min(at);
-        }
-    }
-    // Lowercasing can change byte lengths in some scripts. Fall back to the whole credit then.
-    credit.get(..cut).unwrap_or(credit)
-}
-
-/// Words in a title's decoration that make it a different recording, so both sides must agree on them.
-const RECORDING_MARKERS: &[&str] = &["instrumental", "live", "karaoke", "acoustic", "acapella", "cappella"];
-
-/// Words that mark a remix or version decoration. The rest of it, like the "X" in "X Remix", names an artist.
-const VERSION_WORDS: &[&str] = &[
-    "remix", "remixed", "mix", "rework", "edit", "dub", "bootleg", "flip", "vip", "radio", "extended", "original", "club",
-    "single", "album", "short", "long", "dirty", "cut", "rerecorded", "recorded", "re", "by", "the", "from",
-];
 
 /// Markers of someone else's recording of the song, unless ours has them too.
 const COVER_WORDS: &[&str] = &["karaoke", "tribute", "originally performed", "in the style of", "made famous", "as performed by"];
 
-/// Lowercase prefixes of a credit decoration, as in "(feat. X)", "(with X)" or " - ft. X".
-const CREDIT_PREFIXES: &[&str] = &["feat. ", "feat ", "ft. ", "ft ", "featuring ", "with "];
-
-/// A song title split into its plain title, the artists its decorations name, and the words that make it a different
-/// recording.
+/// a song title split by the core's parser: its plain title, the artists its decorations name (remixers first, then
+/// guests) and what makes it another recording. a remix counts by its remixer's name, so a remix still finds the
+/// single that credits the remixer.
 #[derive(Debug, Default, PartialEq)]
 struct TitleParts {
-    /// The plain title, as written.
     core: String,
-    /// Artists named in the decorations, as written.
     names: Vec<String>,
-    markers: Vec<&'static str>,
-}
-
-/// What one decoration says, or None if it's part of the title, like "(Part 2)".
-fn decoration(inner: &str) -> Option<(Vec<String>, Vec<&'static str>)> {
-    let inner = inner.trim();
-    let lower = inner.to_ascii_lowercase();
-    for prefix in CREDIT_PREFIXES {
-        if lower.starts_with(prefix) {
-            return Some((split_names(&inner[prefix.len()..]), Vec::new()));
-        }
-    }
-    let words: Vec<(&str, String)> = inner.split_whitespace().map(|w| (w, normalize(w))).filter(|(_, n)| !n.is_empty()).collect();
-    let markers: Vec<&'static str> = RECORDING_MARKERS.iter().copied().filter(|m| words.iter().any(|(_, n)| n == m)).collect();
-    let is_year = |n: &str| n.len() == 4 && n.chars().all(|c| c.is_ascii_digit());
-    let is_version = |n: &str| VERSION_WORDS.contains(&n) || EDITION_WORDS.contains(&n);
-    if !markers.is_empty() {
-        return Some((Vec::new(), markers));
-    }
-    if !words.iter().any(|(_, n)| is_version(n) && !matches!(n.as_str(), "by" | "the" | "from" | "re")) {
-        return None;
-    }
-    let rest: Vec<&str> = words.iter().filter(|(_, n)| !is_version(n) && !is_year(n)).map(|(w, _)| *w).collect();
-    let names = if rest.is_empty() { Vec::new() } else { split_names(&rest.join(" ")) };
-    Some((names, Vec::new()))
+    markers: Vec<Tag>,
 }
 
 impl TitleParts {
     fn parse(title: &str) -> Self {
-        let mut parts = TitleParts::default();
-        let mut t = title.trim().to_owned();
-        loop {
-            let before = t.len();
-            // A trailing bracket.
-            if let Some(close) = t.chars().last().filter(|c| matches!(c, ')' | ']'))
-                && let Some(open_at) = t.rfind(if close == ')' { '(' } else { '[' })
-                && open_at > 0
-                && let Some((names, markers)) = decoration(&t[open_at + 1..t.len() - 1])
-            {
-                parts.add(names, markers);
-                t.truncate(open_at);
-            } else if let Some(at) = t.rfind(" - ")
-                && at > 0
-                && let Some((names, markers)) = decoration(&t[at + 3..])
-            {
-                parts.add(names, markers);
-                t.truncate(at);
-            }
-            t = t.trim_end().to_owned();
-            if t.len() == before {
-                break;
-            }
-        }
-        // An unbracketed "Song feat. X" or "Song ft. X".
-        let lower = t.to_ascii_lowercase();
-        if let Some(at) = [" feat. ", " feat ", " ft. ", " featuring "].iter().filter_map(|p| lower.find(p).map(|at| (at, p.len()))).min()
-            .filter(|(at, _)| *at > 0)
-        {
-            parts.add(split_names(&t[at.0 + at.1..]), Vec::new());
-            t.truncate(at.0);
-        }
-        parts.core = t.trim().to_owned();
-        parts.markers.sort_unstable();
-        parts.markers.dedup();
-        parts
-    }
-
-    fn add(&mut self, names: Vec<String>, markers: Vec<&'static str>) {
-        self.names.extend(names);
-        self.markers.extend(markers);
+        let v = Version::parse(title);
+        let mut names = v.remixers.clone();
+        names.extend(v.guests);
+        Self { core: v.core, names, markers: v.tags.into_iter().filter(|t| *t != Tag::Remix).collect() }
     }
 }
 
-/// Splits a credit like "A, B & C" into names.
-fn split_names(credit: &str) -> Vec<String> {
-    let mut parts = vec![credit.to_owned()];
-    for sep in [" • ", " · ", " feat. ", " feat ", " ft. ", " featuring ", " & ", " and ", " x ", " + ", ", ", "; ", " / "] {
-        parts = parts
-            .into_iter()
-            .flat_map(|part| {
-                let lower = part.to_ascii_lowercase();
-                let mut out = Vec::new();
-                let mut start = 0;
-                for (at, _) in lower.match_indices(sep) {
-                    out.push(part[start..at].to_owned());
-                    start = at + sep.len();
-                }
-                out.push(part[start..].to_owned());
-                out
-            })
-            .collect();
-    }
-    parts.into_iter().map(|p| p.trim().to_owned()).filter(|p| !normalize(p).is_empty()).collect()
+/// a name or title for comparing: the core's key without spaces, so accents fold and "&" reads as "and".
+fn normalize(text: &str) -> String {
+    key(text).replace(' ', "")
 }
 
 /// The playing song, ready to compare with a store's song search.
@@ -1099,7 +1021,7 @@ struct WantedTrack {
 
 impl WantedTrack {
     fn new(track: &TrackInfo) -> Option<Self> {
-        let first = first_artist(&track.artist).trim().to_owned();
+        let first = first_credited(&track.artist).trim().to_owned();
         let parts = TitleParts::parse(&track.title);
         if normalize(&first).is_empty() || normalize(&parts.core).is_empty() {
             return None;
@@ -1107,7 +1029,7 @@ impl WantedTrack {
         let first_key = normalize(&first);
         let mut required = Vec::new();
         let mut required_text = Vec::new();
-        for name in split_names(&track.artist).into_iter().chain(parts.names.iter().cloned()) {
+        for name in names(&track.artist).into_iter().chain(parts.names.iter().cloned()) {
             let key = normalize(&name);
             if key != first_key && !required.contains(&key) {
                 required.push(key);
@@ -1176,13 +1098,6 @@ fn is_mbid(id: &str) -> bool {
 
 fn escape_lucene(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn normalize(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 /// Picks release groups from a search response that really are this album. A wrong cover on a public profile is worse
@@ -1290,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn navidrome_joined_artists_match_the_first_artist() {
+    fn navidrome_joined_artists_match_the_first_credited() {
         assert!(artists_match("The Weeknd • Daft Punk", "The Weeknd"));
         assert!(artists_match("JAŸ-Z · Alicia Keys", "JAŸ-Z"));
         assert!(!artists_match("Daft Punk • The Weeknd", "The Weeknd"));
@@ -1323,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn deezer_matches_featured_credits_by_first_artist() {
+    fn deezer_matches_featured_credits_by_first_credited() {
         let body = json!({"data": [
             {"title": "Same Album", "artist": {"name": "Main Artist"}, "cover_xl": "https://e-cdns.example/xl.jpg"},
         ]});
@@ -1356,6 +1271,25 @@ mod tests {
             }
         });
         (base, hits)
+    }
+
+    #[test]
+    fn a_station_shows_its_own_picture_and_never_an_album_lookup() {
+        let art = PublicArt::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9").unwrap();
+        let station = |url: &str| TrackInfo { id: "station:x".into(), title: "City FM".into(), artist: "Artist - Song".into(), station: Some(crate::state::StationPicture { url: Some(url.into()) }), ..Default::default() };
+        let found = art.find_art(&station("https://radio.example/icon.png")).unwrap();
+        assert_eq!(found, Some(Art { url: "https://radio.example/icon.png".into(), album_wide: false }));
+        assert_eq!(art.find_art(&station("http://radio.example/icon.png")).unwrap(), None);
+        assert_eq!(art.find_art(&station(&format!("https://radio.example/{}", "a".repeat(MAX_IMAGE_URL_LEN)))).unwrap(), None);
+        let none = TrackInfo { station: Some(crate::state::StationPicture { url: None }), ..station("") };
+        assert_eq!(art.find_art(&none).unwrap(), None);
+        // not looked up yet when the status was set: the art thread asks the app for it.
+        let asks = PublicArt::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9").unwrap().with_server(fake_server(Some("https://radio.example/home.png"), None), PublicAddress::default()).unwrap();
+        assert_eq!(asks.find_art(&none).unwrap(), Some(Art { url: "https://radio.example/home.png".into(), album_wide: false }));
+        let address = PublicAddress::default();
+        address.set_source(CoverSource::Server);
+        let server_only = PublicArt::with_bases("http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9", "http://127.0.0.1:9").unwrap().with_server(fake_server(None, None), address).unwrap();
+        assert_eq!(server_only.find_art(&station("https://radio.example/icon.png")).unwrap(), None);
     }
 
     fn track(artist: &str, album: &str) -> TrackInfo {
@@ -1400,24 +1334,25 @@ mod tests {
     #[test]
     fn titles_lose_feature_and_version_decorations() {
         let p = TitleParts::parse("Dracula - JENNIE Remix");
-        assert_eq!((p.core.as_str(), p.names.clone(), p.markers.is_empty()), ("Dracula", vec!["JENNIE".to_owned()], true));
-        assert_eq!(TitleParts::parse("Dracula (with JENNIE)").names, vec!["JENNIE"]);
-        assert_eq!(TitleParts::parse("Starboy (feat. Daft Punk) [Kygo Remix]").names, vec!["Kygo", "Daft Punk"]);
-        assert_eq!(TitleParts::parse("Song ft. A & B").names, vec!["A", "B"]);
-        assert_eq!(TitleParts::parse("Song (Radio Edit)").core, "Song");
-        assert_eq!(TitleParts::parse("Song - Remastered 2011").core, "Song");
+        assert_eq!((p.core.as_str(), p.names.clone(), p.markers.is_empty()), ("dracula", vec!["jennie".to_owned()], true));
+        assert_eq!(TitleParts::parse("Dracula (with JENNIE)").names, vec!["jennie"]);
+        assert_eq!(TitleParts::parse("Starboy (feat. Daft Punk) [Kygo Remix]").names, vec!["kygo", "daft punk"]);
+        assert_eq!(TitleParts::parse("Song ft. A & B").names, vec!["a", "b"]);
+        assert_eq!(TitleParts::parse("Song (Radio Edit)").core, "song");
+        assert_eq!(TitleParts::parse("Song - Remastered 2011").core, "song");
         assert!(TitleParts::parse("Song (Radio Edit)").names.is_empty());
-        assert_eq!(TitleParts::parse("Song (Part 2)").core, "Song (Part 2)");
-        assert_eq!(TitleParts::parse("Song (Live at Wembley)").markers, vec!["live"]);
-        assert_eq!(TitleParts::parse("Song - Acoustic").markers, vec!["acoustic"]);
-        assert_eq!(TitleParts::parse("Live Forever").core, "Live Forever");
+        assert_eq!(TitleParts::parse("Song (Part 2)").core, "song part 2");
+        assert_eq!(TitleParts::parse("Song (Live at Wembley)").markers, vec![Tag::Live]);
+        assert_eq!(TitleParts::parse("Song - Acoustic").markers, vec![Tag::Acoustic]);
+        assert_eq!(TitleParts::parse("Live Forever").core, "live forever");
+        assert_eq!(normalize("Beyoncé & Jay-Z"), normalize("BEYONCE and JAY Z"), "accents fold and & reads as and");
     }
 
     /// The server tags a remix's album "<Title> (Remix)", while the stores only have the single.
     #[test]
     fn jennie_remix_finds_the_with_jennie_single() {
         let w = WantedTrack::new(&song("Tame Impala • JENNIE", "Dracula (Remix)", "Dracula - JENNIE Remix")).unwrap();
-        assert_eq!(w.search_terms(), "Tame Impala Dracula JENNIE");
+        assert_eq!(w.search_terms(), "Tame Impala dracula jennie");
         let body = deezer_tracks(&[
             ("Dracula (with JENNIE)", "Tame Impala", "Dracula (with JENNIE)", "https://cdn.example/with.jpg"),
             ("Dracula (with JENNIE) (Instrumental)", "Tame Impala", "Dracula (with JENNIE) + Instrumental", "https://cdn.example/inst.jpg"),
@@ -1589,6 +1524,9 @@ mod tests {
         }
         fn song_isrc(&self, _: &str) -> Result<Option<String>, ArtError> {
             Ok(self.isrc.clone())
+        }
+        fn station_image(&self, track_id: &str) -> Result<Option<String>, ArtError> {
+            Ok(self.link.clone().filter(|_| track_id.starts_with("station:")))
         }
     }
 

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::i18n::{tr, trf, trn};
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div};
+use gpui::{AnyElement, Context, SharedString, div};
 use navia_core::library::taste::{local_day, now_unix};
 
 use crate::model::{Upcoming, UpcomingTrack, UpcomingView};
@@ -51,7 +51,7 @@ impl TimeLeft {
 pub fn release_line(album: &Upcoming, left: &TimeLeft, short: bool) -> String {
     let Some(day) = navia_core::smart_editor::preview::days_from_iso(&album.release_date) else { return String::new() };
     let date = if short {
-        crate::i18n::fmt_date(day * DAY)
+        crate::i18n::fmt_day(day)
     } else {
         let (y, m, d) = crate::i18n::civil_from_days(day);
         crate::i18n::fmt_release(y, Some(m), Some(d))
@@ -171,8 +171,8 @@ impl Shell {
         let tint_fg: gpui::Hsla = crate::color::tint_fg(tint).hsla(1.0);
         let tint_dim: gpui::Hsla = crate::color::tint_fg_dim(tint).hsla(1.0);
         let left = TimeLeft::of(album);
-        let kind = div().mb(t.s(COUNTDOWN_LABEL_GAP)).text_color(tint_dim).font_weight(FontWeight::SEMIBOLD).child(tr("Album"));
-        let artist = self.album_artist_line(&album.artist, tint_fg, cx);
+        let kind = div().mb(t.s(COUNTDOWN_LABEL_GAP)).text_color(tint_dim).font_weight(LABEL_WEIGHT).child(tr("Album"));
+        let artist = self.album_artist_line(&album.artist, self.upcoming_artist_pieces(album), tint_fg, cx);
         let meta = album_meta_line(&t, tint_dim).child(release_line(album, &left, false));
         let info = album_info(&t).child(kind).child(album_title(&t, &m, album.title.clone(), album.explicit)).child(artist).child(meta).child(div().flex().child(countdown(&t, &left, tint_dim)));
         album_head(&t, &m, art, info, layout)
@@ -191,8 +191,8 @@ fn countdown(t: &crate::theme::Theme, left: &TimeLeft, label_color: gpui::Hsla) 
             .items_center()
             .gap(t.s(COUNTDOWN_LABEL_GAP))
             .when(!first, |d| d.border_l_1().border_color(t.countdown_divider()))
-            .child(div().text_size(t.text(COUNTDOWN_NUMBER)).font_weight(FontWeight::SEMIBOLD).line_height(gpui::relative(1.0)).text_color(t.t_em()).whitespace_nowrap().font_features(crate::ui::tabular_figures()).child(number))
-            .child(div().text_size(t.text(COUNTDOWN_LABEL)).font_weight(FontWeight::MEDIUM).text_color(label_color).child(label))
+            .child(div().text_size(t.text(COUNTDOWN_NUMBER)).font_weight(STRONG_WEIGHT).line_height(gpui::relative(1.0)).text_color(t.t_em()).whitespace_nowrap().font_features(crate::ui::tabular_figures()).child(number))
+            .child(div().text_size(t.text(COUNTDOWN_LABEL)).font_weight(EMPHASIS_WEIGHT).text_color(label_color).child(label))
     };
     let panel = div().flex().flex_row().mt(t.s(COUNTDOWN_GAP)).py(t.s(COUNTDOWN_PAD_Y)).rounded(t.s(COUNTDOWN_R)).bg(t.countdown_fill()).shadow(crate::ui::glass_edge());
     if left.out {

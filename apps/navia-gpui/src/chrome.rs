@@ -45,6 +45,8 @@ pub struct Support {
     /// The desktop has `wlr-layer-shell`, so the mini player can be an overlay above every window
     /// that Navia positions itself. GNOME lacks it.
     pub layer_shell: bool,
+    /// the window button look of the desktop the compositor belongs to.
+    pub compositor_look: Option<ButtonStyle>,
 }
 
 /// Test overrides. `NAVIA_NO_SYSTEM_FRAME=1`, `NAVIA_NO_LAYER_SHELL=1` and `NAVIA_NO_BLUR=1`
@@ -56,6 +58,7 @@ pub fn support() -> Support {
         blur: found.blur && std::env::var_os("NAVIA_NO_BLUR").is_none(),
         system_frame: found.decoration && std::env::var_os("NAVIA_NO_SYSTEM_FRAME").is_none(),
         layer_shell: found.layer_shell && std::env::var_os("NAVIA_NO_LAYER_SHELL").is_none(),
+        compositor_look: found.look,
     }
 }
 
@@ -63,7 +66,7 @@ pub fn support() -> Support {
 /// uses Navia's own frame.
 #[cfg(target_os = "windows")]
 pub fn support() -> Support {
-    Support { blur: windows_build() >= 22621, system_frame: false, layer_shell: false }
+    Support { blur: windows_build() >= 22621, ..Support::default() }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -280,6 +283,9 @@ mod wayland {
     const KDE_BLUR: &str = "org_kde_kwin_blur_manager";
     const DECORATION: &str = "zxdg_decoration_manager_v1";
     const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
+    // only KWin and Mutter advertise these
+    const KWIN_SHELL: &str = "org_kde_plasma_shell";
+    const MUTTER_SHELL: &str = "gtk_shell1";
 
     /// What the compositor advertises.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -287,6 +293,7 @@ mod wayland {
         pub blur: bool,
         pub decoration: bool,
         pub layer_shell: bool,
+        pub look: Option<super::ButtonStyle>,
     }
 
     /// WAYLAND_DISPLAY as GPUI reads it. Unset and empty both mean no session.
@@ -364,6 +371,7 @@ mod wayland {
         let mut kde = false;
         let mut decoration = false;
         let mut layer_shell = false;
+        let mut look = None;
         loop {
             let (object, opcode, args) = reader.next()?;
             match (object, opcode) {
@@ -373,13 +381,15 @@ mod wayland {
                     (_, interface) if interface == KDE_BLUR => kde = true,
                     (_, interface) if interface == DECORATION => decoration = true,
                     (_, interface) if interface == LAYER_SHELL => layer_shell = true,
+                    (_, interface) if interface == KWIN_SHELL => look = Some(super::ButtonStyle::Breeze),
+                    (_, interface) if interface == MUTTER_SHELL => look = Some(super::ButtonStyle::Adwaita),
                     _ => {}
                 },
                 (3, 0) => break,
                 _ => {}
             }
         }
-        let Some(name) = ext else { return Some(Found { blur: kde, decoration, layer_shell }) };
+        let Some(name) = ext else { return Some(Found { blur: kde, decoration, layer_shell, look }) };
 
         // The global stays advertised with blur off, and only its capabilities tell.
         let mut bind = name.to_ne_bytes().to_vec();
@@ -394,7 +404,7 @@ mod wayland {
             match (object, opcode) {
                 (1, 0) => return None,
                 (4, 0) => blur = u32::from_ne_bytes(args.get(..4)?.try_into().ok()?) & 1 != 0,
-                (5, 0) => return Some(Found { blur, decoration, layer_shell }),
+                (5, 0) => return Some(Found { blur, decoration, layer_shell, look }),
                 _ => {}
             }
         }
@@ -540,34 +550,44 @@ mod wayland {
         fn the_decoration_manager_means_a_system_frame() {
             let mut s = global(1, "wl_compositor");
             s.extend(event(3, 0, &[0; 4]));
-            assert_eq!(run(s), Some(Found { blur: false, decoration: false, layer_shell: false }));
+            assert_eq!(run(s), Some(Found { blur: false, decoration: false, layer_shell: false, look: None }));
 
             // Found with either blur path, before or after the ext protocol's round trip.
             let mut s = global(1, DECORATION);
             s.extend(global(2, KDE_BLUR));
             s.extend(event(3, 0, &[0; 4]));
-            assert_eq!(run(s), Some(Found { blur: true, decoration: true, layer_shell: false }));
+            assert_eq!(run(s), Some(Found { blur: true, decoration: true, layer_shell: false, look: None }));
 
             let mut s = global(1, DECORATION);
             s.extend(global(7, EXT_BLUR));
             s.extend(event(3, 0, &[0; 4]));
             s.extend(event(4, 0, &1u32.to_ne_bytes()));
             s.extend(event(5, 0, &[0; 4]));
-            assert_eq!(run(s), Some(Found { blur: true, decoration: true, layer_shell: false }));
+            assert_eq!(run(s), Some(Found { blur: true, decoration: true, layer_shell: false, look: None }));
         }
 
         #[test]
         fn layer_shell_is_found_with_or_without_blur() {
             let mut s = global(1, LAYER_SHELL);
             s.extend(event(3, 0, &[0; 4]));
-            assert_eq!(run(s), Some(Found { blur: false, decoration: false, layer_shell: true }));
+            assert_eq!(run(s), Some(Found { blur: false, decoration: false, layer_shell: true, look: None }));
 
             let mut s = global(1, LAYER_SHELL);
             s.extend(global(7, EXT_BLUR));
             s.extend(event(3, 0, &[0; 4]));
             s.extend(event(4, 0, &1u32.to_ne_bytes()));
             s.extend(event(5, 0, &[0; 4]));
-            assert_eq!(run(s), Some(Found { blur: true, decoration: false, layer_shell: true }));
+            assert_eq!(run(s), Some(Found { blur: true, decoration: false, layer_shell: true, look: None }));
+        }
+
+        #[test]
+        fn the_compositor_names_the_window_button_look() {
+            use super::super::ButtonStyle;
+            for (shell, want) in [(KWIN_SHELL, Some(ButtonStyle::Breeze)), (MUTTER_SHELL, Some(ButtonStyle::Adwaita)), ("wl_compositor", None)] {
+                let mut s = global(1, shell);
+                s.extend(event(3, 0, &[0; 4]));
+                assert_eq!(run(s).and_then(|found| found.look), want);
+            }
         }
     }
 }
@@ -583,19 +603,20 @@ pub enum ButtonStyle {
 impl ButtonStyle {
     /// Windows draws Navia's own round buttons, registered as caption buttons so Snap layouts still work.
     #[cfg(target_os = "windows")]
-    pub fn detect() -> Self {
+    pub fn detect(_compositor: Option<ButtonStyle>) -> Self {
         ButtonStyle::Neutral
     }
 
+    /// `compositor` stands in when the environment names no desktop, as in a launch from a shell outside the session.
     #[cfg(not(target_os = "windows"))]
-    pub fn detect() -> Self {
+    pub fn detect(compositor: Option<ButtonStyle>) -> Self {
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
         if desktop.contains("KDE") {
             ButtonStyle::Breeze
         } else if desktop.contains("GNOME") {
             ButtonStyle::Adwaita
         } else {
-            ButtonStyle::Neutral
+            compositor.unwrap_or(ButtonStyle::Neutral)
         }
     }
 }
@@ -718,10 +739,10 @@ mod tests {
     #[test]
     fn the_system_frame_only_when_offered_and_chosen() {
         use gpui::WindowDecorations::{Client, Server};
-        let offered = Support { blur: true, system_frame: true, layer_shell: false };
+        let offered = Support { blur: true, system_frame: true, layer_shell: false, ..Support::default() };
         assert_eq!(decorations(offered, false), Client);
         assert_eq!(decorations(offered, true), Server);
-        let none = Support { blur: true, system_frame: false, layer_shell: false };
+        let none = Support { blur: true, system_frame: false, layer_shell: false, ..Support::default() };
         assert_eq!(decorations(none, true), Client);
         assert_eq!(decorations(none, false), Client);
     }

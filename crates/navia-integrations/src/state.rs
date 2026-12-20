@@ -27,6 +27,14 @@ pub struct TrackInfo {
     /// Artwork for the OS media controls only, as a `file://` path or a URL the local machine can read. Never sent to
     /// Discord.
     pub cover_url: Option<String>,
+    /// set while an internet radio station plays in place of a song.
+    pub station: Option<StationPicture>,
+}
+
+/// an internet radio station's picture for Discord: its homepage's icon, as the public address it was loaded from.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct StationPicture {
+    pub url: Option<String>,
 }
 
 /// Repeat as MPRIS `LoopStatus` names it: None, Track (repeat one) or Playlist (repeat all).

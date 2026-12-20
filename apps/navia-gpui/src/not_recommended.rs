@@ -1,6 +1,6 @@
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px};
+use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, px};
 use navia_core::library::not_recommended::NotRecommendedKind;
 
 use crate::focus::FocusStop;
@@ -82,7 +82,7 @@ impl Shell {
         if let Some(library) = self.library.as_ref() {
             library.recommendations_changed();
         }
-        if self.prefs.autoplay && self.player.station.is_none() && self.player.auto_tail > 0
+        if self.prefs.account().autoplay && self.player.station.is_none() && self.player.auto_tail > 0
             && let Some(core) = self.core.as_mut()
         {
             let edits = core.pq.drop_other_tail();
@@ -143,7 +143,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(t.s(1.0))
-                .child(div().id(("not-recommended-name", i)).truncate().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(name.clone()).full_text_tip(&t, name))
+                .child(div().id(("not-recommended-name", i)).truncate().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(name.clone()).full_text_tip(&t, name))
                 .child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(sub));
             body = body.child(div().flex().flex_row().items_center().gap(t.s(16.0)).py(t.s(INFO_ROW_PAD_Y)).when(i > 0, |d| d.border_t_1().border_color(t.line())).child(text).child(remove));
         }

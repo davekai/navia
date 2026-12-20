@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div};
+use gpui::{AnyElement, Context, SharedString, Window, div};
 use navia_core::songcache::LIMIT_CHOICES;
 
 use crate::focus::FocusStop;
@@ -14,12 +14,7 @@ use crate::i18n::{tr, trf, trn};
 use crate::shell::{Route, Shell};
 use crate::theme::size::*;
 use crate::ui_controls::SelectOption;
-use crate::view_downloads::format_size as format_bytes;
-
-/// Sizes as Downloads shows them, with zero as 0 KB rather than rounded up.
-fn format_size(bytes: u64) -> String {
-    if bytes == 0 { trf("{size} KB", &[("size", "0")]) } else { format_bytes(bytes) }
-}
+use crate::view_downloads::byte_size;
 
 /// A limit choice in whole gigabytes, like "2 GB".
 pub fn limit_label(bytes: u64) -> String {
@@ -35,6 +30,8 @@ pub struct StorageInfo {
     pub limit: u64,
     pub low_disk: bool,
     pub artwork: u64,
+    /// Apple Music motion art.
+    pub motion: u64,
     pub lyrics: u64,
     pub downloads: u64,
 }
@@ -70,6 +67,7 @@ impl Shell {
                         limit: cache.as_ref().map_or(0, |c| c.limit()),
                         low_disk: cache.as_ref().is_some_and(|c| c.low_disk()),
                         artwork: lib.artwork.usage(),
+                        motion: lib.apple_art.motion_cache().usage(),
                         lyrics: lib.lyrics.usage(),
                         downloads: lib.downloads.total_size().unwrap_or(0),
                     };
@@ -123,9 +121,22 @@ impl Shell {
                     cache.clear();
                 }
                 lib.artwork.clear();
+                lib.apple_art.motion_cache().clear();
                 lib.lyrics.clear();
             })
             .await;
+            let _ = this.update(cx, |this, cx| {
+                this.storage.measured = None;
+                this.refresh_storage(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn clear_motion_cache(&mut self, cx: &mut Context<Self>) {
+        let Some(lib) = self.core.as_ref().map(|c| c.lib.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move { lib.apple_art.motion_cache().clear() }).await;
             let _ = this.update(cx, |this, cx| {
                 this.storage.measured = None;
                 this.refresh_storage(cx);
@@ -155,43 +166,36 @@ impl Shell {
             Some(i) => {
                 let count = trn("{count} song", "{count} songs", i.cached as usize);
                 let hint = if i.low_disk { format!("{count}. {}", tr("Paused: the disk is nearly full.")) } else { count.to_string() };
-                (value(trf("{used} of {limit}", &[("used", &format_size(i.songs)), ("limit", &limit_label(i.limit))])), hint.into())
+                (value(trf("{used} of {limit}", &[("used", &byte_size(i.songs, false)), ("limit", &limit_label(i.limit))])), hint.into())
             }
         };
         let open_cached: Option<ClickHandler> = self.core.is_some().then(|| Box::new(cx.listener(|this, _, _, cx| this.navigate(Route::CachedSongs, cx))) as ClickHandler);
         let cached = SettingRow::link(&t, "storage-cached", tr("Cached songs"), used_hint, Some(used), open_cached);
-        let size_of = |f: fn(&StorageInfo) -> u64| value(info.as_ref().map(|i| format_size(f(i))).unwrap_or_default());
+        let size_of = |f: fn(&StorageInfo) -> u64| value(info.as_ref().map(|i| byte_size(f(i), false)).unwrap_or_default());
         let count = self.downloads_count();
         let open_downloads: ClickHandler = Box::new(cx.listener(|this, _, _, cx| this.navigate(Route::Downloads, cx)));
         let downloads = SettingRow::link(&t, "storage-downloads", tr("Downloads"), trn("{count} song on this device", "{count} songs on this device", count).into(), Some(size_of(|i| i.downloads)), Some(open_downloads));
-        let clear = div()
-            .id("clear-cache")
-            .flex()
-            .items_center()
-            .flex_none()
-            .h(t.s(34.0))
-            .px(t.s(14.0))
-            .rounded_full()
-            .bg(t.panel_2())
-            .text_size(t.text(TEXT_SM))
-            .font_weight(FontWeight::MEDIUM)
-            .when(self.core.is_some(), |d| {
-                d.child(crate::ui::hover_pill(&t)).stop(&t).on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm = Some(crate::view_connect::Confirm::ClearCache);
-                    cx.notify();
-                }))
-            })
-            .child(tr("Clear Cache"))
-            .when(self.core.is_none(), |d| d.opacity(0.4))
-            .into_any_element();
+        let clear = storage_button(&t, "clear-cache", tr("Clear Cache"), self.core.is_some(), cx.listener(|this, _, _, cx| {
+            this.confirm = Some(crate::view_connect::Confirm::ClearCache);
+            cx.notify();
+        }));
+        let motion = info.as_ref().map_or(0, |i| i.motion);
+        let clear_motion = storage_button(&t, "clear-motion", tr("Clear"), self.core.is_some() && motion > 0, cx.listener(|this, _, _, cx| this.clear_motion_cache(cx)));
+        let motion_row = div().flex().flex_row().items_center().gap(t.s(BAR_TOOL_GAP)).child(size_of(|i| i.motion)).child(clear_motion).into_any_element();
         let rows = vec![
             SettingRow::new(&t, tr("Song cache"), Some(cache_hint), false, Some(picker)),
             cached,
             SettingRow::new(&t, tr("Artwork"), None, false, Some(size_of(|i| i.artwork))),
             SettingRow::new(&t, tr("Lyrics"), None, false, Some(size_of(|i| i.lyrics))),
+            SettingRow::new(&t, tr("Motion art"), None, false, Some(motion_row)),
             downloads,
             SettingRow::new(&t, tr("Clear cache"), Some(tr("Removes cached songs, artwork and lyrics. Downloads and the library stay.").into()), false, Some(clear)),
         ];
         settings_card(&t, &self.settings_words(), tr("Storage"), rows)
     }
+}
+
+/// faded and inert while `enabled` is false.
+fn storage_button(t: &crate::theme::Theme, id: &'static str, label: &'static str, enabled: bool, on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+    crate::view_settings::settings_button(t, id, label, enabled).when(enabled, |d| d.stop(t).on_click(on_click)).into_any_element()
 }

@@ -1,16 +1,19 @@
-//! An artist's About sheet, opened from the (i) in the artist header. Every part hides when the server has no data for
+//! an artist's About sheet, opened from the (i) in the artist header and by Get Info. every part hides when the server has no data for
 //! it.
 
 use gpui::prelude::*;
 use std::ops::Range;
 
-use gpui::{AnyElement, Context, FontWeight, HighlightStyle, InteractiveText, MouseButton, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, div, px, relative};
+use gpui::{AnyElement, Context, HighlightStyle, InteractiveText, MouseButton, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, div, px, relative};
 
 use crate::art::BakeKind;
+use crate::color::Srgb;
 use crate::focus::FocusStop;
 use crate::i18n::{fmt_int, tr};
+use crate::page_tone::{PageTone, PageToneColor};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
+use crate::ui::CoverBand;
 use crate::ui_controls::{round_button, small_glass_action};
 
 /// How many of the artist's most common album genres the sheet shows.
@@ -31,9 +34,11 @@ pub struct AboutText {
     pub text: SharedString,
 }
 
-/// the open sheet: what it shows, its body's scroll and the link under the pointer.
+/// the open sheet: what it shows, its body's scroll and the link under the pointer. `portrait` (Apple's own picture of
+/// the artist, else the server's photo) is chosen on opening, so the picture never swaps while it's open.
 pub struct AboutSheet {
     of: AboutOf,
+    portrait: bool,
     scroll: ScrollHandle,
     hovered_link: Option<usize>,
 }
@@ -42,13 +47,14 @@ pub struct ArtistAbout {
     facts: Vec<(&'static str, String)>,
     genres: Vec<SharedString>,
     bio: SharedString,
+    ids: Vec<(&'static str, String)>,
 }
 
 impl Shell {
     /// The artist's About, or None when the server has nothing for it.
     pub fn artist_about(&mut self, id: &SharedString) -> Option<ArtistAbout> {
         let info = self.core.as_ref().and_then(|c| c.lib.db.artist_info(id).ok().flatten());
-        let mut facts = Vec::new();
+        let (mut facts, mut ids) = (Vec::new(), Vec::new());
         if let Some(info) = info {
             if let Some(n) = info.album_count.filter(|n| *n > 0) {
                 facts.push((tr("Albums"), fmt_int(n as i64)));
@@ -65,6 +71,8 @@ impl Shell {
             if info.play_count > 0 {
                 facts.push((tr("Plays"), fmt_int(info.play_count as i64)));
             }
+            ids.extend(info.music_brainz_id.map(|id| (tr("MusicBrainz Artist"), id)));
+            ids.push((tr("ID"), info.id));
         }
         let mut count: Vec<(SharedString, usize)> = Vec::new();
         for i in self.artist_albums(id) {
@@ -78,21 +86,23 @@ impl Shell {
         count.sort_by(|a, b| b.1.cmp(&a.1));
         let genres = count.into_iter().take(GENRES_SHOWN).map(|(g, _)| g).collect::<Vec<_>>();
         let bio = self.library.as_ref().map(|l| l.artist_info(id).biography).unwrap_or_default();
-        (!facts.is_empty() || !genres.is_empty() || !bio.is_empty()).then_some(ArtistAbout { facts, genres, bio })
+        (!facts.is_empty() || !genres.is_empty() || !bio.is_empty() || !ids.is_empty()).then_some(ArtistAbout { facts, genres, bio, ids })
     }
 
+    /// Apple's own picture of the artist and its tone stand in for the photo, as Apple's sheet shows it.
     pub fn open_artist_about(&mut self, artist: SharedString, cx: &mut Context<Self>) {
-        self.open_about(AboutOf::Artist(artist), cx);
+        let portrait = self.prefs.artist_art && self.library.as_ref().is_some_and(|l| l.apple_portrait_known(&artist).is_some());
+        self.open_about(AboutOf::Artist(artist), portrait, cx);
     }
 
     /// a header's MORE: the whole description.
     pub fn open_about_text(&mut self, about: AboutText, cx: &mut Context<Self>) {
-        self.open_about(AboutOf::Text(about), cx);
+        self.open_about(AboutOf::Text(about), false, cx);
     }
 
-    fn open_about(&mut self, of: AboutOf, cx: &mut Context<Self>) {
+    fn open_about(&mut self, of: AboutOf, portrait: bool, cx: &mut Context<Self>) {
         self.close_menu(cx);
-        self.about = Some(AboutSheet { of, scroll: ScrollHandle::new(), hovered_link: None });
+        self.about = Some(AboutSheet { of, portrait, scroll: ScrollHandle::new(), hovered_link: None });
         cx.notify();
     }
 
@@ -102,6 +112,10 @@ impl Shell {
             cx.notify();
         }
         open
+    }
+
+    pub fn close_artist_about(&mut self, cx: &mut Context<Self>) -> bool {
+        matches!(&self.about, Some(AboutSheet { of: AboutOf::Artist(_), .. })) && self.close_about(cx)
     }
 
     fn hover_about_link(&mut self, link: Option<usize>, cx: &mut Context<Self>) {
@@ -119,7 +133,7 @@ impl Shell {
     /// an artist's facts, genres and biography under its name.
     fn artist_about_parts(&mut self, id: &SharedString, hovered: Option<usize>, cx: &mut Context<Self>) -> Option<(AboutText, Vec<AnyElement>)> {
         let artist = self.artists.iter().find(|a| &a.id == id).cloned()?;
-        let about = self.artist_about(id).unwrap_or(ArtistAbout { facts: Vec::new(), genres: Vec::new(), bio: SharedString::default() });
+        let about = self.artist_about(id).unwrap_or(ArtistAbout { facts: Vec::new(), genres: Vec::new(), bio: SharedString::default(), ids: Vec::new() });
         let t = self.theme;
         let mut parts = Vec::new();
         if !about.facts.is_empty() {
@@ -150,7 +164,16 @@ impl Shell {
         }
         if !about.bio.is_empty() {
             let text = self.about_text(about.bio.clone(), hovered, cx);
-            parts.push(div().flex().flex_col().gap(t.s(SHEET_LABEL_GAP)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(tr("About"))).child(text).into_any_element());
+            parts.push(div().flex().flex_col().gap(t.s(SHEET_LABEL_GAP)).child(div().text_size(t.text(TEXT_SECTION)).font_weight(SECTION_WEIGHT).text_color(t.t1()).child(tr("About"))).child(text).into_any_element());
+        }
+        if !about.ids.is_empty() {
+            let mut rows = div().flex().flex_col().gap(t.s(DIALOG_GAP));
+            for (label, value) in about.ids {
+                let copy = self.copy_button(value.clone(), label.into(), cx);
+                let named = div().flex_1().min_w(px(0.0)).text_size(t.text(TEXT_SM)).child(div().text_color(t.t2()).child(label)).child(div().mt(t.s(2.0)).text_color(t.t1()).child(value));
+                rows = rows.child(div().flex().flex_row().items_end().gap(t.s(8.0)).child(named).child(copy));
+            }
+            parts.push(rows.into_any_element());
         }
         let head = AboutText { title: artist.name.clone(), subtitle: None, art: artist.image.clone().filter(|i| !i.is_empty()), text: SharedString::default() };
         Some((head, parts))
@@ -195,6 +218,22 @@ impl Shell {
 
     pub fn render_about(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sheet = self.about.as_ref()?;
+        let id = match &sheet.of {
+            AboutOf::Artist(id) if sheet.portrait && self.prefs.artist_art => Some(id.clone()),
+            _ => None,
+        };
+        let side = (f32::from(self.theme.s(SHEET_W)) * layout.scale).round() as u32;
+        let library = self.library.as_ref();
+        let portrait = id.as_ref().and_then(|id| library?.apple_portrait(id, side));
+        // the sheet takes its picture's own tone.
+        let tone = portrait.as_ref().and_then(|p| p.tone).or_else(|| library?.apple_portrait_known(id.as_ref()?)?.tone);
+        let tone = tone.map(|[r, g, b]| PageTone::of(Srgb::hex(u32::from_be_bytes([0, r, g, b])), PageToneColor::Own));
+        let picture = portrait.and_then(|p| p.image);
+        self.with_ink(tone.map(|tone| tone.ink), |this| this.render_about_sheet(id.is_some(), picture, tone, layout, window, cx))
+    }
+
+    fn render_about_sheet(&mut self, portrait: bool, picture: Option<navia_core::apple_music::art::ArtImage>, tone: Option<PageTone>, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sheet = self.about.as_ref()?;
         let (scroll, hovered) = (sheet.scroll.clone(), sheet.hovered_link);
         let (head, parts) = match &sheet.of {
             AboutOf::Artist(id) => {
@@ -209,14 +248,20 @@ impl Shell {
         };
         let t = self.theme;
         let device = |tokens: f32| (f32::from(t.s(tokens)) * layout.scale).round() as u32;
-        let cover = head.art.as_ref().and_then(|key| self.bake_for(BakeKind::CoverFade, key, device(SHEET_W), device(SHEET_COVER_H), cx));
-        let has_cover = head.art.is_some();
+        let band = if portrait { CoverBand::Portrait } else { CoverBand::Photo };
+        let height = (f32::from(band.height(&t)) * layout.scale).round() as u32;
+        let cover = if portrait {
+            picture.and_then(|picture| self.bake_for(BakeKind::ApplePortrait, &crate::art::apple_banner_key(&picture.path, device(APPLE_BANNER_FOOT_BLUR)), device(SHEET_W), height, cx))
+        } else {
+            head.art.as_ref().and_then(|key| self.bake_for(BakeKind::CoverFade, key, device(SHEET_W), height, cx))
+        };
+        let has_cover = portrait || head.art.is_some();
         let left = self.close_on_left();
         // without a picture the name starts the sheet, beside the close button and clear of it.
         let clear = DIALOG_GAP * 2.0 + CONTROL_H - DIALOG_PAD;
         let title = div()
             .text_size(t.text(TEXT_TITLE))
-            .font_weight(FontWeight::BOLD)
+            .font_weight(TITLE_WEIGHT)
             .line_height(relative(1.1))
             .text_color(t.t_em())
             .when(!has_cover, |d| d.flex().items_center().min_h(t.s(CONTROL_H)).when(left, |d| d.pl(t.s(clear))).when(!left, |d| d.pr(t.s(clear))))
@@ -226,7 +271,7 @@ impl Shell {
             .flex_col()
             .gap(t.s(SHEET_LABEL_GAP))
             .child(title)
-            .when_some(head.subtitle.clone(), |d, subtitle| d.child(div().text_size(t.text(TEXT_MD)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).child(subtitle)));
+            .when_some(head.subtitle.clone(), |d, subtitle| d.child(div().text_size(t.text(TEXT_MD)).font_weight(STRONG_WEIGHT).text_color(t.t2()).child(subtitle)));
         let content = div().relative().flex().flex_col().gap(t.s(SHEET_SECTION_GAP)).child(titles).children(parts);
         let body = div()
             .id("about-body")
@@ -237,7 +282,7 @@ impl Shell {
             .px(t.s(DIALOG_PAD))
             .pb(t.s(DIALOG_PAD))
             .when(!has_cover, |d| d.pt(t.s(DIALOG_GAP)))
-            .when(has_cover, |d| d.child(crate::ui::dialog_cover_picture(&t, cover)))
+            .when(has_cover, |d| d.child(crate::ui::dialog_cover_picture(&t, cover, band)))
             .child(content);
         let close = round_button(&t, "about-close", tr("Close"), "x-regular")
             .absolute()
@@ -253,7 +298,7 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.close_about(cx);
                 }))
-                .child(crate::ui::dialog_cover(&t, "about", window.viewport_size().height).child(body).child(close))
+                .child(crate::ui::dialog_cover(&t, "about", window.viewport_size().height, tone.map(|tone| tone.page)).child(body).child(close))
                 .into_any_element(),
         )
     }

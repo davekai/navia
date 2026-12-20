@@ -160,7 +160,7 @@ impl Shell {
         let status = self.collection_status(kind, &id).cloned();
         let label = if !has_songs { tr("No songs to download") } else if status.is_some() { tr("Remove Download") } else { tr("Download") };
         let button = match &status {
-            Some(s) => icon_button_with(&t, key, label, true, download_glyph(&t, glyph_for(s), progress_of(s), DOWNLOAD_GLYPH, t.t1().into())),
+            Some(s) => icon_button_with(&t, key, label, true, download_glyph(&t, glyph_for(s), progress_of(s), DOWNLOAD_GLYPH, t.control_ink().into())),
             None => icon_button(&t, key, label, "arrow-down-regular", false),
         };
         if !has_songs {
@@ -187,7 +187,7 @@ impl Shell {
 
     /// The turn-off dialog's text, saying what goes and what stays.
     pub fn stop_download_text(plan: &RemovalPlan) -> (String, Option<&'static str>) {
-        let size = crate::view_downloads::format_size(plan.remove_bytes);
+        let size = crate::view_downloads::byte_size(plan.remove_bytes, false);
         let mut body = if plan.remove > 0 {
             crate::i18n::trnf("{count} song and {size} will be removed from this device.", "{count} songs and {size} will be removed from this device.", plan.remove as usize, &[("size", &size)])
         } else if plan.keep > 0 {

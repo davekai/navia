@@ -145,10 +145,9 @@ impl Shell {
                 })
             }
         };
-        let (menu_songs, name, spotify_id) = (songs.as_ref().clone(), SharedString::from(p.name.clone()), (service == Service::Spotify).then(|| p.id.clone()));
+        let (menu_songs, playlist) = (songs.as_ref().clone(), p.clone());
         let more = icon_button(&t, "spotify-more", tr("More"), "dots-three-bold", false).stop(&t).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-            let mut rows = vec![this.add_to_playlist_row(tr("Add to Playlist"), menu_songs.clone(), name.clone())];
-            rows.extend(spotify_id.as_deref().map(|id| this.spotify_open_row(id)));
+            let rows = this.public_playlist_menu_rows(&playlist, Some(menu_songs.clone()));
             this.open_toolbar_menu(rows, event, cx);
         }));
         div()
@@ -164,7 +163,8 @@ impl Shell {
             .into_any_element()
     }
 
-    pub fn public_playlist_menu_rows(&mut self, p: &FoundPlaylist) -> Vec<MenuRow> {
+    /// `songs` are the page's own, otherwise they're read when a row is picked.
+    pub fn public_playlist_menu_rows(&mut self, p: &FoundPlaylist, songs: Option<Vec<u32>>) -> Vec<MenuRow> {
         let fetch_id = p.id.clone();
         let fetch: crate::view_menu::PickedSongs = std::rc::Rc::new(move |this, act, cx| this.with_public_songs(fetch_id.clone(), act, cx));
         let (service, source_id) = page_source(&p.id);
@@ -184,12 +184,14 @@ impl Shell {
             }
         };
         let source = navia_core::queue_order::QueueSource { name: p.name.clone(), radio: false, link: Some(navia_core::queue_order::SourceLink::PublicPlaylist(p.id.clone())) };
+        let playable = songs.as_ref().is_none_or(|s| !s.is_empty());
         self.list_rows(
-            &[],
+            songs.as_deref().unwrap_or_default(),
             crate::view_menu::SongList {
-                fetch: Some(fetch),
-                playable: Some(true),
+                fetch: songs.is_none().then_some(fetch),
+                playable: Some(playable),
                 downloads: false,
+                shares: false,
                 tail: [MenuRow::Divider, save].into_iter().chain((service == Service::Spotify).then(|| self.spotify_open_row(&p.id))).collect(),
                 ..crate::view_menu::SongList::new(source)
             },
@@ -197,7 +199,7 @@ impl Shell {
     }
 
     pub fn open_public_playlist_menu(&mut self, p: &FoundPlaylist, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let rows = self.public_playlist_menu_rows(p);
+        let rows = self.public_playlist_menu_rows(p, None);
         self.open_menu(rows, position, false, cx);
     }
 
@@ -259,7 +261,7 @@ impl Shell {
         self.show_toast(text, cx);
         if let Some(made) = outcome.playlist_id {
             if let Some(library) = self.library.clone() {
-                self.playlists = library.playlists();
+                self.set_playlists(library.playlists());
                 self.refresh_sidebar_order();
                 self.load_catalog(&library);
             }

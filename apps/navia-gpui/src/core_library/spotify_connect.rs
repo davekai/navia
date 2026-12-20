@@ -11,7 +11,7 @@ use navia_core::playlist_import::liked_sync::{self, LikedError, LikedMode, Liked
 use navia_core::playlist_import::live::{self, Dealer, LiveContext, LiveHandle, LiveSink};
 use navia_core::playlist_import::spotify::{SPOTIFY_API, SPOTIFY_PARTNER, SPOTIFY_WEB};
 use navia_core::playlist_import::spotify_library::{AccountLibrary, AccountProfile, LibraryError, SpotifyLibrary};
-use navia_core::playlist_import::spotify_sync::SyncError;
+use navia_core::playlist_import::spotify_sync::{self, SyncError};
 use navia_core::playlist_import::sync::{UpdateError, UpdateReport};
 use navia_core::playlist_import::two_way::{self, Row};
 use navia_core::spotify_connect::{ACCOUNTS, ConnectError, REDIRECT_PORT, SpotifyAccount};
@@ -103,9 +103,10 @@ fn reset_account_state() {
     state.problems.clear();
     state.liked_last = None;
     state.liked_problem = None;
+    state.visibility.clear();
 }
 
-static STATE: Mutex<SpotifyState> = Mutex::new(SpotifyState { generation: 0, library: None, account: None, busy_until_ms: None, syncing: Vec::new(), last: None, problems: Vec::new(), liked_last: None, liked_problem: None });
+static STATE: Mutex<SpotifyState> = Mutex::new(SpotifyState { generation: 0, library: None, account: None, busy_until_ms: None, syncing: Vec::new(), last: None, problems: Vec::new(), liked_last: None, liked_problem: None, visibility: Vec::new() });
 /// the key of Liked Songs' merge in `syncing` and `problems`.
 pub const LIKED_KEY: &str = liked_sync::LOCK;
 
@@ -139,6 +140,9 @@ pub struct SpotifyState {
     pub liked_last: Option<Result<LikedReport, LikedError>>,
     /// why the last merge of Liked Songs that ran on its own failed, cleared when one works.
     pub liked_problem: Option<LikedError>,
+    /// two-way playlists read or being read: whether their Spotify playlist is public, `None` until
+    /// known or when this account doesn't own it.
+    visibility: Vec<(String, Option<bool>)>,
 }
 
 impl SpotifyState {
@@ -170,6 +174,13 @@ impl SpotifyState {
     /// the wait Spotify asked for, while it lasts.
     pub fn busy_until(&self) -> Option<i64> {
         self.busy_until_ms.filter(|at| *at > navia_core::engine::playlog::now_ms())
+    }
+
+    fn note_visibility(&mut self, playlist_id: &str, public: Option<bool>) {
+        match self.visibility.iter_mut().find(|(id, _)| id == playlist_id) {
+            Some(entry) => entry.1 = public,
+            None => self.visibility.push((playlist_id.to_string(), public)),
+        }
     }
 
     fn note_busy(&mut self, e: &LibraryError) {
@@ -210,10 +221,6 @@ impl CoreLibrary {
         let (this, generation) = (self.clone(), generation());
         let task = self.rt.spawn(async move {
             let done = open.account.finish_sign_in(pending).await;
-            if done.is_ok() {
-                // a new connection is used for recommendations until the listener says otherwise
-                let _ = navia_core::engine::spotify_src::set_setting(&this.db, Some(true));
-            }
             if let Err(ConnectError::Busy(secs)) = &done
                 && let Some(mut state) = state_of(generation)
             {
@@ -287,20 +294,19 @@ impl CoreLibrary {
         let before = OPEN.lock().unwrap().replace(Arc::new(Open { lib: self.key(), account, library, signed_in: AtomicU8::new(0), live: Mutex::new(None) }));
         if let Some(before) = before {
             before.stop_live();
-            navia_core::engine::spotify_src::release(&before.library);
+            navia_core::playlist_import::public::forget();
         }
         self.cancel_spotify_sign_in();
         *FAILED.lock().unwrap() = None;
         reset_account_state();
     }
 
-    /// lets the Navia engine ask Spotify with the account (it checks the sign-in and the switch),
-    /// and starts the live push that keeps synced playlists and Liked Songs current while Navia runs.
+    /// starts the live push that keeps synced playlists and Liked Songs current while Navia runs.
     pub(crate) fn register_spotify_reader(&self) {
         let Some(open) = self.open_spotify().filter(|_| external_allowed()) else { return };
         open.stop_live();
         let library = open.library.clone();
-        navia_core::engine::spotify_src::set_reader(Some(library.clone()));
+        navia_core::playlist_import::public::forget();
         let reader_open = open.clone();
         let cx = LiveContext {
             db: self.db.clone(),
@@ -330,7 +336,7 @@ impl CoreLibrary {
         drop(held);
         open.stop_live();
         *open.live.lock().unwrap() = None;
-        navia_core::engine::spotify_src::release(&open.library);
+        navia_core::playlist_import::public::forget();
         self.cancel_spotify_sign_in();
         *FAILED.lock().unwrap() = None;
         reset_account_state();
@@ -342,7 +348,7 @@ impl CoreLibrary {
     }
 
     fn new_spotify_account(&self) -> Arc<SpotifyAccount> {
-        Arc::new(SpotifyAccount::new(ACCOUNTS, Some(crate::account::copy_secrets("spotify-secrets.json").unwrap_or_else(|| Arc::new(crate::account::KeyringSecrets))), &self.client.credentials().account_key(self.client.base_url())).with_offline(self.client.offline_switch()))
+        Arc::new(SpotifyAccount::new(ACCOUNTS, Some(crate::account::copy_secrets("spotify-secrets.json").unwrap_or_else(|| Arc::new(crate::account::KeyringSecrets))), &self.account).with_offline(self.client.offline_switch()))
     }
 
     fn spotify_signed_in(&self) -> bool {
@@ -366,6 +372,12 @@ impl CoreLibrary {
             // a library that isn't the open one never shares the open one's reader.
             None => Arc::new(SpotifyLibrary::new(self.new_spotify_account(), SPOTIFY_PARTNER, SPOTIFY_WEB, Some(self.db.clone()))),
         }
+    }
+
+    /// the connected account's reader for Autoplay, while one is signed in.
+    pub(super) fn spotify_autoplay(&self) -> Option<Arc<SpotifyLibrary>> {
+        let open = self.open_spotify().filter(|o| external_allowed() && o.signed_in())?;
+        Some(open.library.clone())
     }
 
     fn key(&self) -> usize {
@@ -519,6 +531,58 @@ impl CoreLibrary {
                 state.liked_last = Some(done);
             }
             send(&events, CoreEvent::RemoteReady);
+        });
+    }
+
+    /// whether the Spotify playlist a two-way playlist syncs with is public, once read. `None` unless
+    /// this account owns it.
+    pub fn spotify_public(&self, playlist_id: &str) -> Option<bool> {
+        STATE.lock().unwrap().visibility.iter().find(|(id, _)| id == playlist_id).and_then(|(_, public)| *public)
+    }
+
+    /// reads `spotify_public` for a two-way playlist, unless it was read before and `again` is off.
+    /// sends `CoreEvent::Refreshed`.
+    pub fn read_spotify_public(self: &Arc<Self>, playlist_id: &str, again: bool) {
+        if !external_allowed() || !self.two_way(playlist_id) || !self.spotify_signed_in() {
+            return;
+        }
+        {
+            let mut state = STATE.lock().unwrap();
+            let known = state.visibility.iter().any(|(id, _)| id == playlist_id);
+            if known && !again {
+                return;
+            }
+            if !known {
+                state.visibility.push((playlist_id.to_string(), None));
+            }
+        }
+        let (this, library, id, generation) = (self.clone(), self.spotify_library(), playlist_id.to_string(), generation());
+        self.rt.spawn(async move {
+            let read = spotify_sync::public_on_spotify(&this.db, &library, &id).await;
+            let Some(mut state) = state_of(generation) else { return };
+            match read {
+                Ok(public) => state.note_visibility(&id, public),
+                Err(e) => state.note_busy(&e),
+            }
+            drop(state);
+            this.send(CoreEvent::Refreshed);
+        });
+    }
+
+    /// makes the Spotify playlist a two-way playlist syncs with public or private, sends
+    /// `CoreEvent::SpotifyPublicSaved`.
+    pub fn set_spotify_public(self: &Arc<Self>, playlist_id: String, public: bool) {
+        let (this, library, generation) = (self.clone(), self.spotify_library(), generation());
+        self.rt.spawn(async move {
+            let result = spotify_sync::set_public_on_spotify(&this.db, &library, &playlist_id, public).await;
+            if let Some(mut state) = state_of(generation) {
+                match &result {
+                    Ok(()) => state.note_visibility(&playlist_id, Some(public)),
+                    Err(SyncError::Spotify(e)) => state.note_busy(e),
+                    Err(_) => {}
+                }
+            }
+            this.send(CoreEvent::SpotifyPublicSaved { id: playlist_id, result });
         });
     }
 

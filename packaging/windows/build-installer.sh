@@ -10,8 +10,9 @@
 #
 # Needs, under $NAVIA_WINTC (default ~/.local/share/navia-wintc), rustup/ and cargo/ with the
 # x86_64-pc-windows-msvc or aarch64-pc-windows-msvc target and cargo-xwin, venv/bin with cmake, dotnet/ with the .NET SDK,
-# and vpk/ at the version the velopack crate pins. Also clang-cl, lld-link, llvm-rc and the
-# vendored GPUI (vendor/gpui/fetch-gpui.sh). Nothing is uploaded.
+# and vpk/ at the version the velopack crate pins. also clang, clang-cl, lld-link, llvm-ar, llvm-rc, make, pkg-config
+# and the vendored GPUI (vendor/gpui/fetch-gpui.sh). FFmpeg is built once into $NAVIA_WINTC/ffmpeg/<arch>.
+# nothing is uploaded.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
@@ -82,7 +83,13 @@ SHIM
     export PATH=$WINTC/arm64-clang:$PATH
 fi
 
-cargo xwin build --release --target "$TARGET" -p navia-gpui
+[ -d "${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin/xwin/sdk" ] || cargo xwin cache xwin
+packaging/ffmpeg/build.sh --target "${TARGET%%-*}-windows" "$WINTC/ffmpeg/$ARCH"
+# cargo links FFmpeg again only when its folder has another name.
+mkdir -p "$CARGO_TARGET_DIR"
+export FFMPEG_DIR=$CARGO_TARGET_DIR/ffmpeg-$ARCH-$(sha256sum < "$WINTC/ffmpeg/$ARCH/built" | cut -c1-12)
+ln -sfn "$WINTC/ffmpeg/$ARCH" "$FFMPEG_DIR"
+cargo xwin build --release --target "$TARGET" -p navia-gpui --features video,navia-video/static
 cp "$CARGO_TARGET_DIR/$TARGET/release/navia-gpui.exe" "$WORK/app/Navia.exe"
 # The same program with a console, for reading its output and crash messages.
 python3 -I packaging/windows/console_copy.py "$WORK/app/Navia.exe" "$WORK/app/Navia-console.exe"

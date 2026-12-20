@@ -1,11 +1,12 @@
 //! Settings. Controls without a backend yet are shown disabled with the reason.
 
+use crate::ui::Tipped;
 use crate::i18n::{self, tr, trf, trn, n_};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div, px, relative};
+use gpui::{AnyElement, Context, Hsla, MouseButton, SharedString, Window, div, px, relative};
 use navia_core::audio::player::Player as CorePlayer;
 use navia_core::quality::{Codec, Leveling, Quality, QualityControl, offered_codecs};
 use navia_core::reporting::PlayThreshold;
@@ -21,8 +22,10 @@ use crate::persist::{BetweenSongs, DiscordArt, LyricSweep, MiniLine, PlayerMode}
 use crate::shell::{Layout, Route, Shell};
 use crate::theme::Theme;
 use crate::theme::size::*;
-use crate::ui::{glass_edge, icon};
-use crate::ui_controls::{SelectOption, SliderLook, SliderSpec, TextTarget, ring, segmented_settings, switch};
+use crate::ui::icon;
+use crate::ui_controls::{SelectOption, SliderLook, SliderSpec, TextTarget, segmented_settings, switch};
+
+const LINK_ROW: &str = "settings-link-row";
 
 const ZOOM_MIN: f32 = 70.0;
 const ZOOM_MAX: f32 = 130.0;
@@ -37,12 +40,12 @@ pub enum RowPos {
 }
 
 pub fn section_title(t: &Theme, title: &'static str) -> gpui::Div {
-    div().mb(t.s(10.0)).text_size(t.text(TEXT_SECTION)).font_weight(FontWeight::SEMIBOLD).child(title)
+    div().mb(t.s(10.0)).text_size(t.text(TEXT_SECTION)).font_weight(SECTION_WEIGHT).child(title)
 }
 
 /// the control goes under the text when the text would get less than `SETTINGS_TEXT_MIN` beside it.
 fn row_shell(t: &Theme, pos: RowPos) -> gpui::Div {
-    let r = t.s(14.0);
+    let r = t.s(SETTINGS_CARD_R);
     let row = div().flex().flex_row().flex_wrap().items_center().justify_between().gap_x(t.s(24.0)).gap_y(t.s(8.0)).min_h(t.s(60.0)).px(t.s(16.0)).py(t.s(10.0)).bg(t.panel());
     match pos {
         RowPos::First => row.rounded_tl(r).rounded_tr(r).border_b_1().border_color(t.line()),
@@ -65,37 +68,33 @@ fn row_text_as(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedStr
         .flex_shrink(1.0)
         .flex_basis(t.s(SETTINGS_TEXT_MIN))
         .min_w(px(0.0))
-        .line_height(relative(1.35))
-        .child(div().font_weight(FontWeight::MEDIUM).when(dim, |d| d.text_color(t.t2())).child(label.into()))
+        .line_height(relative(SETTINGS_TEXT_LINE))
+        .child(div().font_weight(SETTINGS_LABEL_WEIGHT).when(dim, |d| d.text_color(t.t2())).child(label.into()))
         .when_some(hint, |d, hint| d.child(div().mt(t.s(1.0)).text_size(t.text(TEXT_SM)).text_color(hint_ink).child(hint)))
 }
 
 /// A Settings row's text button, dimmed when it can't act.
 pub fn settings_button(t: &Theme, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, enabled: bool) -> gpui::Stateful<gpui::Div> {
-    div().id(id).flex().items_center().flex_none().h(t.s(34.0)).px(t.s(14.0)).rounded_full().bg(t.panel_2()).text_size(t.text(TEXT_SM)).font_weight(FontWeight::MEDIUM).when(!enabled, |d| d.opacity(DISABLED_OPACITY)).when(enabled, |d| d.child(crate::ui::hover_pill(t))).child(label.into())
+    crate::ui_controls::compact_action(t, crate::ui_controls::glass_action(t, id)).when(!enabled, |d| d.opacity(DISABLED_OPACITY)).child(label.into())
 }
 
 pub fn settings_row(t: &Theme, label: impl Into<SharedString>, hint: Option<SharedString>, control: AnyElement, pos: RowPos) -> gpui::Div {
     row_shell(t, pos).child(row_text(t, label, hint, false)).child(control)
 }
 
-/// an optional value (Downloads' size), then a caret; the hover fill is the only feedback.
+/// an optional value (Downloads' size), then a caret. no hover look, as in the system's own settings.
 pub(crate) fn settings_link_row(t: &Theme, id: &'static str, label: impl Into<SharedString>, hint: SharedString, value: Option<AnyElement>, pos: RowPos) -> gpui::Stateful<gpui::Div> {
     row_shell(t, pos)
         .id(id)
-        .hover(|s| s.bg(t.hover()))
-        .child(row_text(t, label, Some(hint), false))
-        .child(div().flex().flex_row().flex_none().items_center().gap(t.s(10.0)).children(value).child(icon(t, "caret-right-bold", 16.0, t.t3())))
-}
-
-/// the lowercased runs of letters and digits.
-pub fn search_words(text: &str) -> Vec<String> {
-    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+        .group(LINK_ROW)
+        // the content dims, not the row, whose fill would let the window show through.
+        .child(row_text(t, label, Some(hint), false).id("text").group_active(LINK_ROW, |s| s.opacity(PRESS_DIM)))
+        .child(div().id("end").group_active(LINK_ROW, |s| s.opacity(PRESS_DIM)).flex().flex_row().flex_none().items_center().gap(t.s(10.0)).children(value).child(icon(t, "caret-right-bold", SETTINGS_CHEVRON_GLYPH, t.t3())))
 }
 
 /// every word starts a word of `texts`.
 fn words_match(words: &[String], texts: &[&str]) -> bool {
-    let hay = search_words(&texts.join(" "));
+    let hay = navia_core::library::text::search_words(&texts.join(" "));
     words.iter().all(|w| hay.iter().any(|h| h.starts_with(w.as_str())))
 }
 
@@ -202,7 +201,7 @@ const EQUALIZER_TERMS: &[&str] = &[n_("Equalizer mode"), n_("Graphic"), n_("Para
 
 type SettingsSection = fn(&mut Shell, f32, &mut Window, &mut Context<Shell>) -> Option<gpui::Div>;
 
-const SETTINGS_SECTIONS: [SettingsSection; 11] = [
+const SETTINGS_SECTIONS: [SettingsSection; 12] = [
     Shell::render_settings_playback,
     Shell::render_settings_appearance,
     Shell::render_settings_player,
@@ -213,6 +212,7 @@ const SETTINGS_SECTIONS: [SettingsSection; 11] = [
     Shell::render_settings_storage,
     Shell::render_settings_connections,
     Shell::render_settings_friends,
+    Shell::render_settings_backup,
     Shell::render_settings_about,
 ];
 
@@ -223,22 +223,17 @@ impl Shell {
         let on = self.deezer.choice == Some(true);
         let control = switch(&t, "deezer", on, true, cx, move |this, cx| this.set_deezer_choice(!on, cx)).into_any_element();
         // only the Navia mode asks these services for Autoplay.
-        let hint = if self.prefs.autoplay && self.autoplay_mode == navia_core::engine::AutoplayMode::Navia {
-            tr("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
+        let hint = if self.prefs.account().autoplay && self.autoplay_mode == navia_core::engine::AutoplayMode::Navia {
+            tr("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Spotify and Deezer from this computer. No account needed.")
         } else {
-            tr("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
+            tr("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Spotify and Deezer from this computer. No account needed.")
         };
-        SettingRow::new(&t, tr("Use Deezer and ListenBrainz for recommendations"), Some(hint.into()), false, Some(control))
+        SettingRow::new(&t, tr("Use Spotify and Deezer for recommendations"), Some(hint.into()), false, Some(control))
     }
 
     pub fn settings_words(&self) -> Vec<String> {
-        search_words(&self.settings_query)
+        navia_core::library::text::search_words(&self.settings_query)
     }
-}
-
-/// A control with no backend yet. It's dimmed and its row says why.
-fn disabled_pill(t: &Theme, value: impl Into<SharedString>) -> AnyElement {
-    div().flex().flex_row().items_center().justify_between().flex_none().min_w(t.s(240.0)).max_w_full().h(t.s(CONTROL_H)).pl(t.s(16.0)).pr(t.s(12.0)).rounded_full().bg(t.glass_fill()).shadow(glass_edge()).opacity(0.4).child(div().truncate().child(value.into())).child(icon(t, "caret-up-down-bold", 14.0, t.t2())).into_any_element()
 }
 
 const STREAM_QUALITY_HINT: &str = n_("Original plays the files as they are, bit for bit. Other formats make the server convert each song, using its CPU, and aren't bit-exact. MP3 and AAC can leave up to about 25 ms between gapless tracks; Opus doesn't. If a format isn't available, Navia plays the original.");
@@ -250,7 +245,7 @@ const FRIEND_ID_HINT: &str = n_("Their Discord user ID. In Discord, turn on Deve
 const CONTROL_HINT: &str = n_("People listening along with you can pause, skip, seek and change the song.");
 /// The hint under Settings > Share what I'm playing.
 const SHARE_HINT: &str = n_("Others using Navia on this server can see what you play and listen along, and you can see who else shares.");
-const AUTOPLAY_NAVIA_HINT: &str = n_("Picks from the server's suggestions, your plays and favorites, and Deezer and ListenBrainz when they're on.");
+const AUTOPLAY_NAVIA_HINT: &str = n_("Picks from the server's suggestions, your plays and favorites, and Spotify and Deezer when they're on.");
 const AUTOPLAY_SERVER_HINT: &str = n_("The server's similar songs, as they come.");
 const LYRIC_SWEEP_HINT: &str = n_("Fills each word as it's sung. On lyrics timed per line, the sweep is estimated.");
 const NEEDS_LYRIC_EFFECTS: &str = n_("Needs Lyric effects on.");
@@ -328,7 +323,7 @@ impl Shell {
         let t = self.theme;
         self.ensure_format_check(cx);
         let Some(control) = self.quality_control() else {
-            return SettingRow::new(&t, label, Some(tr("Needs a connection to the server.").into()), true, Some(disabled_pill(&t, tr("Original"))));
+            return SettingRow::new(&t, label, Some(tr("Needs a connection to the server.").into()), true, Some(crate::ui_controls::disabled_select_pill(&t, tr("Original"), SETTINGS_PILL_MIN_W)));
         };
         let quality = slot.get(&control);
         let mut formats = vec![SelectOption::new("original", tr("Original"))];
@@ -342,7 +337,7 @@ impl Shell {
             cx.notify();
         }, cx);
         let rate_picker: AnyElement = match quality {
-            Quality::Original => div().flex().flex_row().items_center().justify_between().flex_none().min_w(t.s(140.0)).max_w_full().h(t.s(CONTROL_H)).pl(t.s(16.0)).pr(t.s(12.0)).rounded_full().bg(t.glass_fill()).shadow(glass_edge()).opacity(0.4).child(div().truncate().child(tr("Source"))).child(icon(&t, "caret-up-down-bold", 14.0, t.t2())).into_any_element(),
+            Quality::Original => crate::ui_controls::disabled_select_pill(&t, tr("Source"), 140.0),
             Quality::Transcode { codec, kbps } => {
                 let rates = codec.bitrates().iter().map(|r| SelectOption::new(r.to_string(), format!("{r} kbps"))).collect();
                 self.select_pill(&slot.key("rate"), kbps.to_string(), Rc::new(rates), tr("Choose"), Some(140.0), move |this, value, cx| {
@@ -360,7 +355,7 @@ impl Shell {
     fn leveling_row(&mut self, cx: &mut Context<Self>) -> SettingRow {
         let t = self.theme;
         let Some(control) = self.quality_control() else {
-            return SettingRow::new(&t, tr("Volume leveling"), Some(tr("Needs a connection to the server.").into()), true, Some(disabled_pill(&t, tr("Off"))));
+            return SettingRow::new(&t, tr("Volume leveling"), Some(tr("Needs a connection to the server.").into()), true, Some(crate::ui_controls::disabled_select_pill(&t, tr("Off"), SETTINGS_PILL_MIN_W)));
         };
         let options = Rc::new(vec![SelectOption::new("off", tr("Off")), SelectOption::new("album", tr("Album")), SelectOption::new("track", tr("Track"))]);
         let picker = self.select_pill("volume-leveling", control.leveling().id(), options, tr("Choose"), Some(240.0), |this, value, cx| {
@@ -426,7 +421,9 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let list = cx.background_spawn(async { CorePlayer::list_devices().unwrap_or_default() }).await;
             let _ = this.update(cx, |this, cx| {
-                this.outputs = list.into_iter().map(|d| (d.id, d.name)).collect();
+                let found: Vec<(String, String)> = list.into_iter().map(|d| (d.id, d.name)).collect();
+                this.note_outputs(&found);
+                this.outputs = found;
                 // A menu or picker opened before the list arrived, or across a hot-plug.
                 this.refresh_output_menu(cx);
                 let options = this.output_options();
@@ -541,20 +538,14 @@ impl Shell {
         .into_any_element();
         let shuffle_hint = if shuffle_style == ShuffleStyle::FewerRepeats { tr("Fewer Repeats plays songs you heard recently later.") } else { tr("Standard plays the list in a plain random order.") };
         rows.push(SettingRow::new(&t, tr("Shuffle"), Some(shuffle_hint.into()), false, Some(shuffle)));
-        let autoplay = switch(&t, "autoplay", self.prefs.autoplay, true, cx, |this, cx| {
-            this.prefs.autoplay = !this.prefs.autoplay;
-            this.prefs.save();
-            this.autoplay_update(None, cx);
-            cx.notify();
-        })
+        let autoplay = switch(&t, "autoplay", self.prefs.account().autoplay, true, cx, |this, cx| this.toggle_autoplay(cx))
         .into_any_element();
         rows.push(SettingRow::new(&t, tr("Autoplay"), Some(tr("When your music ends, keep playing similar songs. Starts only once nothing is left, so after every song of a shuffled list, and never while Repeat is on.").into()), false, Some(autoplay)));
-        if self.prefs.autoplay {
+        if self.prefs.account().autoplay {
             use navia_core::engine::AutoplayMode;
             let mode = self.autoplay_mode;
             let picker = segmented_settings(&t, "autoplay-mode", mode, &[(AutoplayMode::Navia, tr("Navia"), None), (AutoplayMode::Server, tr("Server"), None)], true, cx, |this, value, cx| this.set_autoplay_mode(value, cx)).into_any_element();
             let hint = match mode {
-                AutoplayMode::Navia if self.recommends_with_spotify() => tr(crate::view_spotify_account::AUTOPLAY_NAVIA_SPOTIFY_HINT),
                 AutoplayMode::Navia => tr(AUTOPLAY_NAVIA_HINT),
                 _ => tr(AUTOPLAY_SERVER_HINT),
             };
@@ -607,7 +598,6 @@ impl Shell {
         }))
     }
 
-
     fn render_accent_picker(&mut self, main_tokens: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let current = self.accent_now();
@@ -621,7 +611,7 @@ impl Shell {
         // a ring of dark copies stands in for the check's soft shadow, which GPUI can't blur.
         let shadow = gpui::rgba(crate::theme::ACCENT_WHEEL_CHECK_SHADOW);
         let spread = t.s(crate::theme::ACCENT_WHEEL_CHECK_BLUR / 2.0);
-        let lifted_check = div().relative().size(t.s(13.0)).children([(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|(x, y)| div().absolute().left(spread * x).top(spread * y).child(icon(&t, "check-bold", 13.0, shadow)))).child(div().absolute().child(icon(&t, "check-bold", 13.0, t.t1())));
+        let lifted_check = div().relative().size(t.s(ACCENT_CHECK_GLYPH)).children([(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].map(|(x, y)| div().absolute().left(spread * x).top(spread * y).child(icon(&t, "check-bold", ACCENT_CHECK_GLYPH, shadow)))).child(div().absolute().child(icon(&t, "check-bold", ACCENT_CHECK_GLYPH, t.t1())));
         let wheel = div()
             .id("accent-system")
             .relative()
@@ -632,7 +622,7 @@ impl Shell {
             .rounded_full()
             .child(crate::ui::accent_wheel())
             .shadow(vec![crate::ui::inset_ring(gpui::rgba(crate::theme::GLASS_EDGE))])
-            .tooltip(crate::ui::tip(&t, tr("System")))
+            .tip(&t, tr("System"))
             .stop(&t)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_accent_system(true);
@@ -660,7 +650,7 @@ impl Shell {
                         this.prefs.save();
                         cx.notify();
                     }))
-                    .when(on, |d| selected(d).child(icon(&t, "check-bold", 13.0, t.on_accent.hsla(1.0)))),
+                    .when(on, |d| selected(d).child(icon(&t, "check-bold", ACCENT_CHECK_GLYPH, t.on_accent.hsla(1.0)))),
             );
         }
         let hue = self.render_slider(SliderSpec::new("accent-hue", hex_to_hue(current), 0.0, 359.0, |this, v, cx| {
@@ -683,8 +673,7 @@ impl Shell {
             .bg(t.panel_2())
             .text_size(t.text(TEXT_SM))
             .cursor_text()
-            .when(focused, |d| d.shadow(vec![ring(t.accent_hsla())]))
-            .when(bad, |d| d.shadow(vec![ring(Hsla::from(gpui::rgb(crate::theme::DANGER)))]))
+            .shadow(crate::ui_controls::field_ring(&t, focused, bad))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.focus_text(TextTarget::AccentHex, cx);
@@ -705,6 +694,8 @@ impl Shell {
             }
         } else if let Some(z) = op.strip_prefix("zoom:") {
             self.set_zoom(z.parse().unwrap_or(100), cx);
+        } else if let Some(b) = op.strip_prefix("artist-art:") {
+            self.set_apple_art(b == "1", self.prefs.album_art, cx);
         } else if let Some(b) = op.strip_prefix("blur:") {
             self.prefs.lyric_blur = b == "1";
             self.prefs.save();
@@ -726,8 +717,18 @@ impl Shell {
             self.set_open_at_login(crate::autostart::OpenAtLogin::from_id(choice), cx);
         } else if op == "global-shortcuts" {
             crate::global_shortcuts::configure();
+        } else if op == "shortcuts" {
+            self.open_shortcuts(cx);
         } else if let Some(choice) = op.strip_prefix("topnav:") {
             self.set_top_nav(crate::persist::TopNav::from_id(choice), cx);
+        } else if let Some(path) = op.strip_prefix("settings-export:") {
+            self.export_settings(path.into(), cx);
+        } else if let Some(path) = op.strip_prefix("settings-import:") {
+            self.ask_to_import(path.into(), cx);
+        } else if op == "settings-import-confirm" {
+            if let Some(crate::view_connect::Confirm::ImportSettings { file, .. }) = self.confirm.clone() {
+                self.import_settings(file, cx);
+            }
         } else if let Some(choice) = op.strip_prefix("close:") {
             self.set_close_to_tray(choice == "tray", cx);
         } else {
@@ -739,6 +740,7 @@ impl Shell {
 
     fn set_top_nav(&mut self, value: crate::persist::TopNav, cx: &mut Context<Self>) {
         self.prefs.top_nav = value;
+        self.prefs.top_nav_chosen = true;
         self.prefs.save();
         cx.notify();
     }
@@ -780,11 +782,10 @@ impl Shell {
         // Always the user's choice. Without detected blur it only starts off and says what to expect, since GNOME
         // extensions can blur windows without telling us.
         let on = self.translucent();
-        let translucency = crate::ui_controls::switch_look(&t, on, 1.0)
-            .id("translucency-switch")
-            .stop(&t)
-            .on_click(cx.listener(|this, _, window, cx| this.set_translucent(!this.translucent(), window, cx)))
-            .into_any_element();
+        let translucency = {
+            let flip = cx.listener(|this, _: &(), window, cx| this.set_translucent(!this.translucent(), window, cx));
+            crate::ui_controls::switch_shell(&t, "translucency-switch", on, true, move |window, cx| flip(&(), window, cx)).into_any_element()
+        };
         let mut languages = vec![SelectOption::new("system", tr("System"))];
         languages.extend(i18n::LANGUAGE_NAMES.iter().map(|(code, name)| SelectOption::new(*code, *name)));
         let language = self.select_pill("language", self.prefs.language.clone().unwrap_or_else(|| "system".to_string()), Rc::new(languages), tr("Choose"), Some(240.0), |this, value, cx| this.set_language(value.as_ref(), cx), cx);
@@ -811,8 +812,22 @@ impl Shell {
             SettingRow::new(&t, tr("Top navigation"), Some(tr("The page buttons in the top bar. Auto shows them only while the sidebar is hidden.").into()), false, Some(top_nav)),
         ];
         rows.extend(frame_row);
+        let artist_art = switch(&t, "artist-art", self.prefs.artist_art, true, cx, |this, cx| this.set_apple_art(!this.prefs.artist_art, this.prefs.album_art, cx)).into_any_element();
+        let album_art = switch(&t, "album-art", self.prefs.album_art, true, cx, |this, cx| this.set_apple_art(this.prefs.artist_art, !this.prefs.album_art, cx)).into_any_element();
+        rows.push(SettingRow::new(&t, tr("Artist banners"), Some(tr("Banners and logos at the top of artist pages.").into()), false, Some(artist_art)));
+        rows.push(SettingRow::new(&t, tr("Motion covers"), Some(tr("Album covers from Apple Music that play in motion, on album pages and in the player.").into()), false, Some(album_art)));
         rows.push(SettingRow::new(&t, tr("Language"), Some(tr("Follows your system's language unless you pick one.").into()), false, Some(language)));
         settings_card(&t, &self.settings_words(), tr("Appearance"), rows)
+    }
+
+    pub fn set_apple_art(&mut self, artists: bool, albums: bool, cx: &mut Context<Self>) {
+        self.prefs.artist_art = artists;
+        self.prefs.album_art = albums;
+        self.prefs.apply_apple_art();
+        self.prefs.save();
+        self.artist_detail.head = None;
+        self.invalidate_page();
+        cx.notify();
     }
 
     fn set_backing_vocals_line(&mut self, on: bool) {
@@ -894,16 +909,12 @@ impl Shell {
             cx.notify();
         }).into_any_element();
         let login = self.select_pill("open-at-login", self.open_at_login.id(), login_options, tr("Choose"), Some(240.0), |this, value, cx| this.set_open_at_login(OpenAtLogin::from_id(value.as_ref()), cx), cx);
-        let mut rows = vec![
+        let rows = vec![
             SettingRow::new(&t, tr("When I close the window"), close_hint, false, Some(close)),
             SettingRow::new(&t, tr("Show the mini player when Navia is minimized"), None, false, Some(mini)),
             SettingRow::new(&t, tr("Mini player shows"), Some(tr("Songs without lyrics show the album.").into()), false, Some(mini_line)),
             SettingRow::new(&t, tr("Open at login"), None, false, Some(login)),
         ];
-        if crate::global_shortcuts::can_configure() {
-            let choose = settings_button(&t, "global-shortcuts", tr("Choose Keys…"), true).stop(&t).on_click(|_, _, _| crate::global_shortcuts::configure()).into_any_element();
-            rows.push(SettingRow::new(&t, tr("Shortcuts in other apps"), Some(crate::global_shortcuts::hint().into()), false, Some(choose)));
-        }
         settings_card(&t, &self.settings_words(), tr("Startup and window"), rows)
     }
 
@@ -922,15 +933,19 @@ impl Shell {
         };
         let checking = status == UpdateStatus::Checking;
         let button = settings_button(&t, "check-updates", label, !checking).when(!checking, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))));
-        let controls = div().flex().flex_row().items_center().flex_none().gap(t.s(10.0)).child(version).child(button).into_any_element();
+        let controls = div().flex().flex_row().items_center().flex_none().gap(t.s(SETTINGS_BUTTONS_GAP)).child(version).child(button).into_any_element();
         let auto = switch(&t, "check-updates-auto", self.prefs.check_updates, true, cx, |this, cx| {
             let on = !this.prefs.check_updates;
             this.set_check_updates(on, cx);
         })
         .into_any_element();
+        let open: ClickHandler = Box::new(cx.listener(|this, _, _, cx| this.open_shortcuts(cx)));
+        let hint = crate::i18n::trf("Also with {keys}.", &[("keys", &crate::view_shortcuts::stroke_label("ctrl-?"))]);
+        let shortcuts = SettingRow::link(&t, "keyboard-shortcuts-link", tr("Keyboard Shortcuts"), hint.into(), None, Some(open)).terms(&[n_("keys"), n_("hotkeys")]);
         let rows = vec![
             SettingRow::new(&t, tr("Version"), status.note().map(SharedString::from), false, Some(controls)),
             SettingRow::new(&t, tr("Check for updates automatically"), None, false, Some(auto)),
+            shortcuts,
             license,
         ];
         settings_card(&t, &self.settings_words(), tr("About"), rows)
@@ -965,7 +980,7 @@ impl Shell {
                 cx.notify();
             }))
         });
-        let actions = div().flex().flex_row().items_center().flex_none().gap(t.s(10.0)).child(change).child(sign_out).into_any_element();
+        let actions = div().flex().flex_row().items_center().flex_none().gap(t.s(SETTINGS_BUTTONS_GAP)).child(change).child(sign_out).into_any_element();
         SettingRow::new(&t, tr("Account"), Some(hint), false, Some(actions))
     }
 
@@ -1035,7 +1050,7 @@ impl Shell {
             let control = switch(&t, "listeners-control", self.prefs.listeners_control, true, cx, |this, cx| {
                 this.prefs.listeners_control = !this.prefs.listeners_control;
                 this.prefs.save();
-                this.apply_listen_marks();
+                this.apply_listen_flags();
                 cx.notify();
             })
             .into_any_element();
@@ -1043,13 +1058,7 @@ impl Shell {
         });
         let discord_forced = crate::core_player::discord_override();
         let discord_on = discord_forced.map_or(self.prefs.discord_status, |_| self.discord_wanted());
-        let discord = switch(&t, "discord-status", discord_on, discord_forced.is_none(), cx, |this, cx| {
-            this.prefs.discord_status = !this.prefs.discord_status;
-            this.prefs.save();
-            this.apply_reporting();
-            this.publish_integrations(true);
-            cx.notify();
-        }).into_any_element();
+        let discord = switch(&t, "discord-status", discord_on, discord_forced.is_none(), cx, |this, cx| this.toggle_discord_status(cx)).into_any_element();
         let discord_hint: SharedString = match discord_forced {
             Some(why) => why.into(),
             None if self.private_mode => tr("Show what you're listening to on your profile. Off while Private mode is on.").into(),
@@ -1067,7 +1076,7 @@ impl Shell {
         };
         let discord_art = SettingRow::gated(&t, tr("Discord album art"), None, discord_reason, |enabled| {
             if !enabled {
-                return disabled_pill(&t, art_options.iter().find(|o| o.value.as_ref() == art_value).map_or(SharedString::default(), |o| o.label.clone()));
+                return crate::ui_controls::disabled_select_pill(&t, art_options.iter().find(|o| o.value.as_ref() == art_value).map_or(SharedString::default(), |o| o.label.clone()), SETTINGS_PILL_MIN_W);
             }
             self.select_pill("discord-art", art_value, art_options.clone(), tr("Choose"), Some(240.0), |this, value, cx| {
                 this.prefs.discord_art = if value == "default" { DiscordArt::Default } else { DiscordArt::MatchPublic };
@@ -1090,7 +1099,7 @@ impl Shell {
         ]);
         let covers_from = SettingRow::gated(&t, tr("Covers from"), Some(tr("If covers show up blank in Discord, choose External sources.").into()), discord_reason, |enabled| {
             if !enabled {
-                return disabled_pill(&t, covers_options.iter().find(|o| o.value.as_ref() == covers_value).map_or(SharedString::default(), |o| o.label.clone()));
+                return crate::ui_controls::disabled_select_pill(&t, covers_options.iter().find(|o| o.value.as_ref() == covers_value).map_or(SharedString::default(), |o| o.label.clone()), SETTINGS_PILL_MIN_W);
             }
             self.select_pill("discord-covers", covers_value, covers_options.clone(), tr("Choose"), Some(240.0), |this, value, cx| {
                 this.prefs.discord_covers_from = match value.as_ref() {
@@ -1146,7 +1155,7 @@ impl Shell {
         let percent_label = |p: u8| trf("{percent}%", &[("percent", &p.to_string())]);
         let count_row = SettingRow::gated(&t, tr("Count a play after"), Some(tr("Only the time you actually hear counts, and songs under 30 seconds never count.").into()), reason, |enabled| {
             if !enabled {
-                return disabled_pill(&t, percent_label(current.percent));
+                return crate::ui_controls::disabled_select_pill(&t, percent_label(current.percent), SETTINGS_PILL_MIN_W);
             }
             let options = Rc::new(PlayThreshold::PERCENT_CHOICES.iter().map(|&p| SelectOption::new(p.to_string(), percent_label(p))).collect::<Vec<_>>());
             self.select_pill("play-threshold", current.percent.to_string(), options, tr("Choose"), Some(240.0), |this, value, cx| {
@@ -1172,6 +1181,27 @@ impl Shell {
         if let Err(e) = core.lib.reporter.set_play_threshold(next) {
             eprintln!("navia: couldn't save when a play counts: {e}");
         }
+    }
+}
+
+impl Shell {
+    pub fn toggle_autoplay(&mut self, cx: &mut Context<Self>) {
+        self.prefs.account_mut().autoplay ^= true;
+        self.prefs.save();
+        self.autoplay_update(None, cx);
+        cx.notify();
+    }
+
+    /// not while a developer setting holds it.
+    pub fn toggle_discord_status(&mut self, cx: &mut Context<Self>) {
+        if crate::core_player::discord_override().is_some() {
+            return;
+        }
+        self.prefs.discord_status = !self.prefs.discord_status;
+        self.prefs.save();
+        self.apply_reporting();
+        self.publish_integrations(true);
+        cx.notify();
     }
 }
 

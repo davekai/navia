@@ -1,0 +1,94 @@
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1607,6 +1607,25 @@
+     return to_device_position(unit_vertex, Bounds(origin, max(end - origin, vec2<f32>(0.0))));
+ }
+ 
++// In a rounded corner whose two edges both fade, the fade runs in from the rounded edge itself, so
++// it follows the corner instead of stopping hard at it.
++fn backdrop_corner_fade(fade: f32, p: vec2<f32>, low: vec2<f32>, high: vec2<f32>, radii: Corners, fades: vec4<f32>, distance: f32) -> f32 {
++    let inside = max(-distance, 0.0);
++    if (fades.x > 0.0 && fades.w > 0.0 && p.x < low.x + radii.top_left && p.y < low.y + radii.top_left) {
++        return saturate(inside / min(fades.x, fades.w));
++    }
++    if (fades.x > 0.0 && fades.y > 0.0 && p.x > high.x - radii.top_right && p.y < low.y + radii.top_right) {
++        return saturate(inside / min(fades.x, fades.y));
++    }
++    if (fades.z > 0.0 && fades.y > 0.0 && p.x > high.x - radii.bottom_right && p.y > high.y - radii.bottom_right) {
++        return saturate(inside / min(fades.z, fades.y));
++    }
++    if (fades.z > 0.0 && fades.w > 0.0 && p.x < low.x + radii.bottom_left && p.y > high.y - radii.bottom_left) {
++        return saturate(inside / min(fades.z, fades.w));
++    }
++    return fade;
++}
++
+ // Blending is off for this pipeline: the fragment replaces the frame's pixel, so wherever the
+ // effect is partial it mixes with the unblurred copy of that same pixel. Both textures hold the
+ // frame's premultiplied colors.
+@@ -1634,11 +1653,13 @@
+         * rounded_clip_coverage(params.rounded_clip, position.xy);
+     let low = params.bounds.origin;
+     let high = params.bounds.origin + params.bounds.size;
+-    if (params.fades.x > 0.0) { coverage *= saturate((position.y - low.y) / params.fades.x); }
+-    if (params.fades.y > 0.0) { coverage *= saturate((high.x - position.x) / params.fades.y); }
+-    if (params.fades.z > 0.0) { coverage *= saturate((high.y - position.y) / params.fades.z); }
+-    if (params.fades.w > 0.0) { coverage *= saturate((position.x - low.x) / params.fades.w); }
+-    return mix(original, frosted, coverage);
++    var fade = 1.0;
++    if (params.fades.x > 0.0) { fade *= saturate((position.y - low.y) / params.fades.x); }
++    if (params.fades.y > 0.0) { fade *= saturate((high.x - position.x) / params.fades.y); }
++    if (params.fades.z > 0.0) { fade *= saturate((high.y - position.y) / params.fades.z); }
++    if (params.fades.w > 0.0) { fade *= saturate((position.x - low.x) / params.fades.w); }
++    fade = backdrop_corner_fade(fade, position.xy, low, high, params.corner_radii, params.fades, distance);
++    return mix(original, frosted, coverage * fade);
+ }
+ 
+ // --- filter groups --- //
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -1609,6 +1609,25 @@
+     return output;
+ }
+ 
++// In a rounded corner whose two edges both fade, the fade runs in from the rounded edge itself, so
++// it follows the corner instead of stopping hard at it.
++float backdrop_corner_fade(float fade, float2 p, float2 low, float2 high, Corners radii, float4 fades, float distance) {
++    float inside = max(-distance, 0.);
++    if (fades.x > 0. && fades.w > 0. && p.x < low.x + radii.top_left && p.y < low.y + radii.top_left) {
++        return saturate(inside / min(fades.x, fades.w));
++    }
++    if (fades.x > 0. && fades.y > 0. && p.x > high.x - radii.top_right && p.y < low.y + radii.top_right) {
++        return saturate(inside / min(fades.x, fades.y));
++    }
++    if (fades.z > 0. && fades.y > 0. && p.x > high.x - radii.bottom_right && p.y > high.y - radii.bottom_right) {
++        return saturate(inside / min(fades.z, fades.y));
++    }
++    if (fades.z > 0. && fades.w > 0. && p.x < low.x + radii.bottom_left && p.y > high.y - radii.bottom_left) {
++        return saturate(inside / min(fades.z, fades.w));
++    }
++    return fade;
++}
++
+ // Blending is off for this draw: the fragment replaces the target pixel, so wherever the effect
+ // is partial (the anti-aliased rounded edge, a fade, a rounded clip) it mixes with the unblurred
+ // copy of that same pixel.
+@@ -1632,11 +1651,13 @@
+         * rounded_clip_coverage(backdrop_clip.x, position);
+     float2 low = backdrop_bounds.origin;
+     float2 high = backdrop_bounds.origin + backdrop_bounds.size;
+-    if (backdrop_fades.x > 0.) { coverage *= saturate((position.y - low.y) / backdrop_fades.x); }
+-    if (backdrop_fades.y > 0.) { coverage *= saturate((high.x - position.x) / backdrop_fades.y); }
+-    if (backdrop_fades.z > 0.) { coverage *= saturate((high.y - position.y) / backdrop_fades.z); }
+-    if (backdrop_fades.w > 0.) { coverage *= saturate((position.x - low.x) / backdrop_fades.w); }
+-    return lerp(original, frosted, coverage);
++    float fade = 1.;
++    if (backdrop_fades.x > 0.) { fade *= saturate((position.y - low.y) / backdrop_fades.x); }
++    if (backdrop_fades.y > 0.) { fade *= saturate((high.x - position.x) / backdrop_fades.y); }
++    if (backdrop_fades.z > 0.) { fade *= saturate((high.y - position.y) / backdrop_fades.z); }
++    if (backdrop_fades.w > 0.) { fade *= saturate((position.x - low.x) / backdrop_fades.w); }
++    fade = backdrop_corner_fade(fade, position, low, high, backdrop_corner_radii, backdrop_fades, distance);
++    return lerp(original, frosted, coverage * fade);
+ }
+ 
+ /*

@@ -10,8 +10,8 @@ use gpui::{Animation, AnimationExt, AnyElement, Context, Pixels, RenderImage, Sh
 
 use crate::art::{BakeKind, Job};
 use crate::color::{Srgb, tint_vivid};
-use crate::page_tone::PageTone;
-use crate::theme::size::{PAGE_TINT_H, PAGE_TINT_MID, PAGE_TINT_MID_AT, PAGE_TINT_TOP, PAGE_TONE_FADE, PAGE_TONE_FADE_OPACITY, PAGE_TONE_REACH, PAGE_TONE_REACH_WINDOW, PAGE_TONE_SOLID};
+use crate::page_tone::{PageTone, PageToneColor};
+use crate::theme::size::{APPLE_BAND_TITLE_REACH, APPLE_BANNER_ASPECT, APPLE_BANNER_FADE_FROM, APPLE_BANNER_FADE_TO, APPLE_BANNER_FOOT_BLUR, APPLE_BANNER_FOOT_BLUR_FROM, APPLE_BANNER_FOOT_BLUR_FULL, APPLE_BANNER_FOOT_BLUR_STEPS, APPLE_BANNER_PARALLAX, APPLE_COLLAPSE_BLUR, PAGE_TINT_H, PAGE_TINT_MID, PAGE_TINT_MID_AT, PAGE_TINT_TOP, PAGE_TONE_FADE, PAGE_TONE_FADE_OPACITY, PAGE_TONE_REACH, PAGE_TONE_REACH_WINDOW, PAGE_TONE_SOLID, SCROLL_EDGE_REACH, TOPBAR_H};
 use crate::theme::motion;
 use crate::model::{Artist, Library};
 use crate::pages::{AlbumScope, DiscoverTab, Route};
@@ -28,14 +28,14 @@ pub struct BakeCache {
     /// Width, height, the image, and the frame it was last requested in.
     pub items: HashMap<(BakeKind, SharedString), (u32, u32, Arc<RenderImage>, u64)>,
     pub generation: u64,
-    pub pending: Option<(BakeKind, SharedString, u32, u32)>,
+    /// each bake asked for and not back yet: its size and the ask's generation. a page asks for several at once.
+    pub pending: HashMap<(BakeKind, SharedString), (u32, u32, u64)>,
 }
 
 impl BakeCache {
     /// Drops every bake and its pending request while the window is hidden, so the next draw asks again.
     pub fn release(&mut self) -> Vec<Arc<RenderImage>> {
-        self.pending = None;
-        self.generation += 1;
+        self.pending.clear();
         self.items.drain().map(|(_, (_, _, image, _))| image).collect()
     }
 }
@@ -48,6 +48,7 @@ impl Shell {
         self.genres = library.genres();
         self.genres_view.page = library.genre_page();
         self.artist_index = self.artists.iter().enumerate().map(|(i, a)| (a.name.clone(), i as u32)).collect();
+        self.artist_ids = self.artists.iter().enumerate().map(|(i, a)| (a.id.clone(), i as u32)).collect();
         self.album_stars = self.albums.iter().filter(|a| a.starred).map(|a| a.id.clone()).collect();
         self.album_filters.renew();
         self.artist_filters.renew();
@@ -60,11 +61,21 @@ impl Shell {
         self.artist_index.get(name).and_then(|i| self.artists.get(*i as usize))
     }
 
+    /// the artist with the server's `id`, else the one written like `name`: a tag often spells a name its own way.
+    pub fn artist_of(&self, id: Option<&SharedString>, name: &SharedString) -> Option<&Artist> {
+        id.and_then(|id| self.artist_ids.get(id)).and_then(|i| self.artists.get(*i as usize)).or_else(|| self.artist_named(name))
+    }
+
     pub fn top_songs(&mut self, artist_id: &SharedString) -> Vec<u32> {
+        self.top_songs_known(artist_id).unwrap_or_default()
+    }
+
+    /// `None` while they're asked.
+    pub fn top_songs_known(&mut self, artist_id: &SharedString) -> Option<Vec<u32>> {
         if let Some(cached) = self.top_song_cache.get(artist_id) {
             return cached.clone();
         }
-        let top = self.library.as_ref().map(|l| l.artist_top_songs(artist_id)).unwrap_or_default();
+        let top = self.library.as_ref().map_or(Some(Vec::new()), |l| l.artist_top_songs(artist_id));
         self.top_song_cache.insert(artist_id.clone(), top.clone());
         top
     }
@@ -85,15 +96,6 @@ impl Shell {
     /// The artist's albums by release type. `None` while the answer is on its way.
     pub fn artist_discography(&self, artist_id: &SharedString) -> Option<crate::model::Discography> {
         self.library.as_ref().and_then(|l| l.artist_discography(artist_id))
-    }
-
-    /// One section of the artist's albums. Empty while unknown.
-    pub fn artist_section(&self, artist_id: &SharedString, section: ReleaseSection) -> Vec<u32> {
-        self.artist_discography(artist_id).and_then(|d| d.into_iter().find(|(s, _)| *s == section)).map(|(_, a)| a).unwrap_or_default()
-    }
-
-    pub fn artist_album_count(&self, artist_id: &SharedString) -> usize {
-        self.library.as_ref().map_or(0, |l| l.artist_albums(artist_id).len())
     }
 
     pub fn album_tracks_cached(&mut self, album_id: &SharedString) -> Vec<u32> {
@@ -140,7 +142,7 @@ impl Shell {
             self.play_as_radio(song_ix, cx);
             return;
         }
-        let artist = self.song_peek(song_ix).and_then(|s| self.artist_named(&s.artist).map(|a| a.id.clone()));
+        let artist = self.song_peek(song_ix).and_then(|s| self.artist_of(s.artist_ids.first(), &s.artist).map(|a| a.id.clone()));
         let similar: Vec<u32> = artist.map(|id| self.similar_songs(&id)).unwrap_or_default();
         let mut queue = vec![song_ix];
         queue.extend(similar.iter().copied().filter(|s| *s != song_ix));
@@ -162,7 +164,7 @@ impl Shell {
             self.toggle_shuffle(cx);
         }
         if self.core.is_none() {
-            let artist = self.song_peek(song_ix).and_then(|s| self.artist_named(&s.artist).map(|a| a.id.clone()));
+            let artist = self.song_peek(song_ix).and_then(|s| self.artist_of(s.artist_ids.first(), &s.artist).map(|a| a.id.clone()));
             let mut queue = vec![song_ix];
             queue.extend(artist.map(|id| self.similar_songs(&id)).unwrap_or_default().into_iter().filter(|s| *s != song_ix));
             self.play_songs(queue, 0, false, cx);
@@ -253,7 +255,8 @@ impl Shell {
         }
     }
 
-    pub fn advance_page_tone(&mut self) {
+    pub fn advance_page_tone(&mut self, layout: &Layout) {
+        let mut color = PageToneColor::Hue;
         let source = match self.route.clone() {
             Route::Album(id) => {
                 let _ = self.album_tint(&id);
@@ -274,11 +277,17 @@ impl Shell {
                 picture.map(|url| (id, self.playlist_cover_tint(&crate::view_spotify_public::spotify_picture_key(&url))))
             }
             Route::Liked => Some((crate::art::LIKED_COVER.into(), self.playlist_cover_tint(&crate::art::LIKED_COVER.into()))),
+            // the tone waits with the page for Apple's answer.
+            Route::Artist(id) if matches!(self.head_phase(&id), Some(crate::view_artist::HeadPhase::Waiting(_))) => Some((id, CoverTint::Loading)),
             Route::Artist(id) => {
                 let photo = self.artists.iter().find(|a| a.id == id).and_then(|a| a.image.clone());
-                let state = match photo {
-                    Some(photo) => self.playlist_cover_tint(&crate::art::photo_tint_key(&photo)),
-                    None => CoverTint::Ready(None),
+                // a banner sets the page's tone.
+                let tone = if self.banner_shows(&id) { self.banner_known(&id).and_then(|known| known.tone).or_else(|| self.artist_banner(&id, layout).and_then(|art| art.tone)) } else { None };
+                color = PageToneColor::Own;
+                let state = match (tone, photo) {
+                    (Some([r, g, b]), _) => CoverTint::Ready(Some(Srgb::hex(u32::from_be_bytes([0, r, g, b])))),
+                    (None, Some(photo)) => self.playlist_cover_tint(&crate::art::photo_tint_key(&photo)),
+                    (None, None) => CoverTint::Ready(None),
                 };
                 Some((id, state))
             }
@@ -290,11 +299,26 @@ impl Shell {
             None => fade.owner = None,
         }
         let toned = fade.owner.is_some() && !matches!(self.route, Route::Mix(_));
-        self.page_tone = fade.shown.filter(|_| toned).map(PageTone::of);
+        self.page_tone = fade.shown.filter(|_| toned).map(|art| PageTone::of(art, color));
     }
 
     pub fn with_page_ink<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let kept = std::mem::replace(&mut self.theme.ink, self.page_tone.map(|tone| tone.ink));
+        self.with_ink(self.page_tone.map(|tone| tone.ink), f)
+    }
+
+    /// how much of a bright banner is under the top bar's right end, 0 to 1, less as the banner fades into the page.
+    pub fn banner_over_bright(&self, layout: &Layout) -> f32 {
+        let Route::Artist(id) = &self.route else { return 0.0 };
+        let Some(art) = self.artist_banner(id, layout) else { return 0.0 };
+        let Some(picture) = art.still.or(art.frame) else { return 0.0 };
+        match self.artist_detail.bands.get(&picture.path) {
+            Some(read) if read.band.is_none() && read.top >= crate::theme::BANNER_BRIGHT => 1.0 - self.banner_fade(layout),
+            _ => 0.0,
+        }
+    }
+
+    pub fn with_ink<R>(&mut self, ink: Option<crate::page_tone::PageInk>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let kept = std::mem::replace(&mut self.theme.ink, ink);
         let out = f(self);
         self.theme.ink = kept;
         out
@@ -321,12 +345,14 @@ impl Shell {
             layer = layer.child(page_tint_gradient(tint_vivid(tint).mix(tint, 0.5), t.s(PAGE_TINT_H), width, scroll));
         }
         let mix = matches!(self.route, Route::Mix(_));
+        let tone_reach = if matches!(self.route, Route::Artist(_)) { PageToneReach::Whole } else { PageToneReach::Fade };
+        let tone_color = self.page_tone.map_or(PageToneColor::Hue, |tone| tone.color);
         let paint = |tint: Srgb| {
             if mix {
                 return page_tint_gradient(tint_vivid(tint).mix(tint, 0.5), t.s(PAGE_TINT_H), width, scroll);
             }
-            let tone = PageTone::of(tint);
-            let fill = page_tone_fill(&tone, reach, width, scroll);
+            let tone = PageTone::of(tint, tone_color);
+            let fill = page_tone_fill(&tone, tone_reach, reach, width, scroll);
             if header { fill.child(page_tint_gradient(tone.header, t.s(PAGE_TINT_H), width, px(0.0))) } else { fill }
         };
         let fade = &self.playlist_tints.fade;
@@ -343,14 +369,35 @@ impl Shell {
                 layer = layer.child(paint(new));
             }
         }
-        if let Route::Artist(id) | Route::ArtistTop(id) = self.route.clone() {
+        self.prefetch_playing_artists(layout);
+        self.ready_albums();
+        self.tend_artist_head(layout, cx);
+        let banner = match &self.route {
+            Route::Artist(id) if self.banner_shows(id) => Some((id.clone(), self.artist_banner(id, layout))),
+            _ => None,
+        };
+        // while the banner arrives, the photo's field fades out under it.
+        let arriving = banner.as_ref().and_then(|(id, _)| self.banner_arriving(id));
+        let waiting = matches!(&self.route, Route::Artist(id) if matches!(self.head_phase(id), Some(crate::view_artist::HeadPhase::Waiting(_))));
+        if (banner.is_none() || arriving.is_some()) && !waiting
+            && let Route::Artist(id) | Route::ArtistTop(id) = self.route.clone()
+        {
             if let Some(image) = self.artists.iter().find(|a| a.id == id).and_then(|a| a.image.clone()) {
-                let (w, h) = ((f32::from(width) * layout.scale) as u32, (f32::from(layout.viewport.height) * 0.82 * layout.scale) as u32);
-                let kind = if matches!(self.route, Route::ArtistTop(_)) { BakeKind::PageGlowNeutral } else { BakeKind::PageGlow };
-                if let Some(glow) = self.bake_for(kind, &image, w, h, cx) {
-                    layer = layer.child(crate::ui::image(glow).absolute().left(px(0.0)).top(scroll).w(width).h(layout.viewport.height * 0.82));
+                let glow = matches!(self.route, Route::ArtistTop(_));
+                // the field is smooth, so half the screen's pixels carry it.
+                let (kind, top, height, scale) = if glow { (BakeKind::PageGlow, scroll, layout.viewport.height * 0.82, layout.scale) } else { (BakeKind::PhotoField, px(0.0), layout.viewport.height, layout.scale / 2.0) };
+                let (w, h) = ((f32::from(width) * scale) as u32, (f32::from(height) * scale) as u32);
+                if let Some(picture) = self.bake_for(kind, &image, w, h, cx) {
+                    layer = layer.child(crate::ui::image(picture).absolute().left(px(0.0)).top(top).w(width).h(height).opacity(1.0 - arriving.unwrap_or(0.0)));
                 }
             }
+        }
+        if let Some((id, art)) = banner {
+            let art = self.render_banner_art(&id, art.as_ref(), layout, scroll, cx);
+            layer = layer.child(match arriving {
+                Some(shown) => div().absolute().inset_0().opacity(shown).child(art),
+                None => art,
+            });
         }
         let window = self.edge.corners;
         let backdrop = div().absolute().inset_0().overflow_hidden();
@@ -361,10 +408,190 @@ impl Shell {
         });
         let docked = !layout.sidebar_overlay && room > px(0.0);
         let corners = gpui::Corners { top_left: window.top_left, bottom_left: window.bottom_left, top_right: px(0.0), bottom_right: px(0.0) };
+        let edge = self.content_scrolled().then(|| div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).h(t.s(TOPBAR_H + SCROLL_EDGE_REACH)).child(crate::ui::scroll_edge_capture()));
         backdrop
             .when(docked, |d| d.child(crate::chrome::round_corners(div().absolute().top(px(0.0)).bottom(px(0.0)).left(px(0.0)).w(room), corners).bg(t.sidebar_underlay())))
             .child(layer)
+            .children(edge)
             .into_any_element()
+    }
+
+    /// Apple's banner behind an artist page: the still, or the motion video over its frame. it scrolls slower than the
+    /// page, and blurs and fades into the page color on its way. its video rests while none of it shows. it sits in the
+    /// backdrop, so the blur reaches only the art, never the title or the buttons. until the picture is on disk and
+    /// baked the page tone stands in, and the picture fades in over it. a letterboxed motion frame shows whole, only its
+    /// band seen, placed by the title. the others go on under the sidebar, flipped at its edge.
+    fn render_banner_art(&mut self, artist: &SharedString, art: Option<&navia_core::apple_music::art::AppleArt>, layout: &Layout, scroll: Pixels, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let width = Self::banner_width(layout);
+        let height = (width * APPLE_BANNER_ASPECT).round();
+        let device = |v: Pixels| (f32::from(v) * layout.scale).round() as u32;
+        let faded = self.banner_fade(layout);
+        let gone = faded >= 1.0;
+        let page = self.page_tone.map_or(Srgb::hex(crate::theme::BG), |tone| tone.page);
+        // the sidebar's glass lies over a translucent window's page, so the banner goes on under it.
+        let beside = if t.translucent && !layout.sidebar_overlay { layout.sidebar_room } else { px(0.0) };
+        let cover = (faded > 0.0).then(|| div().absolute().inset_0().left(-beside).bg(page.hsla(faded)));
+        let blur = (faded > 0.0 && !gone).then(|| crate::ui::backdrop_blur(gpui::Corners::default(), t.s(APPLE_COLLAPSE_BLUR) * faded, 1.0, px(0.0)));
+        let picture = art.and_then(|a| a.still.clone().or_else(|| a.frame.clone()));
+        let framed = art.is_some_and(|a| a.still.is_none());
+        let key = format!("artist:{artist}");
+        // the video is placed as its picture is, so a frame waits until its bars have been read.
+        let mut band = match (&picture, framed) {
+            (Some(p), true) => self.read_banner(&p.path, cx).map(|read| read.band),
+            _ => Some(None),
+        };
+        // a frame of another size is placed as the last one until then, so the video stays on through a resize.
+        match band {
+            Some(band) => self.artist_detail.banner_band = Some((artist.clone(), band)),
+            None => band = self.artist_detail.banner_band.as_ref().filter(|(of, _)| of == artist).map(|(_, band)| *band),
+        }
+        let video = band.is_some().then(|| art.and_then(|a| a.video.clone())).flatten();
+        if gone {
+            self.motion.rest(&key, self.frame, cx);
+        }
+        if video.is_some() {
+            self.warm_banner_still(artist, layout);
+        }
+        let video = video.filter(|_| !gone);
+        let title = self.artist_detail.title.get();
+        // a band waits for the title it's placed by, rather than showing filled for a frame.
+        if matches!(band, Some(Some(_))) && title.is_none() {
+            return div();
+        }
+        if let (Some(Some(band)), Some(picture), Some(title)) = (band, picture.as_ref(), title) {
+            let aspect = picture.width as f32 / picture.height.max(1) as f32;
+            let frame_h = (width / aspect.max(0.01)).round();
+            let foot = title.origin.y + title.size.height * APPLE_BAND_TITLE_REACH;
+            let (bx, by, bw, bh) = (width * band[0], frame_h * band[1], width * band[2], frame_h * band[3]);
+            let mut whole = div().absolute().left(-bx).top(-by).w(width).h(frame_h);
+            if let Some(image) = self.bake_for(BakeKind::AppleBannerBand, &picture.path.to_string_lossy().to_string().into(), device(width), device(frame_h), cx) {
+                let fade = Animation::new(motion::duration(motion::ART_FADE));
+                whole = whole.child(crate::ui::image(image).absolute().inset_0().size_full().with_animation(SharedString::from(format!("band-in:{}", picture.path.display())), fade, |el, delta| el.opacity(delta)));
+            }
+            if let Some(video) = video.as_ref().and_then(|v| self.motion_video(&key, v, crate::motion_video::MotionLook { reveal: true, ..Default::default() }, cx)) {
+                whole = whole.child(div().absolute().inset_0().child(video));
+            } else if let Some(video) = self.motion_leaving_faded(&key) {
+                whole = whole.child(video);
+            }
+            let origin = self.artist_detail.backdrop_origin.clone();
+            let top = foot - bh - origin.get().map_or(px(0.0), |o| o.y);
+            let band_box = div().absolute().left(layout.sidebar_room + bx).top(top).w(bw).h(bh).overflow_hidden().child(whole).children(blur).children(cover);
+            // the title is measured in the window, the band is placed in the backdrop.
+            let mark = gpui::canvas(
+                move |bounds, window, _| {
+                    if origin.replace(Some(bounds.origin)) != Some(bounds.origin) {
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+            return div().absolute().inset_0().child(mark).child(band_box);
+        }
+        // the art and its stretched foot, as one picture.
+        let total = (height * APPLE_BANNER_FADE_TO).round();
+        let mut art_box = div().absolute().left(layout.sidebar_room).top(scroll * (1.0 - APPLE_BANNER_PARALLAX)).w(width).h(total);
+        let look = crate::motion_video::MotionLook { fade_from: Some(APPLE_BANNER_FADE_FROM / APPLE_BANNER_FADE_TO), foot: 1.0 - height / total, reveal: true, with_song: false, mirror: beside };
+        let video = video.as_ref().and_then(|v| self.motion_video(&key, v, look, cx));
+        // once the video has faded in it hides its picture, or the two fades at the foot would show the picture through.
+        let covered = video.is_some() && self.banner_video_covers(&key, cx);
+        let bake_key = |path: &std::path::Path| crate::art::apple_banner_key(path, device(t.s(APPLE_BANNER_FOOT_BLUR)));
+        let shown = picture.as_ref().map(|p| bake_key(&p.path));
+        let image = shown.as_ref().and_then(|k| self.bake_for(BakeKind::AppleBanner, k, device(width), device(total), cx));
+        // a video that stopped stays, held, until the still over it has faded in.
+        let leaving = if video.is_none() { self.motion_leaving(&key, image.is_some()) } else { None };
+        let (under, slow) = self.banner_shown(artist, shown.as_deref(), image.is_some(), leaving.is_some());
+        if leaving.is_none()
+            && let Some(under) = under.and_then(|k| self.bake_for(BakeKind::AppleBanner, &SharedString::from(k), device(width), device(total), cx))
+        {
+            art_box = art_box.child(crate::ui::image_mirrored(under, beside));
+        }
+        if let Some((element, _)) = leaving {
+            art_box = self.banner_video(art_box, element, height);
+        }
+        if let (Some(image), Some(key)) = (image.filter(|_| !covered), shown) {
+            let fade = Animation::new(motion::duration(if slow { motion::MOTION_REVEAL } else { motion::ART_FADE }));
+            art_box = art_box.child(crate::ui::image_mirrored(image, beside).with_animation(SharedString::from(format!("banner-in:{key}")), fade, |el, delta| el.opacity(delta)));
+        }
+        if let Some(element) = video {
+            art_box = self.banner_video(art_box, element, height);
+        }
+        let light = picture.as_ref().and_then(|p| self.read_banner(&p.path, cx)).unwrap_or_default();
+        let shade = if beside > px(0.0) { t.sidebar_banner_shade(light.side) } else { 0.0 };
+        let shade = (shade > 0.0).then(|| {
+            let black = gpui::black();
+            let whole = APPLE_BANNER_FADE_FROM / APPLE_BANNER_FADE_TO;
+            div().absolute().top(px(0.0)).bottom(px(0.0)).left(-beside).w(beside).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(black.opacity(shade), whole), gpui::linear_color_stop(black.opacity(0.0), 1.0)))
+        });
+        // the blur has no fade of its own: a fading one mixes the sharp picture back in, and the art is gone at its foot.
+        art_box.children(shade).children(blur).children(cover)
+    }
+
+    /// the banner video with the baked picture's foot treatment, live: faded out (in its own paint) and blurred toward
+    /// its foot. `height` is the art's own, the box runs on over its stretched foot. a backdrop blur fades in by mixing
+    /// with what's under it, which would let the stretched columns show through, so the radius grows instead: blurs
+    /// stacked over the ramp, each fading in over its own part, each reading the one before.
+    fn banner_video(&self, art_box: gpui::Div, element: AnyElement, height: Pixels) -> gpui::Div {
+        let t = self.theme;
+        let steps = APPLE_BANNER_FOOT_BLUR_STEPS as f32;
+        let ramp = height * (APPLE_BANNER_FOOT_BLUR_FULL - APPLE_BANNER_FOOT_BLUR_FROM) / steps;
+        // equal steps whose variances add up to the full radius's.
+        let radius = t.s(APPLE_BANNER_FOOT_BLUR) / steps.sqrt();
+        (0..APPLE_BANNER_FOOT_BLUR_STEPS).fold(art_box.child(div().absolute().inset_0().child(element)), |art_box, i| {
+            art_box.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(height * APPLE_BANNER_FOOT_BLUR_FROM + ramp * i as f32)
+                    .bottom(px(0.0))
+                    // it fades out again at the foot, where the picture is all but clear: blurred there, the last row would
+                    // keep some of the picture above and end in a faint line.
+                    .child(crate::ui::backdrop_blur_faded(gpui::Corners::default(), radius, 1.0, gpui::Edges { top: ramp, bottom: radius, ..Default::default() })),
+            )
+        })
+    }
+
+    /// the banner video has painted and faded in, so nothing under it shows. redraws once when its fade-in ends.
+    fn banner_video_covers(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(first) = self.motion_first_painted(key, cx) else { return false };
+        let left = (first + motion::duration(motion::MOTION_REVEAL)).saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        if self.artist_detail.reveal_wait.is_none() {
+            self.artist_detail.reveal_wait = Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor().timer(left).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.artist_detail.reveal_wait = None;
+                    cx.notify();
+                });
+            }));
+        }
+        false
+    }
+
+    /// a banner picture's band and light, `None` until it's been read.
+    fn read_banner(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> Option<crate::art::BannerRead> {
+        if let Some(read) = self.artist_detail.bands.get(path) {
+            return Some(*read);
+        }
+        if self.artist_detail.bands_reading.insert(path.to_path_buf()) {
+            let path = path.to_path_buf();
+            cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let read = path.clone();
+                let found = cx.background_executor().spawn(async move { crate::art::read_banner(&read) }).await.unwrap_or_default();
+                let _ = this.update(cx, |this, cx| {
+                    this.artist_detail.bands_reading.remove(&path);
+                    this.artist_detail.bands.insert(path, found);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        None
     }
 
     /// The state of a playlist cover's tint. Failures and placeholders are retried with backoff,
@@ -400,6 +627,17 @@ impl Shell {
         self.playlist_tints.entries.remove(key);
     }
 
+    /// takes the library's playlist list, dropping the art of each one whose image changed on the server.
+    pub fn set_playlists(&mut self, list: Vec<crate::model::PlaylistSummary>) {
+        let before: HashMap<&SharedString, &SharedString> = self.playlists.iter().map(|p| (&p.id, &p.cover)).collect();
+        let changed: Vec<SharedString> = list.iter().filter(|p| before.get(&p.id).is_some_and(|cover| **cover != p.cover)).map(|p| self.playlist_art_key(&p.id)).collect();
+        for key in changed {
+            self.thumbs.forget(&key);
+            self.forget_playlist_tint(&key);
+        }
+        self.playlists = list;
+    }
+
     /// A baked image at this size, or the last one while a new size waits for resizing to settle.
     pub fn bake_for(&mut self, kind: BakeKind, id: &SharedString, w: u32, h: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = (kind, id.clone());
@@ -410,11 +648,10 @@ impl Shell {
         });
         let matches = have.as_ref().is_some_and(|(hw, hh, _)| *hw == w && *hh == h);
         if !matches && !self.dock_resizing() {
-            let want = (kind, id.clone(), w, h);
-            if self.hero_bakes.pending.as_ref() != Some(&want) {
-                self.hero_bakes.pending = Some(want);
+            if self.hero_bakes.pending.get(&key).is_none_or(|p| (p.0, p.1) != (w, h)) {
                 self.hero_bakes.generation += 1;
                 let generation = self.hero_bakes.generation;
+                self.hero_bakes.pending.insert(key, (w, h, generation));
                 let art = self.art.clone();
                 let (id2, debounce) = (id.clone(), have.is_some());
                 cx.spawn(async move |this, cx| {
@@ -422,7 +659,7 @@ impl Shell {
                         cx.background_executor().timer(BAKE_DEBOUNCE).await;
                     }
                     let _ = this.update(cx, |this, _| {
-                        if this.hero_bakes.generation == generation {
+                        if this.hero_bakes.pending.get(&(kind, id2.clone())).is_some_and(|p| p.2 == generation) {
                             art.request(Job::Bake { kind, id: id2, width: w, height: h });
                         }
                     });
@@ -439,8 +676,9 @@ impl Shell {
                 self.lyrics_view.garbage.push(old);
             }
         }
-        if self.hero_bakes.pending.as_ref().is_some_and(|p| p.0 == kind && p.1 == id && p.2 == width && p.3 == height) {
-            self.hero_bakes.pending = None;
+        let key = (kind, id);
+        if self.hero_bakes.pending.get(&key).is_some_and(|p| (p.0, p.1) == (width, height)) {
+            self.hero_bakes.pending.remove(&key);
         }
         // Keep a few within HERO_BAKE_BYTES, since users go back and forth between artists. The least
         // recently drawn go first, but never one drawn in the last two frames.
@@ -457,6 +695,7 @@ impl Shell {
     /// Resets filters and searches, which belong to one page visit.
     pub fn reset_page_state(&mut self) {
         self.albums_view.query.clear();
+        self.albums_view.part = None;
         self.albums_view.pane.selected = None;
         self.artists_view.pane.selected = None;
         // A link can ask for a sort, like Home's Recently Added opening Albums by date added.
@@ -468,6 +707,7 @@ impl Shell {
         self.liked_view = Default::default();
         self.playlists_view.query.clear();
         self.settings_query.clear();
+        self.station_query.clear();
         self.artists_view = Default::default();
         self.album_filters.forget_visit();
         self.artist_filters.forget_visit();
@@ -494,12 +734,13 @@ impl Shell {
             Route::Playlist(_) => Some(&mut self.playlist_detail.query),
             Route::Browse | Route::Search => Some(&mut self.search_query),
             Route::Settings => Some(&mut self.settings_query),
+            Route::Discover(crate::pages::DiscoverTab::Radio) => Some(&mut self.station_query),
             _ => None,
         }
     }
 
     pub fn page_has_field(&self) -> bool {
-        matches!(self.route, Route::Songs | Route::Liked | Route::Albums(_) | Route::Album(_) | Route::Artists | Route::Artist(_) | Route::Playlists | Route::Genres | Route::Playlist(_) | Route::Browse | Route::Search | Route::Settings)
+        matches!(self.route, Route::Songs | Route::Liked | Route::Albums(_) | Route::Album(_) | Route::Artists | Route::Artist(_) | Route::Playlists | Route::Genres | Route::Playlist(_) | Route::Browse | Route::Search | Route::Settings | Route::Discover(crate::pages::DiscoverTab::Radio))
     }
 
     pub fn page_field_value(&self) -> String {
@@ -515,8 +756,24 @@ impl Shell {
             Route::Playlist(_) => self.playlist_detail.query.clone(),
             Route::Browse | Route::Search => self.search_query.clone(),
             Route::Settings => self.settings_query.clone(),
+            Route::Discover(crate::pages::DiscoverTab::Radio) => self.station_query.clone(),
             _ => String::new(),
         }
+    }
+
+    /// the search text of the page beside a split view's list.
+    fn beside_field(&mut self) -> &mut String {
+        if matches!(self.route, Route::Artists) { &mut self.artist_detail.query } else { &mut self.album_detail.query }
+    }
+
+    pub fn beside_field_value(&self) -> String {
+        if matches!(self.route, Route::Artists) { self.artist_detail.query.clone() } else { self.album_detail.query.clone() }
+    }
+
+    pub fn set_beside_field(&mut self, value: String, cx: &mut Context<Self>) {
+        *self.beside_field() = value;
+        self.invalidate_page();
+        cx.notify();
     }
 
     /// Applies an edit to the current page's search field.
@@ -587,6 +844,7 @@ impl Shell {
             op if op.starts_with("airplay-") => self.airplay_preview(&op["airplay-".len()..], cx),
             op if op.starts_with("spotify-") => self.spotify_search_script(&op["spotify-".len()..], cx),
             op if op.starts_with("filter-") => self.filter_script(&op["filter-".len()..], viewport, cx),
+            op if op.starts_with("split-") => self.split_script(&op["split-".len()..], cx),
             // The open artist's About sheet.
             "about" => {
                 if let crate::pages::Route::Artist(id) = self.route.clone() {
@@ -631,8 +889,8 @@ impl Shell {
                 if let Route::Artist(id) = self.route.clone() {
                     match self.artist_discography(&id) {
                         None => eprintln!("navia: discography of {id} still loading"),
-                        Some(sections) => {
-                            for (section, list) in sections {
+                        Some(found) => {
+                            for (section, list) in found.sections {
                                 let names: Vec<String> = list.iter().filter_map(|i| self.albums.get(*i as usize)).map(|a| format!("{} [{}]", a.name, a.artist)).collect();
                                 eprintln!("navia: discography {section:?} {}: {}", names.len(), names.join(" | "));
                             }
@@ -640,6 +898,9 @@ impl Shell {
                     }
                 }
             }
+            // the open page's "…" menu, its rows printed, and `menu-run:Label` (`Share>Copy Share Link` in a submenu).
+            "page-menu" => self.script_page_menu(cx),
+            op if op.starts_with("menu-run:") => self.script_menu_run(&op["menu-run:".len()..].replace('_', " "), cx),
             "menu" => {
                 let position = point(px(420.0), px(260.0));
                 let songs: Vec<u32> = self.songs.iter().take(1).enumerate().map(|(i, _)| i as u32).collect();
@@ -706,15 +967,16 @@ impl Shell {
             let id = self.albums.iter().find(|a| a.name.starts_with(album.as_str())).map(|a| a.id.clone()).unwrap_or_default();
             return Route::Album(id);
         }
-        // `artist-albums:Name[:singles|compilations|appears]` opens one section of an artist's albums.
+        // `artist-albums:Name[:singles|compilations|appears|all]` opens one section of an artist's albums, or all of them.
         if let Some(rest) = name.strip_prefix("artist-albums:") {
             let (artist, section) = rest.split_once(':').unwrap_or((rest, "albums"));
             let artist = artist.replace('_', " ");
             let section = match section {
-                "singles" => ReleaseSection::SinglesAndEps,
-                "compilations" => ReleaseSection::Compilations,
-                "appears" => ReleaseSection::AppearsOn,
-                _ => ReleaseSection::Albums,
+                "singles" => Some(ReleaseSection::SinglesAndEps),
+                "compilations" => Some(ReleaseSection::Compilations),
+                "appears" => Some(ReleaseSection::AppearsOn),
+                "all" => None,
+                _ => Some(ReleaseSection::Albums),
             };
             let id = self.artists.iter().find(|a| a.name.starts_with(artist.as_str())).map(|a| a.id.clone()).unwrap_or_default();
             return Route::Albums(AlbumScope::Artist(id, section));
@@ -777,20 +1039,25 @@ fn page_tint_gradient(color: Srgb, total: Pixels, width: Pixels, scroll: Pixels)
         .child(div().w_full().h(total - top).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(color.hsla(PAGE_TINT_MID), 0.0), gpui::linear_color_stop(color.hsla(0.0), 1.0))))
 }
 
-fn page_tone_fill(tone: &PageTone, reach: Pixels, width: Pixels, scroll: Pixels) -> gpui::Div {
+/// how far down the page its tone goes: `Fade` gives way to the plain page, `Whole` keeps it to the page's end.
+#[derive(Clone, Copy, PartialEq)]
+enum PageToneReach {
+    Fade,
+    Whole,
+}
+
+fn page_tone_fill(tone: &PageTone, kind: PageToneReach, reach: Pixels, width: Pixels, scroll: Pixels) -> gpui::Div {
     let band = |from: gpui::Hsla, to: gpui::Hsla, h: f32| div().w_full().h(reach * h).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0)));
     let page = |a: f32| tone.page.hsla(a);
-    div()
-        .absolute()
-        .left(px(0.0))
-        .w(width)
-        .top(scroll)
-        .h(reach)
-        .flex()
-        .flex_col()
-        .child(band(tone.lift.hsla(1.0), page(1.0), PAGE_TONE_SOLID))
-        .child(band(page(1.0), page(PAGE_TONE_FADE_OPACITY), PAGE_TONE_FADE - PAGE_TONE_SOLID))
-        .child(band(page(PAGE_TONE_FADE_OPACITY), page(0.0), 1.0 - PAGE_TONE_FADE))
+    let fill = div().absolute().left(px(0.0)).w(width).top(scroll).flex().flex_col().child(band(tone.lift.hsla(1.0), page(1.0), PAGE_TONE_SOLID));
+    match kind {
+        PageToneReach::Fade => fill
+            .h(reach)
+            .child(band(page(1.0), page(PAGE_TONE_FADE_OPACITY), PAGE_TONE_FADE - PAGE_TONE_SOLID))
+            .child(band(page(PAGE_TONE_FADE_OPACITY), page(0.0), 1.0 - PAGE_TONE_FADE)),
+        // the backdrop holds still while the page scrolls, so the solid part reaches the window's foot at any scroll.
+        PageToneReach::Whole => fill.bottom(px(0.0)).min_h(reach * PAGE_TONE_SOLID).child(div().w_full().flex_1().bg(page(1.0))),
+    }
 }
 
 #[derive(Default)]

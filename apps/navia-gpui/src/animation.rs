@@ -121,8 +121,30 @@ pub fn spring_at(offset: f32, speed: f32, t: f32, secs: f32, bounce: f32) -> (f3
     }
 }
 
+/// how many controls a map keeps before it's swept the first time.
+const SWEEP_MIN: usize = 1024;
+
+/// drops what `idle` names once `map` has doubled since the last time, so rows scrolled past don't pile up in it.
+pub fn sweep<V>(map: &mut HashMap<ElementId, V>, at: &std::cell::Cell<usize>, idle: impl Fn(&ElementId, &V) -> bool) {
+    if map.len() < at.get().max(SWEEP_MIN) {
+        return;
+    }
+    map.retain(|key, value| !idle(key, value));
+    at.set(map.len() * 2);
+}
+
+/// a control in a list's row. the row is drawn again before it can change, so a settled track left out starts where it was.
+fn in_a_row(key: &ElementId) -> bool {
+    match key {
+        ElementId::NamedInteger(..) => true,
+        ElementId::NamedChild(parent, _) => in_a_row(parent),
+        _ => false,
+    }
+}
+
 thread_local! {
     static TRACKS: RefCell<HashMap<ElementId, Track>> = Default::default();
+    static TRACKS_SWEEP_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// windows the app counts as hidden (minimized, on another desktop, suspended), where nothing ticks.
     static HIDDEN: RefCell<Vec<gpui::WindowId>> = Default::default();
 }
@@ -168,6 +190,7 @@ pub fn animate(key: impl Into<ElementId>, target: f32, curve: Curve) -> Motion {
     let curve = curve.slowed();
     let (value, moving) = TRACKS.with(|tracks| {
         let mut tracks = tracks.borrow_mut();
+        TRACKS_SWEEP_AT.with(|at| sweep(&mut tracks, at, |key, track| in_a_row(key) && !track.sample(now).2));
         let track = tracks.entry(key.clone()).or_insert_with(|| Track::at_rest(target, now));
         if track.to != target {
             let (value, velocity, _) = track.sample(now);
@@ -203,6 +226,13 @@ pub fn current(key: impl Into<ElementId>) -> Option<Motion> {
         log(&key, motion.value, motion.moving);
     }
     motion
+}
+
+/// how fast `key`'s value moves now, in units per second.
+pub fn speed(key: impl Into<ElementId>) -> f32 {
+    let key = key.into();
+    let now = Instant::now();
+    TRACKS.with(|tracks| tracks.borrow().get(&key).map_or(0.0, |track| track.sample(now).1))
 }
 
 pub fn target(key: impl Into<ElementId>) -> Option<f32> {
@@ -347,6 +377,20 @@ mod tests {
         assert!((back.value - mid.value).abs() < 1e-3);
         assert!(back.moving);
         forget(key);
+    }
+
+    #[test]
+    fn rows_scrolled_past_do_not_pile_up() {
+        let moving = ElementId::NamedInteger("test-moving".into(), 0);
+        animate(moving.clone(), 0.0, Curve::ease(10.0, motion::EASE));
+        animate(moving.clone(), 1.0, Curve::ease(10.0, motion::EASE));
+        let control = ElementId::Name("test-control".into());
+        animate(control.clone(), 1.0, Curve::ease(0.3, motion::EASE));
+        for row in 0..20_000 {
+            animate(ElementId::NamedInteger("test-row".into(), row), 0.0, Curve::ease(0.3, motion::EASE));
+        }
+        assert!(TRACKS.with(|tracks| tracks.borrow().len()) <= SWEEP_MIN);
+        assert!(current(moving).is_some_and(|m| m.moving) && target(control) == Some(1.0));
     }
 
     #[test]

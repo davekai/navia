@@ -7,7 +7,7 @@ use gpui::{App, Context, Menu, MenuItem, Window};
 use crate::i18n::tr;
 use crate::persist::{DockView, PlayerMode};
 use crate::shell::{
-    CheckForUpdates, CloseWindow, GetInfo, GoBack, GoForward, GoToPage, ImportPlaylists, NextSong, OpenSettings, PlayPause, PreviousSong, Quit, RepeatAll, RepeatOff, RepeatOne, Shell, ToggleFullScreenPlayer, ToggleLyrics,
+    CheckForUpdates, CloseWindow, GetInfo, GoBack, GoForward, GoToPage, ImportPlaylists, NextSong, OpenSettings, PlayPause, PreviousSong, Quit, RepeatAll, RepeatOff, RepeatOne, Shell, ShowKeyboardShortcuts, ToggleFullScreenPlayer, ToggleLyrics,
     ToggleMiniPlayer, ToggleQueue, ToggleShuffle, ToggleSidebar, VolumeDown, VolumeUp,
 };
 use navia_core::audio::player::Repeat;
@@ -89,7 +89,7 @@ pub fn menus(state: MenuState) -> Vec<Menu> {
                 .chain(pages),
         ),
         Menu::new(tr("Window")).items([MenuItem::action(tr("Mini Player"), ToggleMiniPlayer).checked(state.mini_open).disabled(!state.mini_open && !state.has_song)]),
-        Menu::new(tr("Help")).items([MenuItem::action(tr("Check for Updates…"), CheckForUpdates)]),
+        Menu::new(tr("Help")).items([MenuItem::action(tr("Keyboard Shortcuts"), ShowKeyboardShortcuts).disabled(state.signing_in), MenuItem::action(tr("Check for Updates…"), CheckForUpdates)]),
     ]
 }
 
@@ -446,7 +446,6 @@ impl Shell {
 
     pub fn go_to_page(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some((_, route)) = crate::view_sidebar::go_pages().into_iter().nth(ix) else { return };
-        self.expanded = false;
         self.navigate(route, cx);
     }
 }

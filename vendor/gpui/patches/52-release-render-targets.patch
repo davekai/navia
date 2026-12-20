@@ -1,0 +1,315 @@
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -2001,6 +2001,12 @@
+         true
+     }
+ 
++    fn release_render_targets(&self) {
++        if let Some(renderer) = self.borrow_mut().renderer.as_mut() {
++            renderer.release_render_targets();
++        }
++    }
++
+     fn is_subpixel_rendering_supported(&self) -> bool {
+         let client = self.borrow().client.get_client();
+         let state = client.borrow();
+@@ -2101,18 +2107,19 @@
+             return;
+         };
+ 
++        let surface = &state.surface;
++        let raw_window = || RawWindow {
++            window: surface.id().as_ptr().cast::<std::ffi::c_void>(),
++            display: surface
++                .backend()
++                .upgrade()
++                .unwrap()
++                .display_ptr()
++                .cast::<std::ffi::c_void>(),
++        };
++
+         if renderer.device_lost() {
+-            let raw_window = RawWindow {
+-                window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
+-                display: state
+-                    .surface
+-                    .backend()
+-                    .upgrade()
+-                    .unwrap()
+-                    .display_ptr()
+-                    .cast::<std::ffi::c_void>(),
+-            };
+-            match renderer.recover(&raw_window) {
++            match renderer.recover(&raw_window()) {
+                 Ok(()) => {}
+                 Err(err) => {
+                     log::warn!("GPU recovery failed, will retry on next frame: {err}");
+@@ -2123,6 +2130,17 @@
+             return;
+         }
+ 
++        if renderer.surface_released() {
++            if !state.visibility.is_visible() {
++                return;
++            }
++            if let Err(err) = renderer.restore_surface(&raw_window()) {
++                log::warn!("couldn't draw the window again, will retry on the next frame: {err}");
++                state.redraw_requested = true;
++                return;
++            }
++        }
++
+         // Surface state changed during this GPUI tick is included in this presentation.
+         state.redraw_requested = false;
+         if state.pending_frame_callback.is_none() {
+--- a/crates/gpui_linux/src/linux/x11/window.rs
++++ b/crates/gpui_linux/src/linux/x11/window.rs
+@@ -1755,15 +1755,16 @@
+             return;
+         };
+ 
++        let raw_window = RawWindow {
++            connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
++                &*self.0.xcb,
++            ) as *mut _,
++            screen_id: inner.x_screen_index,
++            window_id: self.0.x_window,
++            visual_id: inner.visual_id,
++        };
++
+         if renderer.device_lost() {
+-            let raw_window = RawWindow {
+-                connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
+-                    &*self.0.xcb,
+-                ) as *mut _,
+-                screen_id: inner.x_screen_index,
+-                window_id: self.0.x_window,
+-                visual_id: inner.visual_id,
+-            };
+             match renderer.recover(&raw_window) {
+                 Ok(()) => {}
+                 Err(err) => {
+@@ -1775,6 +1776,17 @@
+             return;
+         }
+ 
++        if renderer.surface_released() {
++            if !inner.visibility.is_visible() {
++                return;
++            }
++            if let Err(err) = renderer.restore_surface(&raw_window) {
++                log::warn!("couldn't draw the window again, will retry on the next frame: {err}");
++                inner.force_render_after_recovery = true;
++                return;
++            }
++        }
++
+         renderer.draw(scene);
+ 
+         if renderer.needs_redraw() {
+@@ -1980,6 +1992,12 @@
+         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
+     }
+ 
++    fn release_render_targets(&self) {
++        if let Some(renderer) = self.0.state.borrow_mut().renderer.as_mut() {
++            renderer.release_render_targets();
++        }
++    }
++
+     fn play_system_bell(&self) {
+         // Volume 0% means don't increase or decrease from system volume
+         let _ = self.0.xcb.bell(0);
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1346,6 +1346,8 @@
+     fn supports_backdrop_blur(&self) -> bool {
+         false
+     }
++    /// lets go of what the renderer makes again for the next frame it draws.
++    fn release_render_targets(&self) {}
+ 
+     // macOS specific methods
+     fn get_title(&self) -> String {
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -7828,6 +7828,12 @@
+         self.platform_window.supports_backdrop_blur()
+     }
+ 
++    /// gives back the GPU memory the renderer needs only while it draws: the window's own images, its window-sized
++    /// textures, the blurs' and the videos'. for a window that can't be seen, the next frame makes them again.
++    pub fn release_render_targets(&self) {
++        self.platform_window.release_render_targets();
++    }
++
+     /// Read information about the GPU backing this window.
+     /// Currently returns None on Mac and Windows.
+     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
+--- a/crates/gpui_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_wgpu/src/wgpu_context.rs
+@@ -9,6 +9,9 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use wgpu::TextureFormat;
+ 
++/// what GPU memory is reserved by, in bytes: two atlas textures.
++const MEMORY_BLOCK: u64 = 8 * 1024 * 1024;
++
+ #[derive(Clone)]
+ pub struct WgpuContext {
+     pub instance: wgpu::Instance,
+@@ -464,7 +467,9 @@
+                 label: Some("gpui_device"),
+                 required_features,
+                 required_limits,
+-                memory_hints: wgpu::MemoryHints::MemoryUsage,
++                // blocks of one small size: with `MemoryUsage` they double up to 64 MB, and one small texture left in a
++                // block keeps all of it. a larger texture gets memory of its own.
++                memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: MEMORY_BLOCK..MEMORY_BLOCK },
+                 trace: wgpu::Trace::Off,
+                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                 default_queue: wgpu::QueueDescriptor::default(),
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -32,6 +32,8 @@
+ const MAX_BACKDROP_TEXEL_SIGMA: f32 = 8.;
+ /// Consecutive frames without a blur after which its scratch textures are released.
+ const BACKDROP_IDLE_FRAMES: u32 = 120;
++/// how long a release waits for the GPU at most.
++const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+ /// Two blur passes and a composite, each reading its own slot of the parameter buffer.
+ const BACKDROP_PARAM_SLOTS_PER_BLUR: u64 = 3;
+ /// filter groups nested deeper than this draw their content unfiltered, which bounds the
+@@ -317,6 +319,8 @@
+     backdrop_frame: Option<BackdropFrame>,
+     backdrop_frame_blitter: Option<wgpu::util::TextureBlitter>,
+     backdrop_free_frames: u32,
++    /// frames in a row with no filter groups, to let their targets go while blurs still run.
++    filter_free_frames: u32,
+     /// frame-sized targets filter groups draw into, one per nesting depth.
+     filter_targets: Vec<FilterTarget>,
+     /// bound in the texture slots of the pass that empties a group's region, which reads none.
+@@ -1774,6 +1778,7 @@
+                 backdrop_frame: None,
+                 backdrop_frame_blitter: None,
+                 backdrop_free_frames: 0,
++                filter_free_frames: 0,
+                 filter_targets: Vec::new(),
+                 filter_placeholder: None,
+                 shader_fields: FxHashMap::default(),
+@@ -2553,6 +2558,11 @@
+     /// Releases the blur resources once enough frames in a row had no blur.
+     fn retire_idle_backdrop_resources(&mut self, scene: &Scene) {
+         let resources = &mut self.resources;
++        resources.filter_free_frames = if scene.filter_groups.is_empty() { resources.filter_free_frames.saturating_add(1) } else { 0 };
++        if resources.filter_free_frames >= BACKDROP_IDLE_FRAMES {
++            resources.filter_targets.clear();
++            resources.filter_placeholder = None;
++        }
+         if !scene.backdrop_blurs.is_empty() || !scene.filter_groups.is_empty() {
+             resources.backdrop_free_frames = 0;
+             return;
+@@ -3662,6 +3672,19 @@
+ }
+ 
+ impl WgpuRenderer {
++    /// lets go of the window-sized textures, the blurs' and the videos', which the next frame makes again, and waits for
++    /// the GPU to be done with them, since a window that can't be seen draws no later frame to free them.
++    pub fn release_render_targets(&mut self) {
++        let Some(core) = self.core_mut() else { return };
++        core.resources.invalidate_intermediate_textures();
++        core.resources.release_backdrop_resources();
++        core.resources.video_sources.clear();
++        core.partial.forget();
++        self.unconfigure_surface();
++        let Some(core) = self.core_mut() else { return };
++        let _ = core.resources.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(RELEASE_WAIT) });
++    }
++
+     /// Mark the surface as unconfigured so rendering is skipped until a new
+     /// surface is provided via [`replace_surface`](Self::replace_surface).
+     ///
+@@ -3740,6 +3763,31 @@
+         Ok(())
+     }
+ 
++    fn current_config(&self) -> WgpuSurfaceConfig {
++        WgpuSurfaceConfig {
++            size: gpui::Size {
++                width: gpui::DevicePixels(self.surface_config.width as i32),
++                height: gpui::DevicePixels(self.surface_config.height as i32),
++            },
++            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
++            preferred_present_mode: Some(self.surface_config.present_mode),
++        }
++    }
++
++    /// whether [`Self::release_render_targets`] let go of the window's own images.
++    pub fn surface_released(&self) -> bool {
++        matches!(self.state, RendererState::Unconfigured { .. })
++    }
++
++    /// makes the window's own images again, before its next frame.
++    #[cfg(not(target_family = "wasm"))]
++    pub fn restore_surface<W: HasWindowHandle>(&mut self, window: &W) -> anyhow::Result<()> {
++        let context = self.context.clone().ok_or_else(|| anyhow::anyhow!("no GPU context"))?;
++        let context = context.borrow();
++        let instance = &context.as_ref().ok_or_else(|| anyhow::anyhow!("no GPU context"))?.instance;
++        self.replace_surface(window, self.current_config(), instance)
++    }
++
+     pub fn destroy(&mut self) {
+         // Release surface-bound GPU resources eagerly so the underlying native
+         // window can be destroyed before the renderer itself is dropped.
+@@ -3781,14 +3829,7 @@
+             .window_handle()
+             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+ 
+-        let config = WgpuSurfaceConfig {
+-            size: gpui::Size {
+-                width: gpui::DevicePixels(self.surface_config.width as i32),
+-                height: gpui::DevicePixels(self.surface_config.height as i32),
+-            },
+-            transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
+-            preferred_present_mode: Some(self.surface_config.present_mode),
+-        };
++        let config = self.current_config();
+ 
+         let surface = if needs_new_context {
+             log::warn!("GPU device lost, recreating context...");
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -491,6 +491,20 @@
+         self.devices.as_ref().filter(|devices| devices.video).map(|devices| devices.device.as_raw())
+     }
+ 
++    /// lets go of the blurs', the filter groups' and the videos' textures, which the next frame makes again.
++    pub(crate) fn release_render_targets(&mut self) {
++        self.forget_shown();
++        self.backdrop_blurs.release_textures();
++        self.filter_groups.release_textures();
++        self.video_surfaces = VideoSurfaces::default();
++        if let Some(resources) = self.resources.as_mut() {
++            resources.paths = None;
++        }
++        if let Some(devices) = self.devices.as_ref() {
++            unsafe { devices.device_context.Flush() };
++        }
++    }
++
+     /// Whether backdrop blurs are drawn: their pipeline was built with the renderer.
+     pub(crate) fn backdrop_blur_available(&self) -> bool {
+         self.backdrop_blurs.available()
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -924,6 +924,10 @@
+         self.state.renderer.borrow().backdrop_blur_available()
+     }
+ 
++    fn release_render_targets(&self) {
++        self.state.renderer.borrow_mut().release_render_targets();
++    }
++
+     fn set_title(&mut self, title: &str) {
+         unsafe { SetWindowTextW(self.0.hwnd, &HSTRING::from(title)) }
+             .inspect_err(|e| log::error!("Set title failed: {e}"))

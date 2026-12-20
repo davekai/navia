@@ -1,13 +1,14 @@
 
 use crate::i18n::{tr, trn};
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px};
+use gpui::{AnyElement, Context, SharedString, div, px};
 
 use crate::focus::FocusStop;
 use crate::pages::{Block, PageMetrics, Route};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::ui::FullTextTip;
+use crate::song_links::{LinkPiece, plain_piece};
 use crate::view_cards::ArtShape;
 use navia_core::library::search_history::OpenedKind;
 
@@ -163,27 +164,27 @@ impl Shell {
         let m = PageMetrics::of(layout);
         let thumb_px = (f32::from(t.s(THUMB)) * self.window_scale).round() as u32;
         let rounded = ArtShape::Rounded(R_SM);
-        let (name, line, cover): (SharedString, String, AnyElement) = match &row.item {
+        let (name, line, cover): (SharedString, Vec<Vec<LinkPiece>>, AnyElement) = match &row.item {
             Opened::Artist(i) => {
                 let Some(a) = self.artists.get(*i as usize).cloned() else { return div().into_any_element() };
-                (a.name.clone(), tr("Artist").to_string(), self.artwork(a.image.as_ref(), "user-fill", THUMB, ArtShape::Circle, layout))
+                (a.name.clone(), vec![plain_piece(tr("Artist"))], self.artwork(a.image.as_ref(), "user-fill", THUMB, ArtShape::Circle, layout))
             }
             Opened::Album(i) => {
                 let Some(a) = self.albums.get(*i as usize).cloned() else { return div().into_any_element() };
-                (a.name.clone(), format!("{} • {}", tr("Album"), a.artist), crate::view_rows::row_thumb(&t, self.thumb_faded(&a.id, thumb_px)))
+                (a.name.clone(), vec![plain_piece(tr("Album")), self.album_artist_pieces(&a)], crate::view_rows::row_thumb(&t, self.thumb_faded(&a.id, thumb_px)))
             }
             Opened::Song(i) => {
                 let Some(s) = self.song_at(*i) else { return div().into_any_element() };
-                (s.title.clone(), format!("{} • {}", tr("Song"), s.artist), crate::view_rows::row_thumb(&t, self.thumb_faded(&s.album_id, thumb_px)))
+                (s.title.clone(), vec![plain_piece(tr("Song")), self.song_artist_pieces(&s)], crate::view_rows::row_thumb(&t, self.thumb_faded(&s.album_id, thumb_px)))
             }
             Opened::Playlist(i) => {
                 let Some(p) = self.playlists_full.get(*i as usize).cloned() else { return div().into_any_element() };
                 let key = self.playlist_art_key(&p.id);
-                (p.name.clone(), format!("{} • {}", tr("Playlist"), trn("{count} song", "{count} songs", p.song_count as usize)), self.artwork(Some(&key), "playlist-regular", THUMB, rounded, layout))
+                (p.name.clone(), vec![plain_piece(tr("Playlist")), plain_piece(trn("{count} song", "{count} songs", p.song_count as usize))], self.artwork(Some(&key), "playlist-regular", THUMB, rounded, layout))
             }
             Opened::Genre(g) => {
                 let cover = self.genres_view.page.all.iter().find(|e| &e.name == g).and_then(|e| e.covers.first()).and_then(|c| self.albums.get(*c as usize)).map(|a| a.id.clone());
-                (g.clone(), tr("Genre").to_string(), self.artwork(cover.as_ref(), "guitar-regular", THUMB, rounded, layout))
+                (g.clone(), vec![plain_piece(tr("Genre"))], self.artwork(cover.as_ref(), "guitar-regular", THUMB, rounded, layout))
             }
         };
         let group = SharedString::from(format!("opened-row-{ix}"));
@@ -194,7 +195,7 @@ impl Shell {
             this.history_changed(|db| db.forget_opened(kind, &key), cx);
         }));
         let width = f32::from(layout.main_width) / t.token_scale() - m.gutter * 2.0;
-        let line_el = div().id("sub").truncate().text_color(t.t2()).child(line.clone()).full_text_tip(&t, line);
+        let line_el = self.joined_links(("opened-line", ix), line, t.t2().into(), cx);
         div().px(t.s(m.gutter)).child(
             crate::view_rows::mini_row_frame(&t, ("opened-row", ix), group.clone(), width)
                 .hover(|s| s.bg(t.row()))
@@ -202,7 +203,7 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, _, cx| this.reopen(&open, cx)))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_opened_menu(&menu, event.position, cx)))
                 .child(div().flex_none().size(t.s(THUMB)).child(cover))
-                .child(crate::view_rows::mini_row_text(div().id("name").truncate().font_weight(FontWeight::MEDIUM).child(name.clone()).full_text_tip(&t, name), line_el))
+                .child(crate::view_rows::mini_row_text(div().id("name").truncate().font_weight(EMPHASIS_WEIGHT).child(name.clone()).full_text_tip(&t, name), line_el))
                 .child(div().flex_none().opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(remove)),
         )
         .into_any_element()

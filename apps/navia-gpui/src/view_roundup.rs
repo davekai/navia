@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Hsla, Pixels, RenderImage, ShaderProgram, SharedString, Window, div, point, px, relative};
+use gpui::{AnyElement, Context, Hsla, Pixels, RenderImage, ShaderProgram, SharedString, Window, div, point, px, relative};
 use navia_core::library::roundup::RoundupCard;
 
 use crate::color::Srgb;
@@ -554,7 +554,7 @@ impl Shell {
             .items_start()
             .gap(t.s(ROUNDUP_BANNER_GAP))
             .child(div().text_size(title_size).font_family(crate::assets::DISPLAY_FAMILY).text_color(ink).line_height(relative(1.1)).truncate().child(heading))
-            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::MEDIUM).text_color(t.t1()).line_clamp(2).child(tr("Your year in music is ready.")))
+            .child(div().text_size(t.text(TEXT_LG)).font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).line_clamp(2).child(tr("Your year in music is ready.")))
             .child(div().mt(t.s(ROUNDUP_BANNER_BUTTON_GAP)).flex().child(play));
         div()
             .mx(t.s(m.gutter))
@@ -705,7 +705,7 @@ impl Shell {
         }
         let pause = icon_button(&t, "roundup-pause", if paused { tr("Play") } else { tr("Pause") }, if paused { "play-fill" } else { "pause-fill" }, false).stop(&t).on_click(cx.listener(|this, _, _, cx| this.roundup_toggle_pause(cx)));
         let mute = has_sound.then(|| {
-            icon_button(&t, "roundup-mute", if muted { tr("Unmute") } else { tr("Mute") }, if muted { "speaker-slash-regular" } else { "speaker-high-regular" }, false).stop(&t).on_click(cx.listener(|this, _, _, cx| {
+            icon_button(&t, "roundup-mute", if muted { tr("Unmute") } else { tr("Mute") }, if muted { "speaker-slash-fill" } else { "speaker-high-fill" }, false).stop(&t).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(s) = this.roundup.story.as_mut() {
                     let muted = s.muted;
                     s.set_muted(!muted);
@@ -736,7 +736,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(div().text_size(t.text(TEXT_MD)).font_weight(FontWeight::SEMIBOLD).text_color(white(0.9)).truncate().child(crate::roundup_slides::title(slide, &page))),
+                    .child(div().text_size(t.text(TEXT_MD)).font_weight(HEADING_WEIGHT).text_color(white(0.9)).truncate().child(crate::roundup_slides::title(slide, &page))),
             )
             .child(pill);
         let hovering = self.roundup.hovering || self.roundup.arrow_hovered;
@@ -784,7 +784,7 @@ impl Shell {
                 .bg(gpui::white())
                 .text_color(gpui::black())
                 .text_size(t.text(TEXT_LG))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(PRIMARY_BUTTON_WEIGHT)
                 .cursor_pointer()
                 .occlude()
                 .child(tr("Share"))
@@ -854,8 +854,8 @@ impl Shell {
                         let d = div().absolute().left(x).top(y).h(h).line_height(h).text_size(px(size * f)).whitespace_nowrap().text_color(color.hsla(alpha)).child(text.clone());
                         match font {
                             Font::Display => d.font_family(crate::assets::DISPLAY_FAMILY),
-                            Font::Medium => d.font_weight(FontWeight::MEDIUM),
-                            Font::Bold => d.font_weight(FontWeight::BOLD),
+                            Font::Medium => d.font_weight(ROUNDUP_TEXT_WEIGHT),
+                            Font::Bold => d.font_weight(ROUNDUP_LABEL_WEIGHT),
                         }
                     };
                     if *glow > 0.0 {
@@ -989,7 +989,7 @@ impl Shell {
         let mut rows = Vec::new();
         if exportable {
             rows.push(MenuRow::item(tr("Copy This Card"), "copy-regular", |this, cx| this.copy_roundup_card(cx)));
-            rows.push(MenuRow::item(tr("Save This Card…"), "floppy-disk-regular", |this, cx| this.save_roundup(false, cx)));
+            rows.push(MenuRow::item(tr("Save This Card…"), "arrow-square-down-regular", |this, cx| this.save_roundup(false, cx)));
             rows.push(MenuRow::Divider);
         }
         rows.push(MenuRow::item(tr("Save All Cards…"), "image-regular", |this, cx| this.save_roundup(true, cx)));
@@ -1066,14 +1066,14 @@ impl Shell {
         let mut bar = glass_pill(&t).occlude();
         for (i, (glyph, label, every)) in tools.into_iter().enumerate() {
             let store = self.bounds_store(&format!("roundup-tool-{i}"));
-            let widest = every.iter().map(|l| crate::ui::text_width(window, l, t.text(TEXT_SM), FontWeight::MEDIUM)).fold(px(0.0), |a, b| a.max(b));
+            let widest = every.iter().map(|l| crate::ui::text_width(window, l, t.text(TEXT_SM), BUTTON_WEIGHT)).fold(px(0.0), |a, b| a.max(b));
             let button = crate::ui::glass_menu_button(&t, ("roundup-tool", i), label, widest, glyph, open == Some(i)).relative().child(crate::ui_controls::track_bounds(store)).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
                 this.roundup.tool_open = if this.roundup.tool_open == Some(i) { None } else { Some(i) };
                 cx.notify();
             }));
             bar = bar.child(button);
         }
-        let save = icon_button(&t, "roundup-summary-save", tr("Save Image…"), "floppy-disk-regular", false).stop(&t).on_click(cx.listener(|this, _, _, cx| this.save_roundup(false, cx)));
+        let save = icon_button(&t, "roundup-summary-save", tr("Save Image…"), "arrow-square-down-regular", false).stop(&t).on_click(cx.listener(|this, _, _, cx| this.save_roundup(false, cx)));
         let again = icon_button(&t, "roundup-again", tr("Watch Again"), "arrow-counter-clockwise-regular", false).stop(&t).on_click(cx.listener(|this, _, _, cx| {
             if let Some(s) = this.roundup.story.as_mut() {
                 s.restart();
@@ -1098,20 +1098,20 @@ impl Shell {
         use crate::ui_controls::segmented_glass;
         let t = self.theme;
         let content = match i {
-            0 => segmented_glass(&t, "roundup-style", choices.style, &Style::ALL.map(|s| (s, s.name())), cx, |this, v, cx| this.set_summary(cx, |c| c.style = v)),
-            1 => segmented_glass(&t, "roundup-source", choices.source, &[(Source::Artist, tr("Top Artist")), (Source::Album, tr("Top Album"))], cx, |this, v, cx| this.set_summary(cx, |c| c.source = v)),
+            0 => segmented_glass(&t, "roundup-style", choices.style, &Style::ALL.map(|s| (s, s.name())), true, cx, |this, v, cx| this.set_summary(cx, |c| c.style = v)),
+            1 => segmented_glass(&t, "roundup-source", choices.source, &[(Source::Artist, tr("Top Artist")), (Source::Album, tr("Top Album"))], true, cx, |this, v, cx| this.set_summary(cx, |c| c.source = v)),
             2 => div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(t.s(ROUNDUP_TOOL_POP_GAP))
-                .child(segmented_glass(&t, "roundup-look", choices.look, &Look::ALL.map(|l| (l, l.name())), cx, |this, v, cx| this.set_summary(cx, |c| c.look = v)))
+                .child(segmented_glass(&t, "roundup-look", choices.look, &Look::ALL.map(|l| (l, l.name())), true, cx, |this, v, cx| this.set_summary(cx, |c| c.look = v)))
                 .when(choices.look == Look::Poster, |d| {
-                    d.child(segmented_glass(&t, "roundup-poster-head", choices.poster_head, &[(PosterHead::Roundup, tr("Roundup Title")), (PosterHead::Picture, tr("Picture Name"))], cx, |this, v, cx| {
+                    d.child(segmented_glass(&t, "roundup-poster-head", choices.poster_head, &[(PosterHead::Roundup, tr("Roundup Title")), (PosterHead::Picture, tr("Picture Name"))], true, cx, |this, v, cx| {
                         this.set_summary(cx, |c| c.poster_head = v)
                     }))
                 }),
-            _ => segmented_glass(&t, "roundup-lists", choices.lists, &Lists::ALL.map(|l| (l, l.name())), cx, |this, v, cx| this.set_summary(cx, |c| c.lists = v)),
+            _ => segmented_glass(&t, "roundup-lists", choices.lists, &Lists::ALL.map(|l| (l, l.name())), true, cx, |this, v, cx| this.set_summary(cx, |c| c.lists = v)),
         };
         let button = *self.bounds_store(&format!("roundup-tool-{i}")).borrow();
         let panel = crate::ui::float_panel(&t)

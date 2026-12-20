@@ -2,13 +2,12 @@
 
 use crate::i18n::tr;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, point};
+use gpui::{AnyElement, Context, SharedString, div, point};
 
 use crate::focus::FocusStop;
 use crate::pages::Route;
 use crate::shell::Shell;
 use crate::theme::size::*;
-use crate::ui::glass_edge;
 use crate::view_menu::MenuRow;
 
 /// Where the button is.
@@ -55,11 +54,11 @@ impl Shell {
             .flex_none()
             .size(t.s(CONTROL_H))
             .rounded_full()
-            .map(|d| crate::ui::glass_layers(d, &t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), glass_edge()))
+            .map(|d| crate::ui::system_glass(d, &t, crate::ui::ROUND_FULL, None))
             .when(open, |d| d.child(div().absolute().inset_0().rounded_full().bg(t.glass_press())))
             .child(crate::view_topbar::track_bounds(bounds))
             .when(!open, |d| d.child(crate::ui::hover_fill(crate::ui::HoverShape::Pill, t.glass_hover(), t.glass_press())))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(LABEL_WEIGHT)
             .text_size(t.text(TEXT_MD))
             .text_color(t.chrome_ink(t.t1()))
             .occlude()
@@ -116,12 +115,10 @@ impl Shell {
         self.account_menu_open = Some(place);
     }
 
-    /// Opens Settings. From the expanded player the page would be hidden, so the player collapses first.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         if self.connect.is_some() {
             return;
         }
-        self.expanded = false;
         self.menu = None;
         self.sidebar_drawer = false;
         self.navigate(Route::Settings, cx);

@@ -110,17 +110,14 @@ fn fract(x: f32) -> f32 {
     x - x.floor()
 }
 
-fn mix(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
+use crate::color::lerp as mix;
 
 fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)]
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    crate::theme::motion::smoothstep((x - a) / (b - a))
 }
 
 fn hash(x: f32, y: f32) -> f32 {
@@ -134,7 +131,7 @@ fn hash(x: f32, y: f32) -> f32 {
 fn vnoise(x: f32, y: f32) -> f32 {
     let (ix, iy) = (x.floor(), y.floor());
     let (fx, fy) = (x - ix, y - iy);
-    let (wx, wy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (wx, wy) = (crate::theme::motion::smoothstep(fx), crate::theme::motion::smoothstep(fy));
     let (a, b, c, d) = (hash(ix, iy), hash(ix + 1.0, iy), hash(ix, iy + 1.0), hash(ix + 1.0, iy + 1.0));
     mix(mix(a, b, wx), mix(c, d, wx), wy)
 }

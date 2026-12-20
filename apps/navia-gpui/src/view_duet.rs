@@ -6,7 +6,6 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Corners, Pixels, RenderImage, Rgba, div};
 
 use crate::animation::{self, Curve};
-use crate::color::Srgb;
 use crate::shell::Shell;
 use crate::theme::motion;
 use crate::theme::size::{DUET_LIGHT, DUET_LIGHT_DOCK_SHARE, DUET_LIGHT_FAR, DUET_LIGHT_PLAIN, DUET_LIGHT_REACH, DUET_LIGHT_SPOT};
@@ -81,11 +80,8 @@ fn clear(c: Rgba) -> Rgba {
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let (a, b) = (if a.a == 0.0 { Rgba { a: 0.0, ..b } } else { a }, if b.a == 0.0 { Rgba { a: 0.0, ..a } } else { b });
-    Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
-}
-
-fn rgba(c: Srgb, a: f32) -> Rgba {
-    Rgba { r: c.r, g: c.g, b: c.b, a }
+    use crate::color::lerp;
+    Rgba { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
 }
 
 fn lit(hues: &[f32], voices: &[u32], singers: u32) -> Light {
@@ -94,13 +90,13 @@ fn lit(hues: &[f32], voices: &[u32], singers: u32) -> Light {
     let stops = (0..singers)
         .map(|v| {
             if voices.contains(&v) {
-                return rgba(duet_ink(hues, v, singers), 1.0);
+                return duet_ink(hues, v, singers).rgba(1.0);
             }
             let near = voices.iter().copied().min_by(|&a, &b| (side(a) - side(v)).abs().total_cmp(&(side(b) - side(v)).abs())).unwrap_or(v);
-            rgba(duet_ink(hues, near, singers), DUET_LIGHT_FAR)
+            duet_ink(hues, near, singers).rgba(DUET_LIGHT_FAR)
         })
         .collect();
-    let spots = (0..singers).map(|v| rgba(duet_ink(hues, v, singers), if voices.contains(&v) { 1.0 } else { 0.0 })).collect();
+    let spots = (0..singers).map(|v| duet_ink(hues, v, singers).rgba(if voices.contains(&v) { 1.0 } else { 0.0 })).collect();
     Light { stops, spots }
 }
 
@@ -187,7 +183,7 @@ mod tests {
         let hues = [20.0, 140.0, 260.0];
         let light = lit(&hues, &[0, 2], 4);
         assert_eq!(light.stops.len(), 4, "a stop per singer, whoever sings");
-        let ink = |v| rgba(crate::color::duet_ink(&hues, v, 4), DUET_LIGHT_FAR);
+        let ink = |v| crate::color::duet_ink(&hues, v, 4).rgba(DUET_LIGHT_FAR);
         assert_eq!(light.stops[1], ink(0));
         assert_eq!(light.stops[3], ink(2));
     }

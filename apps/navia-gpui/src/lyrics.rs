@@ -1,6 +1,4 @@
-//! Blur-by-distance lyrics. GPUI can't blur an element's content, so text is rasterized and
-//! blurred here, one sprite per line per blur level, on a background thread and cached.
-
+use navia_core::lyrics::LineTiming;
 use std::sync::{Arc, Condvar, Mutex};
 
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
@@ -119,45 +117,7 @@ impl SweepRow {
     }
 }
 
-/// scripts whose letters join, stack or reorder when shaped (Arabic, Syriac, N'Ko, Indic, Southeast Asian, Tibetan,
-/// Mongolian and the joiners), so their letters can't be moved one by one.
-pub const JOINED_SCRIPTS: [(u32, u32); 13] = [
-    (0x0600, 0x08FF),
-    (0x0900, 0x0DFF),
-    (0x0E00, 0x0FFF),
-    (0x1000, 0x109F),
-    (0x1780, 0x18AF),
-    (0x1A00, 0x1AAF),
-    (0x1B00, 0x1BFF),
-    (0x200C, 0x200D),
-    (0xA840, 0xA87F),
-    (0xA980, 0xA9DF),
-    (0xFB50, 0xFDFF),
-    (0xFE70, 0xFEFF),
-    (0x10D00, 0x11FFF),
-];
-
-/// the byte range of the text's last word, trailing spaces left out.
-pub fn last_word(text: &str) -> (usize, usize) {
-    let end = text.trim_end().len();
-    let start = text[..end].char_indices().filter(|(_, c)| c.is_whitespace()).last().map_or(0, |(k, c)| k + c.len_utf8());
-    (start, end)
-}
-
-/// each letter (grapheme cluster) of `text[start..end]` as a byte range, when every one can move by itself: a single
-/// character outside the joined scripts. combining sequences and joined scripts keep the word whole.
-pub fn wave_letters(text: &str, start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
-    use unicode_segmentation::UnicodeSegmentation;
-    let word = text.get(start..end).filter(|w| !w.is_empty())?;
-    let joined = |c: char| JOINED_SCRIPTS.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)));
-    word.grapheme_indices(true)
-        .map(|(at, g)| {
-            let mut chars = g.chars();
-            let c = chars.next()?;
-            (chars.next().is_none() && !joined(c)).then_some((start + at, start + at + g.len()))
-        })
-        .collect()
-}
+pub use navia_core::lyrics::{last_word, loose_letters as wave_letters};
 
 /// where each letter sits: its row and left and right edges, in reading order. none unless they're all on one row and
 /// each has glyphs of its own, so a ligature or a wrapped word stays whole.
@@ -242,21 +202,25 @@ pub fn lit_share(timed: Option<f32>) -> f32 {
     timed.unwrap_or(1.0)
 }
 
-pub fn sung_end_ms(line: &crate::model::LyricLine) -> Option<f32> {
-    [&line.timed, &line.backing_timed].into_iter().flatten().flat_map(|t| t.words.iter()).map(|w| w.end_ms.unwrap_or(w.start_ms).max(w.start_ms) as f32).reduce(f32::max)
+/// the lyric timing tokens the core's line rules read.
+pub fn pace() -> navia_core::lyrics::LyricPace {
+    use crate::theme::{motion, size};
+    navia_core::lyrics::LyricPace { fill_chars_per_s: size::LYRIC_FILL_PACE, line_max_s: size::LYRIC_LINE_MAX, move_lead_s: motion::LYRIC_MOVE_LEAD, overlap_min_s: motion::LYRIC_OVERLAP_MIN, gap_min_s: size::LYRIC_GAP_MIN }
+}
+
+/// a line as the core's timing rules see it: every timed word, the main one and the backing vocals.
+pub fn timing(l: &crate::model::LyricLine) -> LineTiming {
+    let text = if l.text.is_empty() { l.backing.as_ref().map_or("", |b| b.as_ref()) } else { l.text.as_ref() };
+    let chars = navia_core::lyrics::LyricLine::plain(None, text.to_string()).parts().map_or_else(|| text.chars().count(), |p| if p.main.text.is_empty() { p.backing.text.chars().count() } else { p.main.text.chars().count() });
+    LineTiming { start_ms: l.start_ms, end_ms: l.end_ms, words: timed_words(l).map(|w| (w.start_ms, w.end_ms)).collect(), blank: blank(l), chars }
+}
+
+fn timings(lines: &[crate::model::LyricLine]) -> Vec<LineTiming> {
+    lines.iter().map(timing).collect()
 }
 
 pub fn held_until(lines: &[crate::model::LyricLine], i: usize) -> Option<f32> {
-    let end = sung_end_ms(lines.get(i)?)?;
-    let next = lines.get(i + 1)?.start_ms as f32;
-    (end - next >= crate::theme::motion::LYRIC_OVERLAP_MIN * 1000.0).then_some(end)
-}
-
-fn paced_chars(l: &crate::model::LyricLine) -> usize {
-    let text = if l.text.is_empty() { l.backing.as_ref().map_or("", |b| b.as_ref()) } else { l.text.as_ref() };
-    navia_core::lyrics::LyricLine::plain(None, text.to_string())
-        .parts()
-        .map_or_else(|| text.chars().count(), |p| if p.main.text.is_empty() { p.backing.text.chars().count() } else { p.main.text.chars().count() })
+    navia_core::lyrics::held_until_ms(&timings(lines.get(i..(i + 2).min(lines.len())).unwrap_or_default()), 0, &pace()).map(|ms| ms as f32)
 }
 
 fn blank(l: &crate::model::LyricLine) -> bool {
@@ -264,42 +228,19 @@ fn blank(l: &crate::model::LyricLine) -> bool {
 }
 
 pub fn fill_ms(l: &crate::model::LyricLine, next: f32, paced: bool) -> f32 {
-    use crate::theme::size::{LYRIC_FILL_PACE, LYRIC_LINE_MAX};
-    let start = l.start_ms as f32;
-    match timed_words(l).map(|w| w.start_ms).max() {
-        Some(last) => (last as f32 - start).min(next - start).max(0.0),
-        None if paced => {
-            let pace = paced_chars(l) as f32 / LYRIC_FILL_PACE * 1000.0;
-            pace.min(next - start).min(LYRIC_LINE_MAX * 1000.0).min(l.end_ms.map_or(f32::MAX, |e| e as f32 - start))
-        }
-        None => 0.0,
-    }
+    timing(l).fill_ms(next.max(0.0) as u32, paced, &pace()) as f32
 }
 
 pub fn leave_ms(lines: &[crate::model::LyricLine], i: usize, paced: bool) -> Option<f32> {
-    let next = lines.get(i + 1)?.start_ms as f32;
-    let l = lines.get(i)?;
-    let lead = next - crate::theme::motion::LYRIC_MOVE_LEAD * 1000.0;
-    Some(if blank(l) { lead } else { lead.max(l.start_ms as f32 + fill_ms(l, next, paced)) })
-}
-
-fn singing_end_ms(l: &crate::model::LyricLine) -> Option<u32> {
-    let words = l.timed.as_ref().map(|t| t.words.as_slice()).unwrap_or_default();
-    let word_end = words.last().and_then(|w| w.end_ms);
-    match (l.end_ms, word_end) {
-        (None, w) => w,
-        (Some(end), Some(w)) => Some(end.max(w)),
-        (Some(end), None) if words.last().is_some_and(|w| w.start_ms >= end) => None,
-        (Some(end), None) => Some(end),
-    }
+    navia_core::lyrics::leave_ms(&timings(lines.get(i..(i + 2).min(lines.len())).unwrap_or_default()), 0, paced, &pace()).map(|ms| ms as f32)
 }
 
 pub fn focus_line(lines: &[crate::model::LyricLine], shown: usize, ms: f32) -> usize {
-    (0..shown).find(|&k| held_until(lines, k).is_some_and(|end| end > ms)).unwrap_or(shown)
+    navia_core::lyrics::focus_line(&timings(&lines[..(shown + 1).min(lines.len())]), shown, ms.max(0.0) as u32, &pace())
 }
 
 pub fn co_lit_lines(lines: &[crate::model::LyricLine], focus: usize, shown: usize, ms: f32) -> Vec<usize> {
-    (focus + 1..=shown).filter(|&i| lines.get(i).and_then(sung_end_ms).map_or(i == shown, |end| ms < end)).collect()
+    navia_core::lyrics::co_lit_lines(&timings(&lines[..(shown + 1).min(lines.len())]), focus, shown, ms.max(0.0) as u32)
 }
 
 fn timed_words(line: &crate::model::LyricLine) -> impl Iterator<Item = &navia_core::lyrics::LyricWord> {
@@ -599,24 +540,18 @@ fn shape(text: &str, font_px: f32, key: &LyricKey, right: bool, weight: Weight, 
 }
 
 pub fn prepare(lines: Vec<crate::model::LyricLine>, split: bool, paced: bool) -> Vec<crate::model::LyricLine> {
-    use crate::theme::size::LYRIC_GAP_MIN;
     use std::sync::Arc;
     let synced = lines.first().is_some_and(|l| l.synced);
-    let gap_ms = LYRIC_GAP_MIN * 1000.0;
     let gap = |start_ms: u32| crate::model::LyricLine { start_ms, text: SharedString::default(), end_ms: None, synced, timed: None, backing: None, backing_timed: None, voice: 0, backing_first: false, rtl: false, layers: Default::default(), seconds: Vec::new() };
     let mut out: Vec<crate::model::LyricLine> = Vec::with_capacity(lines.len() + 1);
-    if synced && lines.first().is_some_and(|l| l.start_ms as f32 >= gap_ms) {
+    let (leading, pauses) = navia_core::lyrics::pauses(&timings(&lines), paced, &pace());
+    if synced && leading {
         out.push(gap(0));
     }
-    let nexts: Vec<Option<u32>> = lines.iter().skip(1).map(|l| Some(l.start_ms)).chain(std::iter::once(None)).collect();
     let directions = navia_core::lyrics::line_directions(lines.iter().map(|l| l.text.as_ref()));
-    for ((mut line, rtl), next) in lines.into_iter().zip(directions).zip(nexts) {
+    for ((mut line, rtl), pause) in lines.into_iter().zip(directions).zip(pauses) {
         line.rtl = rtl;
-        let ends = next.filter(|_| synced && !blank(&line)).and_then(|next| {
-            let filled = (paced && line.timed.is_none()).then(|| line.start_ms as f32 + fill_ms(&line, next as f32, true));
-            let end = filled.or_else(|| singing_end_ms(&line).map(|e| e as f32))?;
-            (end > line.start_ms as f32 && next as f32 - end >= gap_ms).then_some(end as u32)
-        });
+        let ends = pause.filter(|_| synced);
         let parts = split.then(|| line.timed.as_deref().map_or_else(|| navia_core::lyrics::LyricLine::plain(None, line.text.to_string()).parts(), |t| t.parts())).flatten();
         if let Some(parts) = parts {
             let timed = |part: navia_core::lyrics::LyricLine| (!part.words.is_empty()).then(|| Arc::new(part));
@@ -712,14 +647,14 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, font_px: f32, fonts: &mut FontSyst
     let crop = |image: &GrayImage, (x0, w): (u32, u32)| imageops::crop_imm(image, x0, 0, w, height).to_image();
     let glow = columns.map(|c| {
         let halo = halo_of(&crop(&word, c), halos);
-        WordGlow { image: coverage_to_image(&halo, 1.0), halo: Arc::new(halo), x0: c.0 as f32, width: c.1 as f32 }
+        WordGlow { image: coverage_to_image(halo.clone()), halo: Arc::new(halo), x0: c.0 as f32, width: c.1 as f32 }
     });
     let letters = columns.zip(parity).map(|(c, parity)| {
         let crops = parity.each_ref().map(|p| crop(p, c));
         let glow_halos = crops.each_ref().map(|c| Arc::new(halo_of(c, halos)));
         RollingLetters {
-            images: crops.each_ref().map(|c| coverage_to_image(c, 1.0)),
-            glows: glow_halos.each_ref().map(|h| coverage_to_image(h, 1.0)),
+            images: crops.each_ref().map(|c| coverage_to_image(c.clone())),
+            glows: glow_halos.each_ref().map(|h| coverage_to_image(GrayImage::clone(h))),
             halos: glow_halos,
             x0: c.0 as f32,
             width: c.1 as f32,
@@ -730,12 +665,12 @@ fn rasterize(buffer: &Buffer, key: &LyricKey, font_px: f32, fonts: &mut FontSyst
     for level in 0..BLUR_LEVELS {
         let sigma = blur_css(level) * css_scale;
         let image = if level == 0 {
-            coverage_to_image(&coverage, 1.0)
+            coverage_to_image(coverage.clone())
         } else if level >= HALF_RES_FROM {
             let half = imageops::resize(&coverage, width / 2, height / 2, imageops::FilterType::Triangle);
-            coverage_to_image(&imageops::blur(&half, sigma / 2.0), 1.0)
+            coverage_to_image(imageops::blur(&half, sigma / 2.0))
         } else {
-            coverage_to_image(&imageops::blur(&coverage, sigma), 1.0)
+            coverage_to_image(imageops::blur(&coverage, sigma))
         };
         levels.push(image);
     }
@@ -767,15 +702,14 @@ fn halo_of(coverage: &GrayImage, [(tight_sigma, tight_alpha), (wide_sigma, wide_
     halo
 }
 
-fn coverage_to_image(coverage: &GrayImage, gain: f32) -> Arc<RenderImage> {
-    tinted(coverage, gain, [255, 255, 255])
+fn coverage_to_image(coverage: GrayImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::mask(coverage))
 }
 
-pub fn tinted(coverage: &GrayImage, gain: f32, rgb: [u8; 3]) -> Arc<RenderImage> {
+pub fn tinted(coverage: &GrayImage, rgb: [u8; 3]) -> Arc<RenderImage> {
     let mut rgba = RgbaImage::new(coverage.width(), coverage.height());
     for (src, dst) in coverage.pixels().zip(rgba.pixels_mut()) {
-        let a = (f32::from(src.0[0]) * gain).round().clamp(0.0, 255.0) as u8;
-        dst.0 = [rgb[0], rgb[1], rgb[2], a];
+        dst.0 = [rgb[0], rgb[1], rgb[2], src.0[0]];
     }
     into_render_image(rgba)
 }

@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div};
+use gpui::{AnyElement, Context, MouseButton, SharedString, div};
 
 use crate::focus::FocusStop;
 use crate::i18n::{tr, trf, trn};
@@ -14,7 +14,7 @@ use crate::theme::size::*;
 use crate::ui::icon;
 use crate::ui_controls::{PillWidth, SelectOption, glass_action};
 use crate::view_connect::Confirm;
-use crate::view_downloads::{ListSong, format_size};
+use crate::view_downloads::{ListSong, byte_size};
 use crate::view_menu::MenuRow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -152,13 +152,13 @@ impl Shell {
         let limit = self.storage.info.as_ref().map(|i| i.limit).filter(|l| *l > 0);
         let selected = self.cached_selected();
         let used = match limit {
-            Some(limit) => trf("{used} of {limit}", &[("used", &format_size(total)), ("limit", &crate::view_storage::limit_label(limit))]),
-            None => trf("{size} on this device", &[("size", &format_size(total))]),
+            Some(limit) => trf("{used} of {limit}", &[("used", &byte_size(total, false)), ("limit", &crate::view_storage::limit_label(limit))]),
+            None => trf("{size} on this device", &[("size", &byte_size(total, false))]),
         };
         let lead: AnyElement = if selected.is_empty() {
-            div().flex().flex_row().min_w(gpui::px(0.0)).child(div().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(trn("{count} song", "{count} songs", rows.len()))).child(div().truncate().child(format!(" \u{b7} {used}"))).into_any_element()
+            div().flex().flex_row().min_w(gpui::px(0.0)).child(div().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(trn("{count} song", "{count} songs", rows.len()))).child(div().truncate().child(format!(" \u{b7} {used}"))).into_any_element()
         } else {
-            div().font_weight(FontWeight::MEDIUM).text_color(t.t1()).child(trn("{count} song selected", "{count} songs selected", selected.len())).into_any_element()
+            div().font_weight(EMPHASIS_WEIGHT).text_color(t.t1()).child(trn("{count} song selected", "{count} songs selected", selected.len())).into_any_element()
         };
         let options = Rc::new(CacheSort::ALL.iter().map(|(s, key)| SelectOption::new(*key, s.label())).collect::<Vec<_>>());
         let current = CacheSort::ALL.iter().find(|(s, _)| *s == self.cached_view.sort).map_or("recent", |(_, k)| k);
@@ -229,7 +229,7 @@ impl Shell {
             }))
             .into_any_element();
         let row = self
-            .list_song_row(("cached-row", ix), &entry.song, selected, None, vec![keep, remove], layout)
+            .list_song_row(("cached-row", ix), &entry.song, selected, vec![keep, remove], layout)
             .stop_row(&t, gpui::px(0.0))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let m = event.modifiers();

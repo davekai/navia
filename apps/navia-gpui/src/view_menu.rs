@@ -1,12 +1,13 @@
 //! Floating glass menus and their submenus. One menu is open at a time, drawn above everything.
 
+use crate::ui::Tipped;
 use crate::i18n::{tr, trf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use std::cell::RefCell;
 
-use gpui::{AnyElement, Bounds, Context, FontWeight, Pixels, Point, ScrollHandle, SharedString, Window, anchored, deferred, div, point, px, relative};
+use gpui::{AnyElement, Bounds, Context, Pixels, Point, ScrollHandle, SharedString, Window, anchored, deferred, div, point, px, relative};
 
 use crate::pages::{Block, Route};
 use crate::persist::PlayerMode;
@@ -46,6 +47,17 @@ pub enum MenuRow {
     Heading { label: SharedString, icon: Option<&'static str>, busy: bool },
 }
 
+/// how a row reads: a menu's, or a select list's (taller, no icon, the chosen one marked at its end in the accent, lit
+/// only as the list's active row).
+#[derive(Clone, Copy, PartialEq)]
+pub enum RowLook {
+    /// lit only by the menu's state, so one row is lit at a time.
+    Menu,
+    /// a list that tracks no pointed row, lit by the pointer's hover.
+    List,
+    Select,
+}
+
 /// a row's icon: a named glyph, or the filled download mark of something downloaded.
 #[derive(Clone, Copy)]
 pub enum MenuIcon {
@@ -69,9 +81,10 @@ pub struct SubmenuState {
     pub query: String,
     /// The focused row among the shown ones, lead rows first. None when the field has focus or the pointer opened it.
     pub focused: Option<usize>,
-    /// The pointer is inside, so crossing other rows doesn't close it.
-    pub pointer_inside: bool,
+    /// `focused` came from the pointer, so it shows without a key press.
+    pub pointed: bool,
     pub scroll: ScrollHandle,
+    bounds: Rc<RefCell<Bounds<Pixels>>>,
 }
 
 impl MenuRow {
@@ -195,13 +208,14 @@ pub struct SongList {
     pub saves: bool,
     pub artist: Option<MenuRow>,
     pub share: Option<MenuRow>,
+    pub shares: bool,
     pub info: Option<MenuRow>,
     pub tail: Vec<MenuRow>,
 }
 
 impl SongList {
     pub fn new(source: navia_core::queue_order::QueueSource) -> Self {
-        Self { source, favorite: None, download: None, downloads: true, fetch: None, play: None, playable: None, radio: Vec::new(), saves: false, artist: None, share: None, info: None, tail: Vec::new() }
+        Self { source, favorite: None, download: None, downloads: true, fetch: None, play: None, playable: None, radio: Vec::new(), saves: false, artist: None, share: None, shares: true, info: None, tail: Vec::new() }
     }
 
     pub fn heart(on: bool, toggle: impl Fn(&mut Shell, &mut Context<Shell>) + 'static) -> MenuRow {
@@ -225,8 +239,22 @@ pub struct MenuState {
     pub outputs: bool,
     /// opened from the sidebar's Playlists heading, which keeps its "+" shown meanwhile.
     pub from_heading: bool,
-    /// counts submenu close timers, so only the latest acts.
-    sub_close: u64,
+    /// at least as wide as the pop-up button it opens over.
+    min_w: Option<Pixels>,
+    /// `focused` came from the pointer, so it shows without a key press.
+    pointed: bool,
+    /// the row under the pointer, taken up once the pointer stops heading into the open submenu.
+    hovered: Option<usize>,
+    /// the pointer's previous position over the menu, which its next move is measured from.
+    last_point: Option<Point<Pixels>>,
+    /// while the pointer heads into the submenu: the row it is over, where it stood and since when.
+    aim_rest: Option<(Option<usize>, Point<Pixels>, std::time::Instant)>,
+    /// whether this heading's check is pending.
+    aim_check: bool,
+    /// counts headings, so a late check only acts while it is still the latest.
+    aim: u64,
+    /// counts rows lit by the pointer, so a submenu opens only if its row is still the latest.
+    opening: u64,
     /// Where the menu and each row were last drawn, for placing submenus.
     bounds: Rc<RefCell<Bounds<Pixels>>>,
     row_bounds: Vec<Rc<RefCell<Bounds<Pixels>>>>,
@@ -242,9 +270,7 @@ pub struct MenuPanel {
 }
 
 /// kept from the window's edges.
-const EDGE: f32 = 10.0;
-/// how long the pointer may cross other rows on its way into a submenu.
-const SUB_CLOSE_MS: u64 = 250;
+pub(crate) const EDGE: f32 = 10.0;
 
 impl Shell {
     /// How far floating panels stay inside the window. `EDGE` past the window frame's shadow and resize border, so
@@ -261,9 +287,23 @@ impl Shell {
     pub fn open_menu(&mut self, rows: Vec<MenuRow>, position: Point<Pixels>, align_end: bool, cx: &mut Context<Self>) {
         let focused = rows.iter().position(MenuRow::enabled);
         let row_bounds = rows.iter().map(|_| Rc::default()).collect();
-        self.menu = Some(MenuState { rows, position, align_end, focused, keyboard: false, panel: None, sub: None, outputs: false, from_heading: false, sub_close: 0, bounds: Rc::default(), row_bounds });
+        self.menu = Some(MenuState { rows, position, align_end, focused, keyboard: false, panel: None, sub: None, outputs: false, from_heading: false, min_w: None, pointed: false, hovered: None, last_point: None, aim_rest: None, aim_check: false, aim: 0, opening: 0, bounds: Rc::default(), row_bounds });
         self.leave_menu_find();
         cx.notify();
+    }
+
+    /// a pop-up button's menu, as the platforms open one: the `chosen` row over `button` with the labels lined up
+    /// (`text_inset` is where the button's text starts), and at least the button's width. `rows` are one height.
+    pub fn open_menu_over(&mut self, rows: Vec<MenuRow>, chosen: usize, button: Bounds<Pixels>, text_inset: Pixels, cx: &mut Context<Self>) {
+        let t = self.theme;
+        let lead = if Self::menu_checks(&rows) { MENU_CHECK_PAD + MENU_CHECK + MENU_CHECK_GAP } else { MENU_ROW_PAD_X };
+        let x = button.left() + text_inset - t.s(MENU_PAD + lead);
+        let y = button.center().y - t.s(MENU_PAD) - t.s(MENU_ROW_H) * (chosen as f32 + 0.5);
+        self.open_menu(rows, point(x, y), false, cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.focused = Some(chosen);
+            menu.min_w = Some(button.size.width);
+        }
     }
 
     /// Opens a menu led by read-only text, left-aligned under `position`.
@@ -320,12 +360,11 @@ impl Shell {
         let Some(menu) = self.menu.as_mut() else { return };
         let Some(MenuRow::Item { submenu: Some(spec), action: Some(_), .. }) = menu.rows.get(index) else { return };
         let has_find = spec.find.is_some();
-        menu.sub_close += 1;
         if menu.sub.as_ref().is_some_and(|s| s.row == index) && !keyboard {
             return;
         }
         let first = (!has_find).then(|| Self::sub_rows(spec, "").iter().position(MenuRow::enabled)).flatten();
-        menu.sub = Some(SubmenuState { row: index, query: String::new(), focused: if keyboard { first } else { None }, pointer_inside: false, scroll: ScrollHandle::new() });
+        menu.sub = Some(SubmenuState { row: index, query: String::new(), focused: if keyboard { first } else { None }, pointed: false, scroll: ScrollHandle::new(), bounds: Rc::default() });
         menu.focused = Some(index);
         if keyboard {
             menu.keyboard = true;
@@ -348,33 +387,131 @@ impl Shell {
         true
     }
 
-    /// The pointer moved onto another row. Close the submenu soon unless the pointer reaches it first.
-    fn submenu_close_soon(&mut self, cx: &mut Context<Self>) {
+    /// the pointer moved over the menu: the row under it is lit and opens its submenu, and an open submenu closes, unless
+    /// this move heads into that submenu. then the lit row stays, at most `SUBMENU_AIM_CHECK` from the heading's start,
+    /// `SUBMENU_AIM_GIVE_UP` from its last new row, or `SUBMENU_AIM_REST` resting on another row.
+    fn menu_pointer(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        use crate::theme::motion::{SUBMENU_AIM_CHECK, SUBMENU_AIM_GIVE_UP, SUBMENU_AIM_REST};
+        let (widen, still) = (SUBMENU_AIM_WIDEN, self.theme.s(SUBMENU_AIM_STILL));
         let Some(menu) = self.menu.as_mut() else { return };
-        if menu.sub.is_none() {
+        let from = menu.last_point.replace(at);
+        let row = menu.row_bounds.iter().position(|b| b.borrow().contains(&at)).filter(|&i| matches!(menu.rows.get(i), Some(MenuRow::Item { .. })));
+        menu.hovered = row;
+        let heading = menu.sub.as_ref().is_some_and(|sub| row != Some(sub.row) && from.is_some_and(|from| heads_into(from, at, *sub.bounds.borrow(), widen)));
+        if heading {
+            let now = std::time::Instant::now();
+            let rest = menu.aim_rest.get_or_insert((row, at, now));
+            let taken = if now >= rest.2 + std::time::Duration::from_secs_f32(SUBMENU_AIM_GIVE_UP) {
+                true
+            } else if rest.0 == row {
+                let moved = (at.x - rest.1.x).abs() + (at.y - rest.1.y).abs();
+                if moved > still {
+                    rest.1 = at;
+                }
+                moved <= still && now >= rest.2 + std::time::Duration::from_secs_f32(SUBMENU_AIM_REST)
+            } else {
+                *rest = (row, at, now);
+                false
+            };
+            if !taken {
+                if !menu.aim_check {
+                    menu.aim_check = true;
+                    let aim = menu.aim;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_secs_f32(SUBMENU_AIM_CHECK)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            let Some(menu) = this.menu.as_ref() else { return };
+                            if menu.aim == aim {
+                                let row = menu.hovered;
+                                this.point_menu_row(row, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                return;
+            }
+        }
+        self.point_menu_row(row, cx);
+    }
+
+    /// lights `row` for the pointer, opening its submenu after `SUBMENU_OPEN_DELAY` and closing another. off a row, an
+    /// open submenu and its row stay.
+    fn point_menu_row(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        menu.aim_rest = None;
+        menu.aim_check = false;
+        menu.aim += 1;
+        let Some(i) = row else {
+            if menu.sub.is_none() && menu.pointed {
+                menu.pointed = false;
+                cx.notify();
+            }
+            return;
+        };
+        if menu.sub.as_ref().is_some_and(|s| s.row == i) || (menu.pointed && !menu.keyboard && menu.focused == Some(i)) {
             return;
         }
-        menu.sub_close += 1;
-        let generation = menu.sub_close;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(SUB_CLOSE_MS)).await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(menu) = this.menu.as_mut() else { return };
-                if menu.sub_close == generation && menu.sub.as_ref().is_some_and(|s| !s.pointer_inside) {
-                    menu.sub = None;
-                    this.leave_menu_find();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let item = menu.rows.get(i);
+        let enabled = item.is_some_and(MenuRow::enabled);
+        let opens = enabled && item.is_some_and(|r| !r.is_quick() && matches!(r, MenuRow::Item { submenu: Some(_), .. }));
+        if menu.sub.take().is_some() {
+            self.leave_menu_find();
+        }
+        let Some(menu) = self.menu.as_mut() else { return };
+        menu.focused = enabled.then_some(i);
+        menu.pointed = enabled;
+        menu.keyboard = false;
+        menu.opening += 1;
+        if opens {
+            let opening = menu.opening;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs_f32(crate::theme::motion::SUBMENU_OPEN_DELAY)).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(menu) = this.menu.as_ref() else { return };
+                    if menu.opening == opening && menu.pointed && menu.focused == Some(i) && menu.sub.is_none() {
+                        this.open_submenu(i, false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// the pointer left the menu: its row goes dark, unless it opened the submenu.
+    fn menu_pointer_left(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        menu.hovered = None;
+        menu.last_point = None;
+        menu.aim_rest = None;
+        menu.aim_check = false;
+        menu.aim += 1;
+        if menu.sub.is_none() && menu.pointed {
+            menu.pointed = false;
+            cx.notify();
+        }
+    }
+
+    /// a submenu row under the pointer, or none when the pointer leaves it.
+    fn point_sub_row(&mut self, k: usize, hovered: bool, cx: &mut Context<Self>) {
+        let Some(sub) = self.menu.as_mut().and_then(|m| m.sub.as_mut()) else { return };
+        if hovered {
+            sub.focused = Some(k);
+            sub.pointed = true;
+        } else if sub.focused == Some(k) && sub.pointed {
+            sub.focused = None;
+        } else {
+            return;
+        }
+        cx.notify();
     }
 
     /// The submenu's rows as shown: lead rows, then items matching the filter.
     fn sub_rows(spec: &Submenu, query: &str) -> Vec<MenuRow> {
-        let needle = query.trim().to_lowercase();
+        let needle = navia_core::library::text::Needle::new(query);
         let mut rows = spec.lead.clone();
-        rows.extend(spec.items.iter().filter(|r| needle.is_empty() || r.label().is_some_and(|l| l.to_lowercase().contains(&needle))).cloned());
+        rows.extend(spec.items.iter().filter(|r| needle.is_empty() || r.label().is_some_and(|l| needle.matches(&l))).cloned());
         rows
     }
 
@@ -546,12 +683,7 @@ impl Shell {
         rows.push(MenuRow::Divider);
         let album = song.album_id.clone();
         rows.push(MenuRow::item(tr("Go to Album"), "disc-regular", move |this, cx| this.navigate(Route::Album(album.clone()), cx)));
-        // A joined credit like "A & B" isn't an artist, so use the song's artist list.
-        let artist = song.artists.iter().find_map(|a| self.artist_named(a)).or_else(|| self.artist_named(&song.artist)).cloned();
-        if let Some(artist) = artist {
-            let id = artist.id.clone();
-            rows.push(MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx)));
-        }
+        rows.extend(self.go_to_artist_row(self.linked_artists(&self.song_artist_pieces(&song)), None));
         rows.push(self.share_songs_row(&[song_ix]));
         rows.push(self.info_row(crate::view_info::InfoTarget::Song(song.id.clone())));
         rows
@@ -645,7 +777,7 @@ impl Shell {
         rows.extend(list.artist.clone());
         match list.share.clone() {
             Some(share) => rows.push(share),
-            None if !songs.is_empty() => rows.push(self.share_songs_row(songs)),
+            None if list.shares && !songs.is_empty() => rows.push(self.share_songs_row(songs)),
             None => {}
         }
         rows.extend(list.info.clone());
@@ -762,7 +894,6 @@ impl Shell {
         .detach();
     }
 
-
     pub fn artist_radio_rows(&self, id: SharedString) -> Vec<MenuRow> {
         let Some(artist) = self.artists.iter().find(|a| a.id == id).cloned() else { return Vec::new() };
         let (star, radio, go) = (id.clone(), id.clone(), id.clone());
@@ -778,7 +909,7 @@ impl Shell {
                 saves: true,
                 artist: Some(MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(go.clone()), cx))),
                 share: Some(self.share_row(navia_core::shares::ShareKind::Artist, id.clone())),
-                info: Some(self.info_row(crate::view_info::InfoTarget::Artist(id))),
+                info: Some(self.artist_info_row(id)),
                 ..SongList::new(navia_core::queue_order::QueueSource { name: artist.name.to_string(), radio: true, link: None })
             },
         )
@@ -822,12 +953,65 @@ impl Shell {
     }
 
     pub fn upcoming_rows(&self, album: &crate::model::Upcoming) -> Vec<MenuRow> {
-        let Some(id) = self.artist_named(&album.artist).map(|a| a.id.clone()) else { return Vec::new() };
-        vec![MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx))]
+        self.go_to_artist_row(self.linked_artists(&self.upcoming_artist_pieces(album)), None).into_iter().collect()
     }
 
     pub fn roundup_rows(year: i32) -> Vec<MenuRow> {
         vec![MenuRow::item(tr("Play Your Story"), "play-regular", move |this, cx| this.open_roundup_year(year, cx))]
+    }
+
+    pub fn script_page_menu(&mut self, cx: &mut Context<Self>) {
+        let songs = self.page.lists.first().map(|l| l.as_ref().clone()).unwrap_or_default();
+        let rows = match self.route.clone() {
+            Route::Playlist(id) => self.playlist_menu_rows(&id),
+            Route::Album(id) => self.album_menu_rows(&id),
+            Route::Liked => self.liked_menu_rows(&songs),
+            Route::SpotifyPlaylist(id) => match self.core.as_ref().and_then(|c| c.lib.spotify_playlist_opened(&id)) {
+                Some(Ok(opened)) => self.public_playlist_menu_rows(&opened.playlist, Some(songs)),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let label = |row: &MenuRow| match row {
+            MenuRow::Item { label, quick, submenu, action, .. } => {
+                let inner = submenu.as_ref().map(|s| format!(" > [{}]", s.lead.iter().chain(&s.items).filter_map(|r| r.label().map(|l| l.to_string())).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+                format!("{}{label}{}{inner}", if *quick { "(quick) " } else { "" }, if action.is_none() && submenu.is_none() { " (off)" } else { "" })
+            }
+            MenuRow::Divider => "|".to_string(),
+            _ => String::new(),
+        };
+        eprintln!("navia: page menu {}", rows.iter().map(label).collect::<Vec<_>>().join(" ; "));
+        self.open_menu(rows, point(px(700.0), px(300.0)), false, cx);
+    }
+
+    pub fn script_menu_run(&mut self, path: &str, cx: &mut Context<Self>) {
+        let (top, inner) = path.split_once('>').map_or((path, None), |(a, b)| (a, Some(b)));
+        let Some(rows) = self.menu.as_ref().map(|m| m.rows.clone()) else {
+            eprintln!("navia: menu run {path}: no menu open");
+            return;
+        };
+        if inner.is_none()
+            && let Some(index) = rows.iter().position(|r| matches!(r, MenuRow::Item { label, submenu: Some(_), quick: false, .. } if label.as_ref() == top))
+        {
+            eprintln!("navia: menu run {path}: submenu");
+            self.open_submenu(index, true, cx);
+            return;
+        }
+        let action = rows.iter().find_map(|row| match row {
+            MenuRow::Item { label, action, submenu, .. } if label.as_ref() == top => match (inner, submenu) {
+                (Some(inner), Some(sub)) => sub.lead.iter().chain(&sub.items).find_map(|r| match r {
+                    MenuRow::Item { label, action, .. } if label.as_ref() == inner => action.clone(),
+                    _ => None,
+                }),
+                _ => action.clone(),
+            },
+            _ => None,
+        });
+        eprintln!("navia: menu run {path} found={}", action.is_some());
+        self.close_menu(cx);
+        if let Some(action) = action {
+            action(self, cx);
+        }
     }
 
     pub fn open_menu_rows(&mut self, rows: Vec<MenuRow>, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -899,7 +1083,7 @@ impl Shell {
             rows.splice(0..0, [MenuRow::item(trf("Add to {name}", &[("name", &home)]), "plus-regular", move |this, cx| this.keep_recommended(at, cx)), MenuRow::Divider]);
         }
         rows.push(MenuRow::Divider);
-        rows.push(MenuRow::item(tr("Mini Player"), "picture-in-picture-regular", |this, cx| this.open_mini_player(cx)).with_shortcut(Shell::mini_shortcut_label()));
+        rows.push(MenuRow::item(tr("Mini Player"), "nv-mini-player", |this, cx| this.open_mini_player(cx)).with_shortcut(Shell::mini_shortcut_label()));
         rows.push(self.sleep_menu_row());
         let on = self.private_mode;
         rows.push(MenuRow::new_item(tr("Private Mode").into(), Some("eye-slash-regular"), Some(on), None, Some(Rc::new(move |this: &mut Shell, cx: &mut Context<Shell>| this.set_private_mode(!on, cx))), false));
@@ -1197,85 +1381,107 @@ impl Shell {
         rows.iter().any(|r| matches!(r, MenuRow::Item { checked: Some(true), toggle: false, quick: false, .. }))
     }
 
+    /// the rows' width as the system's menus lay them out: the widest label, then the widest end (shortcut, count,
+    /// caret, spinner) as one column, so the ends line up. a quick row is never narrower than its squares need.
     fn menu_rows_width(t: &crate::theme::Theme, rows: &[MenuRow], cx: &gpui::App) -> Option<f32> {
-        let checks = Self::menu_checks(rows);
         let f = |v: f32| f32::from(t.s(v));
-        let text = |s: &str, size: f32| f32::from(crate::ui::text_width_app(cx, s, t.text(size), FontWeight::NORMAL)).ceil();
-        let mut widest: f32 = 0.0;
+        let text = |s: &str, size: f32| f32::from(crate::ui::text_width_app(cx, s, t.text(size), BODY_WEIGHT)).ceil();
+        let lead = Self::menu_text_lead(rows);
+        let (mut labels, mut ends): (f32, f32) = (0.0, 0.0);
+        let mut quick = 0;
         for row in rows {
-            let MenuRow::Item { label, icon, reason, busy, toggle, shortcut, count, submenu, .. } = row else { continue };
-            if *toggle || reason.is_some() {
+            let MenuRow::Item { label, reason, busy, toggle, shortcut, count, submenu, action, .. } = row else { continue };
+            if row.is_quick() {
+                quick += 1;
+                continue;
+            }
+            if *toggle || (reason.is_some() && action.is_some()) {
                 return None;
             }
-            let lead = if checks { f(MENU_CHECK_PAD) + f(MENU_CHECK) + f(MENU_GAP) } else { f(MENU_ROW_PAD_X) };
-            let mut w = lead + f(MENU_ROW_PAD_X) + text(label, MENU_TEXT);
-            if icon.is_some() {
-                w += f(MENU_ICON) + f(MENU_GAP);
-            }
-            if let Some(keys) = shortcut {
-                w += f(MENU_GAP) + f(MENU_END_GAP) + text(keys, MENU_TEXT);
-            }
-            if let Some(n) = count {
-                w += f(MENU_GAP) + text(n, MENU_DETAIL_TEXT);
-            }
-            if *busy {
-                w += f(MENU_GAP) + f(MENU_END_GAP) + f(MENU_SPINNER);
-            } else if submenu.is_some() {
-                w += f(MENU_GAP) + f(MENU_END_GAP) + f(MENU_CARET);
-            }
-            widest = widest.max(w);
+            labels = labels.max(text(label, MENU_TEXT));
+            let pieces = [shortcut.as_ref().filter(|_| crate::theme::MENU_SHOW_SHORTCUTS).map(|k| text(k, MENU_TEXT)), count.as_ref().map(|n| text(n, MENU_DETAIL_TEXT)), busy.then(|| f(MENU_SPINNER)), (submenu.is_some() && !*busy).then(|| f(MENU_CARET - MENU_CARET_BEARING))];
+            let end = pieces.iter().flatten().fold(0.0, |w, p| if w > 0.0 { w + f(MENU_END_GAP) + p } else { *p });
+            ends = ends.max(end);
         }
-        Some(widest + f(MENU_PAD) * 2.0)
+        let rows_w = f(lead) + labels + if ends > 0.0 { f(MENU_END_GAP) + ends } else { 0.0 } + f(MENU_ROW_PAD_END) + f(MENU_PAD) * 2.0;
+        let n = quick as f32;
+        let quick_w = if quick > 0 { f(MENU_CONTENT_INSET) * 2.0 + f(MENU_QUICK_SIZE) * (n + (n - 1.0) * MENU_QUICK_GAP_RATIO) } else { 0.0 };
+        Some(rows_w.max(quick_w))
+    }
+
+    /// in tokens, where a menu's labels start from its content edge: after the check column, and after the icon cell
+    /// when any row has an icon.
+    fn menu_text_lead(rows: &[MenuRow]) -> f32 {
+        let icons = rows.iter().any(|r| !r.is_quick() && matches!(r, MenuRow::Item { icon: Some(_), .. }));
+        let lead = if Self::menu_checks(rows) { MENU_CHECK_PAD + MENU_CHECK + MENU_CHECK_GAP } else { MENU_ROW_PAD_X };
+        if icons { lead + MENU_ICON_CELL + MENU_ICON_GAP } else { lead }
     }
 
     pub(crate) fn menu_row(&self, id: (&'static str, usize), row: &MenuRow, lit: bool, icon_slots: bool, checks: bool) -> Option<gpui::Stateful<gpui::Div>> {
+        self.menu_row_look(id, row, lit, icon_slots, checks, RowLook::Menu)
+    }
+
+    pub(crate) fn menu_row_look(&self, id: (&'static str, usize), row: &MenuRow, lit: bool, icon_slots: bool, checks: bool, look: RowLook) -> Option<gpui::Stateful<gpui::Div>> {
         let t = self.theme;
+        let select = look == RowLook::Select;
         let MenuRow::Item { label, icon: glyph, checked, reason, busy, action, toggle, shortcut, count, submenu, .. } = row else { return None };
         let enabled = action.is_some();
         // an off row says why in its tooltip; only an enabled row's detail gets a second line.
         let detail = if enabled { reason.clone() } else { None };
-        let color: gpui::Hsla = if enabled { t.t1().into() } else { t.t3().into() };
+        // a menu lights its row in the accent and turns its ink to the accent's. a select list and a switch row keep
+        // their ink on a plain hover fill.
+        let lights = enabled && !select && !*toggle;
+        let ink: gpui::Hsla = if lit && lights { t.menu_lit_ink() } else { t.t1().into() };
+        let color: gpui::Hsla = if enabled { ink } else { t.t3().into() };
+        let shortcut_ink: gpui::Hsla = if lit && lights { ink } else { gpui::rgba(crate::theme::MENU_SHORTCUT_INK).into() };
+        let hover_ink = (lights && look == RowLook::List).then(|| t.menu_lit_ink());
         let mut el = div()
             .id(id)
+            .group(MENU_ROW_GROUP)
             .flex()
             .flex_row()
             .items_center()
-            .gap(t.s(MENU_GAP))
-            .min_h(t.s(MENU_ROW_H))
-            .pl(t.s(if checks { MENU_CHECK_PAD } else { MENU_ROW_PAD_X }))
-            .pr(t.s(MENU_ROW_PAD_X))
+            .when(select, |d| d.gap(t.s(SELECT_CHECK_GAP)))
+            .min_h(t.s(if select { SELECT_ROW_H } else { MENU_ROW_H }))
+            .pl(t.s(if select { SELECT_ROW_PAD_X } else if checks { MENU_CHECK_PAD } else { MENU_ROW_PAD_X }))
+            .pr(t.s(if select { SELECT_ROW_PAD_X } else { MENU_ROW_PAD_END }))
             .py(t.s(if detail.is_some() { MENU_ROW_PAD_Y } else { 0.0 }))
-            .rounded(t.s(MENU_ROW_R))
+            .rounded(t.s(if select { MENU_ROW_R } else { MENU_LIT_R }))
             .text_size(t.text(MENU_TEXT))
             .text_color(color)
-            .when(lit, |d| d.bg(t.hover()));
-        if checks {
+            .when(lit, |d| if lights { d.bg(t.menu_lit()) } else { d.bg(t.hover()) });
+        if checks && !select {
             let on = *checked == Some(true) && !*toggle;
-            el = el.child(div().flex_none().size(t.s(MENU_CHECK)).flex().items_center().justify_center().when(on, |d| d.child(icon(&t, "check-bold", MENU_CHECK, color))));
+            el = el.child(div().flex_none().size(t.s(MENU_CHECK)).mr(t.s(MENU_CHECK_GAP)).flex().items_center().justify_center().when(on, |d| d.child(lit_on_hover(icon(&t, "check-bold", MENU_CHECK, color), hover_ink))));
         }
-        if let Some(glyph) = glyph {
-            el = el.child(menu_icon(&t, *glyph, MENU_ICON, color));
-        } else if icon_slots {
-            el = el.child(div().flex_none().size(t.s(MENU_ICON)));
+        if glyph.is_some() || icon_slots {
+            let cell = div().flex_none().flex().justify_center().w(t.s(MENU_ICON_CELL)).when(!select, |d| d.mr(t.s(MENU_ICON_GAP)));
+            el = el.child(cell.children(glyph.map(|g| menu_icon(&t, g, MENU_ICON, color, hover_ink))));
         }
         let note = t.t2();
         let text = div().flex_1().min_w(px(0.0)).child(div().truncate().child(label.clone())).when_some(detail, |d, reason| d.child(div().w(px(0.0)).min_w_full().text_size(t.text(MENU_DETAIL_TEXT)).line_height(relative(1.25)).text_color(note).child(reason)));
-        el = el.child(text).when_some(shortcut.clone(), |d, keys| d.child(div().ml(t.s(MENU_END_GAP)).flex_none().text_color(t.t3()).child(keys)));
-        el = el.when_some(count.clone(), |d, n| d.child(div().flex_none().text_size(t.text(MENU_DETAIL_TEXT)).text_color(t.t3()).child(n)));
+        let shortcut_el = |keys: SharedString| div().ml(t.s(MENU_END_GAP)).flex_none().text_color(shortcut_ink).when_some(hover_ink, |d, h| d.group_hover(MENU_ROW_GROUP, |s| s.text_color(h))).child(keys);
+        el = el.child(text).when_some(shortcut.clone().filter(|_| crate::theme::MENU_SHOW_SHORTCUTS), |d, keys| d.child(shortcut_el(keys)));
+        el = el.when_some(count.clone(), |d, n| d.child(div().flex_none().when(!select, |d| d.ml(t.s(MENU_END_GAP))).text_size(t.text(MENU_DETAIL_TEXT)).text_color(t.t3()).child(n)));
+        if select && *checked == Some(true) {
+            el = el.child(icon(&t, "check-bold", SELECT_CHECK_GLYPH, if enabled { t.accent_hsla() } else { t.t3().into() }));
+        }
         el = if *busy {
             el.child(div().ml(t.s(MENU_END_GAP)).flex_none().child(crate::ui::spinner(&t, (id.0, id.1 + 10_000), MENU_SPINNER, t.t2())))
         } else if submenu.is_some() {
-            el.child(div().ml(t.s(MENU_END_GAP)).flex_none().child(icon(&t, "caret-right-bold", MENU_CARET, t.t2())))
+            el.child(div().ml(t.s(MENU_END_GAP)).mr(-t.s(MENU_CARET_BEARING)).flex_none().child(lit_on_hover(icon(&t, "caret-right-bold", MENU_CARET, color), hover_ink)))
         } else if *toggle {
             // a step smaller, so it sits inside the row.
-            el.child(crate::ui_controls::switch_look(&t, *checked == Some(true), SWITCH_COMPACT).ml(t.s(MENU_END_GAP)))
+            el.child(crate::ui_controls::switch_look(&t, (id.0, id.1 + 20_000), *checked == Some(true), enabled, SWITCH_COMPACT).ml(t.s(MENU_END_GAP)))
         } else {
             el
         };
-        if enabled {
+        if lights && look == RowLook::List {
+            el = el.hover(|s| s.bg(t.menu_lit()).text_color(t.menu_lit_ink()));
+        } else if enabled && look == RowLook::List {
             el = el.hover(|s| s.bg(t.hover()));
-        } else if let Some(why) = reason.clone() {
-            el = el.tooltip(crate::ui::tip(&t, why));
+        } else if let Some(why) = reason.clone().filter(|_| !enabled) {
+            el = el.tip(&t, why);
         }
         Some(el)
     }
@@ -1284,28 +1490,24 @@ impl Shell {
     fn quick_button(&self, i: usize, row: &MenuRow, lit: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let t = self.theme;
         let MenuRow::Item { label, icon: glyph, reason, action, submenu, .. } = row else { return None };
-        let color: gpui::Hsla = if action.is_some() { t.t1().into() } else { t.t3().into() };
+        let enabled = action.is_some();
+        let color: gpui::Hsla = if !enabled { t.t3().into() } else if lit { t.menu_lit_ink() } else { t.t1().into() };
         let tip_text = if action.is_none() { reason.clone().unwrap_or_else(|| label.clone()) } else { label.clone() };
         let mut el = div()
             .id(("menu-quick", i))
+            .group(MENU_ROW_GROUP)
             .flex()
             .items_center()
             .justify_center()
             .flex_none()
             .size(t.s(MENU_QUICK_SIZE))
-            .rounded(t.s(MENU_ROW_R))
-            .when(lit, |d| d.bg(t.hover()))
-            .children(glyph.map(|g| menu_icon(&t, g, MENU_QUICK_ICON, color)))
-            .tooltip(crate::ui::tip(&t, tip_text));
+            .rounded(t.s(MENU_QUICK_R))
+            .when(lit && enabled, |d| d.bg(t.menu_lit()))
+            .children(glyph.map(|g| menu_icon(&t, g, MENU_QUICK_ICON, color, None)))
+            .tip(&t, tip_text);
         if let Some(action) = action.clone() {
             let has_sub = submenu.is_some();
             el = el
-                .hover(|s| s.bg(t.hover()))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered && this.menu.as_ref().and_then(|m| m.sub.as_ref()).is_some_and(|s| s.row != i) {
-                        this.submenu_close_soon(cx);
-                    }
-                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if has_sub {
                         this.open_submenu(i, true, cx);
@@ -1348,25 +1550,40 @@ impl Shell {
         let t = self.theme;
         let menu = self.menu.as_ref()?;
         let position = menu.position;
-        let focused = menu.focused.filter(|_| menu.keyboard);
+        let focused = menu.focused.filter(|_| menu.keyboard || menu.pointed);
         let open_sub = menu.sub.as_ref().map(|s| s.row);
         let rows = menu.rows.clone();
         let (bounds, row_bounds) = (menu.bounds.clone(), menu.row_bounds.clone());
         let panel = menu.panel.as_ref().map(|p| self.render_menu_panel(p, !rows.is_empty()));
-        let mut list = crate::ui::float_panel(&t).min_w(t.s(MENU_MIN_W)).max_w(t.s(MENU_MAX_W)).p(t.s(MENU_PAD)).text_size(t.text(MENU_TEXT)).flex().flex_col().child(track_bounds(bounds));
-        list = match panel {
-            // The panel scrolls itself, so scrolling mustn't close the menu.
-            Some(panel) => list.w(t.s(POP_W)).child(panel),
-            None => list.on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| this.close_menu(cx))),
-        };
+        let fit = Self::menu_rows_width(&t, &rows, cx).map_or(t.s(MENU_MIN_W), |w| px(w).max(t.s(MENU_MIN_W)));
+        let min_w = menu.min_w.map_or(fit, |w| w.max(fit));
+        let mut list = crate::ui::menu_panel(&t)
+            .id("menu-list")
+            .min_w(min_w)
+            .max_w(t.s(MENU_MAX_W))
+            .p(t.s(MENU_PAD))
+            .text_size(t.text(MENU_TEXT))
+            .flex()
+            .flex_col()
+            .child(track_bounds(bounds))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| this.menu_pointer(event.position, cx)))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !*inside {
+                    this.menu_pointer_left(cx);
+                }
+            }));
+        if let Some(panel) = panel {
+            list = list.w(t.s(POP_W)).child(panel);
+        }
         // rows without icons keep an empty slot so every label lines up.
         let icon_slots = rows.iter().any(|r| !r.is_quick() && matches!(r, MenuRow::Item { icon: Some(_), .. }));
         let checks = Self::menu_checks(&rows);
         let quick: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.is_quick()).map(|(i, _)| i).collect();
         // no divider under the quick row: its own rule separates them.
         let first_shown = rows.iter().position(|r| !r.is_quick() && !matches!(r, MenuRow::Divider));
+        let rule_lead = if checks { MENU_CHECK_PAD + MENU_CHECK + MENU_CHECK_GAP } else { MENU_RULE_INSET };
         if !quick.is_empty() {
-            let mut bar = div().flex().flex_row().justify_between();
+            let mut bar = div().flex().flex_row().justify_between().px(t.s(MENU_CONTENT_INSET - MENU_PAD)).pt(t.s(MENU_QUICK_PAD_TOP)).pb(t.s(MENU_QUICK_PAD_BOTTOM));
             for &i in &quick {
                 let Some(mut el) = self.quick_button(i, &rows[i], focused == Some(i) || open_sub == Some(i), cx) else { continue };
                 if let Some(store) = row_bounds.get(i) {
@@ -1376,7 +1593,7 @@ impl Shell {
             }
             list = list.child(bar);
             if first_shown.is_some() {
-                list = list.child(menu_rule(&t));
+                list = list.child(menu_rule(&t, rule_lead));
             }
         }
         for (i, row) in rows.iter().enumerate() {
@@ -1385,7 +1602,7 @@ impl Shell {
             }
             match row {
                 MenuRow::Divider => {
-                    list = list.child(menu_rule(&t));
+                    list = list.child(menu_rule(&t, rule_lead));
                 }
                 MenuRow::Heading { label, icon: glyph, busy } => {
                     list = list.child(
@@ -1397,7 +1614,7 @@ impl Shell {
                             .h(t.s(MENU_HEADING_H))
                             .px(t.s(MENU_ROW_PAD_X))
                             .text_size(t.text(MENU_TEXT))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(LABEL_WEIGHT)
                             .text_color(t.t_section())
                             .when_some(*glyph, |d, g| d.child(icon(&t, g, MENU_HEADING_ICON, t.t_section())))
                             .child(div().flex_1().child(label.clone()))
@@ -1414,14 +1631,14 @@ impl Shell {
                             .min_w(t.s(MENU_HEADER_W))
                             .py(t.s(MENU_HEADER_PAD_Y))
                             .px(t.s(MENU_ROW_PAD_X))
-                            .child(div().flex().items_center().justify_center().flex_none().size(t.s(MENU_AVATAR)).rounded_full().bg(t.glass_on()).shadow(glass_edge()).font_weight(FontWeight::SEMIBOLD).child(initial.clone()))
+                            .child(div().flex().items_center().justify_center().flex_none().size(t.s(MENU_AVATAR)).rounded_full().bg(t.glass_on()).shadow(glass_edge()).font_weight(LABEL_WEIGHT).child(initial.clone()))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .min_w(px(0.0))
                                     .line_height(relative(1.3))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(name.clone()))
+                                    .child(div().font_weight(STRONG_WEIGHT).truncate().child(name.clone()))
                                     .child(div().text_size(t.text(MENU_DETAIL_TEXT)).text_color(t.t3()).truncate().child(host.clone())),
                             ),
                     );
@@ -1434,28 +1651,11 @@ impl Shell {
                     let has_sub = submenu.is_some();
                     if let Some(action) = action.clone() {
                         let toggle = *toggle;
-                        el = el
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if !*hovered {
-                                    return;
-                                }
-                                if has_sub {
-                                    this.open_submenu(i, false, cx);
-                                } else {
-                                    this.submenu_close_soon(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if has_sub {
-                                    this.open_submenu(i, true, cx);
-                                } else {
-                                    this.run_menu_row(i, action.clone(), toggle, cx);
-                                }
-                            }));
-                    } else {
-                        el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.submenu_close_soon(cx);
+                        el = el.on_click(cx.listener(move |this, _, _, cx| {
+                            if has_sub {
+                                this.open_submenu(i, true, cx);
+                            } else {
+                                this.run_menu_row(i, action.clone(), toggle, cx);
                             }
                         }));
                     }
@@ -1491,7 +1691,8 @@ impl Shell {
             cx.notify();
             return None;
         }
-        let focused = sub.focused.filter(|_| menu.keyboard);
+        let focused = sub.focused.filter(|_| menu.keyboard || sub.pointed);
+        let sub_bounds = sub.bounds.clone();
         let scroll = sub.scroll.clone();
         let shown = Self::sub_rows(&spec, &query);
         let (lead, matched) = Self::sub_counts(&spec, &query);
@@ -1500,22 +1701,23 @@ impl Shell {
         let (top_limit, bottom_limit) = (f32::from(self.edge.top) + EDGE, f32::from(viewport.height - self.edge.bottom) - EDGE);
         let (left_limit, right_limit) = (f32::from(self.edge.left) + EDGE, f32::from(viewport.width - self.edge.right) - EDGE);
         let width = if spec.find.is_some() { f(SUBMENU_W) } else { Self::menu_rows_width(&t, &shown, cx).map_or(f(SUBMENU_W), |w| w.max(f(MENU_MIN_W)).min(f(MENU_MAX_W))) };
-        let find_h = if spec.find.is_some() { f(MENU_FIND_H + MENU_FIND_SPACE) } else { 0.0 };
+        let find_h = if spec.find.is_some() { f(MENU_FIND_H + SUBMENU_FIND_SPACE * 2.0) } else { 0.0 };
         let fixed = f(MENU_PAD) * 2.0 + find_h + f(MENU_ROW_H) * lead as f32;
         let max_h = f(SUBMENU_MAX_H).min(bottom_limit - top_limit);
         let list_natural = f(MENU_ROW_H) * matched.max(1) as f32;
         let list_h = list_natural.min((max_h - fixed).max(f(MENU_ROW_H)));
         let height = fixed + list_h;
-        let right = f32::from(parent.right()) + f(SUBMENU_GAP);
-        let x = if right + width <= right_limit { right } else { (f32::from(parent.left()) - f(SUBMENU_GAP) - width).max(left_limit) };
+        let right = f32::from(parent.right()) - f(SUBMENU_OVERLAP);
+        let x = if right + width <= right_limit { right } else { (f32::from(parent.left()) + f(SUBMENU_OVERLAP) - width).max(left_limit) };
         let y = (f32::from(row.top()) - f(MENU_PAD)).min(bottom_limit - height).max(top_limit);
-        // Playlist names start at the row's edge, with no empty icon slots.
-        let icon_slots = false;
+        // labels line up past the icon cell when any row has an icon, as in the menu.
+        let icon_slots = shown.iter().any(|r| matches!(r, MenuRow::Item { icon: Some(_), .. }));
         let checks = Self::menu_checks(&shown);
         let row_el = |this: &mut Shell, k: usize, row: &MenuRow, cx: &mut Context<Shell>| {
-            this.menu_row(("submenu-row", k), row, focused == Some(k), icon_slots, checks).map(|el| el.on_click(cx.listener(move |this, _, _, cx| this.run_sub_row(k, cx))))
+            this.menu_row(("submenu-row", k), row, focused == Some(k), icon_slots, checks)
+                .map(|el| el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.point_sub_row(k, *hovered, cx))).on_click(cx.listener(move |this, _, _, cx| this.run_sub_row(k, cx))))
         };
-        let mut panel = crate::ui::float_panel(&t)
+        let mut panel = crate::ui::menu_panel(&t)
             .id("submenu")
             .w(px(width))
             .h(px(height))
@@ -1524,21 +1726,13 @@ impl Shell {
             .flex_col()
             .text_size(t.text(MENU_TEXT))
             .text_color(t.t1())
-            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                if let Some(menu) = this.menu.as_mut() {
-                    menu.sub_close += 1;
-                    if let Some(sub) = menu.sub.as_mut() {
-                        sub.pointer_inside = *inside;
-                    }
-                }
-                cx.notify();
-            }))
+            .child(track_bounds(sub_bounds))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation());
         if let Some(placeholder) = spec.find {
             let line = self.text_line(&crate::ui_controls::TextTarget::MenuFind, &query, placeholder, "submenu-find-text", window);
             let clear = self.search_clear(crate::ui_controls::TextTarget::MenuFind, "submenu-find-clear", &query, SEARCH_CLEAR_SM, cx);
-            panel = panel.child(crate::ui::float_filter(&t, "submenu-find", line, clear).on_click(cx.listener(|this, _, _, cx| {
+            panel = panel.child(crate::ui::float_filter(&t, "submenu-find", line, clear).mx(t.s(MENU_CONTENT_INSET - MENU_PAD)).my(t.s(SUBMENU_FIND_SPACE)).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(sub) = this.menu.as_mut().and_then(|m| m.sub.as_mut()) {
                     sub.focused = None;
                 }
@@ -1581,7 +1775,7 @@ impl Shell {
         let left = layout.sidebar_room + inset;
         let right = layout.dock_room + inset;
         let barred = layout.player && layout.mode == PlayerMode::Bar;
-        let bottom = if barred { t.s(BAR_H) + inset * 2.0 } else { inset };
+        let bottom = if barred { t.s(BAR_H) + t.bar_inset() + inset } else { inset };
         let pad = t.s(TOAST_PAD);
         let mut surface = crate::ui::toast_surface(&t, t.s(TOAST_H / 2.0))
             .id("toast")
@@ -1608,9 +1802,12 @@ impl Shell {
         Some(div().absolute().left(left).right(right).bottom(bottom + t.s(TOAST_GAP)).px(inset).flex().justify_center().child(surface).into_any_element())
     }
 
+    /// opens under the button, its left edges lined up, or at the pointer when the button isn't known.
     pub fn open_toolbar_menu(&mut self, rows: Vec<MenuRow>, event: &gpui::ClickEvent, cx: &mut Context<Self>) {
-        let position = event.position() + point(px(0.0), self.theme.s(14.0));
-        self.open_menu(rows, position, true, cx);
+        match crate::ui::control_at(event.position()) {
+            Some(button) => self.open_menu(rows, point(button.left(), button.bottom() + self.theme.s(MENU_BUTTON_GAP)), false, cx),
+            None => self.open_menu(rows, event.position() + point(px(0.0), self.theme.s(MENU_BUTTON_GAP)), false, cx),
+        }
     }
 
     pub fn invalidate_nothing(&mut self, cx: &mut Context<Self>) {
@@ -1654,14 +1851,42 @@ pub fn rule_list(t: &crate::theme::Theme, sentence: Option<SharedString>, headin
         .when_some(footnote, |d, f| d.child(div().mt(t.s(6.0)).pt(t.s(10.0)).border_t_1().border_color(t.line()).text_size(t.text(TEXT_XS)).line_height(relative(1.4)).text_color(t.t2()).child(f)))
 }
 
-fn menu_rule(t: &crate::theme::Theme) -> gpui::Div {
-    div().h(px(1.0)).mx(t.s(MENU_RULE_INSET)).my(t.s(MENU_RULE_GAP)).bg(t.line())
+/// `lead` in tokens: the rule starts where the labels do after a check column, else at the icon cell.
+fn menu_rule(t: &crate::theme::Theme, lead: f32) -> gpui::Div {
+    div().h(px(1.0)).ml(t.s(lead)).mr(t.s(MENU_RULE_INSET)).my(t.s(MENU_RULE_GAP)).bg(gpui::rgba(crate::theme::MENU_RULE))
 }
 
-/// `size` in tokens.
-fn menu_icon(t: &crate::theme::Theme, glyph: MenuIcon, size: f32, color: gpui::Hsla) -> AnyElement {
+/// whether the move from `from` to `to` heads into `sub`: it goes toward the submenu's side, at an angle between the
+/// lines from `from` to the near edge's top and bottom corners, each widened by `widen` radians.
+fn heads_into(from: Point<Pixels>, to: Point<Pixels>, sub: Bounds<Pixels>, widen: f32) -> bool {
+    if sub.size.width <= px(0.0) {
+        return false;
+    }
+    let right = sub.center().x >= from.x;
+    let edge = if right { sub.left() } else { sub.right() };
+    let toward = if right { to.x > from.x } else { to.x < from.x };
+    if !toward {
+        return false;
+    }
+    let angle = |p: Point<Pixels>| f32::from(p.y - from.y).atan2(f32::from(p.x - from.x).abs());
+    let moved = angle(to);
+    moved >= angle(point(edge, sub.top())) - widen && moved <= angle(point(edge, sub.bottom())) + widen
+}
+
+/// a row's or quick button's hover lights it in the accent, so its glyphs take the accent's ink then.
+const MENU_ROW_GROUP: &str = "menu-row";
+
+fn lit_on_hover(glyph: gpui::Svg, ink: Option<gpui::Hsla>) -> gpui::Svg {
+    match ink {
+        Some(ink) => glyph.group_hover(MENU_ROW_GROUP, |s| s.text_color(ink)),
+        None => glyph,
+    }
+}
+
+/// `size` in tokens, `hover` the ink while its row is pointed at.
+fn menu_icon(t: &crate::theme::Theme, glyph: MenuIcon, size: f32, color: gpui::Hsla, hover: Option<gpui::Hsla>) -> AnyElement {
     match glyph {
-        MenuIcon::Named(name) => icon(t, name, size, color).into_any_element(),
+        MenuIcon::Named(name) => lit_on_hover(icon(t, name, size, color), hover).into_any_element(),
         MenuIcon::Downloaded => div().flex_none().size(t.s(size)).child(crate::ui::download_glyph(t, crate::ui::DownloadGlyph::Done, 1.0, size, color)).into_any_element(),
     }
 }

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, FontWeight, ListState, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, px, relative};
+use gpui::{AnyElement, Bounds, Context, ListState, MouseDownEvent, Pixels, Point, SharedString, anchored, deferred, div, px, relative};
 
 use crate::song_drop::{SongTarget, Take};
 
@@ -58,7 +58,7 @@ impl Slide {
     }
 
     pub fn value(&self, now: Instant) -> f32 {
-        let t = 1.0 - (1.0 - self.progress(now)).powi(3);
+        let t = crate::theme::motion::ease_out_cubic(self.progress(now));
         self.from + (self.to - self.from) * t
     }
 
@@ -618,8 +618,8 @@ impl Shell {
             .bg(crate::color::tint_vivid(self.tint()).mix(crate::color::Srgb::hex(0xffffff), 0.932).hsla(0.88))
             .text_color(t.t_on_art())
             .child(div().flex_none().child(thumb))
-            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(FontWeight::MEDIUM).child(song.title.clone())).child(div().truncate().text_size(t.text(TEXT_SM)).opacity(0.7).child(song.artist.clone())))
-            .child(icon(&t, "dots-six-vertical-bold", 18.0, gpui::Hsla::from(t.t_on_art()).alpha(0.9)))
+            .child(div().flex_1().min_w(px(0.0)).line_height(relative(1.3)).child(div().truncate().font_weight(EMPHASIS_WEIGHT).child(song.title.clone())).child(div().truncate().text_size(t.text(TEXT_SM)).opacity(0.7).child(song.artist.clone())))
+            .child(div().flex_none().w(t.s(QUEUE_GRIP_W)).flex().justify_center().child(icon(&t, "list-bold", QUEUE_GRIP_GLYPH, gpui::Hsla::from(t.t_on_art()).alpha(QUEUE_GRIP_LIFTED_INK))))
             .into_any_element()
     }
 

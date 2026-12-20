@@ -1,0 +1,1989 @@
+diff --git a/crates/gpui/src/app/test_app.rs b/crates/gpui/src/app/test_app.rs
+index dada948..8fbd86d 100644
+--- a/crates/gpui/src/app/test_app.rs
++++ b/crates/gpui/src/app/test_app.rs
+@@ -453,6 +453,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
+             modifiers: Default::default(),
+             touch_phase: crate::TouchPhase::Moved,
+             source: crate::ScrollSource::Pointer,
++            ..crate::ScrollEvent::default()
+         });
+     }
+ 
+diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+index 57f8866..9cf4a49 100644
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -23,12 +23,13 @@ use crate::{
+     KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent,
+     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
+     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
+-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
+-    Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
++    PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollPlace, SharedString, Size, Style,
++    StyleRefinement, Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+ };
+ use collections::HashMap;
+ use gpui_util::ResultExt;
+ use refineable::Refineable;
++use scheduler::Instant;
+ use smallvec::SmallVec;
+ use std::{
+     any::{Any, TypeId},
+@@ -37,7 +38,8 @@ use std::{
+     fmt::Debug,
+     marker::PhantomData,
+     mem,
+-    rc::Rc,
++    ops::Range,
++    rc::{Rc, Weak},
+     sync::Arc,
+     time::Duration,
+ };
+@@ -2494,11 +2496,6 @@ impl Interactivity {
+         window: &mut Window,
+         _cx: &mut App,
+     ) -> Point<Pixels> {
+-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+-            const ROUNDING_FACTOR: f32 = 100.0;
+-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+-        }
+-
+         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
+             let mut scroll_to_bottom = false;
+             let mut tracked_scroll_handle = self
+@@ -2510,26 +2507,7 @@ impl Interactivity {
+                 scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
+             }
+ 
+-            let rem_size = window.rem_size();
+-            // Taffy lays the box out with the padding snapped to the device pixel
+-            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
+-            // rem size, it exceeds `bounds` and leaves the box scrollable by the
+-            // sub-pixel difference.
+-            let padding = style
+-                .padding
+-                .to_pixels(bounds.size.into(), rem_size)
+-                .map(|edge| window.pixel_snap(*edge));
+-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+-            // The floating point values produced by Taffy and ours often vary
+-            // slightly after ~5 decimal places. This can lead to cases where after
+-            // subtracting these, the container becomes scrollable for less than
+-            // 0.00000x pixels. As we generally don't benefit from a precision that
+-            // high for the maximum scroll, we round the scroll max to 2 decimal
+-            // places here.
+-            let padded_content_size = self.content_size + padding_size;
+-            let scroll_max = Point::from(padded_content_size - bounds.size)
+-                .map(round_to_two_decimals)
+-                .max(&Default::default());
++            let scroll_max = self.scroll_max(bounds, style, window);
+             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
+             // were removed or the bounds became larger).
+             let mut scroll_offset = scroll_offset.borrow_mut();
+@@ -2552,6 +2530,33 @@ impl Interactivity {
+         }
+     }
+ 
++    fn scroll_max(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> Point<Pixels> {
++        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
++            const ROUNDING_FACTOR: f32 = 100.0;
++            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
++        }
++
++        // Taffy lays the box out with the padding snapped to the device pixel
++        // grid (`to_taffy`), recomputed unsnapped, e.g. py_1 at a fractional
++        // rem size, it exceeds `bounds` and leaves the box scrollable by the
++        // sub-pixel difference.
++        let padding = style
++            .padding
++            .to_pixels(bounds.size.into(), window.rem_size())
++            .map(|edge| window.pixel_snap(*edge));
++        let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
++        // The floating point values produced by Taffy and ours often vary
++        // slightly after ~5 decimal places. This can lead to cases where after
++        // subtracting these, the container becomes scrollable for less than
++        // 0.00000x pixels. As we generally don't benefit from a precision that
++        // high for the maximum scroll, we round the scroll max to 2 decimal
++        // places here.
++        let padded_content_size = self.content_size + padding_size;
++        Point::from(padded_content_size - bounds.size)
++            .map(round_to_two_decimals)
++            .max(&Default::default())
++    }
++
+     /// Paint this element according to this interactivity state's configured styles
+     /// and bind the element's mouse and keyboard events.
+     ///
+@@ -3411,14 +3416,24 @@ impl Interactivity {
+             let overflow = style.overflow;
+             let allow_concurrent_scroll = style.allow_concurrent_scroll;
+             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+-            let line_height = window.line_height();
+             let hitbox = hitbox.clone();
+             let current_view = window.current_view();
++            let place = {
++                let offset = scroll_offset.clone();
++                let limit = self.scroll_max(hitbox.bounds, style, window);
++                let painted = Rc::new(());
++                move || -> Box<dyn ScrollPlace> {
++                    Box::new(OffsetPlace {
++                        offset: offset.clone(),
++                        limit,
++                        painted: Some((current_view, Rc::downgrade(&painted))),
++                    })
++                }
++            };
++            window.repaint_scroll_place(offset_place_id(&scroll_offset), &place);
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+-                    let mut scroll_offset = scroll_offset.borrow_mut();
+-                    let old_scroll_offset = *scroll_offset;
+-                    let mut delta = event.delta.pixel_delta(line_height);
++                    let mut delta = event.delta.pixel_delta(crate::WHEEL_LINE);
+ 
+                     if restrict_scroll_to_axis
+                         && event.delta.precise()
+@@ -3454,10 +3469,15 @@ impl Interactivity {
+                             delta_x = Pixels::ZERO;
+                         }
+                     }
+-                    scroll_offset.y += delta_y;
+-                    scroll_offset.x += delta_x;
+-                    if *scroll_offset != old_scroll_offset {
++                    let delta = point(delta_x, delta_y);
++                    if window.wheel_glides(event, cx) {
++                        window.glide_place(place(), delta, Instant::now(), cx);
++                        return;
++                    }
++                    if delta != Point::default() {
++                        *scroll_offset.borrow_mut() += delta;
+                         cx.notify(current_view);
++                        window.follow_fingers(place(), delta, event);
+                     }
+                 }
+             });
+@@ -4324,6 +4344,41 @@ enum ScrollStrategy {
+     Top,
+ }
+ 
++fn offset_place_id(offset: &Rc<RefCell<Point<Pixels>>>) -> ElementId {
++    ElementId::Integer(Rc::as_ptr(offset) as usize as u64)
++}
++
++/// a scroll container, or a handle to one, as something that glides.
++struct OffsetPlace {
++    offset: Rc<RefCell<Point<Pixels>>>,
++    limit: Point<Pixels>,
++    /// the view that draws it, and whether it still does.
++    painted: Option<(EntityId, Weak<()>)>,
++}
++
++impl ScrollPlace for OffsetPlace {
++    fn id(&self) -> ElementId {
++        offset_place_id(&self.offset)
++    }
++
++    fn position(&self, _: &App) -> Option<Point<Pixels>> {
++        let gone = matches!(&self.painted, Some((_, painted)) if painted.strong_count() == 0);
++        (!gone).then(|| self.offset.borrow().map(|offset| -offset))
++    }
++
++    fn reach(&self, _: &App) -> Range<Point<Pixels>> {
++        Point::default()..self.limit
++    }
++
++    fn scroll_to(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
++        *self.offset.borrow_mut() = position.map(|position| -position);
++        match &self.painted {
++            Some((view, _)) => cx.notify(*view),
++            None => window.refresh(),
++        }
++    }
++}
++
+ /// A handle to the scrollable aspects of an element.
+ /// Used for accessing scroll state, like the current scroll offset,
+ /// and for mutating the scroll state, like scrolling to a specific child.
+@@ -4352,6 +4407,16 @@ impl ScrollHandle {
+         self.0.borrow().max_offset
+     }
+ 
++    /// what [`Window::scroll_place`] scrolls, for a listener that decides by itself when this moves.
++    pub fn place(&self) -> impl ScrollPlace + use<> {
++        let state = self.0.borrow();
++        OffsetPlace {
++            offset: state.offset.clone(),
++            limit: state.max_offset,
++            painted: None,
++        }
++    }
++
+     /// Get the top child that's scrolled into view.
+     pub fn top_item(&self) -> usize {
+         let state = self.0.borrow();
+diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
+index 4268774..7476aed 100644
+--- a/crates/gpui/src/elements/list.rs
++++ b/crates/gpui/src/elements/list.rs
+@@ -9,13 +9,18 @@
+ 
+ use crate::{
+     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
+-    Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+-    IntoElement, Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement,
+-    Styled, Window, point, px, size,
++    Element, ElementId, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
++    InspectorElementId, IntoElement, Overflow, Pixels, Point, ScrollDelta, ScrollEvent,
++    ScrollPlace, Size, Style, StyleRefinement, Styled, Window, point, px, size,
+ };
+ use collections::VecDeque;
+ use refineable::Refineable as _;
+-use std::{cell::RefCell, ops::Range, rc::Rc};
++use scheduler::Instant;
++use std::{
++    cell::RefCell,
++    ops::Range,
++    rc::{Rc, Weak},
++};
+ use sum_tree::{Bias, Dimensions, SumTree};
+ 
+ type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
+@@ -73,6 +78,8 @@ struct StateInner {
+     measuring_behavior: ListMeasuringBehavior,
+     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
+     follow_state: FollowState,
++    /// where a glide left the list, and how far it counted that as scrolled.
++    glided_to: Option<(ListOffset, Pixels)>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -325,6 +332,7 @@ impl ListState {
+             measuring_behavior: ListMeasuringBehavior::default(),
+             item_measurement_ready: None,
+             follow_state: FollowState::default(),
++            glided_to: None,
+         })));
+         state.splice(0..0, item_count);
+         state
+@@ -358,6 +366,7 @@ impl ListState {
+             state.reset = true;
+             state.measuring_behavior.reset();
+             state.set_scroll_anchor(None);
++            state.glided_to = None;
+             state.scrollbar_drag_start_height = None;
+             state.items.summary().count
+         };
+@@ -880,12 +889,28 @@ impl StateInner {
+             return;
+         }
+ 
++        let new_scroll_top = self.scroll_top(scroll_top) - delta.y;
++        self.scroll_to(new_scroll_top, scroll_top, height, current_view, window, cx);
++    }
++
++    fn scroll_max(&self, height: Pixels) -> Pixels {
+         let padding = self.last_padding.unwrap_or_default();
+-        let scroll_max =
+-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
+-            .max(px(0.))
+-            .min(scroll_max);
++        (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.))
++    }
++
++    /// scrolls from `scroll_top` to `new_scroll_top`, as far as there is something to show, and says where that is.
++    fn scroll_to(
++        &mut self,
++        new_scroll_top: Pixels,
++        scroll_top: &ListOffset,
++        height: Pixels,
++        current_view: EntityId,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Pixels {
++        let moves_up = new_scroll_top < self.scroll_top(scroll_top);
++        let scroll_max = self.scroll_max(height);
++        let new_scroll_top = new_scroll_top.max(px(0.)).min(scroll_max);
+ 
+         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+             self.set_scroll_anchor(None);
+@@ -900,7 +925,7 @@ impl StateInner {
+             self.set_scroll_anchor(Some(scroll_top));
+         }
+ 
+-        if delta.y > px(0.) {
++        if moves_up {
+             self.follow_state.stop_following();
+         }
+ 
+@@ -922,6 +947,38 @@ impl StateInner {
+         }
+ 
+         cx.notify(current_view);
++        new_scroll_top
++    }
++
++    /// how far a glide counts the list as scrolled. items above it that turn out taller don't change that.
++    fn glide_position(&self, height: Pixels) -> Pixels {
++        let scroll_top = self.logical_scroll_top();
++        match self.glided_to {
++            Some((left_at, position)) if left_at == scroll_top => position,
++            _ => self.scroll_top(&scroll_top).min(self.scroll_max(height)),
++        }
++    }
++
++    /// how far a glide can go up and down. there is no telling while an item on that side was never measured.
++    fn glide_reach(&self, height: Pixels) -> Range<Pixels> {
++        let mut cursor = self.items.cursor::<ListItemSummary>(());
++        cursor.seek(&Count(self.logical_scroll_top().item_ix), Bias::Right);
++        let unknown_above = cursor.start().has_unknown_height;
++        let below: ListItemSummary =
++            cursor.summary(&Count(self.items.summary().count), Bias::Right);
++        let shift = self.glide_shift(height);
++        let start = if unknown_above { px(f32::NEG_INFINITY) } else { shift };
++        let end = if below.has_unknown_height {
++            px(f32::INFINITY)
++        } else {
++            self.scroll_max(height) + shift
++        };
++        start..end
++    }
++
++    fn glide_shift(&self, height: Pixels) -> Pixels {
++        let scroll_top = self.scroll_top(&self.logical_scroll_top());
++        self.glide_position(height) - scroll_top.min(self.scroll_max(height))
+     }
+ 
+     fn logical_scroll_top(&self) -> ListOffset {
+@@ -1434,6 +1491,50 @@ impl StateInner {
+     }
+ }
+ 
++fn list_place_id(state: &ListState) -> ElementId {
++    ElementId::Integer(Rc::as_ptr(&state.0) as *const () as usize as u64)
++}
++
++/// a list as something that glides.
++struct ListPlace {
++    state: ListState,
++    height: Pixels,
++    view: EntityId,
++    painted: Weak<()>,
++}
++
++impl ScrollPlace for ListPlace {
++    fn id(&self) -> ElementId {
++        list_place_id(&self.state)
++    }
++
++    fn position(&self, _: &App) -> Option<Point<Pixels>> {
++        let state = self.state.0.borrow();
++        let here = !state.reset && self.painted.strong_count() > 0;
++        here.then(|| point(px(0.), state.glide_position(self.height)))
++    }
++
++    fn reach(&self, _: &App) -> Range<Point<Pixels>> {
++        let reach = self.state.0.borrow().glide_reach(self.height);
++        point(px(0.), reach.start)..point(px(0.), reach.end)
++    }
++
++    fn scroll_to(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
++        let state = &mut *self.state.0.borrow_mut();
++        let shift = state.glide_shift(self.height);
++        let scroll_top = state.logical_scroll_top();
++        let reached = state.scroll_to(
++            position.y - shift,
++            &scroll_top,
++            self.height,
++            self.view,
++            window,
++            cx,
++        );
++        state.glided_to = Some((state.logical_scroll_top(), reached + shift));
++    }
++}
++
+ impl std::fmt::Debug for ListItem {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+@@ -1628,10 +1729,29 @@ impl Element for List {
+         let scroll_top = prepaint.layout.scroll_top;
+         let hitbox_id = prepaint.hitbox.id;
+         let mut accumulated_scroll_delta = ScrollDelta::default();
++        let place = {
++            let state = list_state.clone();
++            let painted = Rc::new(());
++            move || -> Box<dyn ScrollPlace> {
++                Box::new(ListPlace {
++                    state: state.clone(),
++                    height,
++                    view: current_view,
++                    painted: Rc::downgrade(&painted),
++                })
++            }
++        };
++        window.repaint_scroll_place(list_place_id(&list_state), &place);
+         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
++                let delta = point(px(0.), event.delta.pixel_delta(crate::WHEEL_LINE).y);
++                if window.wheel_glides(event, cx) {
++                    window.glide_place(place(), delta, Instant::now(), cx);
++                    return;
++                }
++                window.follow_fingers(place(), delta, event);
+                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
+-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
++                let pixel_delta = accumulated_scroll_delta.pixel_delta(crate::WHEEL_LINE);
+                 list_state.0.borrow_mut().scroll(
+                     &scroll_top,
+                     height,
+diff --git a/crates/gpui/src/gestures.rs b/crates/gpui/src/gestures.rs
+index 88cfba7..d3286ef 100644
+--- a/crates/gpui/src/gestures.rs
++++ b/crates/gpui/src/gestures.rs
+@@ -127,6 +127,11 @@ pub struct GestureTuning {
+     /// click, which opens context menus on desktop platforms. the rest of that
+     /// touch is then ignored.
+     pub long_press_secondary_click: bool,
++    /// whether a wheel notch glides to its place instead of jumping there.
++    pub wheel_glides: bool,
++    /// how what the fingers on a trackpad scrolled runs on after they lift,
++    /// or nothing where the system does that itself.
++    pub trackpad_physics: Option<ScrollPhysics>,
+ }
+ 
+ impl Default for GestureTuning {
+@@ -139,6 +144,8 @@ impl Default for GestureTuning {
+             scroll_physics: ScrollPhysics::ios(),
+             min_fling_velocity: 50.,
+             long_press_secondary_click: false,
++            wheel_glides: false,
++            trackpad_physics: None,
+         }
+     }
+ }
+@@ -196,7 +203,7 @@ impl ScrollPhysics {
+ 
+     /// How long a fling released at `speed` pixels per second coasts before
+     /// it stops.
+-    fn fling_duration(self, speed: f32) -> Duration {
++    pub(crate) fn fling_duration(self, speed: f32) -> Duration {
+         match self {
+             Self::Exponential { decay_per_ms } => {
+                 if speed <= MOMENTUM_STOP_VELOCITY {
+@@ -222,7 +229,7 @@ impl ScrollPhysics {
+     /// Distance traveled `elapsed` into a fling released at `speed` pixels
+     /// per second, in pixels along the fling direction. Evaluated in closed
+     /// form so the trajectory is independent of tick timing.
+-    fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
++    pub(crate) fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
+         let duration = self.fling_duration(speed);
+         if duration.is_zero() {
+             return 0.;
+@@ -499,7 +506,7 @@ impl PlatformGestures for NullPlatformGestures {}
+ 
+ /// Ceiling on recognized fling velocity, in pixels per second (matches
+ /// Flutter's `kMaxFlingVelocity`).
+-const MAX_FLING_VELOCITY: f32 = 8000.;
++pub(crate) const MAX_FLING_VELOCITY: f32 = 8000.;
+ 
+ /// Momentum below this speed, in pixels per second, is imperceptible. The
+ /// exponential model, which never mathematically stops, treats reaching this
+@@ -532,7 +539,7 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
+ /// Pinch recognition is not implemented yet, and additional touches are ignored
+ /// while one is being recognized.
+ pub(crate) struct TouchGestureRecognizer {
+-    tuning: GestureTuning,
++    pub(crate) tuning: GestureTuning,
+     state: TouchGestureState,
+     momentum: Option<Momentum>,
+     last_tap: Option<CompletedTap>,
+@@ -840,21 +847,8 @@ impl TouchGestureRecognizer {
+                     // The release deliberately contributes no velocity
+                     // sample: it usually repeats the last movement's position
+                     // with a later timestamp, which would dilute the
+-                    // estimate. But a release long after the last movement
+-                    // means the finger had already stopped, so nothing
+-                    // flings.
+-                    let finger_stopped =
+-                        touch
+-                            .velocity_tracker
+-                            .latest_sample_time()
+-                            .is_none_or(|latest| {
+-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
+-                            });
+-                    let mut velocity = if finger_stopped {
+-                        Point::default()
+-                    } else {
+-                        touch.velocity_tracker.velocity()
+-                    };
++                    // estimate.
++                    let mut velocity = touch.velocity_tracker.release_velocity(now);
+                     match axis {
+                         Axis::Vertical => velocity.x = 0.,
+                         Axis::Horizontal => velocity.y = 0.,
+@@ -1122,25 +1116,33 @@ fn scroll_event(
+         modifiers: Modifiers::default(),
+         touch_phase,
+         source: ScrollSource::Touch,
++        ..ScrollEvent::default()
+     }
+ }
+ 
+ /// Estimates the velocity a touch had at its newest sample.
+ #[derive(Default)]
+-struct VelocityTracker {
++pub(crate) struct VelocityTracker {
+     samples: VecDeque<(Instant, Point<Pixels>)>,
+ }
+ 
+ impl VelocityTracker {
+-    fn push(&mut self, time: Instant, position: Point<Pixels>) {
++    pub(crate) fn push(&mut self, time: Instant, position: Point<Pixels>) {
+         self.samples.push_back((time, position));
+         while self.samples.len() > VELOCITY_MAX_SAMPLES {
+             self.samples.pop_front();
+         }
+     }
+ 
+-    fn latest_sample_time(&self) -> Option<Instant> {
+-        self.samples.back().map(|(time, _)| *time)
++    /// The velocity of a release at `now`. One long after the last movement
++    /// means the finger had already stopped, so nothing flings.
++    pub(crate) fn release_velocity(&self, now: Instant) -> Point<f32> {
++        match self.samples.back() {
++            Some((latest, _)) if now.duration_since(*latest) <= VELOCITY_ASSUME_STOPPED_GAP => {
++                self.velocity()
++            }
++            _ => Point::default(),
++        }
+     }
+ 
+     /// The velocity at the newest sample, in pixels per second.
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index ebbf0f8..d7b8d39 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -48,6 +48,7 @@ mod path_builder;
+ mod platform;
+ mod platform_scheduler;
+ mod scene;
++mod scroll_glide;
+ mod shared_uri;
+ mod spring;
+ mod style;
+@@ -139,6 +140,7 @@ pub use platform::*;
+ pub use profiler::*;
+ pub use refineable::*;
+ pub use scene::*;
++pub use scroll_glide::*;
+ pub use damage::{DamageRect, DamageTracker, Footprint, FramePlan, Repaint, SceneFingerprint, covered_area, disjoint, explain};
+ pub use shared_uri::*;
+ pub use spring::*;
+diff --git a/crates/gpui/src/interactive.rs b/crates/gpui/src/interactive.rs
+index cfb1410..1877fcb 100644
+--- a/crates/gpui/src/interactive.rs
++++ b/crates/gpui/src/interactive.rs
+@@ -1,7 +1,8 @@
+ use crate::{
+     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
+-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
++    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, px, seal::Sealed,
+ };
++use scheduler::Instant;
+ use smallvec::SmallVec;
+ use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+ 
+@@ -535,6 +536,14 @@ pub struct ScrollEvent {
+ 
+     /// The kind of input that produced this scroll.
+     pub source: ScrollSource,
++
++    /// how many notches a wheel turned, less than one for a wheel that sends parts of them, or nothing from
++    /// anything else.
++    pub wheel_notches: Option<Point<f32>>,
++
++    /// when the device moved, where the system says so. while a frame is drawn events wait and then arrive at once,
++    /// so their speed can't be told from when they arrive.
++    pub moved_at: Option<Instant>,
+ }
+ 
+ /// The former name of [`ScrollEvent`].
+@@ -570,6 +579,10 @@ impl Deref for ScrollEvent {
+     }
+ }
+ 
++/// how far a line of the wheel scrolls. a notch of the usual three goes 120 pixels, as far as browsers take it, whatever
++/// the size of the text under it.
++pub const WHEEL_LINE: Pixels = px(40.);
++
+ /// The scroll delta for a [`ScrollEvent`].
+ #[derive(Clone, Copy, Debug)]
+ pub enum ScrollDelta {
+diff --git a/crates/gpui/src/scroll_glide.rs b/crates/gpui/src/scroll_glide.rs
+new file mode 100644
+index 0000000..94f8492
+--- /dev/null
++++ b/crates/gpui/src/scroll_glide.rs
+@@ -0,0 +1,818 @@
++//! scrolling that glides. a wheel notch travels to its place over a moment instead of jumping there, and what the
++//! fingers on a trackpad scrolled runs on after they lift, where the system leaves that to the app.
++
++use std::mem;
++use std::ops::Range;
++use std::time::Duration;
++
++use scheduler::Instant;
++use smallvec::SmallVec;
++
++use crate::gestures::VelocityTracker;
++use crate::{
++    App, ElementId, GestureTuning, Pixels, PlatformInput, Point, ScrollEvent, ScrollPhysics,
++    ScrollSource, TouchPhase, Window, point, px,
++};
++
++/// how long a wheel notch takes to arrive.
++const WHEEL_GLIDE: Duration = Duration::from_millis(200);
++
++/// how long after it's drawn a frame is seen. the first one after a notch already moves.
++const SEEN_AFTER: Duration = Duration::from_micros(16_667);
++
++/// the share of its way a notch has behind it at `time`, a share of [`WHEEL_GLIDE`]. its speed rises from nothing
++/// for a third of that and eases back to nothing, so a notch on top of others never makes them jerk.
++fn arrived(time: f32) -> f32 {
++    let time = time.clamp(0., 1.);
++    1. - (1. - time).powi(3) * (1. + 3. * time)
++}
++
++/// something that scrolls. `div` and `list` bring their own, and a view that draws its own scrolling hands one to
++/// [`Window::scroll_place`].
++pub trait ScrollPlace {
++    /// tells it apart from the window's other places.
++    fn id(&self) -> ElementId;
++    /// how far it's scrolled to the right and down, or nothing once it's off the screen.
++    fn position(&self, cx: &App) -> Option<Point<Pixels>>;
++    /// the first and last positions it has.
++    fn reach(&self, cx: &App) -> Range<Point<Pixels>>;
++    /// puts it at `position` and has it drawn again.
++    fn scroll_to(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App);
++}
++
++/// a window's glides, and the places the fingers on the trackpad are scrolling.
++#[derive(Default)]
++pub(crate) struct ScrollGlides {
++    running: SmallVec<[Glide; 1]>,
++    fingers: SmallVec<[Fingers; 1]>,
++    frame_requested: bool,
++}
++
++struct Glide {
++    place: Box<dyn ScrollPlace>,
++    motion: Motion,
++    /// where the last frame sent the place, and where it went. being elsewhere now means something else moved it.
++    sent: Point<Pixels>,
++    reached: Point<Pixels>,
++}
++
++enum Motion {
++    Wheel { x: Notches, y: Notches },
++    Fling(Fling),
++}
++
++/// the notches still arriving along one axis, and where they end.
++struct Notches {
++    target: Pixels,
++    arriving: SmallVec<[(Instant, f32); 4]>,
++}
++
++struct Fling {
++    from: Point<Pixels>,
++    direction: Point<f32>,
++    speed: f32,
++    started: Instant,
++    physics: ScrollPhysics,
++}
++
++struct Fingers {
++    place: Box<dyn ScrollPlace>,
++    travelled: Point<Pixels>,
++    velocity: VelocityTracker,
++}
++
++impl Notches {
++    fn resting_at(target: Pixels) -> Self {
++        Self {
++            target,
++            arriving: SmallVec::new(),
++        }
++    }
++
++    fn left(&mut self, seen: Instant) -> f32 {
++        self.arriving
++            .retain(|(started, _)| seen.duration_since(*started) < WHEEL_GLIDE);
++        self.arriving
++            .iter()
++            .map(|(started, distance)| {
++                let time = seen.duration_since(*started).as_secs_f32() / WHEEL_GLIDE.as_secs_f32();
++                distance * (1. - arrived(time))
++            })
++            .sum()
++    }
++
++    /// turns toward another target without a jump. further on adds a notch, nearer takes from the ones still
++    /// arriving, and the other way round starts from rest, so nothing is ever passed and come back to.
++    fn aim(&mut self, target: Pixels, now: Instant) {
++        let added = f32::from(target - self.target);
++        if added == 0. {
++            return;
++        }
++        let left = self.left(now + SEEN_AFTER);
++        let wanted = left + added;
++        self.target = target;
++        if left * added >= 0. {
++            self.arriving.push((now, added));
++        } else if left * wanted > 0. {
++            for (_, distance) in &mut self.arriving {
++                *distance *= wanted / left;
++            }
++        } else {
++            self.arriving.clear();
++            self.arriving.push((now, wanted));
++        }
++    }
++
++    /// whole device pixels short of the target, so everything in view moves as one piece and the last step lands on it.
++    fn position(&mut self, seen: Instant, scale: f32) -> Pixels {
++        self.target - whole_pixels(self.left(seen), scale)
++    }
++}
++
++impl Fling {
++    fn release(
++        from: Point<Pixels>,
++        velocity: Point<f32>,
++        tuning: &GestureTuning,
++        started: Instant,
++    ) -> Option<Self> {
++        let physics = tuning.trackpad_physics?;
++        let speed = velocity.x.hypot(velocity.y);
++        (speed >= tuning.min_fling_velocity).then(|| Self {
++            from,
++            direction: point(velocity.x / speed, velocity.y / speed),
++            speed: speed.min(crate::gestures::MAX_FLING_VELOCITY),
++            started,
++            physics,
++        })
++    }
++
++    fn position(&self, seen: Instant, scale: f32) -> Point<Pixels> {
++        let elapsed = seen.duration_since(self.started);
++        let distance = self.physics.fling_distance(self.speed, elapsed);
++        self.from
++            + self
++                .direction
++                .map(|share| whole_pixels(share * distance, scale))
++    }
++
++    fn is_over(&self, seen: Instant) -> bool {
++        seen.duration_since(self.started) >= self.physics.fling_duration(self.speed)
++    }
++}
++
++impl Glide {
++    fn new(place: Box<dyn ScrollPlace>, position: Point<Pixels>, motion: Motion) -> Self {
++        Self {
++            place,
++            motion,
++            sent: position,
++            reached: position,
++        }
++    }
++
++    /// moves the place to where it should be seen at `now`, and says whether it has further to go.
++    fn step(&mut self, now: Instant, window: &mut Window, cx: &mut App) -> bool {
++        if self.place.position(cx) != Some(self.reached) {
++            return false;
++        }
++        let reach = self.place.reach(cx);
++        let scale = window.scale_factor();
++        let seen = now + SEEN_AFTER;
++        let (next, further) = match &mut self.motion {
++            Motion::Wheel { x, y } => {
++                let target = within(point(x.target, y.target), &reach);
++                x.aim(target.x, now);
++                y.aim(target.y, now);
++                let next = point(x.position(seen, scale), y.position(seen, scale));
++                (next, next != target)
++            }
++            Motion::Fling(fling) => {
++                let wanted = fling.position(seen, scale);
++                let next = within(wanted, &reach);
++                (next, next == wanted && !fling.is_over(seen))
++            }
++        };
++        if next != self.sent {
++            self.place.scroll_to(next, window, cx);
++            self.sent = next;
++            let Some(reached) = self.place.position(cx) else {
++                return false;
++            };
++            self.reached = reached;
++        }
++        further
++    }
++}
++
++impl ScrollGlides {
++    pub(crate) fn is_running(&self) -> bool {
++        !self.running.is_empty()
++    }
++
++    fn stop(&mut self) {
++        self.running.clear();
++        self.fingers.clear();
++    }
++}
++
++impl Window {
++    /// scrolls `place` by `delta` as `event` asks: a wheel notch glides there, everything else goes there at once,
++    /// and what the fingers on a trackpad scrolled runs on once they lift. says whether there was room to move.
++    pub fn scroll_place(
++        &mut self,
++        place: impl ScrollPlace + 'static,
++        delta: Point<Pixels>,
++        event: &ScrollEvent,
++        cx: &mut App,
++    ) -> bool {
++        if self.wheel_glides(event, cx) {
++            return self.glide_place(Box::new(place), delta, Instant::now(), cx);
++        }
++        let Some(position) = place.position(cx) else {
++            return false;
++        };
++        let next = within(position - delta, &place.reach(cx));
++        if next != position {
++            place.scroll_to(next, self, cx);
++        }
++        self.follow_fingers(Box::new(place), delta, event);
++        next != position
++    }
++
++    /// whether `event` is a wheel notch that glides, rather than one that jumps.
++    pub(crate) fn wheel_glides(&self, event: &ScrollEvent, cx: &App) -> bool {
++        self.gesture_tuning().wheel_glides
++            && !event.delta.precise()
++            && event.source == ScrollSource::Pointer
++            && !cx.reduce_motion()
++    }
++
++    /// sends `place` on by `delta`, on top of a glide already under way there.
++    pub(crate) fn glide_place(
++        &mut self,
++        place: Box<dyn ScrollPlace>,
++        delta: Point<Pixels>,
++        now: Instant,
++        cx: &mut App,
++    ) -> bool {
++        let Some(position) = place.position(cx) else {
++            return false;
++        };
++        let (id, reach) = (place.id(), place.reach(cx));
++        let ScrollGlides {
++            running, fingers, ..
++        } = &mut self.scroll_glides;
++        fingers.retain(|fingers| fingers.place.id() != id);
++        let under_way = running
++            .iter()
++            .position(|glide| glide.place.id() == id)
++            .map(|index| running.remove(index))
++            .filter(|glide| {
++                glide.reached == position && matches!(glide.motion, Motion::Wheel { .. })
++            });
++        let mut glide = under_way.unwrap_or_else(|| {
++            let motion = Motion::Wheel {
++                x: Notches::resting_at(position.x),
++                y: Notches::resting_at(position.y),
++            };
++            Glide::new(place, position, motion)
++        });
++        let Motion::Wheel { x, y } = &mut glide.motion else {
++            return false;
++        };
++        let before = point(x.target, y.target);
++        let target = within(before - delta, &reach);
++        x.aim(target.x, now);
++        y.aim(target.y, now);
++        if target != position || target != before {
++            running.push(glide);
++            self.request_scroll_frame();
++        }
++        target != before
++    }
++
++    /// remembers what the fingers on the trackpad move and how fast, for when they lift.
++    pub(crate) fn follow_fingers(
++        &mut self,
++        place: Box<dyn ScrollPlace>,
++        delta: Point<Pixels>,
++        event: &ScrollEvent,
++    ) {
++        if self.gesture_tuning().trackpad_physics.is_none()
++            || !event.delta.precise()
++            || event.source != ScrollSource::Pointer
++            || delta == Point::default()
++        {
++            return;
++        }
++        let id = place.id();
++        let fingers = &mut self.scroll_glides.fingers;
++        let index = fingers.iter().position(|fingers| fingers.place.id() == id);
++        let index = index.unwrap_or_else(|| {
++            fingers.push(Fingers {
++                place,
++                travelled: Point::default(),
++                velocity: VelocityTracker::default(),
++            });
++            fingers.len() - 1
++        });
++        let fingers = &mut fingers[index];
++        fingers.travelled -= delta;
++        let moved_at = event.moved_at.unwrap_or_else(Instant::now);
++        fingers.velocity.push(moved_at, fingers.travelled);
++    }
++
++    /// a click, a key or a touch holds whatever is still moving. the fingers back on the trackpad do too, and moving
++    /// the pointer with them holds what they left running.
++    pub(crate) fn hold_scroll_glides(&mut self, event: &PlatformInput) {
++        match event {
++            PlatformInput::KeyDown(_) | PlatformInput::MouseDown(_) => self.scroll_glides.stop(),
++            PlatformInput::MouseMove(moved) if moved.position != self.mouse_position() => {
++                let running = &mut self.scroll_glides.running;
++                running.retain(|glide| matches!(glide.motion, Motion::Wheel { .. }));
++            }
++            PlatformInput::Touch(touch) if touch.phase == TouchPhase::Started => {
++                self.scroll_glides.stop()
++            }
++            PlatformInput::Pinch(pinch) if pinch.phase == TouchPhase::Started => {
++                self.scroll_glides.stop()
++            }
++            PlatformInput::Scroll(scroll)
++                if scroll.delta.precise() && scroll.touch_phase != TouchPhase::Ended =>
++            {
++                self.scroll_glides.running.clear();
++                if scroll.touch_phase == TouchPhase::Started {
++                    self.scroll_glides.fingers.clear();
++                }
++            }
++            _ => {}
++        }
++    }
++
++    /// the fingers left the trackpad at `lifted`, so what they moved runs on at the speed it had.
++    pub(crate) fn release_fingers(&mut self, lifted: Instant, cx: &mut App) {
++        let released = mem::take(&mut self.scroll_glides.fingers);
++        if cx.reduce_motion() {
++            return;
++        }
++        let tuning = *self.gesture_tuning();
++        for Fingers { place, velocity, .. } in released {
++            let velocity = velocity.release_velocity(lifted);
++            if let Some(position) = place.position(cx)
++                && let Some(fling) = Fling::release(position, velocity, &tuning, Instant::now())
++            {
++                let glide = Glide::new(place, position, Motion::Fling(fling));
++                self.scroll_glides.running.push(glide);
++            }
++        }
++        self.request_scroll_frame();
++    }
++
++    /// hands a glide the place as it's painted now. one whose place isn't painted any more ends.
++    pub(crate) fn repaint_scroll_place(
++        &mut self,
++        id: ElementId,
++        place: impl Fn() -> Box<dyn ScrollPlace>,
++    ) {
++        let glides = &mut self.scroll_glides;
++        for painted in (glides.running.iter_mut().map(|glide| &mut glide.place))
++            .chain(glides.fingers.iter_mut().map(|fingers| &mut fingers.place))
++            .filter(|painted| painted.id() == id)
++        {
++            *painted = place();
++        }
++    }
++
++    fn request_scroll_frame(&mut self) {
++        if !self.scroll_glides.is_running()
++            || mem::replace(&mut self.scroll_glides.frame_requested, true)
++        {
++            return;
++        }
++        self.on_next_frame(|window, cx| {
++            window.scroll_glides.frame_requested = false;
++            window.step_scroll_glides(Instant::now(), cx);
++            window.request_scroll_frame();
++        });
++    }
++
++    fn step_scroll_glides(&mut self, now: Instant, cx: &mut App) {
++        let mut running = mem::take(&mut self.scroll_glides.running);
++        running.retain(|glide| glide.step(now, self, cx));
++        self.scroll_glides.running = running;
++    }
++}
++
++fn whole_pixels(distance: f32, scale: f32) -> Pixels {
++    px((distance * scale).round() / scale)
++}
++
++fn within(position: Point<Pixels>, reach: &Range<Point<Pixels>>) -> Point<Pixels> {
++    position.min(&reach.end).max(&reach.start)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{cell::Cell, rc::Rc};
++
++    use super::*;
++    use crate::AppContext as _;
++    use crate::{
++        AnyWindowHandle, Context, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
++        ListAlignment, ListOffset, ListState, MouseDownEvent, ParentElement as _, Render,
++        ScrollDelta, ScrollHandle, StatefulInteractiveElement as _, Styled as _, TestAppContext,
++        div, list,
++    };
++
++    const FRAME: Duration = Duration::from_micros(16_667);
++
++    fn run(notches: &mut Notches, from: Instant, frame: Duration, scale: f32) -> Vec<f32> {
++        (0..)
++            .map(|index| f32::from(notches.position(from + frame * index, scale)))
++            .take((WHEEL_GLIDE.as_secs_f32() / frame.as_secs_f32()).ceil() as usize + 1)
++            .collect()
++    }
++
++    #[test]
++    fn a_notch_goes_all_the_way_and_never_past_it() {
++        let start = Instant::now();
++        for (scale, hertz) in [(1., 60), (1.25, 60), (1.5, 144), (2., 144), (1., 500)] {
++            let mut notches = Notches::resting_at(px(17.3));
++            notches.aim(px(77.3), start);
++            let path = run(&mut notches, start, Duration::from_secs(1) / hertz, scale);
++            assert!(path.windows(2).all(|pair| pair[0] <= pair[1]));
++            assert!(path.iter().all(|position| (17.3 - 1. ..=77.3).contains(position)));
++            assert_eq!(*path.last().unwrap(), 77.3);
++        }
++    }
++
++    #[test]
++    fn a_notch_on_top_of_another_keeps_the_place_and_the_speed() {
++        let start = Instant::now();
++        let second = start + Duration::from_millis(70);
++        let step = Duration::from_millis(1);
++        let motion = |notches: &mut Notches| {
++            let left = notches.left(second);
++            let place = f32::from(notches.target) - left;
++            (place, left - notches.left(second + step))
++        };
++        let mut notches = Notches::resting_at(px(0.));
++        notches.aim(px(60.), start);
++        let before = motion(&mut notches);
++        notches.aim(px(120.), second);
++        let after = motion(&mut notches);
++        assert!((after.0 - before.0).abs() < 0.01);
++        assert!(before.1 > 0.3 && (after.1 - before.1).abs() < 0.02);
++        assert_eq!(*run(&mut notches, second, FRAME, 1.).last().unwrap(), 120.);
++    }
++
++    #[test]
++    fn turning_back_ends_right_without_passing_it() {
++        let start = Instant::now();
++        for (wait, target) in [(20, 120.), (20, 0.), (110, 120.), (110, -60.)] {
++            let mut notches = Notches::resting_at(px(0.));
++            notches.aim(px(180.), start);
++            let turned = start + Duration::from_millis(wait);
++            let at = f32::from(notches.position(turned + SEEN_AFTER, 1.));
++            notches.aim(px(target), turned);
++            let path = run(&mut notches, turned + SEEN_AFTER, FRAME, 1.);
++            let (low, high) = (at.min(target) - 1., at.max(target) + 1.);
++            assert!(path.iter().all(|position| (low..=high).contains(position)));
++            assert_eq!(*path.last().unwrap(), target);
++        }
++    }
++
++    struct Page {
++        scroll: ScrollHandle,
++        shelf: ScrollHandle,
++        rows: ListState,
++        kind: Kind,
++        events: Rc<Cell<usize>>,
++    }
++
++    #[derive(Clone, Copy, PartialEq)]
++    enum Kind {
++        Div,
++        List,
++        Gone,
++    }
++
++    impl Render for Page {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            let events = self.events.clone();
++            let page = div().w(px(300.)).h(px(200.)).text_size(px(12.));
++            match self.kind {
++                Kind::Div => page.child(
++                    div()
++                        .id("page")
++                        .size_full()
++                        .overflow_y_scroll()
++                        .track_scroll(&self.scroll)
++                        .on_scroll(move |_, _, _| events.set(events.get() + 1))
++                        .child(div().h(px(230.)))
++                        .child(
++                            div()
++                                .id("shelf")
++                                .h(px(100.))
++                                .w_full()
++                                .overflow_x_scroll()
++                                .track_scroll(&self.shelf)
++                                .child(div().w(px(900.)).h_full()),
++                        )
++                        .child(div().h(px(1000.5))),
++                ),
++                Kind::List => page.child(
++                    list(self.rows.clone(), |_, _, _| {
++                        div().h(px(45.3)).w_full().into_any_element()
++                    })
++                    .size_full(),
++                ),
++                Kind::Gone => page,
++            }
++        }
++    }
++
++    struct Stage<'a> {
++        cx: &'a mut TestAppContext,
++        window: AnyWindowHandle,
++        page: crate::Entity<Page>,
++        now: Instant,
++    }
++
++    impl<'a> Stage<'a> {
++        fn new(cx: &'a mut TestAppContext, kind: Kind, glides: bool) -> Self {
++            let window = cx.add_window(|_, _| Page {
++                scroll: ScrollHandle::new(),
++                shelf: ScrollHandle::new(),
++                rows: ListState::new(40, ListAlignment::Top, px(100.)).measure_all(),
++                kind,
++                events: Rc::default(),
++            });
++            let page = window.root(cx).unwrap();
++            let mut stage = Self {
++                cx,
++                window: window.into(),
++                page,
++                now: Instant::now(),
++            };
++            stage.with(|window, cx| {
++                window.gesture_tuning_mut().wheel_glides = glides;
++                window.gesture_tuning_mut().trackpad_physics = glides.then(ScrollPhysics::ios);
++                window.draw(cx).clear(cx);
++            });
++            stage
++        }
++
++        fn with<R>(&mut self, act: impl FnOnce(&mut Window, &mut App) -> R) -> R {
++            self.cx
++                .update_window(self.window, |_, window, cx| act(window, cx))
++                .unwrap()
++        }
++
++        fn send(&mut self, event: impl crate::InputEvent) {
++            self.with(|window, cx| window.dispatch_event(event.to_platform_input(), cx));
++        }
++
++        fn scroll(&mut self, delta: ScrollDelta, touch_phase: TouchPhase) {
++            self.send(ScrollEvent {
++                position: point(px(50.), px(50.)),
++                delta,
++                touch_phase,
++                ..ScrollEvent::default()
++            });
++        }
++
++        fn notch(&mut self, lines: f32) {
++            self.scroll(ScrollDelta::Lines(point(0., lines)), TouchPhase::Moved);
++        }
++
++        fn frame(&mut self) -> bool {
++            self.now += FRAME;
++            let now = self.now;
++            self.with(|window, cx| {
++                window.step_scroll_glides(now, cx);
++            });
++            self.with(|window, cx| {
++                window.draw(cx).clear(cx);
++                window.scroll_glides.is_running()
++            })
++        }
++
++        fn settle(&mut self) -> usize {
++            (1..300).find(|_| !self.frame()).unwrap()
++        }
++
++        /// the page's offset, and the list's top row with how much of it is scrolled away.
++        fn at(&self) -> (f32, usize, f32) {
++            self.page.read_with(self.cx, |page, _| {
++                let top = page.rows.logical_scroll_top();
++                (
++                    -f32::from(page.scroll.offset().y),
++                    top.item_ix,
++                    f32::from(top.offset_in_item),
++                )
++            })
++        }
++
++        fn is_gliding(&mut self) -> bool {
++            self.with(|window, _| window.scroll_glides.is_running())
++        }
++    }
++
++    fn assert_same(left: (f32, usize, f32), right: (f32, usize, f32)) {
++        assert!((left.0 - right.0).abs() < 0.001, "{left:?} {right:?}");
++        assert!(left.1 == right.1, "{left:?} {right:?}");
++        assert!((left.2 - right.2).abs() < 0.001, "{left:?} {right:?}");
++    }
++
++    #[gpui::test]
++    fn a_glide_ends_where_a_jump_lands(cx: &mut TestAppContext) {
++        for kind in [Kind::Div, Kind::List] {
++            let [jumps, glides] = [false, true].map(|glides| {
++                let mut stage = Stage::new(cx, kind, glides);
++                let mut places = Vec::new();
++                for lines in [-3., -3., -0.75, -9., 3., -300., 1.5, 300.] {
++                    stage.notch(lines);
++                    stage.settle();
++                    places.push(stage.at());
++                }
++                places
++            });
++            for (jump, glide) in jumps.into_iter().zip(glides) {
++                assert_same(jump, glide);
++            }
++        }
++    }
++
++    #[gpui::test]
++    fn quick_notches_add_up(cx: &mut TestAppContext) {
++        for kind in [Kind::Div, Kind::List] {
++            let [jumps, glides] = [false, true].map(|glides| {
++                let mut stage = Stage::new(cx, kind, glides);
++                for _ in 0..4 {
++                    stage.notch(-3.);
++                    stage.frame();
++                }
++                stage.settle();
++                stage.at()
++            });
++            assert_same(jumps, glides);
++        }
++    }
++
++    #[gpui::test]
++    fn a_notch_against_the_end_asks_for_no_frame(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, true);
++        stage.notch(3.);
++        assert!(!stage.is_gliding());
++        stage.notch(-900.);
++        stage.settle();
++        stage.with(|window, cx| window.simulate_next_frame(cx));
++        stage.notch(-3.);
++        assert!(!stage.is_gliding());
++        assert_eq!(stage.with(|window, cx| window.simulate_next_frame(cx)), 0);
++    }
++
++    #[gpui::test]
++    fn a_listener_hears_a_notch_once(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, true);
++        stage.notch(-3.);
++        assert!(stage.settle() > 5);
++        assert_eq!(stage.page.read_with(stage.cx, |page, _| page.events.get()), 1);
++    }
++
++    #[gpui::test]
++    fn a_glide_stays_with_what_it_started_on(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, true);
++        stage.notch(-12.);
++        stage.settle();
++        let (page, shelf) = stage
++            .page
++            .read_with(stage.cx, |page, _| (page.scroll.offset(), page.shelf.offset()));
++        assert!(page.y < px(-180.), "the shelf came under the pointer");
++        assert_eq!(shelf, Point::default());
++    }
++
++    fn click(stage: &mut Stage) {
++        stage.send(MouseDownEvent::default());
++    }
++
++    fn press_key(stage: &mut Stage) {
++        stage.send(KeyDownEvent {
++            keystroke: Keystroke::parse("a").unwrap(),
++            is_held: false,
++            prefer_character_input: false,
++        });
++    }
++
++    fn jump_elsewhere(stage: &mut Stage) {
++        stage.page.update(stage.cx, |page, _| {
++            page.scroll.set_offset(point(px(0.), px(-500.)));
++            page.rows.scroll_to(ListOffset {
++                item_ix: 20,
++                offset_in_item: px(7.),
++            });
++        });
++    }
++
++    fn start_over(stage: &mut Stage) {
++        stage.page.update(stage.cx, |page, _| {
++            page.scroll.set_offset(Point::default());
++            page.rows.reset(30);
++        });
++    }
++
++    fn leave_the_page(stage: &mut Stage) {
++        stage.page.update(stage.cx, |page, cx| {
++            page.kind = Kind::Gone;
++            cx.notify();
++        });
++        stage.frame();
++    }
++
++    #[gpui::test]
++    fn clicks_keys_and_other_movers_end_a_glide(cx: &mut TestAppContext) {
++        let ends: [fn(&mut Stage); 5] = [
++            click,
++            press_key,
++            jump_elsewhere,
++            start_over,
++            leave_the_page,
++        ];
++        for kind in [Kind::Div, Kind::List] {
++            for end in ends {
++                let mut stage = Stage::new(cx, kind, true);
++                stage.notch(-9.);
++                assert!(stage.frame() && stage.frame());
++                end(&mut stage);
++                let place = stage.at();
++                assert!(!stage.frame());
++                assert_same(stage.at(), place);
++            }
++        }
++    }
++
++    #[gpui::test]
++    fn reduce_motion_jumps(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, true);
++        stage.with(|_, cx| cx.set_reduce_motion(true));
++        stage.notch(-3.);
++        assert!(stage.at().0 > 0.);
++        assert!(!stage.is_gliding());
++    }
++
++    /// two fingers scroll the page at 1500 pixels a second and lift after `rest`.
++    fn swipe(stage: &mut Stage, rest: Duration) {
++        stage.scroll(ScrollDelta::Pixels(point(px(0.), px(-12.))), TouchPhase::Moved);
++        let start = Instant::now();
++        let step = Duration::from_millis(8);
++        let lifted = start + step * 9 + rest;
++        stage.with(|window, cx| {
++            let fingers = window.scroll_glides.fingers.last_mut().unwrap();
++            fingers.velocity = VelocityTracker::default();
++            for index in 0..10 {
++                let travelled = point(px(0.), px(12. * index as f32));
++                fingers.velocity.push(start + step * index, travelled);
++            }
++            window.release_fingers(lifted, cx);
++        });
++        stage.now = Instant::now();
++    }
++
++    #[gpui::test]
++    fn a_trackpad_scroll_runs_on_after_the_fingers_lift(cx: &mut TestAppContext) {
++        for kind in [Kind::Div, Kind::List] {
++            let mut stage = Stage::new(cx, kind, true);
++            swipe(&mut stage, Duration::ZERO);
++            let lifted = stage.at();
++            let frames = stage.settle();
++            assert!(frames > 30);
++            assert!(stage.at() != lifted);
++
++            let mut stage = Stage::new(cx, kind, true);
++            swipe(&mut stage, Duration::from_millis(60));
++            assert!(!stage.frame(), "the fingers had stopped before they lifted");
++        }
++    }
++
++    #[gpui::test]
++    fn fingers_back_on_the_trackpad_hold_the_page(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, true);
++        swipe(&mut stage, Duration::ZERO);
++        assert!(stage.frame());
++        stage.scroll(ScrollDelta::Pixels(Point::default()), TouchPhase::Started);
++        let held = stage.at();
++        assert!(!stage.frame());
++        assert_eq!(stage.at(), held);
++    }
++
++    #[gpui::test]
++    fn a_system_that_runs_trackpads_on_itself_is_left_to_it(cx: &mut TestAppContext) {
++        let mut stage = Stage::new(cx, Kind::Div, false);
++        stage.scroll(ScrollDelta::Pixels(point(px(0.), px(-12.))), TouchPhase::Moved);
++        assert!(stage.with(|window, _| window.scroll_glides.fingers.is_empty()));
++        stage.scroll(ScrollDelta::Pixels(Point::default()), TouchPhase::Ended);
++        assert!(!stage.frame());
++    }
++}
+diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
+index 5691782..cbcbc54 100644
+--- a/crates/gpui/src/text_system/line.rs
++++ b/crates/gpui/src/text_system/line.rs
+@@ -1719,7 +1719,7 @@ mod tests {
+             assert_eq!(actual.thickness, expected.thickness);
+             assert_eq!(actual.wavy, expected.wavy);
+             assert_eq!(actual.order, expected.order);
+-            assert_eq!(actual.pad, expected.pad);
++            assert_eq!(actual.rounded_clip, expected.rounded_clip);
+         }
+     }
+ 
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index a6ad803..0140c0b 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -28,6 +28,7 @@ use crate::{
+ };
+ 
+ use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
++use crate::scroll_glide::ScrollGlides;
+ use crate::interactive::TouchEvent;
+ use anyhow::{Context as _, Result, anyhow};
+ use collections::{FxHashMap, FxHashSet};
+@@ -1332,6 +1333,7 @@ pub struct Window {
+     pub(crate) window_profiler: profiler::WindowProfiler,
+     last_input_modality: InputModality,
+     touch_gestures: TouchGestureRecognizer,
++    pub(crate) scroll_glides: ScrollGlides,
+     touch_prediction_enabled: bool,
+     long_press_timer: Option<Task<()>>,
+     long_press_capture: Option<EntityId>,
+@@ -1940,6 +1942,7 @@ impl Window {
+             let input_rate_tracker = input_rate_tracker.clone();
+             let mut deferred_force_render = false;
+             let mut frame_pacer = FramePacer::default();
++            let scrolling = Cell::new(false);
+             move |request_frame_options| {
+                 #[cfg(feature = "profiler")]
+                 let (_foreground_turn, window_id) = {
+@@ -1982,7 +1985,10 @@ impl Window {
+                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
+ 
+                 let power_state = handle
+-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
++                    .update(&mut cx, |_, window, cx| {
++                        scrolling.set(window.scroll_glides.is_running());
++                        (cx.thermal_state(), cx.power_mode())
++                    })
+                     .with_context(|| {
+                         format!(
+                             "reading power state for frame request for window {:?}",
+@@ -2003,8 +2009,9 @@ impl Window {
+                     || high_rate_input;
+ 
+                 let should_throttle = !request_frame_options.require_presentation;
++                // the wheel scrolls a window in the background too.
+                 let inactive_without_high_rate_input =
+-                    should_throttle && !active.get() && !high_rate_input;
++                    should_throttle && !active.get() && !high_rate_input && !scrolling.get();
+                 let (thermal_state, power_mode) =
+                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
+                 let min_frame_interval = minimum_frame_interval(
+@@ -2480,6 +2487,7 @@ impl Window {
+                     .gestures()
+                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
+             ),
++            scroll_glides: ScrollGlides::default(),
+             touch_prediction_enabled: true,
+             long_press_timer: None,
+             long_press_capture: None,
+@@ -6470,6 +6478,7 @@ impl Window {
+         if self.last_input_modality != old_modality {
+             self.refresh();
+         }
++        self.hold_scroll_glides(&event);
+ 
+         // Handlers may set this to false by calling `stop_propagation`.
+         cx.propagate_event = true;
+@@ -6598,6 +6607,11 @@ impl Window {
+         } else if let Some(touch_event) = event.touch_event() {
+             self.dispatch_touch_event(touch_event, cx);
+         }
++        if let PlatformInput::Scroll(scroll) = &event
++            && scroll.touch_phase == crate::TouchPhase::Ended
++        {
++            self.release_fingers(scroll.moved_at.unwrap_or_else(Instant::now), cx);
++        }
+         if let PlatformInput::LongPress(long_press) = &event {
+             match long_press.phase {
+                 crate::TouchPhase::Started if !self.default_prevented => {
+@@ -6657,6 +6671,15 @@ impl Window {
+         }
+     }
+ 
++    pub(crate) fn gesture_tuning(&self) -> &GestureTuning {
++        &self.touch_gestures.tuning
++    }
++
++    #[cfg(test)]
++    pub(crate) fn gesture_tuning_mut(&mut self) -> &mut GestureTuning {
++        &mut self.touch_gestures.tuning
++    }
++
+     /// whether a long press no element claims becomes a secondary click here, so a press-and-hold
+     /// opens context menus. tooltips then leave the long press alone.
+     pub fn long_press_is_secondary_click(&self) -> bool {
+@@ -10788,7 +10811,7 @@ mod tests {
+         assert_eq!(actual.thickness, expected.thickness);
+         assert_eq!(actual.wavy, expected.wavy);
+         assert_eq!(actual.color, expected.color);
+-        assert_eq!(actual.pad, expected.pad);
++        assert_eq!(actual.rounded_clip, expected.rounded_clip);
+     }
+ 
+     fn underline_device_columns(underlines: &[Underline]) -> Vec<i32> {
+diff --git a/crates/gpui_ios/src/ios/events.rs b/crates/gpui_ios/src/ios/events.rs
+index b5ae74c..1434023 100644
+--- a/crates/gpui_ios/src/ios/events.rs
++++ b/crates/gpui_ios/src/ios/events.rs
+@@ -106,6 +106,7 @@ pub fn scroll_event(recognizer: &UIPanGestureRecognizer, view: &UIView) -> Optio
+         modifiers: modifiers(recognizer.modifierFlags()),
+         touch_phase,
+         source: ScrollSource::Pointer,
++        ..ScrollEvent::default()
+     })
+ }
+ 
+diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
+index e45fae6..be64aec 100644
+--- a/crates/gpui_linux/src/linux/platform.rs
++++ b/crates/gpui_linux/src/linux/platform.rs
+@@ -573,6 +573,11 @@ impl gpui::PlatformGestures for LinuxGestures {
+                 decay_per_ms: 0.996,
+             },
+             long_press_secondary_click: true,
++            wheel_glides: true,
++            // what browsers here use. touch's friction stops a flick of two fingers too soon.
++            trackpad_physics: Some(gpui::ScrollPhysics::Exponential {
++                decay_per_ms: 0.998,
++            }),
+             ..gpui::GestureTuning::default()
+         }
+     }
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index 5d42b00..40bb773 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -1,6 +1,7 @@
+ use std::{
+     cell::{RefCell, RefMut},
+     hash::Hash,
++    mem,
+     os::{
+         fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
+         unix::net::UnixStream,
+@@ -45,7 +46,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
++    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+ };
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+     self, ZwpPrimarySelectionOfferV1,
+@@ -108,7 +109,7 @@ use gpui::{
+     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
+-    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
++    ScrollEvent, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+     WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+ };
+ use gpui_wgpu::{CompositorGpuHint, GpuContext};
+@@ -380,6 +381,7 @@ pub(crate) struct WaylandClientState {
+     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
++    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+     wl_touch: Option<wl_touch::WlTouch>,
+@@ -418,7 +420,10 @@ pub(crate) struct WaylandClientState {
+     discrete_scroll_delta: Option<Point<f32>>,
+     vertical_modifier: f32,
+     horizontal_modifier: f32,
+-    scroll_event_received: bool,
++    fingers_lifted: bool,
++    /// when the first of the fingers' movements arrived and its time on the device's clock, then when the last was.
++    finger_clock: Option<(Instant, u32)>,
++    fingers_moved_at: Option<Instant>,
+     enter_token: Option<()>,
+     button_pressed: Option<MouseButton>,
+     mouse_focused_window: Option<WaylandWindowStatePtr>,
+@@ -586,6 +591,15 @@ pub(crate) enum PendingActivation {
+ }
+ 
+ impl WaylandClientState {
++    /// `time` is in milliseconds on a clock of the device's own.
++    fn read_finger_clock(&mut self, time: u32) {
++        if self.axis_source == AxisSource::Finger {
++            let (arrived, first) = *self.finger_clock.get_or_insert((Instant::now(), time));
++            let since = Duration::from_millis(u64::from(time.wrapping_sub(first)));
++            self.fingers_moved_at = Some(arrived + since);
++        }
++    }
++
+     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
+         let Some(startup_activation_token) = self
+             .startup_activation_token
+@@ -1105,6 +1119,7 @@ impl WaylandConnection {
+             touches: Vec::new(),
+             next_touch_id: 0,
+             pinch_gesture: None,
++            hold_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+             data_device,
+@@ -1150,7 +1165,9 @@ impl WaylandConnection {
+                 platform: false,
+             },
+             capslock: Capslock { on: false },
+-            scroll_event_received: false,
++            fingers_lifted: false,
++            finger_clock: None,
++            fingers_moved_at: None,
+             axis_source: AxisSource::Wheel,
+             mouse_location: None,
+             continuous_scroll_delta: None,
+@@ -2067,6 +2084,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
+                     },
+                 );
++                if let Some(hold_gesture) = state.hold_gesture.take() {
++                    hold_gesture.destroy();
++                }
++                state.hold_gesture = state
++                    .globals
++                    .gesture_manager
++                    .as_ref()
++                    .filter(|manager| {
++                        manager.version() >= zwp_pointer_gestures_v1::REQ_GET_HOLD_GESTURE_SINCE
++                    })
++                    .map(|manager| manager.get_hold_gesture(&pointer, qh, ()));
+ 
+                 if let Some(wl_pointer) = &state.wl_pointer {
+                     wl_pointer.release();
+@@ -2764,12 +2792,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+             }
+             wl_pointer::Event::Axis {
+                 axis: WEnum::Value(axis),
++                time,
+                 value,
+-                ..
+             } => {
+                 if state.axis_source == AxisSource::Wheel {
+                     return;
+                 }
++                state.read_finger_clock(time);
+                 let axis = if state.modifiers.shift {
+                     wl_pointer::Axis::HorizontalScroll
+                 } else {
+@@ -2780,7 +2809,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
+                     _ => 1.0,
+                 };
+-                state.scroll_event_received = true;
+                 let scroll_delta = state
+                     .continuous_scroll_delta
+                     .get_or_insert(point(px(0.0), px(0.0)));
+@@ -2795,11 +2823,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     _ => unreachable!(),
+                 }
+             }
++            wl_pointer::Event::AxisStop { time, .. }
++                if state.axis_source == AxisSource::Finger =>
++            {
++                state.read_finger_clock(time);
++                state.fingers_lifted = true;
++            }
+             wl_pointer::Event::AxisDiscrete {
+                 axis: WEnum::Value(axis),
+                 discrete,
+             } => {
+-                state.scroll_event_received = true;
+                 let axis = if state.modifiers.shift {
+                     wl_pointer::Axis::HorizontalScroll
+                 } else {
+@@ -2826,7 +2859,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                 axis: WEnum::Value(axis),
+                 value120,
+             } => {
+-                state.scroll_event_received = true;
+                 let axis = if state.modifiers.shift {
+                     wl_pointer::Axis::HorizontalScroll
+                 } else {
+@@ -2851,35 +2883,37 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                 }
+             }
+             wl_pointer::Event::Frame => {
+-                if state.scroll_event_received {
+-                    state.scroll_event_received = false;
+-                    let continuous = state.continuous_scroll_delta.take();
+-                    let discrete = state.discrete_scroll_delta.take();
+-                    if let Some(continuous) = continuous {
+-                        if let Some(window) = state.mouse_focused_window.clone() {
+-                            let input = PlatformInput::Scroll(ScrollEvent {
+-                                position: state.mouse_location.unwrap(),
+-                                delta: ScrollDelta::Pixels(continuous),
+-                                modifiers: state.modifiers,
+-                                touch_phase: TouchPhase::Moved,
+-                                source: ScrollSource::Pointer,
+-                            });
+-                            drop(state);
+-                            window.handle_input(input);
+-                        }
+-                    } else if let Some(discrete) = discrete
+-                        && let Some(window) = state.mouse_focused_window.clone()
+-                    {
+-                        let input = PlatformInput::Scroll(ScrollEvent {
+-                            position: state.mouse_location.unwrap(),
+-                            delta: ScrollDelta::Lines(discrete),
+-                            modifiers: state.modifiers,
+-                            touch_phase: TouchPhase::Moved,
+-                            source: ScrollSource::Pointer,
+-                        });
+-                        drop(state);
+-                        window.handle_input(input);
+-                    }
++                let continuous = state.continuous_scroll_delta.take();
++                let discrete = state.discrete_scroll_delta.take();
++                let moved_at = state.fingers_moved_at.take();
++                let fingers_lifted = mem::take(&mut state.fingers_lifted);
++                if fingers_lifted {
++                    state.finger_clock = None;
++                }
++                drop(state);
++                if let Some(continuous) = continuous {
++                    let event = ScrollEvent {
++                        delta: ScrollDelta::Pixels(continuous),
++                        moved_at,
++                        ..ScrollEvent::default()
++                    };
++                    send_scroll(&client, event);
++                } else if let Some(discrete) = discrete {
++                    let event = ScrollEvent {
++                        delta: ScrollDelta::Lines(discrete),
++                        wheel_notches: Some(discrete.map(|lines| lines / SCROLL_LINES)),
++                        ..ScrollEvent::default()
++                    };
++                    send_scroll(&client, event);
++                }
++                if fingers_lifted {
++                    let event = ScrollEvent {
++                        delta: ScrollDelta::Pixels(Point::default()),
++                        touch_phase: TouchPhase::Ended,
++                        moved_at,
++                        ..ScrollEvent::default()
++                    };
++                    send_scroll(&client, event);
+                 }
+             }
+             _ => {}
+@@ -2887,6 +2921,44 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+     }
+ }
+ 
++/// sends `event` to the window under the pointer, from where the pointer is.
++fn send_scroll(client: &Rc<RefCell<WaylandClientState>>, event: ScrollEvent) {
++    let state = client.borrow();
++    let (Some(window), Some(position)) = (state.mouse_focused_window.clone(), state.mouse_location)
++    else {
++        return;
++    };
++    let input = PlatformInput::Scroll(ScrollEvent {
++        position,
++        modifiers: state.modifiers,
++        ..event
++    });
++    drop(state);
++    window.handle_input(input);
++}
++
++impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()>
++    for WaylandClientStatePtr
++{
++    fn event(
++        this: &mut Self,
++        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
++        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let zwp_pointer_gesture_hold_v1::Event::Begin { .. } = event {
++            let event = ScrollEvent {
++                delta: ScrollDelta::Pixels(Point::default()),
++                touch_phase: TouchPhase::Started,
++                ..ScrollEvent::default()
++            };
++            send_scroll(&this.get_client(), event);
++        }
++    }
++}
++
+ impl Dispatch<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, ()> for WaylandClientStatePtr {
+     fn event(
+         _this: &mut Self,
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index e21f019..336afe4 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -2590,6 +2590,8 @@ fn make_scroll_wheel_event(
+         modifiers,
+         touch_phase: TouchPhase::default(),
+         source: gpui::ScrollSource::Pointer,
++        wheel_notches: Some(delta.map(|lines| lines / SCROLL_LINES)),
++        ..gpui::ScrollEvent::default()
+     }
+ }
+ 
+diff --git a/crates/gpui_macos/src/events.rs b/crates/gpui_macos/src/events.rs
+index 89ae111..8705187 100644
+--- a/crates/gpui_macos/src/events.rs
++++ b/crates/gpui_macos/src/events.rs
+@@ -293,6 +293,7 @@ pub(crate) unsafe fn platform_input_from_native(
+                     touch_phase: phase,
+                     modifiers: read_modifiers(native_event),
+                     source: ScrollSource::Pointer,
++                    ..ScrollEvent::default()
+                 })
+             }),
+             NSEventType::LeftMouseDragged
+diff --git a/crates/gpui_web/src/events.rs b/crates/gpui_web/src/events.rs
+index 96fb383..74b134d 100644
+--- a/crates/gpui_web/src/events.rs
++++ b/crates/gpui_web/src/events.rs
+@@ -669,6 +669,7 @@ impl WebWindowInner {
+                 modifiers,
+                 touch_phase: TouchPhase::Moved,
+                 source: ScrollSource::Pointer,
++                ..ScrollEvent::default()
+             }));
+         })
+     }
+diff --git a/crates/gpui_windows/src/direct_manipulation.rs b/crates/gpui_windows/src/direct_manipulation.rs
+index 4ad4cc7..9771227 100644
+--- a/crates/gpui_windows/src/direct_manipulation.rs
++++ b/crates/gpui_windows/src/direct_manipulation.rs
+@@ -176,6 +176,7 @@ impl DirectManipulationEventHandler {
+                         modifiers,
+                         touch_phase: TouchPhase::Ended,
+                         source: ScrollSource::Pointer,
++                        ..ScrollEvent::default()
+                     }));
+             }
+             GestureKind::Pinch => {
+@@ -331,6 +332,7 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
+                         modifiers,
+                         touch_phase,
+                         source: ScrollSource::Pointer,
++                        ..ScrollEvent::default()
+                     }));
+             }
+             GestureKind::Pinch => {
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index 59233de..4a4563a 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -737,8 +737,12 @@ impl WindowsWindowInner {
+                 .get(),
+         };
+ 
+-        let wheel_distance =
+-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
++        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
++        let wheel_distance = wheel_notches * wheel_scroll_amount as f32;
++        let along_axis = |value: f32| match modifiers.shift {
++            true => Point { x: value, y: 0.0 },
++            false => Point { x: 0.0, y: value },
++        };
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+@@ -746,19 +750,12 @@ impl WindowsWindowInner {
+         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+         let input = PlatformInput::Scroll(ScrollEvent {
+             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
+-            delta: ScrollDelta::Lines(match modifiers.shift {
+-                true => Point {
+-                    x: wheel_distance,
+-                    y: 0.0,
+-                },
+-                false => Point {
+-                    y: wheel_distance,
+-                    x: 0.0,
+-                },
+-            }),
++            delta: ScrollDelta::Lines(along_axis(wheel_distance)),
+             modifiers,
+             touch_phase: TouchPhase::Moved,
+             source: ScrollSource::Pointer,
++            wheel_notches: Some(along_axis(wheel_notches)),
++            ..ScrollEvent::default()
+         });
+         let handled = !func(input).propagate;
+         self.state.callbacks.input.set(Some(func));
+@@ -782,8 +779,8 @@ impl WindowsWindowInner {
+             .wheel_scroll_chars
+             .get();
+ 
+-        let wheel_distance =
+-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
++        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
++        let wheel_distance = wheel_notches * wheel_scroll_chars as f32;
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+@@ -798,6 +795,11 @@ impl WindowsWindowInner {
+             modifiers: current_modifiers(),
+             touch_phase: TouchPhase::Moved,
+             source: ScrollSource::Pointer,
++            wheel_notches: Some(Point {
++                x: wheel_notches,
++                y: 0.0,
++            }),
++            ..ScrollEvent::default()
+         });
+         let handled = !func(event).propagate;
+         self.state.callbacks.input.set(Some(func));
+diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
+index 0adc7d0..38612f6 100644
+--- a/crates/gpui_windows/src/platform.rs
++++ b/crates/gpui_windows/src/platform.rs
+@@ -530,6 +530,7 @@ impl PlatformGestures for WindowsGestures {
+                 decay_per_ms: 0.997,
+             },
+             long_press_secondary_click: true,
++            wheel_glides: true,
+             ..GestureTuning::default()
+         }
+     }

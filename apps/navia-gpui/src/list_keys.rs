@@ -21,6 +21,7 @@ impl Shell {
         match list {
             ListId::Songs => (self.route == Route::Songs).then(|| Arc::new(self.order.clone())),
             ListId::Cached => (self.route == Route::CachedSongs).then(|| Arc::new(self.cached_view.keys())),
+            ListId::Downloads => (self.route == Route::Downloads).then(|| Arc::new(self.downloads_view.keys())),
             ListId::Queue => self.menu_state(window).queue_shown.then(|| self.queue_view_list().0),
             ListId::Page(ix) => (self.route != Route::Songs).then(|| self.page.lists.get(ix).cloned()).flatten(),
         }
@@ -36,6 +37,7 @@ impl Shell {
         let list = match self.route {
             Route::Songs => ListId::Songs,
             Route::CachedSongs => ListId::Cached,
+            Route::Downloads => ListId::Downloads,
             _ => ListId::Page(self.block_lists().flat_map(|(_, blocks)| blocks).find_map(|b| if let Block::Table { list, .. } = b { Some(*list) } else { None })?),
         };
         self.shown_list(list, window).filter(|songs| !songs.is_empty()).map(|songs| (list, songs))
@@ -93,6 +95,7 @@ impl Shell {
             ListId::Page(ix) => self.play_page_list(ix, row, false, cx),
             ListId::Queue => self.jump_in_queue(row, cx),
             ListId::Cached => self.play_cached(row, cx),
+            ListId::Downloads => self.play_download_at(row, cx),
         }
     }
 
@@ -118,7 +121,7 @@ impl Shell {
 
     fn selection_changed(&mut self, list: ListId, cx: &mut Context<Self>) {
         // cached rows are page blocks, which keep their look until the page rebuilds.
-        if list == ListId::Cached {
+        if matches!(list, ListId::Cached | ListId::Downloads) {
             self.invalidate_page();
         }
         cx.notify();
@@ -130,6 +133,7 @@ impl Shell {
             ListId::Songs => self.reveal_song_row(row, window),
             ListId::Queue => self.queue_list.scroll_to_reveal_item(self.queue_item_ix(row)),
             ListId::Cached => self.reveal_block(&self.page.state.clone(), crate::view_cached::cached_row_block(row), window),
+            ListId::Downloads => self.reveal_block(&self.page.state.clone(), self.downloads_view.song_block + row, window),
             ListId::Page(ix) => {
                 let holds = |b: &Block| match b {
                     Block::Table { list, pos, .. } => *list == ix && *pos == row,

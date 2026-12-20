@@ -1,0 +1,45 @@
+--- a/crates/gpui_windows/src/vsync.rs
++++ b/crates/gpui_windows/src/vsync.rs
+@@ -28,13 +28,41 @@
+     f: Box<dyn Fn() -> bool>,
+ }
+ 
++/// `DCompositionWaitForCompositorClock` (Windows 11): waits for the compositor's next tick.
++type WaitForCompositorClock = unsafe extern "system" fn(count: u32, handles: *const isize, timeout_ms: u32) -> u32;
++
++/// the compositor clock where Windows has it: it ticks every refresh, where `DwmFlush` returns only
++/// when the desktop presents, which is irregular while only this window draws (video ran at 2-4
++/// refreshes a frame). `GPUI_VSYNC=dwmflush` keeps `DwmFlush`.
++fn compositor_clock() -> Option<WaitForCompositorClock> {
++    use windows::{Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW}, core::{s, w}};
++    if std::env::var("GPUI_VSYNC").is_ok_and(|v| v == "dwmflush") {
++        return None;
++    }
++    unsafe {
++        let dcomp = LoadLibraryW(w!("dcomp.dll")).ok()?;
++        let wait = GetProcAddress(dcomp, s!("DCompositionWaitForCompositorClock"))?;
++        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitForCompositorClock>(wait))
++    }
++}
++
+ impl VSyncProvider {
+     pub(crate) fn new() -> Self {
+         let interval = get_dwm_interval()
+             .context("Failed to get DWM interval")
+             .log_err()
+             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
+-        let f = Box::new(|| unsafe { DwmFlush().is_ok() });
++        // a tick never waits longer than a few refreshes, so a stopped clock falls back to the sleep below
++        let timeout = (interval.as_millis() as u32).saturating_mul(4).max(50);
++        let f: Box<dyn Fn() -> bool> = match compositor_clock() {
++            Some(wait) => Box::new(move || {
++                const WAIT_TIMEOUT: u32 = 0x102;
++                const WAIT_FAILED: u32 = 0xFFFF_FFFF;
++                let result = unsafe { wait(0, std::ptr::null(), timeout) };
++                result != WAIT_TIMEOUT && result != WAIT_FAILED
++            }),
++            None => Box::new(|| unsafe { DwmFlush().is_ok() }),
++        };
+         Self { interval, f }
+     }
+ 

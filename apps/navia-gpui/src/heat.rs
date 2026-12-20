@@ -1,6 +1,7 @@
 //! the album table's Heat column: Deezer's `rank` as five thin bars against the
 //! table's own range, the hottest song full and tinted, with a light passing across it while hovered or playing.
 
+use crate::ui::Tipped;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -13,59 +14,23 @@ use crate::theme::Theme;
 use crate::theme::motion;
 use crate::theme::size::{POPULARITY_BAR_GAP, POPULARITY_BAR_H, POPULARITY_BAR_W};
 
-pub const BARS: usize = 5;
-/// Deezer's `rank` tops out near a million.
-const RANK_MAX: f64 = 1_000_000.0;
-/// the table's least popular song keeps a bar, so it doesn't read as unknown.
-const FLOOR: f64 = 0.15;
+pub use navia_core::album_heat::BARS;
+use navia_core::album_heat::HeatLevel;
 
-/// the ranks of a table's songs (song index to rank): its lowest and highest, and each song's place (ties share one).
-#[derive(Clone, Default)]
-pub struct HeatScale {
-    ranks: HashMap<u32, u64>,
-    low: u64,
-    top: u64,
-}
+/// the ranks of a table's songs, by song index.
+pub type HeatScale = navia_core::album_heat::HeatScale<u32>;
 
-impl HeatScale {
-    pub fn new(ranks: HashMap<u32, u64>) -> Self {
-        let low = ranks.values().copied().min().unwrap_or(0);
-        let top = ranks.values().copied().max().unwrap_or(0);
-        Self { ranks, low, top }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ranks.is_empty()
-    }
-
-    /// bars lit for a song. all five are kept for the table's most popular songs, so a full meter always means the hottest.
-    pub fn lit(&self, song: u32) -> Option<usize> {
-        let rank = *self.ranks.get(&song)?;
-        if rank >= self.top {
-            return Some(BARS);
-        }
-        // Deezer's ranks bunch near the top on a popular album, so the table's own range is stretched over the meter.
-        let share = if self.top > self.low { FLOOR + (1.0 - FLOOR) * ((rank - self.low) as f64 / (self.top - self.low) as f64) } else { 1.0 };
-        Some(((share * BARS as f64).ceil() as usize).clamp(1, BARS - 1))
-    }
-
-    /// "#2 of 10 on this album · Very popular on Deezer".
-    pub fn tip(&self, song: u32) -> Option<String> {
-        let rank = *self.ranks.get(&song)?;
-        let place = 1 + self.ranks.values().filter(|r| **r > rank).count();
-        Some(trf("#{place} of {count} on this album · {level}", &[("place", &place.to_string()), ("count", &self.ranks.len().to_string()), ("level", level(rank))]))
-    }
-}
-
-/// how popular a song is on Deezer as a whole, in five steps.
-fn level(rank: u64) -> &'static str {
-    match (rank as f64 / RANK_MAX * BARS as f64).ceil() as usize {
-        5.. => tr("Very popular on Deezer"),
-        4 => tr("Popular on Deezer"),
-        3 => tr("Fairly popular on Deezer"),
-        2 => tr("Less popular on Deezer"),
-        _ => tr("Little known on Deezer"),
-    }
+/// "#2 of 10 on this album · Very popular on Deezer".
+pub fn tip(scale: &HeatScale, song: u32) -> Option<String> {
+    let (place, count, level) = scale.place(&song)?;
+    let level = match level {
+        HeatLevel::VeryPopular => tr("Very popular on Deezer"),
+        HeatLevel::Popular => tr("Popular on Deezer"),
+        HeatLevel::FairlyPopular => tr("Fairly popular on Deezer"),
+        HeatLevel::LessPopular => tr("Less popular on Deezer"),
+        HeatLevel::LittleKnown => tr("Little known on Deezer"),
+    };
+    Some(trf("#{place} of {count} on this album · {level}", &[("place", &place.to_string()), ("count", &count.to_string()), ("level", level)]))
 }
 
 /// how the sweep stands `elapsed` seconds after it started: each bar's light (0 to 1), and how long until it next changes.
@@ -156,7 +121,7 @@ impl Shell {
     pub fn heat_cell(&mut self, pos: usize, song: u32, now: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let heat = &mut self.page_heat;
-        let (Some(lit), Some(tip)) = (heat.scale.lit(song), heat.scale.tip(song)) else { return div().into_any_element() };
+        let (Some(lit), Some(tip)) = (heat.scale.lit(&song), tip(&heat.scale, song)) else { return div().into_any_element() };
         let hot = lit == BARS;
         let sweeping = hot && !motion::reduced() && self.window_shown && (now || heat.hovered == Some(pos));
         let mut light = [0.0; BARS];
@@ -173,7 +138,7 @@ impl Shell {
             .id(("heat", pos))
             .flex()
             .items_center()
-            .tooltip(crate::ui::tip(&t, tip))
+            .tip(&t, tip)
             .child(meter(&t, Meter { lit, hot: hot.then_some(foot), now, light }))
             .into_any_element()
     }
@@ -203,14 +168,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_top_songs_fill_the_meter() {
+    fn the_tip_names_the_place_in_the_table() {
         let scale = HeatScale::new(HashMap::from([(1, 960_000), (2, 960_000), (3, 950_000), (4, 750_000)]));
-        assert_eq!((scale.lit(1), scale.lit(2)), (Some(BARS), Some(BARS)), "ties share the top");
-        assert_eq!(scale.lit(3), Some(BARS - 1), "close to the top still stops at four");
-        assert_eq!(scale.lit(4), Some(1), "the album's least popular keeps a bar");
-        assert_eq!(scale.lit(9), None, "no match, no meter");
-        assert!(scale.tip(3).unwrap().starts_with("#3 of 4 on this album"));
-        assert!(scale.tip(1).unwrap().starts_with("#1 of 4"));
+        assert!(tip(&scale, 3).unwrap().starts_with("#3 of 4 on this album"));
+        assert!(tip(&scale, 1).unwrap().starts_with("#1 of 4"));
+        assert_eq!(tip(&scale, 9), None);
     }
 
     #[test]

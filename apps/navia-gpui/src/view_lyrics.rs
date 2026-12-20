@@ -3,13 +3,14 @@
 
 use crate::i18n::tr;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Bounds, Context, FontWeight, Pixels, RenderImage, SharedString, div, px, relative};
+use gpui::{AnyElement, App, Bounds, Context, ElementId, Entity, Pixels, Point, RenderImage, ScrollPlace, SharedString, Window, div, point, px, relative};
 
 use crate::lyrics::{BLUR_LEVELS, LineSprite, LyricJob, LyricJobLine, LyricKey, LyricLayout, last_word, letter_boxes, row_fills, wave_letters};
 use crate::shell::{Layout, Shell};
@@ -38,6 +39,34 @@ pub struct LyricSet {
     /// in device pixels, from the top of the first line.
     pub tops: Vec<f32>,
     pub total: f32,
+}
+
+/// the synced lyrics draw their own scrolling, so this lets GPUI's wheel and trackpad motion move them.
+struct LyricScroll {
+    shell: Entity<Shell>,
+    scale: f32,
+}
+
+impl ScrollPlace for LyricScroll {
+    fn id(&self) -> ElementId {
+        ElementId::View(self.shell.entity_id())
+    }
+
+    fn position(&self, cx: &App) -> Option<Point<Pixels>> {
+        let shell = self.shell.read(cx);
+        shell.lyrics_user_scrolled.then(|| point(px(0.0), px(shell.lyrics_view.scroll / self.scale)))
+    }
+
+    fn reach(&self, cx: &App) -> Range<Point<Pixels>> {
+        Point::default()..point(px(0.0), px(self.shell.read(cx).lyrics_max_scroll / self.scale))
+    }
+
+    fn scroll_to(&self, position: Point<Pixels>, _: &mut Window, cx: &mut App) {
+        self.shell.update(cx, |shell, cx| {
+            shell.lyrics_view.scroll = f32::from(position.y) * self.scale;
+            cx.notify();
+        });
+    }
 }
 
 #[derive(Default)]
@@ -90,8 +119,8 @@ fn duet_glow<'a>(cache: &'a mut Option<DuetGlow>, garbage: &mut Vec<Arc<RenderIm
             line,
             backing,
             rgb,
-            word: sprite.glow.as_ref().map(|g| crate::lyrics::tinted(&g.halo, 1.0, rgb)),
-            letters: sprite.letters.as_ref().map(|l| l.halos.each_ref().map(|h| crate::lyrics::tinted(h, 1.0, rgb))),
+            word: sprite.glow.as_ref().map(|g| crate::lyrics::tinted(&g.halo, rgb)),
+            letters: sprite.letters.as_ref().map(|l| l.halos.each_ref().map(|h| crate::lyrics::tinted(h, rgb))),
         });
     }
     cache.as_ref().expect("just set")
@@ -562,9 +591,12 @@ impl Shell {
         let room_above = |i: usize| {
             (if i > active { backing_h } else { 0.0 }) + under.iter().filter(|&&(u, _)| u < i).map(|&(_, h)| h).sum::<f32>() - folds.iter().filter(|&&(f, _)| f < i).map(|&(_, h)| h).sum::<f32>()
         };
-        let rooms: Vec<f32> = (0..set.tops.len()).map(room_above).collect();
+        // one more than the lines, for who wrote them.
+        let rooms: Vec<f32> = (0..=set.tops.len()).map(room_above).collect();
         let target = (set.tops.get(active).copied().unwrap_or(0.0) * draw_scale + pad_top - align + room_above(active)).max(0.0);
-        let max_scroll = ((set.total * draw_scale + room_above(set.tops.len()) + view_device * if large { 0.70 } else { 0.62 }) - view_device).max(0.0);
+        // room for the last line to reach the lead.
+        let room_below = (f32::from(width) * scale * if large { 0.70 } else { 0.62 }).max(view_device - lead);
+        let max_scroll = (pad_top + set.total * draw_scale + room_above(set.tops.len()) + room_below - view_device).max(0.0);
         let target = target.min(max_scroll);
         self.lyrics_max_scroll = max_scroll;
         let geometry = (view_device, draw_scale);
@@ -589,9 +621,9 @@ impl Shell {
             self.lyrics_view.moving = None;
         } else {
             let shifted = |i: usize| rooms[i] - self.lyrics_view.rooms.get(i).copied().unwrap_or(rooms[i]);
-            let rooms_changed = (0..n).any(|i| shifted(i).abs() > 0.01);
+            let rooms_changed = (0..=n).any(|i| shifted(i).abs() > 0.01);
             if rooms_changed || self.lyrics_view.moving.as_ref().map_or((self.lyrics_view.scroll - target).abs() > 0.5, |m| m.to != target) {
-                let from = (0..n).map(|i| self.lyrics_view.moving.as_ref().map_or(self.lyrics_view.scroll, |m| m.line(i, now).0) + shifted(i)).collect();
+                let from = (0..=n).map(|i| self.lyrics_view.moving.as_ref().map_or(self.lyrics_view.scroll, |m| m.line(i, now).0) + shifted(i)).collect();
                 self.lyrics_view.moving = Some(LyricMove { at: now, from, to: target, active, plain: !effects });
             }
         }
@@ -672,31 +704,30 @@ impl Shell {
         if playing && co_fills.iter().any(|(_, c)| c.sweep.min(c.backing_sweep) < 1.0) {
             animating = true;
         }
+        // where a line's top is now, and whether it's still moving.
+        let place = |view: &LyricsState, i: usize, top: f32| {
+            let (line_scroll, moving) = view.moving.as_ref().map_or((scroll, false), |m| m.line(i, now));
+            (top * draw_scale + pad_top - line_scroll + room_above(i), moving)
+        };
+        let near = |top: f32, height: f32| top + height >= -400.0 && top <= view_device + 400.0;
+        let clear = peek * LYRIC_TOP_CLEAR;
+        let mask = move |y: f32| ((y - clear) / (peek - clear).max(1.0)).clamp(0.0, 1.0);
+        let bottom_fade = |middle: f32| ((1.0 - middle / view_device.max(1.0)) / 0.12).clamp(0.0, 1.0);
         let mut lines = Vec::new();
         let mut still_moving = false;
         for i in 0..n {
-            let line_scroll = match &self.lyrics_view.moving {
-                Some(m) => {
-                    let (s, moving) = m.line(i, now);
-                    (s, moving)
-                }
-                None => (scroll, false),
-            };
-            let top_device = set.tops[i] * draw_scale + pad_top - line_scroll.0 + room_above(i);
+            let (top_device, moving) = place(&self.lyrics_view, i, set.tops[i]);
             let height_device = set.layout.heights[i] * draw_scale;
             let (dim_opacity, dim_blur, dimming) = self.lyrics_view.dims[i].at(now);
-            if top_device + height_device < -400.0 || top_device > view_device + 400.0 {
+            if !near(top_device, height_device) {
                 continue;
             }
-            still_moving |= line_scroll.1;
+            still_moving |= moving;
             animating |= dimming;
             let co = co_fills.iter().find(|(c, _)| *c == i).map(|(_, c)| c);
             let blur_level = blur_level_of(dim_blur);
             // GPUI has no masks: a line in the top fade is drawn in bands at the fade's value, the bottom goes by the line's middle.
-            let center = (top_device + height_device / 2.0) / view_device.max(1.0);
-            let clear = peek * LYRIC_TOP_CLEAR;
-            let mask = move |y: f32| ((y - clear) / (peek - clear).max(1.0)).clamp(0.0, 1.0);
-            let bottom_edge = ((1.0 - center) / 0.12).clamp(0.0, 1.0);
+            let bottom_edge = bottom_fade(top_device + height_device / 2.0);
             let banded = i != active && top_device < peek;
             let edge = if banded { bottom_edge } else { mask(top_device + height_device / 2.0).min(bottom_edge) };
             if edge <= 0.01 || (banded && mask(top_device + height_device) <= 0.01) {
@@ -782,7 +813,7 @@ impl Shell {
                             let top = if alone { px(0.0) } else { height };
                             let from_start = |d: gpui::Div| if rtl { d.right(px(0.0)) } else { d.left(px(0.0)) };
                             let text_at = |alpha: f32| {
-                                let d = from_start(div().absolute()).top(px(0.0)).w(px(wrap)).text_size(size).line_height(relative(1.3)).font_weight(FontWeight::BOLD).whitespace_nowrap().text_color(t.t_on_art()).opacity(alpha * sharp * edge);
+                                let d = from_start(div().absolute()).top(px(0.0)).w(px(wrap)).text_size(size).line_height(relative(1.3)).font_weight(LYRIC_WEIGHT).whitespace_nowrap().text_color(t.t_on_art()).opacity(alpha * sharp * edge);
                                 if right { d.text_right() } else { d }
                             };
                             let mut part = div()
@@ -859,7 +890,7 @@ impl Shell {
                     .inset_0()
                     .text_size(px(set.key.font_px() / scale * draw_scale))
                     .line_height(relative(LYRIC_LINE_HEIGHT))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(LYRIC_WEIGHT)
                     .text_color(t.t_on_art())
                     .opacity(opacity * edge)
                     .child(text);
@@ -882,16 +913,23 @@ impl Shell {
                 let images = levels.into_iter().map(|(level, alpha)| sprite_image(second.levels[level].clone(), -pad, -pad, w, h, alpha * LYRIC_SECOND_INK * edge * fade));
                 line = line.child(div().absolute().left(to_logical(second.x)).top(px(top_in / scale)).w(px(wrap)).h(h).children(images));
             }
+            let down = if banded { band_offset(down) } else { down };
             if down != 0.0 {
                 line = line.paint_offset(gpui::point(px(0.0), px(down / scale)));
             }
             lines.push(line.into_any_element());
         }
-        // who wrote the words, a line gap after the last line.
-        if let Some(credit) = self.lyrics_credit(f32::from(to_logical(set.key.font_px()))) {
-            let end_scroll = self.lyrics_view.moving.as_ref().map_or((scroll, false), |m| m.line(n.saturating_sub(1), now)).0;
-            let top = px((set.total * draw_scale + pad_top - end_scroll) / scale);
-            lines.push(div().absolute().left(t.s(pad_x)).top(top).w(px(wrap)).child(credit).into_any_element());
+        // who wrote the words, a line gap after the last line, moving as one more line.
+        let credit_font = f32::from(to_logical(set.key.font_px()));
+        let credit_h = credit_font * LYRICS_CREDIT_SCALE * LYRICS_CREDIT_LINE * scale;
+        let (top_device, moving) = place(&self.lyrics_view, n, set.total);
+        if near(top_device, credit_h)
+            && let Some(credit) = self.lyrics_credit(credit_font)
+        {
+            still_moving |= moving;
+            let middle = top_device + credit_h / 2.0;
+            let credit = div().absolute().left(t.s(pad_x)).top(px(top_device.floor() / scale)).w(px(wrap)).opacity(mask(middle).min(bottom_fade(middle))).child(credit);
+            lines.push(credit.paint_offset(gpui::point(px(0.0), px(top_device.fract() / scale))).into_any_element());
         }
         if still_moving {
             animating = true;
@@ -910,8 +948,8 @@ impl Shell {
         if !l.text.is_empty() || l.backing.is_some() {
             return None;
         }
-        let (start, next) = (l.start_ms as f32, self.lyrics.get(i + 1)?.start_ms as f32);
-        (next - start >= LYRIC_GAP_MIN * 1000.0).then(|| (start, (next - motion::LYRIC_MOVE_LEAD * 1000.0).max(start + 1.0)))
+        let pair = [crate::lyrics::timing(l), crate::lyrics::timing(self.lyrics.get(i + 1)?)];
+        navia_core::lyrics::pause_span(&pair, 0, &crate::lyrics::pace()).map(|(a, b)| (a as f32, b as f32))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -933,7 +971,7 @@ impl Shell {
             return None;
         }
         let reduced = motion::reduced();
-        let ease_out = |x: f32| 1.0 - (1.0 - x).powi(3);
+        let ease_out = motion::ease_out_cubic;
         // reduce motion: no swell or bounce, the pop is a plain fade
         let (scale, alpha) = if reduced { (1.0, 1.0 - pop) } else { ((1.0 + LYRIC_GAP_SWELL_GROW * ease_out(swell)) * (1.0 - pop.powi(3)), 1.0) };
         let song_secs = secs(position_ms);
@@ -974,13 +1012,13 @@ impl Shell {
         let names = self.lyrics_by.clone()?;
         let t = self.theme;
         let label = tr("Written By:");
-        let bold = gpui::HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let bold = gpui::HighlightStyle { font_weight: Some(LYRIC_WEIGHT), ..Default::default() };
         let text = gpui::StyledText::new(format!("{label} {names}")).with_highlights([(0..label.len(), bold)]);
         Some(
             div()
                 .w_full()
                 .text_size(px(font * LYRICS_CREDIT_SCALE))
-                .line_height(relative(1.35))
+                .line_height(relative(LYRICS_CREDIT_LINE))
                 .text_color(t.t_on_art())
                 .opacity(LYRICS_CREDIT_OPACITY)
                 .child(text),
@@ -1005,12 +1043,21 @@ impl Shell {
                     .top(-bleed)
                     .bottom(-bleed)
                     .overflow_hidden()
-                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
-                        let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
-                        this.lyrics_user_scrolled = true;
-                        this.lyrics_view.scroll -= dy * window.scale_factor();
-                        cx.notify();
-                    }))
+                    .on_scroll({
+                        let shell = cx.entity();
+                        move |event: &gpui::ScrollEvent, window, cx| {
+                            let delta = point(px(0.0), event.delta.pixel_delta(gpui::WHEEL_LINE).y);
+                            // fingers that only rest on a trackpad, or leave it, don't take the lyrics from the song.
+                            if delta.y == px(0.0) {
+                                return;
+                            }
+                            shell.update(cx, |this, cx| {
+                                this.lyrics_user_scrolled = true;
+                                cx.notify();
+                            });
+                            window.scroll_place(LyricScroll { shell: shell.clone(), scale: window.scale_factor() }, delta, event, cx);
+                        }
+                    })
                     .child(div().absolute().left(bleed).right(bleed).top(bleed).bottom(bleed).child(body)),
             )
             .into_any_element()
@@ -1023,10 +1070,10 @@ impl Shell {
         let layer = self.shown_lyric_layer();
         for line in &self.lyrics {
             let ink = |alpha: f32| gpui::Hsla::from(t.t_on_art()).opacity(alpha);
-            let mut row = div().flex().flex_col().child(div().text_size(t.text(font_tokens)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.35)).text_color(ink(LYRIC_PLAIN)).when(line.rtl, |d| d.text_right()).child(line.text.clone()));
+            let mut row = div().flex().flex_col().child(div().text_size(t.text(font_tokens)).font_weight(LYRIC_PLAIN_WEIGHT).line_height(relative(1.35)).text_color(ink(LYRIC_PLAIN)).when(line.rtl, |d| d.text_right()).child(line.text.clone()));
             if let Some(second) = line.second(layer.as_ref()) {
                 row = row.child(
-                    div().pt(t.s(LYRIC_SECOND_GAP)).text_size(t.text(font_tokens * LYRIC_SECOND_SCALE)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.35)).text_color(ink(LYRIC_PLAIN * LYRIC_SECOND_INK)).when(line.rtl, |d| d.text_right()).child(second.clone()),
+                    div().pt(t.s(LYRIC_SECOND_GAP)).text_size(t.text(font_tokens * LYRIC_SECOND_SCALE)).font_weight(LYRIC_SECOND_WEIGHT).line_height(relative(1.35)).text_color(ink(LYRIC_PLAIN * LYRIC_SECOND_INK)).when(line.rtl, |d| d.text_right()).child(second.clone()),
                 );
             }
             column = column.child(row);
@@ -1060,7 +1107,7 @@ impl Shell {
             .p(t.s(32.0))
             .text_center()
             .child(icon(&t, "quotes-regular", 26.0, t.t3()))
-            .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(tr("Lyrics aren't available")))
+            .child(div().text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).text_color(t.t1()).child(tr("Lyrics aren't available")))
             .child(div().text_color(t.t2()).child(tr("The server has no synced lines for this song.")))
             .into_any_element()
     }
@@ -1294,6 +1341,15 @@ fn gap_device(key: &LyricKey) -> f32 {
 const LYRIC_SWEEP_STEP_PX: f32 = 2.0;
 /// GPUI has no masks, so the top fade is drawn in bands this many device pixels tall.
 const LYRIC_PEEK_BAND_PX: f32 = 1.0;
+/// how near the half pixel a banded line may be painted, in device pixels.
+const LYRIC_BAND_CLEAR: f32 = 1.0 / 32.0;
+
+/// a banded line's paint offset in device pixels, kept off the half pixel: there the edge two bands share runs through a
+/// row's pixel centers, and both would draw that row.
+fn band_offset(down: f32) -> f32 {
+    let into = down.rem_euclid(1.0);
+    if (into - 0.5).abs() < LYRIC_BAND_CLEAR { down - into + 0.5 - LYRIC_BAND_CLEAR } else { down }
+}
 
 /// the sprite box at (`at`, `at`) with `image` drawn `x`..`x + w` across it, shown only in `clip` (sprite box
 /// coordinates, on whole device pixels). painted from the box's own origin rather than laid out per stretch, so
@@ -1355,10 +1411,7 @@ fn gap_bounce(bar: usize, secs: f32, reduced: bool) -> f32 {
 /// full height and lit by `swell`, sized by `scale` from the row's left and grown in by `vis`; fractional throughout.
 #[allow(clippy::too_many_arguments)]
 fn gap_bars(font: f32, row_h: f32, secs: f32, fill: f32, swell: f32, scale: f32, vis: f32, reduced: bool) -> [GapBar; LYRIC_GAP_BARS] {
-    let smooth = |x: f32| {
-        let x = x.clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
-    };
+    let smooth = motion::smoothstep;
     let (width, gap) = (font * LYRIC_GAP_WIDTH * scale, font * LYRIC_GAP_BAR_GAP * scale);
     let (low, high) = (font * LYRIC_GAP_BAR_MIN * scale, font * LYRIC_GAP_HEIGHT * scale);
     std::array::from_fn(|index| {
@@ -1475,6 +1528,17 @@ mod tests {
         assert!(state.set.is_none() && state.garbage.is_empty());
         assert!(state.needs_request(&key()));
         assert_ne!(state.generation, generation, "a debounced request from before is dropped");
+    }
+
+    #[test]
+    fn a_banded_line_never_rests_on_the_half_pixel() {
+        for step in -4000..4000 {
+            let down = step as f32 / 1000.0;
+            let at = super::band_offset(down);
+            assert!((at - down).abs() <= 2.0 * super::LYRIC_BAND_CLEAR, "{down} moved to {at}");
+            assert!((at.rem_euclid(1.0) - 0.5).abs() >= super::LYRIC_BAND_CLEAR * 0.99, "{down} painted at {at}");
+        }
+        assert_eq!((super::band_offset(0.0), super::band_offset(0.25)), (0.0, 0.25));
     }
 
     /// a fade's stretches side by side cover each device pixel once, at any scale and wherever the line sits.

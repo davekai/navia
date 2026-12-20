@@ -31,10 +31,7 @@ pub fn clamp01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
 
-pub fn smooth(x: f32) -> f32 {
-    let x = clamp01(x);
-    x * x * (3.0 - 2.0 * x)
-}
+pub use crate::theme::motion::smoothstep as smooth;
 
 pub fn ease_out(x: f32) -> f32 {
     1.0 - (1.0 - clamp01(x)).powi(4)
@@ -131,10 +128,7 @@ pub fn hue(slide: Slide, accent: Srgb) -> f32 {
     }
 }
 
-fn contrast(a: Srgb, b: Srgb) -> f32 {
-    let (la, lb) = (a.luminance(), b.luminance());
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
+use crate::color::contrast;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inks {

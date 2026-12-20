@@ -4,8 +4,9 @@
 //! by playlist id. Own playlists and other people's public ones reorder separately but share
 //! one saved list.
 
+use crate::ui::Tipped;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div, point, px};
+use gpui::{AnyElement, Context, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div, point, px};
 
 use crate::i18n::{tr, trf};
 use crate::ui::FullTextTip;
@@ -188,7 +189,7 @@ impl Shell {
         wrap.id(key.clone())
             .child(crate::ui::hover_track(key.clone()))
             .children(crate::ui::art_overlay(&t, key, t.s(SIDEBAR_COVER_R), if pause { "pause-fill" } else { "play-fill" }, SIDEBAR_COVER_GLYPH))
-            .tooltip(crate::ui::tip(&t, label))
+            .tip(&t, label)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -414,7 +415,7 @@ impl Shell {
                 .px(t.s(SIDEBAR_ITEM_PAD_X))
                 .rounded(t.s(R_MD))
                 .bg(gpui::rgb(crate::theme::PANEL_2))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(EMPHASIS_WEIGHT)
                 .shadow(vec![crate::ui::shadow_ghost(&t)])
                 .child(cover)
                 .child(div().truncate().child(name))

@@ -360,6 +360,7 @@ impl Shell {
             window_decorations: Some(gpui::WindowDecorations::Client),
             icon: crate::desktop::window_icon(),
             session_name: (kind == MiniKind::Window).then(|| crate::desktop::MINI_PLAYER.to_string()),
+            inactive_frame_interval: None,
             ..Default::default()
         };
         match kind {

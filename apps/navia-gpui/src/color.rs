@@ -19,6 +19,10 @@ impl Srgb {
         }
     }
 
+    pub fn rgba(self, a: f32) -> gpui::Rgba {
+        gpui::Rgba { r: self.r, g: self.g, b: self.b, a }
+    }
+
     /// Straight-alpha mix, like `color-mix(in srgb, self t, other)`.
     pub fn mix(self, other: Srgb, t: f32) -> Srgb {
         Srgb {
@@ -173,53 +177,46 @@ pub fn warmed(h: f32) -> f32 {
     if (FLOW_MUDDY.0..=FLOW_MUDDY.1).contains(&d) { ROUNDUP_WARM_HUE } else { d }
 }
 
+/// a color from OKLCH lightness, chroma and hue in degrees.
+pub fn oklch(l: f32, c: f32, h: f32) -> Srgb {
+    from_oklch(Oklch { l, c, h })
+}
+
+/// `a` moved `t` of the way to `b`.
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// the WCAG contrast ratio of two colors.
+pub fn contrast(a: Srgb, b: Srgb) -> f32 {
+    let (x, y) = (a.luminance(), b.luminance());
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 pub fn oklab(c: Srgb) -> [f32; 3] {
     let o = to_oklch(c);
     let h = o.h.to_radians();
     [o.l, o.c * h.cos(), o.c * h.sin()]
 }
 
-pub fn picture_clusters(px: &[[f32; 3]]) -> Vec<([f32; 3], f32)> {
-    use crate::theme::size::ROUNDUP_COLOR_K as K;
-    if px.len() < K {
-        return Vec::new();
+/// a picture's main colors in OKLab with their shares, largest first, read at the Roundup's size. none for a missing or
+/// placeholder picture.
+pub fn picture_clusters(library: &dyn crate::model::Library, key: &str) -> Option<Vec<([f32; 3], f32)>> {
+    use crate::theme::size::{ROUNDUP_COLOR_K, ROUNDUP_COLOR_SIDE as SIDE};
+    let image = crate::art::library_pixels(library, key, SIDE)?;
+    if library.artwork_is_placeholder(key) {
+        return None;
     }
-    let mut sorted = px.to_vec();
-    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    let mut centers: Vec<[f32; 3]> = (0..K).map(|i| sorted[(2 * i + 1) * sorted.len() / (2 * K)]).collect();
-    let d2 = |p: &[f32; 3], c: &[f32; 3]| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
-    let mut members = vec![0usize; px.len()];
-    for _ in 0..12 {
-        for (i, p) in px.iter().enumerate() {
-            members[i] = (0..K).min_by(|&a, &b| d2(p, &centers[a]).total_cmp(&d2(p, &centers[b]))).unwrap_or(0);
-        }
-        let mut sums = vec![[0f32; 3]; K];
-        let mut counts = vec![0usize; K];
-        for (i, &m) in members.iter().enumerate() {
-            for k in 0..3 {
-                sums[m][k] += px[i][k];
-            }
-            counts[m] += 1;
-        }
-        for c in 0..K {
-            if counts[c] > 0 {
-                centers[c] = sums[c].map(|v| v / counts[c] as f32);
-            }
-        }
-    }
-    let mut counts = vec![0usize; K];
-    for &m in &members {
-        counts[m] += 1;
-    }
-    let mut out: Vec<([f32; 3], f32)> = (0..K).map(|c| (centers[c], counts[c] as f32 / px.len() as f32)).collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1));
-    out
+    let px: Vec<[f32; 3]> = image::imageops::resize(&image, SIDE, SIDE, image::imageops::FilterType::Triangle)
+        .pixels()
+        .map(|p| oklab(Srgb { r: f32::from(p[0]) / 255.0, g: f32::from(p[1]) / 255.0, b: f32::from(p[2]) / 255.0 }))
+        .collect();
+    Some(navia_core::artwork::picture_clusters(&px, ROUNDUP_COLOR_K))
 }
 
-pub fn vivid(px: &[[f32; 3]]) -> Option<Srgb> {
+pub fn vivid(clusters: &[([f32; 3], f32)]) -> Option<Srgb> {
     use crate::theme::size::{VIVID_BOOST, VIVID_BOTTOM_L, VIVID_CHROMA};
-    let score = |(p, share): &([f32; 3], f32)| p[1].hypot(p[2]) * share.sqrt();
-    let (p, _) = picture_clusters(px).into_iter().max_by(|a, b| score(a).total_cmp(&score(b)))?;
+    let p = clusters[navia_core::artwork::vivid_cluster(clusters)?].0;
     let (c, h) = (p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0));
     Some(fit_oklch(p[0].clamp(VIVID_BOTTOM_L.0, VIVID_BOTTOM_L.1), (c * VIVID_BOOST).clamp(VIVID_CHROMA.0, VIVID_CHROMA.1), h))
 }

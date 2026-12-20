@@ -3,6 +3,7 @@
 use crate::i18n::{tr, trf};
 use crate::pages::{AlbumScope, Block, CardItem, PageMetrics, Route};
 use crate::shell::{Layout, Shell};
+use crate::theme::size::ARTIST_PREFETCH_HOME;
 
 impl Shell {
     pub fn build_home(&mut self, layout: &Layout) -> Vec<Block> {
@@ -14,9 +15,12 @@ impl Shell {
         let albums = self.albums.clone();
         let mut recent: Vec<u32> = (0..albums.len() as u32).collect();
         recent.sort_by_key(|i| std::cmp::Reverse(albums[*i as usize].added));
-        let recent: Vec<CardItem> = recent.into_iter().take(16).map(|index| CardItem::Album { index, by_artist: false, released: false }).collect();
-        let top: Vec<CardItem> = taste.albums.iter().take(16).map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect();
+        let recent: Vec<CardItem> = recent.into_iter().take(navia_core::library::home::HOME_SHELF_ALBUMS).map(|index| CardItem::Album { index, by_artist: false, released: false }).collect();
+        let top: Vec<CardItem> = taste.albums.iter().take(navia_core::library::home::HOME_SHELF_ALBUMS).map(|index| CardItem::Album { index: *index, by_artist: false, released: false }).collect();
         let artist_cards = |list: &[u32]| list.iter().map(|i| CardItem::Artist(*i)).collect::<Vec<_>>();
+        // the artists Home leads to most, kept ready so their pages open whole.
+        self.home_prefetch = Some(taste.stations.iter().map(|(seed, _)| *seed).chain(taste.world_of).take(ARTIST_PREFETCH_HOME)
+            .filter_map(|seed| artists.get(seed as usize).map(|a| a.id.clone())).collect());
         let mut sections = Vec::new();
         let stations: Vec<CardItem> = taste.stations.iter().map(|(seed, list)| CardItem::ArtistStation { seed: *seed, neighbors: std::rc::Rc::new(list.clone()) }).collect();
         let mut radio = self.shelf_block(tr("Artist Radio"), None, stations, false, 0);

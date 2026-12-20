@@ -6,9 +6,11 @@ use gpui::prelude::*;
 use crate::ui::{FullTextTip, LinkCursor};
 use gpui::{AnyElement, Context, Hsla, MouseButton, SharedString, div, px};
 
-use crate::model::Song;
+use crate::model::{Album, Song};
 use crate::pages::Route;
 use crate::shell::Shell;
+use crate::i18n::tr;
+use crate::view_menu::{MenuRow, Submenu};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkTarget {
@@ -21,6 +23,40 @@ pub enum LinkTarget {
     Liked,
     Songs,
     PublicPlaylist(SharedString),
+}
+
+/// a run of text, a link when it has a target.
+pub type LinkPiece = (SharedString, Option<LinkTarget>);
+
+pub fn plain_piece(text: impl Into<SharedString>) -> Vec<LinkPiece> {
+    let text = text.into();
+    if text.is_empty() { Vec::new() } else { vec![(text, None)] }
+}
+
+/// how many names a line like "With A, B, C and more" shows.
+pub const NAMES_SHOWN: usize = 3;
+
+/// the first `NAMES_SHOWN` of `all`, joined by ", ", set into the translated sentence's `{names}`: `few`, or `many`
+/// when some are left out. empty when `all` is.
+pub fn names_pieces<T>(all: &[T], few: &str, many: &str, piece: impl Fn(&T) -> LinkPiece) -> Vec<LinkPiece> {
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let sentence = if all.len() > NAMES_SHOWN { many } else { few };
+    let (before, after) = sentence.split_once("{names}").unwrap_or(("", ""));
+    let mut pieces = plain_piece(before.to_string());
+    for (k, name) in all.iter().take(NAMES_SHOWN).enumerate() {
+        if k > 0 {
+            pieces.push((SharedString::from(", "), None));
+        }
+        pieces.push(piece(name));
+    }
+    pieces.extend(plain_piece(after.to_string()));
+    pieces
+}
+
+pub fn pieces_text(pieces: &[LinkPiece]) -> SharedString {
+    pieces.iter().map(|(text, _)| text.as_ref()).collect::<String>().into()
 }
 
 impl From<&navia_core::queue_order::SourceLink> for LinkTarget {
@@ -89,36 +125,80 @@ impl Shell {
 
     /// comma-separated; each a link when the library knows them.
     pub fn artist_links(&mut self, key: (&'static str, usize), song: &Song, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
+        let pieces = self.song_artist_pieces(song);
+        self.link_list(key, pieces, color, 1, cx)
+    }
+
+    /// an album's artists: one is a link over the whole credit, several each their own.
+    pub fn album_artist_links(&mut self, key: (&'static str, usize), album: &Album, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
+        let pieces = self.album_artist_pieces(album);
+        self.link_list(key, pieces, color, 1, cx)
+    }
+
+    pub fn album_artist_pieces(&self, album: &Album) -> Vec<LinkPiece> {
+        if album.credits.is_empty() {
+            return match album.artist_id.as_ref().filter(|id| self.artist_ids.contains_key(*id)) {
+                Some(id) if !album.artist.is_empty() => vec![(album.artist.clone(), Some(LinkTarget::Artist(id.clone())))],
+                _ => self.credit_pieces(&album.artist),
+            };
+        }
+        let pieces = pieces_in(&album.artist, &album.credits, |id| self.artist_ids.contains_key(id));
+        if pieces.iter().any(|(_, target)| target.is_some()) { pieces } else { self.credit_pieces(&album.artist) }
+    }
+
+    pub fn song_artist_pieces(&self, song: &Song) -> Vec<LinkPiece> {
         let names: Vec<SharedString> = if song.artists.len() > 1 { song.artists.clone() } else { vec![song.artist.clone()] };
         let mut pieces = Vec::new();
         for (k, name) in names.into_iter().enumerate() {
             if k > 0 {
                 pieces.push((SharedString::from(", "), None));
             }
-            let target = self.artist_named(&name).map(|a| LinkTarget::Artist(a.id.clone()));
+            let target = self.artist_of(song.artist_ids.get(k), &name).map(|a| LinkTarget::Artist(a.id.clone()));
             pieces.push((name, target));
         }
-        self.link_list(key, pieces, color, cx)
+        pieces
     }
 
-    /// A credit line like "A, B & C", with each known artist as its own link and the separators
-    /// as plain text. A credit the library knows as one artist is one link.
-    pub fn artist_name_links(&mut self, key: (&'static str, usize), credit: &SharedString, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(a) = self.artist_named(credit) {
-            let target = Some(LinkTarget::Artist(a.id.clone()));
-            return self.link_list(key, vec![(credit.clone(), target)], color, cx);
+    /// an upcoming album's artist, the library's own it was found for.
+    pub fn upcoming_artist_pieces(&self, album: &crate::model::Upcoming) -> Vec<LinkPiece> {
+        match self.artist_of(Some(&album.artist_id), &album.artist) {
+            Some(artist) => vec![(album.artist.clone(), Some(LinkTarget::Artist(artist.id.clone())))],
+            None => self.credit_pieces(&album.artist),
         }
-        let pieces = split_credit(credit)
+    }
+
+    /// a credit known by its text alone: the library's artist of that name, else each name in it.
+    pub fn credit_pieces(&self, credit: &SharedString) -> Vec<LinkPiece> {
+        if let Some(a) = self.artist_named(credit) {
+            return vec![(credit.clone(), Some(LinkTarget::Artist(a.id.clone())))];
+        }
+        split_credit(credit)
             .into_iter()
             .map(|(piece, is_name)| {
                 let target = is_name.then(|| self.artist_named(&SharedString::from(piece.clone())).map(|a| LinkTarget::Artist(a.id.clone()))).flatten();
                 (SharedString::from(piece), target)
             })
-            .collect();
-        self.link_list(key, pieces, color, cx)
+            .collect()
     }
 
-    fn link_list(&mut self, key: (&'static str, usize), pieces: Vec<(SharedString, Option<LinkTarget>)>, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
+    /// groups joined by " • " on one line, like "Song • A, B", with only the linked pieces reacting.
+    pub fn joined_links(&mut self, key: (&'static str, usize), groups: Vec<Vec<LinkPiece>>, color: Hsla, cx: &mut Context<Self>) -> AnyElement {
+        let mut pieces = Vec::new();
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            if !pieces.is_empty() {
+                pieces.push((SharedString::from(" • "), None));
+            }
+            pieces.extend(group);
+        }
+        self.link_list(key, pieces, color, 1, cx)
+    }
+
+    /// running text over up to `lines` lines, cut with an ellipsis, with only the linked pieces reacting.
+    pub fn wrapped_links(&mut self, key: (&'static str, usize), pieces: Vec<LinkPiece>, color: Hsla, lines: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.link_list(key, pieces, color, lines, cx)
+    }
+
+    fn link_list(&mut self, key: (&'static str, usize), pieces: Vec<LinkPiece>, color: Hsla, lines: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let id = list_key(key);
         let mut text = String::new();
@@ -145,7 +225,7 @@ impl Shell {
         div()
             .id(id.clone())
             .min_w(px(0.0))
-            .truncate()
+            .map(|d| if lines > 1 { d.line_clamp(lines).text_ellipsis() } else { d.truncate() })
             .text_color(color)
             .py(pad)
             .my(-pad)
@@ -209,26 +289,51 @@ fn list_key(key: (&'static str, usize)) -> gpui::ElementId {
     gpui::ElementId::Name(format!("{}-list-{}", key.0, key.1).into())
 }
 
-/// in order.
+/// a credit's names (true) and the separators between them (false), in order, by the core's rule.
 pub fn split_credit(credit: &str) -> Vec<(String, bool)> {
-    const SEPARATORS: [&str; 6] = [", ", " & ", " feat. ", " ft. ", " featuring ", " x "];
-    let mut out = Vec::new();
-    let mut rest = credit;
-    loop {
-        let next = SEPARATORS.iter().filter_map(|sep| rest.find(sep).map(|i| (i, *sep))).min_by_key(|(i, _)| *i);
-        match next {
-            Some((i, sep)) if i > 0 => {
-                out.push((rest[..i].to_string(), true));
-                out.push((sep.to_string(), false));
-                rest = &rest[i + sep.len()..];
-            }
-            _ => {
-                if !rest.is_empty() {
-                    out.push((rest.to_string(), true));
-                }
-                return out;
-            }
+    navia_core::lanyard::matching::credit_pieces(credit).into_iter().map(|(piece, name)| (piece.to_string(), name)).collect()
+}
+
+/// `text` with each credited artist found in it, in order and whatever its upper and lower case, linked by id when `known`.
+fn pieces_in(text: &SharedString, credits: &[(SharedString, SharedString)], known: impl Fn(&SharedString) -> bool) -> Vec<LinkPiece> {
+    // ascii lowercasing keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    let (mut pieces, mut at) = (Vec::new(), 0);
+    for (name, id) in credits.iter().filter(|(name, id)| !name.is_empty() && known(id)) {
+        let Some(start) = lower[at..].find(&name.to_ascii_lowercase()).map(|i| at + i) else { continue };
+        if at < start {
+            pieces.push((SharedString::from(text[at..start].to_string()), None));
         }
+        at = start + name.len();
+        pieces.push((SharedString::from(text[start..at].to_string()), Some(LinkTarget::Artist(id.clone()))));
+    }
+    if at < text.len() {
+        pieces.push((SharedString::from(text[at..].to_string()), None));
+    }
+    pieces
+}
+
+impl Shell {
+    /// the library artists a credit's pieces link to, each once, in order.
+    pub fn linked_artists(&self, pieces: &[LinkPiece]) -> Vec<(SharedString, SharedString)> {
+        let mut seen = std::collections::HashSet::new();
+        pieces
+            .iter()
+            .filter_map(|(name, target)| match target {
+                Some(LinkTarget::Artist(id)) if seen.insert(id.clone()) => Some((self.artist_of(Some(id), name).map_or_else(|| name.clone(), |a| a.name.clone()), id.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// "Go to Artist": straight there for one artist, a submenu for several.
+    pub fn go_to_artist_row(&self, credited: Vec<(SharedString, SharedString)>, fallback: Option<SharedString>) -> Option<MenuRow> {
+        if credited.len() > 1 {
+            let items = credited.into_iter().map(|(name, id)| MenuRow::plain(name, move |this, cx| this.navigate(Route::Artist(id.clone()), cx))).collect();
+            return Some(MenuRow::submenu(tr("Go to Artist"), "microphone-stage-regular", Submenu { lead: Vec::new(), items, find: None, empty: None }));
+        }
+        let id = credited.into_iter().next().map(|(_, id)| id).or(fallback)?;
+        Some(MenuRow::item(tr("Go to Artist"), "microphone-stage-regular", move |this, cx| this.navigate(Route::Artist(id.clone()), cx)))
     }
 }
 
@@ -240,5 +345,26 @@ mod tests {
         let names: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0.as_str()).collect();
         assert_eq!(names, ["A$AP Rocky", "Imogen Heap", "Clams Casino"]);
         assert_eq!(super::split_credit("Sade"), vec![("Sade".to_string(), true)]);
+        let names: Vec<String> = super::split_credit("Dr. Dre Feat. Snoop Dogg • Kurupt").into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        assert_eq!(names, ["Dr. Dre", "Snoop Dogg", "Kurupt"]);
+    }
+
+    #[test]
+    fn a_credit_links_by_id_however_its_names_are_written() {
+        let credit = |name: &str, id: &str| (gpui::SharedString::from(name.to_string()), gpui::SharedString::from(id.to_string()));
+        let pieces = super::pieces_in(&"TOTO & Tyler, The Creator • Nobody".into(), &[credit("Toto", "1"), credit("Tyler, The Creator", "2"), credit("Nobody", "3")], |id| id.as_ref() != "3");
+        let linked: Vec<(&str, bool)> = pieces.iter().map(|(text, target)| (text.as_ref(), target.is_some())).collect();
+        assert_eq!(linked, [("TOTO", true), (" & ", false), ("Tyler, The Creator", true), (" • Nobody", false)]);
+    }
+
+    #[test]
+    fn names_sit_inside_the_translated_sentence() {
+        let link = |n: &&str| (gpui::SharedString::from(n.to_string()), Some(super::LinkTarget::Artist(n.to_string().into())));
+        let pieces = super::names_pieces(&["A", "B", "C", "D"], "Mit {names}", "Mit {names} und mehr", link);
+        assert_eq!(super::pieces_text(&pieces).as_ref(), "Mit A, B, C und mehr");
+        let linked: Vec<&str> = pieces.iter().filter(|p| p.1.is_some()).map(|p| p.0.as_ref()).collect();
+        assert_eq!(linked, ["A", "B", "C"]);
+        assert_eq!(super::pieces_text(&super::names_pieces(&["A"], "{names}", "{names} and more", link)).as_ref(), "A");
+        assert!(super::names_pieces(&[] as &[&str], "Mit {names}", "Mit {names} und mehr", link).is_empty());
     }
 }

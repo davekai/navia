@@ -181,7 +181,7 @@ impl Shell {
         }
         let details = navia_core::client::PlaylistDetails { name: None, comment: (!after.description.is_empty()).then_some(after.description), public: after.public.then_some(true) };
         if details != navia_core::client::PlaylistDetails::default() {
-            lib.update_playlist_details(id.to_string(), details);
+            lib.update_playlist_details(id.to_string(), details, false);
         }
         if let Some(pick) = after.cover {
             self.upload_cover_pick(id, name, pick, true);
@@ -239,7 +239,7 @@ impl Shell {
         self.close_new_playlist(cx);
         self.finish_new_playlist(&id, &name);
         if let Some(library) = self.library.clone() {
-            self.playlists = library.playlists();
+            self.set_playlists(library.playlists());
             self.refresh_sidebar_order();
             self.load_catalog(&library);
         }

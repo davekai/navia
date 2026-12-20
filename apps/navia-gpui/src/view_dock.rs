@@ -1,5 +1,6 @@
 //! The right dock: baked background and artwork, Featured Artists, and transport controls.
 
+use crate::ui::Tipped;
 use crate::ui::FullTextTip;
 use crate::i18n::{tr, trf};
 use gpui::prelude::*;
@@ -24,6 +25,24 @@ pub enum ScrubVariant {
     Thin,
 }
 
+/// the side player's cover-first handoff for the song shown: when Artwork showed it, and whether the video has
+/// taken over.
+pub struct DockHandoff {
+    pub song: gpui::SharedString,
+    pub shown: std::time::Instant,
+    /// the shell frame that last drew the side player on it, so a song shown again later starts over.
+    pub seen: u64,
+    /// the video began to dissolve in, so Lyrics and Queue keep it and a return to Artwork shows it at once.
+    pub began: bool,
+    pub done: bool,
+    pub timer: Option<gpui::Task<()>>,
+}
+
+/// "Live" where a station's times would be.
+pub fn live_tag(t: &crate::theme::Theme, color: gpui::Hsla) -> gpui::Div {
+    div().flex_none().whitespace_nowrap().font_weight(LABEL_WEIGHT).text_size(t.text(TEXT_SM)).text_color(color).child(tr("Live"))
+}
+
 const SWITCHER_MARGIN: f32 = 8.0;
 const DOCK_HEAD_PAD: f32 = 12.0;
 const DOCK_HEAD_GAP: f32 = 4.0;
@@ -31,19 +50,22 @@ const DOCK_HEAD_GLYPH: f32 = 22.0;
 const SWITCHER_GLIDE: &str = "switcher-glide";
 
 impl Shell {
-    fn render_live_scrub(&mut self, variant: ScrubVariant, rest: gpui::Rgba, color: gpui::Hsla, cx: &mut Context<Self>) -> AnyElement {
+    /// a station's line where a song's progress would be, in `line` at `LIVE_LINE`. the bar's sits in the progress
+    /// line's slot and its "Live" tag rides the title row (`live_tag`).
+    fn render_live_scrub(&mut self, variant: ScrubVariant, line: gpui::Hsla, color: gpui::Hsla, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let sleep = self.sleep_badge("sleep-badge-live", color, cx);
-        let line = || div().h(t.s(4.0)).my(t.s(5.0)).rounded(px(2.0)).bg(rest);
-        let tag = div().font_weight(FontWeight::SEMIBOLD).text_size(t.text(TEXT_SM)).text_color(color).child(tr("Live"));
+        let line_ink = line.opacity(LIVE_LINE);
         match variant {
-            ScrubVariant::Stacked => div()
-                .w_full()
-                .child(line())
-                .child(div().flex().flex_row().justify_between().items_center().mt(t.s(4.0)).text_size(t.text(TEXT_SM)).text_color(color).child(tag).child(div().flex().flex_row().items_center().gap(t.s(10.0)).children(self.private_badge()).children(sleep)).child(div().child(clock(self.player.position as u32))))
-                .into_any_element(),
-            ScrubVariant::Inline => div().flex().flex_row().items_center().gap(t.s(12.0)).w_full().child(tag).child(line().flex_1().min_w(px(0.0)).my(px(0.0))).into_any_element(),
-            ScrubVariant::Thin => div().w_full().h(t.s(14.0)).flex().items_center().child(div().w_full().h(t.s(SCRUB_THIN)).rounded(t.s(SCRUB_THIN / 2.0)).bg(rest)).into_any_element(),
+            ScrubVariant::Stacked => {
+                let sleep = self.sleep_badge("sleep-badge-live", color, cx);
+                div()
+                    .w_full()
+                    .child(div().h(t.s(SCRUB_LINE)).my(t.s((SCRUB_SLOT - SCRUB_LINE) / 2.0)).rounded(t.s(SCRUB_LINE / 2.0)).bg(line_ink))
+                    .child(div().flex().flex_row().justify_between().items_center().mt(t.s(4.0)).text_size(t.text(TEXT_SM)).text_color(color).child(live_tag(&t, color)).child(div().flex().flex_row().items_center().gap(t.s(10.0)).children(self.private_badge()).children(sleep)).child(div().child(clock(self.player.position as u32))))
+                    .into_any_element()
+            }
+            ScrubVariant::Inline => div().w_full().h(t.s(SCRUB_SLOT)).flex().items_center().child(div().w_full().h(t.s(BAR_SCRUB_REST)).rounded(t.s(BAR_SCRUB_REST / 2.0)).bg(line_ink)).into_any_element(),
+            ScrubVariant::Thin => div().w_full().h(t.s(SCRUB_SLOT)).flex().items_center().child(div().w_full().h(t.s(SCRUB_THIN)).rounded(t.s(SCRUB_THIN / 2.0)).bg(line_ink)).into_any_element(),
         }
     }
 
@@ -60,7 +82,9 @@ impl Shell {
     pub fn render_scrubber(&mut self, variant: ScrubVariant, rest: gpui::Rgba, color: gpui::Hsla, text: gpui::Hsla, feel: crate::ui::Feel, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         if self.player.station.is_some() {
-            return self.render_live_scrub(variant, rest, text, cx);
+            // the bar's line takes its dimmer ink, as its tag does.
+            let line = if variant == ScrubVariant::Inline { text } else { color };
+            return self.render_live_scrub(variant, line, text, cx);
         }
         let (pos, dur) = match self.current_song() {
             Some(s) => (self.player.position, s.duration_s.max(1) as f32),
@@ -68,7 +92,7 @@ impl Shell {
         };
         let frac = (pos / dur).clamp(0.0, 1.0);
         let waiting = self.player.waiting_for_server && self.player.status == navia_core::audio::player::PlayerStatus::Buffering;
-        let waiting_label = move || div().flex_none().font_weight(FontWeight::MEDIUM).text_size(t.text(TEXT_SM)).child(tr("Waiting for server"));
+        let waiting_label = move || div().flex_none().font_weight(EMPHASIS_WEIGHT).text_size(t.text(TEXT_SM)).child(tr("Waiting for server"));
         let thin = variant == ScrubVariant::Thin;
         // The thumb, and the thin bar's time chip, fade in on hover and stay while dragging.
         let dragging = matches!(self.dragging, Some(Drag::Seek));
@@ -129,6 +153,7 @@ impl Shell {
         match variant {
             ScrubVariant::Thin => track.into_any_element(),
             ScrubVariant::Stacked => {
+                self.position_drawn.set(self.position_shown());
                 // Between the times: the Private mode mark and the quality badge.
                 let middle: AnyElement = if waiting {
                     waiting_label().into_any_element()
@@ -176,7 +201,7 @@ impl Shell {
         };
         let waiting = self.player.waiting_for_server && self.player.status == navia_core::audio::player::PlayerStatus::Buffering;
         let middle: Option<AnyElement> = if waiting {
-            Some(div().font_weight(FontWeight::MEDIUM).child(tr("Waiting for server")).into_any_element())
+            Some(div().font_weight(EMPHASIS_WEIGHT).child(tr("Waiting for server")).into_any_element())
         } else {
             let sleep = self.sleep_badge("sleep-badge-times", text, cx);
             let quality = self.quality_badge(true, false, text, cx);
@@ -203,7 +228,7 @@ impl Shell {
         let label = self.time_end(pos, dur);
         let ink = crate::ui::ink(id);
         let hint = if self.prefs.time_remaining { tr("Show song length") } else { tr("Show remaining time") };
-        crate::ui::pressable_in(div().id(id).relative().child(crate::ui::active_pill(&t, ink, feel)), id, feel).stop(&t).tooltip(crate::ui::tip(&t, hint)).on_click(cx.listener(|this, _, _, cx| {
+        crate::ui::pressable_in(div().id(id).relative().child(crate::ui::active_pill(&t, ink, feel)), id, feel).stop(&t).tip(&t, hint).on_click(cx.listener(|this, _, _, cx| {
             this.prefs.time_remaining = !this.prefs.time_remaining;
             this.prefs.save();
             cx.notify();
@@ -212,25 +237,20 @@ impl Shell {
 
     /// links, or plain text for a station. `sizes` are in tokens, `line` a line-height factor.
     #[allow(clippy::too_many_arguments)]
-    pub fn player_names(&mut self, song: &crate::model::Song, keys: (&'static str, &'static str), host: crate::marquee::Host, sizes: (f32, f32), line: f32, colors: (gpui::Hsla, gpui::Hsla), look: crate::marquee::Look, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    pub fn player_names(&mut self, song: &crate::model::Song, keys: (&'static str, &'static str), host: crate::marquee::Host, sizes: (f32, f32), title_weight: FontWeight, line: f32, colors: (gpui::Hsla, gpui::Hsla), look: crate::marquee::Look, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let (title_color, artist_color) = colors;
         use crate::marquee::Spec;
         let t = self.theme;
         let station = self.player.station.is_some();
         let linked = !station && look.links;
         let title_target = (linked && !song.album_id.is_empty()).then(|| crate::song_links::LinkTarget::Album(song.album_id.clone()));
-        let mut artists: Vec<(SharedString, Option<crate::song_links::LinkTarget>)> = Vec::new();
-        let names: Vec<SharedString> = if station || song.artists.len() <= 1 { vec![song.artist.clone()] } else { song.artists.clone() };
-        for (k, name) in names.into_iter().enumerate() {
-            if k > 0 {
-                artists.push((", ".into(), None));
-            }
-            let target = linked.then(|| self.artist_named(&name).map(|a| crate::song_links::LinkTarget::Artist(a.id.clone()))).flatten();
-            artists.push((name, target));
+        let mut artists = if station { crate::song_links::plain_piece(song.artist.clone()) } else { self.song_artist_pieces(song) };
+        if !linked {
+            artists.iter_mut().for_each(|(_, target)| *target = None);
         }
         let spec = |pieces, size: f32, weight, color| Spec { pieces, color, size: t.text(size), weight, line_height: t.text(size) * line };
-        let title = self.marquee(keys.0, host, spec(vec![(song.title.clone(), title_target)], sizes.0, FontWeight::MEDIUM, title_color), look, cx);
-        let artists = self.marquee(keys.1, host, spec(artists, sizes.1, FontWeight::NORMAL, artist_color), look, cx);
+        let title = self.marquee(keys.0, host, spec(vec![(song.title.clone(), title_target)], sizes.0, title_weight, title_color), look, cx);
+        let artists = self.marquee(keys.1, host, spec(artists, sizes.1, BODY_WEIGHT, artist_color), look, cx);
         if station || self.recommended_at(self.player.queue_pos).is_none() {
             return (title, artists);
         }
@@ -244,7 +264,7 @@ impl Shell {
     }
 
     /// a leaving song's title and artists, plain, for the moment it fades out over the new one's.
-    pub fn leaving_names(&self, song: &crate::model::Song, sizes: (f32, f32), line: f32, colors: (gpui::Hsla, gpui::Hsla), opacity: f32) -> AnyElement {
+    pub fn leaving_names(&self, song: &crate::model::Song, sizes: (f32, f32), title_weight: FontWeight, line: f32, colors: (gpui::Hsla, gpui::Hsla), opacity: f32) -> AnyElement {
         let t = self.theme;
         let line_of = |text: SharedString, size: f32, weight, color| div().min_w(px(0.0)).truncate().text_size(t.text(size)).line_height(t.text(size) * line).font_weight(weight).text_color(color).child(text);
         div()
@@ -254,8 +274,8 @@ impl Shell {
             .flex_col()
             .justify_center()
             .opacity(opacity)
-            .child(line_of(song.title.clone(), sizes.0, FontWeight::MEDIUM, colors.0))
-            .child(line_of(song.artist.clone(), sizes.1, FontWeight::NORMAL, colors.1))
+            .child(line_of(song.title.clone(), sizes.0, title_weight, colors.0))
+            .child(line_of(song.artist.clone(), sizes.1, BODY_WEIGHT, colors.1))
             .into_any_element()
     }
 
@@ -263,13 +283,13 @@ impl Shell {
         let volume = self.volume_percent();
         // four steps, so the waves follow the level; the button cross-fades between them
         if self.prefs.muted || volume == 0.0 {
-            "speaker-slash-regular"
+            "speaker-slash-fill"
         } else if volume < 100.0 / 3.0 {
-            "speaker-none-regular"
+            "speaker-none-fill"
         } else if volume < 200.0 / 3.0 {
-            "speaker-low-regular"
+            "speaker-low-fill"
         } else {
-            "speaker-high-regular"
+            "speaker-high-fill"
         }
     }
 
@@ -312,7 +332,7 @@ impl Shell {
         let receiver_tip = self.active_airplay().map(|o| SharedString::from(crate::i18n::trf("Volume on {device}", &[("device", o.name.as_str())])));
         div()
                     .id("volume")
-                    .when_some(receiver_tip, |d, tip| d.tooltip(crate::ui::tip(&t, tip)))
+                    .when_some(receiver_tip, |d, tip| d.tip(&t, tip))
                     .relative()
                     .flex_1()
                     .h(t.s(SCRUB_SLOT))
@@ -322,10 +342,15 @@ impl Shell {
                         this.dragging = Some(Drag::Volume);
                         this.set_volume_at(event.position.x, cx);
                     }))
-                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
-                        let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
-                        if dy != 0.0 {
-                            this.change_volume(if dy > 0.0 { crate::shell::VOLUME_STEP } else { -crate::shell::VOLUME_STEP }, cx);
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(gpui::WHEEL_LINE).y);
+                        let steps = match event.wheel_notches {
+                            Some(notches) => this.volume_wheel.turn(notches.y),
+                            None if dy != 0.0 => dy.signum(),
+                            None => 0.0,
+                        };
+                        if steps != 0.0 {
+                            this.change_volume(steps * crate::shell::VOLUME_STEP, cx);
                         }
                     }))
                     .child(crate::ui::hover_track("volume"))
@@ -347,6 +372,8 @@ impl Shell {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModeButton {
     Shuffle,
+    /// `Shuffle` in the queue's Next from heading, live during a station since it orders the waiting list.
+    ShuffleList,
     Repeat,
     /// Shuffles Next in Queue once. Disabled with fewer than two songs.
     ShuffleQueue,
@@ -361,8 +388,6 @@ impl Shell {
     pub fn render_transport(&mut self, icon_color: gpui::Hsla, feel: crate::ui::Feel, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let playing = self.player.playing;
-        let transport_button = |id: &'static str, label: &'static str, name: &'static str, size: f32, enabled: bool| crate::ui::transport_button(&t, id, if enabled { tr(label) } else { tr(crate::ui::STATION_NO_SKIP) }, name, size, icon_color, enabled, feel);
-        let station = self.player.station.is_some();
         div()
             .flex()
             .flex_row()
@@ -370,26 +395,39 @@ impl Shell {
             .justify_between()
             .mt(t.s(PLAYER_TRANSPORT_GAP))
             .mx(t.s(-8.0))
-            .child(self.render_mode_button(ModeButton::Shuffle, "shuffle", 24.0, icon_color, feel, cx))
-            .child(transport_button("prev", "Previous", "rewind-fill", 32.0, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.previous(cx)))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)))))
+            .child(self.render_mode_button(ModeButton::Shuffle, "shuffle", 24.0, None, icon_color, feel, cx))
+            .child(self.skip_button("prev", false, DOCK_SKIP, icon_color, feel, cx))
             .child(
                 crate::ui::play_button(&t, "play", playing, 44.0, icon_color, feel).stop(&t).on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_play(cx);
                 })),
             )
-            .child(transport_button("next", "Next", "fast-forward-fill", 32.0, !station).when(!station, |d| d.stop(&t).on_click(cx.listener(|this, _, _, cx| this.next(cx)))).when(station, |d| crate::ui::locked(d).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)))))
-            .child(self.render_mode_button(ModeButton::Repeat, "repeat", 24.0, icon_color, feel, cx))
+            .child(self.skip_button("next", true, DOCK_SKIP, icon_color, feel, cx))
+            .child(self.render_mode_button(ModeButton::Repeat, "repeat", 24.0, None, icon_color, feel, cx))
             .into_any_element()
     }
 
-    pub fn render_mode_button(&mut self, which: ModeButton, id: &'static str, glyph: f32, color: gpui::Hsla, feel: crate::ui::Feel, cx: &mut Context<Self>) -> AnyElement {
+    /// the Previous or Next button. during a station it stays dimmed and says why when clicked.
+    pub fn skip_button(&mut self, id: &'static str, forward: bool, size: f32, color: gpui::Hsla, feel: crate::ui::Feel, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        let station = self.player.station.is_some();
+        let (label, glyph) = if forward { (tr("Next"), "fast-forward-fill") } else { (tr("Previous"), "rewind-fill") };
+        let button = crate::ui::transport_button(&t, id, if station { tr(crate::ui::STATION_NO_SKIP) } else { label }, glyph, size, color, !station, feel);
+        if station {
+            return crate::ui::locked(button).on_click(cx.listener(|this, _, _, cx| this.show_toast(tr(crate::ui::STATION_NO_SKIP), cx)));
+        }
+        button.stop(&t).on_click(cx.listener(move |this, _, _, cx| if forward { this.next(cx) } else { this.previous(cx) }))
+    }
+
+    /// `box_size`: the button's square when it differs from the glyph plus margin (the bottom bar).
+    pub fn render_mode_button(&mut self, which: ModeButton, id: &'static str, glyph: f32, box_size: Option<f32>, color: gpui::Hsla, feel: crate::ui::Feel, cx: &mut Context<Self>) -> AnyElement {
         use navia_core::audio::player::Repeat;
         let t = self.theme;
         let station = self.player.station.is_some();
         let mode = self.shuffle_mode();
-        let smart = which == ModeButton::Shuffle && mode == crate::queue_bridge::ShuffleMode::Smart;
+        let smart = matches!(which, ModeButton::Shuffle | ModeButton::ShuffleList) && mode == crate::queue_bridge::ShuffleMode::Smart;
         let (on, one, name) = match which {
-            ModeButton::Shuffle => (self.player.shuffle, false, "shuffle-bold"),
+            ModeButton::Shuffle | ModeButton::ShuffleList => (self.player.shuffle, false, "shuffle-bold"),
             ModeButton::Repeat => (self.player.repeat != Repeat::Off, self.player.repeat == Repeat::One, "repeat-bold"),
             ModeButton::ShuffleQueue => (false, false, "shuffle-bold"),
             ModeButton::ClearQueue | ModeButton::ClearList => (false, false, "broom-bold"),
@@ -403,7 +441,7 @@ impl Shell {
         };
         let label: SharedString = match which {
             _ if station && modes => tr(crate::ui::STATION_NO_MODES).into(),
-            ModeButton::Shuffle => mode.label().into(),
+            ModeButton::Shuffle | ModeButton::ShuffleList => mode.label().into(),
             ModeButton::Repeat => tr(match self.player.repeat {
                 Repeat::Off => "Repeat",
                 Repeat::All => "Repeat all",
@@ -418,7 +456,7 @@ impl Shell {
                 None => tr("Clear Up Next").into(),
             },
         };
-        let box_size = glyph + 12.0;
+        let box_size = box_size.unwrap_or(glyph + 12.0);
         let (shown, ticker) = crate::ui::toggle_ease(id, on || lit);
         let tint = crate::ui::mix_hsla(color, t.accent_soft_hsla(), shown);
         let ink = crate::ui::ink(id);
@@ -426,7 +464,7 @@ impl Shell {
         div()
             .id(id)
             .child(ticker)
-            .tooltip(crate::ui::tip(&t, label))
+            .tip(&t, label)
             .relative()
             .flex_none()
             .size(t.s(box_size))
@@ -441,7 +479,7 @@ impl Shell {
                     .paint_scale(ink.press_scale_in(feel))
                     .stop(&t)
                     .on_click(cx.listener(move |this, _, _, cx| match which {
-                        ModeButton::Shuffle => this.cycle_shuffle(cx),
+                        ModeButton::Shuffle | ModeButton::ShuffleList => this.cycle_shuffle(cx),
                         ModeButton::Repeat => this.toggle_repeat(cx),
                         ModeButton::ShuffleQueue => this.shuffle_queued(cx),
                         ModeButton::ClearQueue => this.clear_queued(cx),
@@ -449,8 +487,8 @@ impl Shell {
                         ModeButton::RefreshAutoplay => this.autoplay_refresh(cx),
                     }))
             })
-            .when(live, |d| d.child(crate::ui::active_fill(&t, ink, feel, (box_size, box_size), glyph)))
-            .child(if which == ModeButton::Shuffle { crate::ui::shuffle_glyph(&t, name, glyph, tint, smart) } else { icon(&t, name, glyph, tint).into_any_element() })
+            .when(live, |d| d.child(crate::ui::active_fill(&t, ink, feel, glyph)))
+            .child(if matches!(which, ModeButton::Shuffle | ModeButton::ShuffleList) { crate::ui::shuffle_glyph(&t, name, glyph, tint, smart) } else { icon(&t, name, glyph, tint).into_any_element() })
             .when(shown > 0.0 && !lit, |d| d.child(div().absolute().bottom(px(0.0)).left(t.s((box_size - MODE_DOT) / 2.0)).size(t.s(MODE_DOT)).rounded_full().bg(tint.opacity(shown))))
             .when(one, |d| {
                 d.child(
@@ -468,7 +506,7 @@ impl Shell {
                         .bg(t.accent_soft_hsla())
                         .text_color(t.on_accent.hsla(1.0))
                         .text_size(t.text(MODE_BADGE_TEXT))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(GLYPH_WEIGHT)
                         .line_height(relative(1.0))
                         .child("1"),
                 )
@@ -478,7 +516,7 @@ impl Shell {
 
     pub fn render_lyric_layer_button(&mut self, round: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let layers = self.lyric_layers();
-        if self.shown_view() != DockView::Lyrics || layers.is_empty() {
+        if layers.is_empty() {
             return None;
         }
         use crate::model::LayerKind;
@@ -523,7 +561,7 @@ impl Shell {
         };
         let button = div()
             .id("lyric-layer")
-            .tooltip(crate::ui::tip(&t, label))
+            .tip(&t, label)
             .relative()
             .flex()
             .flex_none()
@@ -532,10 +570,10 @@ impl Shell {
             .w(t.s(w))
             .h(t.s(h))
             .rounded_full()
+            .when(round, |d| d.map(|d| crate::ui::system_glass_on(d, &t, crate::ui::GlassGround::Player, crate::ui::ROUND_FULL, Vec::new())))
             .child(ticker)
             .child(crate::ui::hover_track("lyric-layer"))
             .child(div().absolute().inset_0().rounded_full().bg(t.glass_on()).opacity(lit))
-            .when(round, |d| d.map(|d| crate::ui::glass_layers(d, &t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.switcher_glass(), t.switcher_glass(), vec![crate::ui::inset_ring(t.switcher_edge())])))
             .when(!round, |d| d.opacity({ let rest = ink_state.opacity(ICON_REST); rest + (1.0 - rest) * lit }))
             .paint_scale(ink_state.press_scale())
             .child(glyph)
@@ -583,7 +621,7 @@ impl Shell {
             .flex_row()
             .p(t.s(SWITCHER_INSET))
             .rounded_full()
-            .map(|d| crate::ui::glass_layers(d, &t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.switcher_glass(), t.switcher_glass(), vec![crate::ui::inset_ring(t.switcher_edge())]));
+            .map(|d| crate::ui::system_glass_on(d, &t, crate::ui::GlassGround::Player, crate::ui::ROUND_FULL, Vec::new()));
         let lit = items.iter().position(|(view, ..)| *view == shown);
         let held = lit.is_some_and(|i| crate::ui::ink(("dock-view", i)).pressed);
         let cells = crate::ui::GlideCells { width: t.s(item_w), height: t.s(SWITCHER_CELL_H), pad: t.s(SWITCHER_INSET) };
@@ -598,7 +636,7 @@ impl Shell {
             pill = pill.child(
                 div()
                     .id(("dock-view", i))
-                    .tooltip(crate::ui::tip(&t, if disabled { tr("No lyrics for this song") } else { tr(label) }))
+                    .tip(&t, if disabled { tr("No lyrics for this song") } else { tr(label) })
                     .relative()
                     .children(drop)
                     .w(t.s(item_w))
@@ -656,7 +694,9 @@ impl Shell {
         };
 
         let head_extra = bake.as_ref().filter(|_| self.shown_view() == DockView::Artwork).map_or(0.0, |(_, b)| {
-            let top = -f32::from(self.dock_art_scroll.offset().y) * scale;
+            // fingers take the offset past its ends until the next layout.
+            let scrolled = -f32::from(self.dock_art_scroll.offset().y);
+            let top = scrolled.clamp(0.0, f32::from(self.dock_art_scroll.max_offset().y).max(0.0)) * scale;
             let peak = b.art_peaks.max_in(0.0, top, b.geometry.width as f32, top + f32::from(t.s(TOPBAR_H)) * scale);
             let under = (crate::theme::DOCK_HEAD_SHADE & 0xff) as f32 / 255.0 * (1.0 - HEAD_SHADE_HOLD);
             crate::color::head_shade_alpha(peak, t.t_on_art(), under)
@@ -682,7 +722,7 @@ impl Shell {
                 this.expanded = true;
                 cx.notify();
             }));
-        let mini = crate::ui::player_button(&t, "dock-mini", tr("Mini Player"), "picture-in-picture-regular", DOCK_HEAD_GLYPH, t.t_on_art(), t.t_on_art(), crate::ui::Feel::PLAYER)
+        let mini = crate::ui::player_button(&t, "dock-mini", tr("Mini Player"), "nv-mini-player", DOCK_HEAD_GLYPH, t.t_on_art(), t.t_on_art(), crate::ui::Feel::PLAYER)
             .relative()
             .occlude()
             .stop(&t).on_click(cx.listener(|this, _, _, cx| this.open_mini_player(cx)));
@@ -691,10 +731,10 @@ impl Shell {
             .occlude()
             .stop(&t).on_click(cx.listener(|this, _, _, cx| this.set_mode(PlayerMode::Bar, cx)));
         let left = div().relative().flex().flex_row().items_center().gap(t.s(DOCK_HEAD_GAP)).child(expand).child(mini);
-        let layer_button = self.render_lyric_layer_button(false, cx);
+        let layer_button = if self.shown_view() == DockView::Lyrics { self.render_lyric_layer_button(false, cx) } else { None };
         let layer_shown = layer_button.is_some();
         let head = if corner_buttons {
-            head.child(left.child(to_bar)).child(div().flex().flex_row().items_center().gap(t.s(DOCK_HEAD_GAP)).children(layer_button).child(self.render_window_buttons(Side::Right, true)))
+            head.child(left.child(to_bar)).child(div().h_full().flex().flex_row().items_center().gap(t.s(DOCK_HEAD_GAP)).children(layer_button).child(self.render_window_buttons(Side::Right, true)))
         } else {
             head.child(left).child(div().flex().flex_row().items_center().children(layer_button).child(to_bar))
         };
@@ -719,10 +759,23 @@ impl Shell {
         let left_tokens = if fits_centered { (dock_tokens - total) / 2.0 } else { left_group + SWITCHER_MARGIN + (room - total).max(0.0) / 2.0 };
         let head = head.child(div().absolute().top(px(0.0)).bottom(px(0.0)).left(t.s(left_tokens)).flex().items_center().child(div().occlude().child(switcher)));
 
+        if self.shown_view() != DockView::Artwork
+            && let Some(h) = self.dock_handoff.as_mut().filter(|h| h.song == song.id && h.began)
+        {
+            h.seen = self.frame;
+            h.done = true;
+        }
         let art_stack = bake.as_ref().map(|(_, b)| b.art_stack.clone());
         let mut body_of = |this: &mut Self, view: DockView| -> AnyElement {
             match view {
-                DockView::Artwork => this.render_dock_artwork(art_stack.clone(), art_logical, stack_logical, geometry.width as f32 / scale, &song, layout, cx),
+                DockView::Artwork => {
+                    let (video, reveal) = this.dock_motion(&song, layout, geometry.height as f32 / scale, cx);
+                    let pane = this.render_dock_artwork(art_stack.clone(), art_logical, stack_logical, geometry.width as f32 / scale, 1.0 - reveal, &song, layout, cx);
+                    match video {
+                        Some(video) => div().absolute().inset_0().child(video).child(pane).into_any_element(),
+                        None => pane,
+                    }
+                }
                 // under the expanded player only one of them may lay out the lyrics and queue.
                 DockView::Lyrics | DockView::Queue if this.expanded => div().into_any_element(),
                 DockView::Lyrics => this.render_lyrics_panel(false, layout.dock_width, t.s(76.0), layout, cx),
@@ -798,7 +851,7 @@ impl Shell {
             .bottom(t.panel_gap())
             .w(width)
             .cursor(gpui::CursorStyle::ResizeColumn)
-            .tooltip(crate::ui::tip(&t, tr("Drag to resize. Double-click to reset.")))
+            .tip(&t, tr("Drag to resize. Double-click to reset."))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if event.click_count >= 2 {
@@ -857,7 +910,98 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_dock_artwork(&mut self, art: Option<std::sync::Arc<gpui::RenderImage>>, art_h: gpui::Pixels, stack_h: gpui::Pixels, width: f32, song: &crate::model::Song, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    /// the album's tall motion video behind the artwork view, and how far it has taken the cover's place: the cover
+    /// shows first on every song change, then the video dissolves in over it, as on the Mac.
+    fn dock_motion(&mut self, song: &crate::model::Song, layout: &Layout, dock_h: f32, cx: &mut Context<Self>) -> (Option<AnyElement>, f32) {
+        let frame = self.frame;
+        let fresh = self.dock_handoff.as_ref().is_none_or(|h| h.song != song.id || h.seen + 1 < frame);
+        if fresh {
+            self.dock_handoff = Some(DockHandoff { song: song.id.clone(), shown: std::time::Instant::now(), seen: frame, began: false, done: false, timer: None });
+        }
+        if let Some(h) = self.dock_handoff.as_mut() {
+            h.seen = frame;
+        }
+        if self.expanded || !self.prefs.album_art || song.album_id.is_empty() {
+            return (None, 0.0);
+        }
+        let key = format!("dock:{}", song.album_id);
+        if !crate::motion_video::motion_allowed() {
+            // the video stopped: it fades out over the cover, and comes back cover first.
+            if let Some((element, done)) = self.motion_leaving(&key, true) {
+                let reveal = 1.0 - motion::cubic_bezier(motion::EASE, done);
+                self.dock_handoff_tick(false, cx);
+                return (Some(self.dock_motion_layer(element, reveal)), reveal);
+            }
+            self.dock_handoff = None;
+            return (None, 0.0);
+        }
+        let Some(video) = self.album_motion(&song.album_id, f32::from(layout.dock_width) * layout.scale, dock_h * layout.scale, true) else { return (None, 0.0) };
+        // one player per album, so it carries on across the album's songs.
+        let Some(element) = self.motion_video(&key, &video, crate::motion_video::MotionLook { fade_from: Some(MOTION_FADE_FROM), with_song: true, ..Default::default() }, cx) else { return (None, 0.0) };
+        let reveal = match (self.dock_handoff.as_ref(), self.motion_first_painted(&key, cx)) {
+            (Some(h), _) if h.done => 1.0,
+            (Some(h), Some(first)) => {
+                let start = (h.shown + motion::duration(motion::MOTION_HANDOFF_WAIT)).max(first);
+                let now = std::time::Instant::now();
+                if now < start { 0.0 } else { (now - start).as_secs_f32() / motion::MOTION_HANDOFF_FADE }
+            }
+            _ => 0.0,
+        };
+        let reveal = motion::cubic_bezier(motion::EASE, reveal.clamp(0.0, 1.0));
+        if let Some(h) = self.dock_handoff.as_mut() {
+            h.began |= reveal > 0.0;
+        }
+        self.dock_handoff_tick(reveal >= 1.0, cx);
+        (Some(self.dock_motion_layer(element, reveal)), reveal)
+    }
+
+    /// the side player's video under its shade, at `reveal`.
+    fn dock_motion_layer(&self, element: AnyElement, reveal: f32) -> AnyElement {
+        let black = Srgb::hex(0);
+        let shade_at_fade = MOTION_SHADE_TOP + (MOTION_SHADE - MOTION_SHADE_TOP) * MOTION_FADE_FROM;
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(reveal)
+            .child(element)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().w_full().flex_1().bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(black.hsla(MOTION_SHADE_TOP), 0.0), gpui::linear_color_stop(black.hsla(shade_at_fade), 1.0))))
+                    .child(div().w_full().h(relative(1.0 - MOTION_FADE_FROM)).bg(gpui::linear_gradient(180.0, gpui::linear_color_stop(black.hsla(shade_at_fade), 0.0), gpui::linear_color_stop(black.hsla(0.0), 1.0)))),
+            )
+            .into_any_element()
+    }
+
+    /// redraws through the handoff until `settled`: once when the cover's wait ends, then every frame of a dissolve.
+    fn dock_handoff_tick(&mut self, settled: bool, cx: &mut Context<Self>) {
+        let Some(h) = self.dock_handoff.as_mut() else { return };
+        if settled {
+            h.done = true;
+            h.timer = None;
+            return;
+        }
+        if h.timer.is_some() {
+            return;
+        }
+        h.timer = Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(h) = this.dock_handoff.as_mut() {
+                    h.timer = None;
+                }
+                // the dissolve is the side player's alone
+                if this.window_shown {
+                    this.slots.notify_player(cx);
+                }
+            });
+        }));
+    }
+
+    fn render_dock_artwork(&mut self, art: Option<std::sync::Arc<gpui::RenderImage>>, art_h: gpui::Pixels, stack_h: gpui::Pixels, width: f32, cover_opacity: f32, song: &crate::model::Song, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let radius = self.dock_radius();
         // the artwork cross-fades as the next song's arrives; the old one stays in the last bake until then.
@@ -887,17 +1031,9 @@ impl Shell {
             .track_scroll(&row_handle)
             .pb(t.s(4.0))
             .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                let delta = event.delta.pixel_delta(window.line_height());
-                if delta.y.abs() <= delta.x.abs() {
-                    return;
-                }
-                let offset = wheel_handle.offset();
-                let max = wheel_handle.max_offset().x;
-                let next = (offset.x + delta.y).clamp(-max, px(0.0));
-                if next != offset.x {
-                    wheel_handle.set_offset(point(next, offset.y));
+                let delta = event.delta.pixel_delta(gpui::WHEEL_LINE);
+                if delta.y.abs() > delta.x.abs() && window.scroll_place(wheel_handle.place(), point(delta.y, px(0.0)), event, cx) {
                     cx.stop_propagation();
-                    window.refresh();
                 }
             });
         let avatar_px = (f32::from(t.s(116.0)) * layout.scale).round() as u32;
@@ -913,7 +1049,7 @@ impl Shell {
                 None => div().size(t.s(116.0)).rounded_full().bg(t.on_art_placeholder()).into_any_element(),
             };
             // Photo and name together open the artist, when the library knows them.
-            let known = self.artist_named(artist).map(|a| a.id.clone());
+            let known = self.artist_of(song.artist_ids.get(i), artist).map(|a| a.id.clone());
             let group = gpui::SharedString::from(format!("featured-{i}"));
             let person = crate::ui::press_dim(div().id(("featured", i)))
                 .group(group.clone())
@@ -960,7 +1096,7 @@ impl Shell {
                     .px(t.s(32.0))
                     .mb(t.s(14.0))
                     .text_size(t.text(TEXT_SECTION))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(SECTION_WEIGHT)
                     .text_color(t.t_on_art())
                     .line_height(relative(1.2))
                     .child(tr("Featured Artists")),
@@ -973,7 +1109,7 @@ impl Shell {
         div()
             .absolute()
             .inset_0()
-            .child(div().id("dock-art-scroll").absolute().inset_0().overflow_y_scroll().track_scroll(&self.dock_art_scroll).child(stack).when(station_playing.is_none(), |d| d.child(div().mt(t.s(-8.0)).child(featured))))
+            .child(div().id("dock-art-scroll").absolute().inset_0().overflow_y_scroll().track_scroll(&self.dock_art_scroll).child(stack.opacity(cover_opacity)).when(station_playing.is_none(), |d| d.child(div().mt(t.s(-8.0)).opacity(cover_opacity).child(featured))))
             .child(self.render_scrollbar("dock-art", crate::ui_scroll::ScrollSource::Handle(self.dock_art_scroll.clone()), t.s(76.0), t.s(8.0), cx))
             .child(
                 div().absolute().left(px(0.0)).right(px(0.0)).bottom(px(0.0)).h(t.s(28.0)).bg(gpui::linear_gradient(
@@ -1007,8 +1143,8 @@ impl Shell {
         } else {
             self.song_swap("dock-song", song)
         };
-        let (title, artists) = self.player_names(song, keys, host, (TEXT_LG, TEXT_MD), 1.4, (t.t_on_art().into(), dim), swap.shown.into(), cx);
-        let leaving = swap.leaving.map(|old| self.leaving_names(&old.0, (TEXT_LG, TEXT_MD), 1.4, (t.t_on_art().into(), dim), 1.0 - swap.shown));
+        let (title, artists) = self.player_names(song, keys, host, (TEXT_LG, TEXT_MD), PLAYER_TITLE_WEIGHT, 1.4, (t.t_on_art().into(), dim), swap.shown.into(), cx);
+        let leaving = swap.leaving.map(|old| self.leaving_names(&old.0, (TEXT_LG, TEXT_MD), PLAYER_TITLE_WEIGHT, 1.4, (t.t_on_art().into(), dim), 1.0 - swap.shown));
         div()
             .flex()
             .flex_row()
@@ -1025,7 +1161,7 @@ impl Shell {
                     .line_height(relative(1.4))
                     // Right-click on the song opens the same menu as More.
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| this.open_player_menu(event.position, false, cx)))
-                    .child(crate::ui::titled(&t, div().flex().min_w(px(0.0)).overflow_hidden().text_size(t.text(TEXT_LG)).font_weight(FontWeight::MEDIUM).text_color(t.t_on_art()).child(title), song.explicit, TEXT_LG).opacity(swap.shown))
+                    .child(crate::ui::titled(&t, div().flex().min_w(px(0.0)).overflow_hidden().text_size(t.text(TEXT_LG)).font_weight(PLAYER_TITLE_WEIGHT).text_color(t.t_on_art()).child(title), song.explicit, TEXT_LG).opacity(swap.shown))
                     .child(div().flex().min_w(px(0.0)).overflow_hidden().child(artists))
                     .children(self.output_badge(false, false, dim)),
             )

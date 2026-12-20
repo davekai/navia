@@ -42,11 +42,13 @@ pub fn started_hidden() -> bool {
 }
 
 /// The program to start. An AppImage's own file rather than its temporary mount, else this binary.
-fn program() -> Option<String> {
+pub fn program() -> Option<String> {
     if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
         return Some(image.to_string_lossy().into_owned());
     }
-    std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned())
+    let path = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+    // Linux says so when an update replaced the file since the start.
+    Some(path.strip_suffix(" (deleted)").map(str::to_string).unwrap_or(path))
 }
 
 #[cfg(target_os = "linux")]

@@ -198,6 +198,7 @@ impl SqliteLibrary {
                 downloaded,
                 has_lyrics: lyrics.as_deref().map(|s| s != "[]" && !s.is_empty()).unwrap_or(false),
                 artists,
+                artist_ids: Vec::new(),
                 artist_art: Vec::new(),
                 explicit: false,
                 added: 0,
@@ -222,7 +223,7 @@ impl SqliteLibrary {
                 continue;
             }
             let is_smart = row.2.as_ref().is_some_and(|r| !r.is_empty());
-            let summary = PlaylistSummary { id: row.0.into(), name: row.1.into(), owner: SharedString::default(), readonly: is_smart, smart: is_smart, public: true, mine: std::env::var_os("NAVIA_SAMPLE_NOT_OWNER").is_none() };
+            let summary = PlaylistSummary { id: row.0.into(), name: row.1.into(), owner: SharedString::default(), readonly: is_smart, smart: is_smart, public: true, mine: std::env::var_os("NAVIA_SAMPLE_NOT_OWNER").is_none(), cover: SharedString::default() };
             if is_smart {
                 smart.push(summary);
             } else if playlists.len() < 13 {
@@ -265,6 +266,7 @@ impl SqliteLibrary {
                     name: name.into(),
                     artist: artist.into(),
                     artist_id: (!artist_id.is_empty()).then(|| artist_id.into()),
+                    credits: Vec::new(),
                     year: year.max(0) as u32,
                     song_count: song_count.max(0) as u32,
                     duration_s: duration.round().max(0.0) as u32,
@@ -340,7 +342,7 @@ impl SqliteLibrary {
         let mut stations = Vec::new();
         let mut q = c.prepare("select id,name,stream_url from radio order by name").map_err(|e| e.to_string())?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?.flatten() {
-            stations.push(RadioStation { id: row.0.into(), name: row.1.into(), url: row.2.into() });
+            stations.push(RadioStation { id: row.0.into(), name: row.1.into(), url: row.2.into(), home_page_url: None, home_host: None, cover_art: None });
         }
 
         // The now-playing pick: a song with lyrics, long enough to show them.
@@ -458,8 +460,8 @@ impl Library for SqliteLibrary {
     fn artist_albums(&self, artist_id: &str) -> Vec<u32> {
         self.catalog.artist_albums.get(artist_id).cloned().unwrap_or_default()
     }
-    fn artist_top_songs(&self, artist_id: &str) -> Vec<u32> {
-        top_songs(&self.songs, self.catalog.artist_songs.get(artist_id).map_or(&[], Vec::as_slice))
+    fn artist_top_songs(&self, artist_id: &str) -> Option<Vec<u32>> {
+        Some(top_songs(&self.songs, self.catalog.artist_songs.get(artist_id).map_or(&[], Vec::as_slice)))
     }
     fn artist_songs(&self, artist_id: &str) -> Vec<u32> {
         self.catalog.artist_songs.get(artist_id).cloned().unwrap_or_default()
@@ -536,6 +538,7 @@ impl FakeLibrary {
                 downloaded: b % 5 == 0,
                 has_lyrics: c % 2 == 0,
                 artists: vec![artist.into()],
+                artist_ids: Vec::new(),
                     artist_art: Vec::new(),
                 explicit: false,
                 added: 0,
@@ -556,7 +559,7 @@ impl Library for FakeLibrary {
         Some(0)
     }
     fn playlists(&self) -> Vec<PlaylistSummary> {
-        (0..14).map(|i| PlaylistSummary { id: format!("p{i}").into(), name: format!("Sample Mix {}", i + 1).into(), owner: SharedString::default(), readonly: false, smart: false, public: true, mine: true }).collect()
+        (0..14).map(|i| PlaylistSummary { id: format!("p{i}").into(), name: format!("Sample Mix {}", i + 1).into(), owner: SharedString::default(), readonly: false, smart: false, public: true, mine: true, cover: SharedString::default() }).collect()
     }
     fn album_artwork(&self, _album_id: &str) -> Option<Vec<u8>> {
         None
@@ -579,8 +582,8 @@ impl Library for FakeLibrary {
     fn artist_albums(&self, artist_id: &str) -> Vec<u32> {
         self.catalog.artist_albums.get(artist_id).cloned().unwrap_or_default()
     }
-    fn artist_top_songs(&self, artist_id: &str) -> Vec<u32> {
-        top_songs(&self.songs, self.catalog.artist_songs.get(artist_id).map_or(&[], Vec::as_slice))
+    fn artist_top_songs(&self, artist_id: &str) -> Option<Vec<u32>> {
+        Some(top_songs(&self.songs, self.catalog.artist_songs.get(artist_id).map_or(&[], Vec::as_slice)))
     }
     fn artist_songs(&self, artist_id: &str) -> Vec<u32> {
         self.catalog.artist_songs.get(artist_id).cloned().unwrap_or_default()

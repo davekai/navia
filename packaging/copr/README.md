@@ -2,7 +2,8 @@
 
 `navia.spec` builds Navia from the release tag's source in [COPR](https://copr.fedorainfracloud.org/coprs/davekai/navia/),
 with Fedora's own Rust, for x86_64 and aarch64. The project has network enabled in its builds, because Cargo
-downloads the crates and `vendor/gpui/fetch-gpui.sh` downloads GPUI during the build.
+downloads the crates, `vendor/gpui/fetch-gpui.sh` GPUI and `packaging/ffmpeg/build.sh` FFmpeg's source during the
+build.
 
 Users install it with:
 

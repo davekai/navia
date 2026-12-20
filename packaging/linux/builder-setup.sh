@@ -14,7 +14,7 @@ for suite in jammy jammy-updates jammy-security; do
 done > /etc/apt/sources.list
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential clang cmake curl git ca-certificates perl pkg-config \
+    build-essential clang libclang-dev nasm xz-utils cmake curl git ca-certificates perl pkg-config \
     libasound2-dev libfontconfig-dev libfreetype-dev libopus-dev \
     libwayland-dev libxkbcommon-dev \
     libvulkan1 libzstd-dev

@@ -1,10 +1,11 @@
 //! The glass sidebar. Content passing behind it, on shelf pages or in the narrow-window drawer, gets a real backdrop
 //! blur. Elsewhere it's just the fill.
 
-use crate::i18n::{tr, trf};
+use crate::ui::Tipped;
+use crate::i18n::{n_, tr, trf};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, div, px};
+use gpui::{AnyElement, Context, div, px};
 
 use crate::pages::{AlbumScope, DiscoverTab};
 use crate::shell::{Layout, Route, Shell};
@@ -56,7 +57,7 @@ impl Shell {
             .when(active, |d| d.bg(t.chrome_selected()))
             .when(!active, |d| d.hover(|s| s.bg(t.row())))
             .stop(&t).on_click(cx.listener(move |this, _, _, cx| {
-                this.navigate(route.clone(), cx);
+                this.switch_to(route.clone(), cx);
                 this.sidebar_drawer = false;
             }))
             .child(icon(&t, name, 22.0, glyph))
@@ -78,7 +79,7 @@ impl Shell {
             .pl(t.s(SIDEBAR_ITEM_PAD_X))
             .text_size(t.text(TEXT_SM))
             .text_color(t.chrome_glyph(t.t_nav_section()))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(LABEL_WEIGHT)
             .child(title)
     }
 
@@ -86,7 +87,7 @@ impl Shell {
     fn heading(&mut self, group: usize, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let t = self.chrome_theme();
         let open = !self.sidebar_folded[group];
-        let label = trf(if open { "Collapse {section}" } else { "Expand {section}" }, &[("section", title)]);
+        let label = trf(if open { n_("Collapse {section}") } else { n_("Expand {section}") }, &[("section", title)]);
         let row_group = gpui::SharedString::from(format!("sidebar-fold-{group}"));
         self.heading_line(title)
             .id(("sidebar-fold", group))
@@ -95,7 +96,7 @@ impl Shell {
             .pt(t.s(SIDEBAR_HEADING_PAD_Y))
             .rounded(t.s(R_MD))
             .hover(|s| s.bg(t.row()))
-            .tooltip(crate::ui::tip(&t, label))
+            .tip(&t, label)
             .stop(&t)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.sidebar_folded[group] = !this.sidebar_folded[group];
@@ -117,7 +118,7 @@ impl Shell {
             .size(t.s(SIDEBAR_HEADING_ADD_BOX))
             .rounded(t.s(R_XS))
             .hover(|s| s.bg(t.row()))
-            .tooltip(crate::ui::tip(&t, tr("New||create")))
+            .tip(&t, tr("New||create"))
             .child(icon(&t, "plus-bold", SIDEBAR_HEADING_ADD_GLYPH, t.chrome_glyph(t.t_nav_section())))
             .stop(&t)
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
@@ -229,23 +230,12 @@ impl Shell {
                 .py(t.s(10.0))
                 .rounded(t.s(R_MD))
                 .bg(t.row())
-                .child(icon(&t, "cloud-slash-fill", 20.0, t.chrome_ink(t.t_nav())))
-                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).text_color(t.chrome_ink(t.t_nav())).child(div().font_weight(FontWeight::MEDIUM).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).truncate().child(tr("Downloads only"))))
+                .child(icon(&t, "cloud-slash-fill", OFFLINE_GLYPH, t.chrome_ink(t.t_nav())))
+                .child(div().flex_1().min_w(px(0.0)).line_height(gpui::relative(1.25)).text_color(t.chrome_ink(t.t_nav())).child(div().font_weight(EMPHASIS_WEIGHT).child(tr("Offline"))).child(div().text_size(t.text(TEXT_XS)).truncate().child(tr("Downloads only"))))
                 .mb(t.s(12.0))
                 // the switch is the way back, so no Retry while it's on
                 .when(!self.offline_switch, |d| d.child(
-                    div()
-                        .id("offline-retry")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .h(t.s(30.0))
-                        .px(t.s(12.0))
-                        .rounded_full()
-                        .bg(t.glass_fill())
-                        .shadow(crate::ui::glass_edge())
-                        .text_size(t.text(TEXT_XS))
-                        .font_weight(FontWeight::MEDIUM)
+                    crate::ui_controls::small_glass_action(&t, "offline-retry")
                         .stop(&t).on_click(cx.listener(|this, _, _, cx| this.core_retry_connection(cx)))
                         .child(tr("Retry")),
                 ))
@@ -276,6 +266,7 @@ impl Shell {
             .w(layout.sidebar_width)
             .occlude()
             .overflow_hidden()
+            .when(drawer, |d| d.child(crate::ui::tip_only()))
             .children(self.drop_mark("sidebar", crate::song_drop::SongTarget::Surface, 0.0, 0.0))
             .child(top)
             .child({

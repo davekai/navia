@@ -2,7 +2,7 @@
 use navia_core::library::roundup::RoundupCard;
 use tiny_skia::{BlendMode, Pixmap};
 
-use crate::color::{Srgb, fit_oklch, oklab, picture_clusters, warmed};
+use crate::color::{Srgb, fit_oklch, warmed};
 use crate::i18n::{fmt_int, tr};
 use crate::model::{Library, RoundupPage};
 use crate::roundup_export::{Align, Canvas, Labels, WHITE, Weight, cover_image, pixmap};
@@ -167,10 +167,9 @@ impl SummaryLines {
     }
 }
 
-fn clusters(image: &image::RgbaImage) -> Vec<(f32, f32, f32)> {
-    let small = image::imageops::resize(image, ROUNDUP_COLOR_SIDE, ROUNDUP_COLOR_SIDE, image::imageops::FilterType::Triangle);
-    let px: Vec<[f32; 3]> = small.pixels().map(|p| oklab(Srgb { r: f32::from(p[0]) / 255.0, g: f32::from(p[1]) / 255.0, b: f32::from(p[2]) / 255.0 })).collect();
-    picture_clusters(&px).into_iter().map(|(p, _)| (p[0], p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0))).collect()
+/// each main color of a picture as OKLCH lightness, chroma and hue.
+fn clusters(library: &dyn Library, key: &str) -> Vec<(f32, f32, f32)> {
+    crate::color::picture_clusters(library, key).unwrap_or_default().into_iter().map(|(p, _)| (p[0], p[1].hypot(p[2]), p[2].atan2(p[1]).to_degrees().rem_euclid(360.0))).collect()
 }
 
 fn lifted(c: f32) -> f32 {
@@ -204,7 +203,7 @@ pub fn render(page: &RoundupPage, labels: &Labels, library: &dyn Library, k: f32
     let side_px = labels.art_px;
     let load = |key: &Option<String>| cover_image(library, key.as_deref(), side_px);
     let picture_image = load(&lines.picture);
-    let found = picture_image.as_ref().map(clusters).unwrap_or_default();
+    let found = lines.picture.as_deref().map(|key| clusters(library, key)).unwrap_or_default();
     let (field, rank, rank_alpha) = colors(choices.style, &found);
     let picture = picture_image.as_ref().and_then(pixmap);
     let mut c = Canvas::new((w * k).round() as u32, (h * k).round() as u32, k)?;

@@ -1,0 +1,417 @@
+--- a/crates/gpui_apple/build.rs
++++ b/crates/gpui_apple/build.rs
+@@ -52,6 +52,7 @@
+             "PathRasterizationVertex".into(),
+             "ShadowInputIndex".into(),
+             "Shadow".into(),
++            "GlassEdgeShading".into(),
+             "QuadInputIndex".into(),
+             "Underline".into(),
+             "UnderlineInputIndex".into(),
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -168,6 +168,9 @@
+                 p.element_bounds = self.bounds(p.element_bounds);
+                 p.element_corner_radii = self.corners(p.element_corner_radii);
+                 p.content_mask = self.mask(p.content_mask.clone());
++                let e = &mut p.edge;
++                (e.rim_width, e.bevel_inset, e.bevel_width) = (self.len(e.rim_width), self.len(e.bevel_inset), self.len(e.bevel_width));
++                (e.glow_reach, e.shade_width) = (self.len(e.glow_reach), self.len(e.shade_width));
+             }
+             Primitive::Quad(p) => {
+                 p.bounds = self.bounds(p.bounds);
+@@ -1206,10 +1209,37 @@
+     pub color: Hsla,
+     pub element_bounds: Bounds<ScaledPixels>,
+     pub element_corner_radii: Corners<ScaledPixels>,
+-    /// 0 = drop shadow (rendered outside `element_bounds`), 1 = inset shadow (rendered inside).
++    /// 0 = drop shadow (rendered outside `element_bounds`), 1 = inset shadow (rendered inside),
++    /// 2 = glass edge (`edge`, drawn along `element_bounds` in `color`).
+     pub inset: u32,
+     /// The rounded clip this is masked by: an index into [`Scene::rounded_clips`] plus one, or 0.
+     pub rounded_clip: u32,
++    pub edge: GlassEdgeShading,
++}
++
++/// a glass edge's light and shade (a [`Shadow`] with `inset == 2`), weighted by which way the
++/// edge faces: the rim, bevel and glow by how much it faces up or down, the shade by how much
++/// it faces sideways.
++#[derive(Debug, Default, Copy, Clone)]
++#[repr(C)]
++#[expect(missing_docs)]
++pub struct GlassEdgeShading {
++    pub bevel: Hsla,
++    pub glow: Hsla,
++    pub shade: Hsla,
++    /// the rim's width, inside the edge.
++    pub rim_width: ScaledPixels,
++    /// how far inside the edge the bevel line starts.
++    pub bevel_inset: ScaledPixels,
++    pub bevel_width: ScaledPixels,
++    /// the inner glow fades to 1/e over this distance from the edge.
++    pub glow_reach: ScaledPixels,
++    /// the shade's width, outside the edge.
++    pub shade_width: ScaledPixels,
++    pub falloff: f32,
++    pub shade_falloff: f32,
++    /// keeps a shadow a whole number of 16-byte texels (the WebGL instance texture).
++    pub padding: u32,
+ }
+ 
+ impl From<Shadow> for Primitive {
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -395,6 +395,33 @@
+     pub inset: bool,
+ }
+ 
++/// the light along a glass surface's edge, painted with [`Window::paint_glass_edge`]: a rim inside
++/// the edge, a bevel line, a soft inner glow and a shade outside the edge. the rim, bevel and glow
++/// are strongest where the edge faces up or down and fade to nothing where it faces sideways, the
++/// shade the other way round, each by the edge's facing raised to `falloff` or `shade_falloff`.
++/// lines keep their exact widths, so a thin one shares its light between two device pixels.
++#[derive(Clone, Debug, Default, PartialEq)]
++#[expect(missing_docs)]
++pub struct GlassEdge {
++    pub rim: Hsla,
++    /// inside the edge.
++    pub rim_width: Pixels,
++    pub bevel: Hsla,
++    /// how far inside the edge the bevel line starts.
++    pub bevel_inset: Pixels,
++    pub bevel_width: Pixels,
++    pub glow: Hsla,
++    /// the glow fades to 1/e over this distance from the edge.
++    pub glow_reach: Pixels,
++    pub shade: Hsla,
++    /// outside the edge.
++    pub shade_width: Pixels,
++    /// how quickly the rim, bevel and glow fade as the edge turns sideways.
++    pub falloff: f32,
++    /// how quickly the shade fades as the edge turns up or down.
++    pub shade_falloff: f32,
++}
++
+ impl BoxShadow {
+     /// Creates a new [`BoxShadow`] with the given offset and color, matching the order
+     /// of the CSS `box-shadow` property. Use the builder methods to set blur radius,
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -8,7 +8,7 @@
+ use crate::taffy::TaffyLayoutEngine;
+ use crate::{
+     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+-    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
++    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, GlassEdge, GlassEdgeShading,
+     Capslock, ClipFade, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+@@ -5079,6 +5079,7 @@
+                 element_corner_radii,
+                 inset: 0,
+                 rounded_clip: 0,
++                edge: GlassEdgeShading::default(),
+             });
+         }
+     }
+@@ -5124,10 +5125,48 @@
+                 element_corner_radii,
+                 inset: 1,
+                 rounded_clip: 0,
++                edge: GlassEdgeShading::default(),
+             });
+         }
+     }
+ 
++    /// paints a [`GlassEdge`] along the rounded rectangle `bounds`, on the device pixels its fill
++    /// takes: after the fill, before the content above it.
++    pub fn paint_glass_edge(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, edge: &GlassEdge) {
++        self.invalidator.debug_assert_paint();
++
++        let scale_factor = self.scale_factor();
++        let opacity = self.element_opacity();
++        let element_bounds = self.snap_bounds(bounds);
++        let element_corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size).scale(scale_factor);
++        let len = |l: Pixels| l.max(Pixels::ZERO).scale(scale_factor);
++        self.next_frame.scene.insert_primitive(Shadow {
++            order: 0,
++            blur_radius: ScaledPixels(0.),
++            bounds: element_bounds,
++            corner_radii: element_corner_radii,
++            content_mask: self.snapped_content_mask(),
++            color: edge.rim.opacity(opacity),
++            element_bounds,
++            element_corner_radii,
++            inset: 2,
++            rounded_clip: 0,
++            edge: GlassEdgeShading {
++                bevel: edge.bevel.opacity(opacity),
++                glow: edge.glow.opacity(opacity),
++                shade: edge.shade.opacity(opacity),
++                rim_width: len(edge.rim_width),
++                bevel_inset: len(edge.bevel_inset),
++                bevel_width: len(edge.bevel_width),
++                glow_reach: len(edge.glow_reach),
++                shade_width: len(edge.shade_width),
++                falloff: edge.falloff.max(0.),
++                shade_falloff: edge.shade_falloff.max(0.),
++                padding: 0,
++            },
++        });
++    }
++
+     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
+         let radii = &quad.corner_radii;
+         let widths = &quad.border_widths;
+--- a/crates/gpui_wgpu/src/shaders_webgl.wgsl
++++ b/crates/gpui_wgpu/src/shaders_webgl.wgsl
+@@ -196,7 +196,7 @@
+ }
+ 
+ fn load_shadow(instance_id: u32) -> Shadow {
+-    var cursor = instance_cursor(instance_id * 28u);
++    var cursor = instance_cursor(instance_id * 48u);
+     return Shadow(
+         read_word(&cursor),
+         read_f32(&cursor),
+@@ -208,6 +208,19 @@
+         read_corners(&cursor),
+         read_word(&cursor),
+         read_word(&cursor),
++        GlassEdgeShading(
++            read_hsla(&cursor),
++            read_hsla(&cursor),
++            read_hsla(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_f32(&cursor),
++            read_word(&cursor),
++        ),
+     );
+ }
+ 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1054,9 +1054,24 @@
+     // the element's own bounds: an inset shadow stays inside them, a drop shadow outside them.
+     element_bounds: Bounds,
+     element_corner_radii: Corners,
+-    // 0 = drop shadow, 1 = inset shadow.
++    // 0 = drop shadow, 1 = inset shadow, 2 = glass edge.
+     inset: u32,
+     rounded_clip: u32,
++    edge: GlassEdgeShading,
++}
++
++struct GlassEdgeShading {
++    bevel: Hsla,
++    glow: Hsla,
++    shade: Hsla,
++    rim_width: f32,
++    bevel_inset: f32,
++    bevel_width: f32,
++    glow_reach: f32,
++    shade_width: f32,
++    falloff: f32,
++    shade_falloff: f32,
++    padding: u32,
+ }
+ 
+ struct ShadowVarying {
+@@ -1075,7 +1090,13 @@
+     var shadow = load_shadow(instance_id);
+ 
+     var geometry: Bounds;
+-    if (shadow.inset != 0u) {
++    if (shadow.inset == 2u) {
++        // the shade lies outside the edge, plus a pixel for its antialiasing
++        let margin = shadow.edge.shade_width + 1.0;
++        geometry = shadow.element_bounds;
++        geometry.origin -= vec2<f32>(margin);
++        geometry.size += 2.0 * vec2<f32>(margin);
++    } else if (shadow.inset != 0u) {
+         geometry = shadow.element_bounds;
+     } else {
+         // Leave room for the gaussian tail outside the shadow rect.
+@@ -1106,6 +1127,9 @@
+     }
+ 
+     let shadow = load_shadow(input.shadow_id);
++    if (shadow.inset == 2u) {
++        return glass_edge_color(input.position.xy, shadow, input.color);
++    }
+     let half_size = shadow.bounds.size / 2.0;
+     let center = shadow.bounds.origin + half_size;
+     let center_to_point = input.position.xy - center;
+@@ -1152,6 +1176,51 @@
+     return blend_color(input.color, alpha);
+ }
+ 
++// how much of a pixel at signed distance `d` lies between distances `lo` and `hi` from the
++// edge: the difference of two box-filtered half planes, so a line thinner than a pixel, or one
++// that straddles two, keeps its exact share of light.
++fn band_coverage(d: f32, lo: f32, hi: f32) -> f32 {
++    return saturate(hi - d + 0.5) - saturate(lo - d + 0.5);
++}
++
++// `src` (straight alpha) over `dst` (premultiplied).
++fn over_premultiplied(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
++    return vec4<f32>(src.rgb * src.a, src.a) + dst * (1.0 - src.a);
++}
++
++fn glass_edge_color(position: vec2<f32>, shadow: Shadow, rim: vec4<f32>) -> vec4<f32> {
++    let e = shadow.edge;
++    let d = quad_sdf(position, shadow.element_bounds, shadow.element_corner_radii);
++    // nothing reaches the middle of a large shape: the glow is spent after six reaches
++    let reach = max(max(e.rim_width, e.bevel_inset + e.bevel_width), 6.0 * e.glow_reach) + 1.0;
++    if (d < -reach) {
++        return vec4<f32>(0.0);
++    }
++    // the edge's facing, from the distance field's slope
++    let h = 0.5;
++    let slope = vec2<f32>(
++        quad_sdf(position + vec2<f32>(h, 0.0), shadow.element_bounds, shadow.element_corner_radii)
++            - quad_sdf(position - vec2<f32>(h, 0.0), shadow.element_bounds, shadow.element_corner_radii),
++        quad_sdf(position + vec2<f32>(0.0, h), shadow.element_bounds, shadow.element_corner_radii)
++            - quad_sdf(position - vec2<f32>(0.0, h), shadow.element_bounds, shadow.element_corner_radii));
++    let normal = slope / max(length(slope), 1e-6);
++    let lit = pow(max(abs(normal.y), 1e-4), e.falloff);
++    let shaded = pow(max(abs(normal.x), 1e-4), e.shade_falloff);
++
++    var color = vec4<f32>(0.0);
++    let glow = hsla_to_rgba(e.glow);
++    let inside = saturate(0.5 - d);
++    color = over_premultiplied(color, vec4<f32>(glow.rgb, glow.a * lit * inside * exp(min(d, 0.0) / max(e.glow_reach, 1e-3))));
++    color = over_premultiplied(color, vec4<f32>(rim.rgb, rim.a * lit * band_coverage(d, -e.rim_width, 0.0)));
++    let bevel = hsla_to_rgba(e.bevel);
++    color = over_premultiplied(color, vec4<f32>(bevel.rgb, bevel.a * lit * band_coverage(d, -e.bevel_inset - e.bevel_width, -e.bevel_inset)));
++    let shade = hsla_to_rgba(e.shade);
++    color = over_premultiplied(color, vec4<f32>(shade.rgb, shade.a * shaded * band_coverage(d, 0.0, e.shade_width)));
++
++    let straight = vec4<f32>(color.rgb / max(color.a, 1e-6), color.a);
++    return blend_color(straight, 1.0);
++}
++
+ // --- path rasterization --- //
+ 
+ struct PathRasterizationVertex {
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -4108,7 +4108,7 @@
+     #[test]
+     fn webgl_record_sizes_match_shader_word_strides() {
+         assert_eq!(std::mem::size_of::<Quad>(), 44 * 4);
+-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
++        assert_eq!(std::mem::size_of::<Shadow>(), 48 * 4);
+         assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 28 * 4);
+         assert_eq!(std::mem::size_of::<PathSprite>(), 4 * 4);
+         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -994,6 +994,20 @@
+ **
+ */
+ 
++struct GlassEdgeShading {
++    Hsla bevel;
++    Hsla glow;
++    Hsla shade;
++    float rim_width;
++    float bevel_inset;
++    float bevel_width;
++    float glow_reach;
++    float shade_width;
++    float falloff;
++    float shade_falloff;
++    uint padding;
++};
++
+ struct Shadow {
+     uint order;
+     float blur_radius;
+@@ -1003,8 +1017,10 @@
+     Hsla color;
+     Bounds element_bounds;
+     Corners element_corner_radii;
++    // 0 = drop shadow, 1 = inset shadow, 2 = glass edge.
+     uint inset;
+     uint rounded_clip;
++    GlassEdgeShading edge;
+ };
+ 
+ struct ShadowVertexOutput {
+@@ -1028,7 +1044,13 @@
+     Shadow shadow = shadows[shadow_id];
+ 
+     Bounds bounds;
+-    if (shadow.inset != 0u) {
++    if (shadow.inset == 2u) {
++        // the shade lies outside the edge, plus a pixel for its antialiasing
++        float margin = shadow.edge.shade_width + 1.0;
++        bounds = shadow.element_bounds;
++        bounds.origin -= margin;
++        bounds.size += 2.0 * margin;
++    } else if (shadow.inset != 0u) {
+         bounds = shadow.element_bounds;
+     } else {
+         // Leave room for the gaussian tail outside the shadow rect.
+@@ -1051,8 +1073,55 @@
+     return output;
+ }
+ 
++// how much of a pixel at signed distance `d` lies between distances `lo` and `hi` from the
++// edge: the difference of two box-filtered half planes, so a line thinner than a pixel, or one
++// that straddles two, keeps its exact share of light.
++float band_coverage(float d, float lo, float hi) {
++    return saturate(hi - d + 0.5) - saturate(lo - d + 0.5);
++}
++
++// `src` (straight alpha) over `dst` (premultiplied).
++float4 over_premultiplied(float4 dst, float4 src) {
++    return float4(src.rgb * src.a, src.a) + dst * (1.0 - src.a);
++}
++
++float4 glass_edge_color(float2 position, Shadow shadow, float4 rim) {
++    GlassEdgeShading e = shadow.edge;
++    float d = quad_sdf(position, shadow.element_bounds, shadow.element_corner_radii);
++    // nothing reaches the middle of a large shape: the glow is spent after six reaches
++    float reach = max(max(e.rim_width, e.bevel_inset + e.bevel_width), 6.0 * e.glow_reach) + 1.0;
++    if (d < -reach) {
++        return float4(0.0, 0.0, 0.0, 0.0);
++    }
++    // the edge's facing, from the distance field's slope
++    float h = 0.5;
++    float2 slope = float2(
++        quad_sdf(position + float2(h, 0.0), shadow.element_bounds, shadow.element_corner_radii)
++            - quad_sdf(position - float2(h, 0.0), shadow.element_bounds, shadow.element_corner_radii),
++        quad_sdf(position + float2(0.0, h), shadow.element_bounds, shadow.element_corner_radii)
++            - quad_sdf(position - float2(0.0, h), shadow.element_bounds, shadow.element_corner_radii));
++    float2 normal = slope / max(length(slope), 1e-6);
++    float lit = pow(max(abs(normal.y), 1e-4), e.falloff);
++    float shaded = pow(max(abs(normal.x), 1e-4), e.shade_falloff);
++
++    float4 color = float4(0.0, 0.0, 0.0, 0.0);
++    float4 glow = hsla_to_rgba(e.glow);
++    float inside = saturate(0.5 - d);
++    color = over_premultiplied(color, float4(glow.rgb, glow.a * lit * inside * exp(min(d, 0.0) / max(e.glow_reach, 1e-3))));
++    color = over_premultiplied(color, float4(rim.rgb, rim.a * lit * band_coverage(d, -e.rim_width, 0.0)));
++    float4 bevel = hsla_to_rgba(e.bevel);
++    color = over_premultiplied(color, float4(bevel.rgb, bevel.a * lit * band_coverage(d, -e.bevel_inset - e.bevel_width, -e.bevel_inset)));
++    float4 shade = hsla_to_rgba(e.shade);
++    color = over_premultiplied(color, float4(shade.rgb, shade.a * shaded * band_coverage(d, 0.0, e.shade_width)));
++
++    return float4(color.rgb / max(color.a, 1e-6), color.a);
++}
++
+ float4 shadow_fragment_unclipped(ShadowFragmentInput input) {
+     Shadow shadow = shadows[input.shadow_id];
++    if (shadow.inset == 2u) {
++        return glass_edge_color(input.position.xy, shadow, input.color);
++    }
+ 
+     float2 half_size = shadow.bounds.size / 2.;
+     float2 center = shadow.bounds.origin + half_size;

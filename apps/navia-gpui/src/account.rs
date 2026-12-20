@@ -7,6 +7,7 @@
 use crate::i18n::{tr, trf, n_};
 use std::path::PathBuf;
 
+use navia_core::accounts;
 use navia_core::client::Credentials;
 use serde_json::{Value, json};
 
@@ -180,8 +181,23 @@ pub fn resolve() -> Result<Connection, SignInPrompt> {
     }
 }
 
+/// the key of the data here that a login uses.
 pub fn account_key(url: &str, user: &str) -> String {
-    Credentials::new(user, "").account_key(url)
+    match crate::core_library::data_root() {
+        Some(root) => accounts::data_key(&root, url, user),
+        None => Credentials::new(user, "").account_key(url),
+    }
+}
+
+/// finds this login's data before it opens, also under another address or name. `None` in a run that mustn't log in, and
+/// the address and name decide.
+pub fn find_data(url: &str, user: &str, password: &str) -> Option<accounts::SignedIn> {
+    if crate::core_library::read_only_run() {
+        return None;
+    }
+    let root = crate::core_library::data_root()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    rt.block_on(accounts::sign_in(&root, url, user, password)).map_err(|e| eprintln!("navia: finding this account's data: {e}")).ok()
 }
 
 /// for secrets a copy must never take from the installed app (run with its own folders, a

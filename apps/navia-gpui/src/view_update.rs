@@ -2,7 +2,7 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Image, ImageFormat, deferred, div, img, point, px};
+use gpui::{AnyElement, Context, Image, ImageFormat, deferred, div, img, point, px};
 
 use crate::focus::FocusStop;
 use crate::i18n::{tr, trf};
@@ -71,7 +71,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .min_w(px(0.0))
-                    .child(div().text_size(t.text(TEXT_LG)).font_weight(FontWeight::SEMIBOLD).text_color(t.t1()).child(title))
+                    .child(div().text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).text_color(t.t1()).child(title))
                     .child(div().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(trf("You have {version}", &[("version", &running)]))),
             );
         let later = dialog_button(&t, "update-later", DialogButton::Ghost, true).child(tr("Later")).stop(&t).on_click(cx.listener(|this, _, _, cx| this.put_off_update(cx)));

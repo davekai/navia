@@ -1,14 +1,13 @@
 //! The Genres page and Search's landing page. Both show genre tiles for the top genres, then every other genre as a
 //! compact row.
 
-
 use crate::ui::FullTextTip;
 use crate::i18n::{tr, trf, trn};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, div, px, relative};
 
 use crate::focus::FocusStop;
 use crate::model::GenrePage;
@@ -16,6 +15,7 @@ use crate::pages::{Block, CardItem, GenreTiles, PageMetrics, grid_fit};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 use crate::view_cards::ArtShape;
+use navia_core::library::text::Needle;
 
 /// The Genres page's layout and filter text.
 #[derive(Default)]
@@ -48,14 +48,14 @@ impl Shell {
     /// the count after the title: every genre, or the matches while the search narrows them.
     pub fn genres_title_detail(&self) -> Option<SharedString> {
         let all = &self.genres_view.page.all;
-        let needle = self.genres_view.query.trim().to_lowercase();
+        let needle = Needle::new(&self.genres_view.query);
         if all.is_empty() {
             return None;
         }
         if needle.is_empty() {
             return Some(trn("{count} genre", "{count} genres", all.len()).into());
         }
-        let shown = all.iter().filter(|g| g.name.to_lowercase().contains(&needle)).count();
+        let shown = all.iter().filter(|g| needle.matches(&g.name)).count();
         Some(trn("{count} match", "{count} matches", shown).into())
     }
 
@@ -65,13 +65,13 @@ impl Shell {
         if page.all.is_empty() {
             return vec![Self::no_genres()];
         }
-        let needle = self.genres_view.query.trim().to_lowercase();
+        let needle = Needle::new(&self.genres_view.query);
         let mut sections = Vec::new();
         if needle.is_empty() {
             let tiles: Vec<CardItem> = (0..page.top.len() as u32).map(|i| CardItem::GenreFan(GenreTiles::Top, i)).collect();
             sections.push(self.shelf_block(tr("Your Top Genres"), None, tiles, true, 0));
         }
-        let shown: Vec<u32> = page.all.iter().enumerate().filter(|(_, g)| needle.is_empty() || g.name.to_lowercase().contains(&needle)).map(|(i, _)| i as u32).collect();
+        let shown: Vec<u32> = page.all.iter().enumerate().filter(|(_, g)| needle.matches(&g.name)).map(|(i, _)| i as u32).collect();
         if shown.is_empty() {
             let query = self.genres_view.query.clone();
             sections.push(vec![Shell::plain_block(move |this, _, _, cx| {
@@ -133,7 +133,7 @@ impl Shell {
         });
         let count_color: gpui::Hsla = bottom.map_or(t.t2().into(), |c| crate::color::tile_ink(c).hsla(1.0));
         let (hover, ticker) = crate::ui::card_hover(&group, crate::theme::motion::MED);
-        let (rest_el, hover_el) = self.cover_fan(false, &ids, hover, width, layout);
+        let fan = self.cover_fan(false, &ids, hover, width, layout);
         let name = genre.name.clone();
         let text = div()
             .absolute()
@@ -145,7 +145,7 @@ impl Shell {
             .gap(t.s(2.0))
             .pt(t.s(width * GENRE_TILE_PAD_Y))
             .px(t.s(width * GENRE_TILE_PAD_X))
-            .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.15)).text_color(t.t_em()).line_clamp(2).text_ellipsis().id("name").child(genre.name.clone()).full_text_tip(&t, genre.name.clone()))
+            .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(STRONG_WEIGHT).line_height(relative(1.15)).text_color(t.t_em()).line_clamp(2).text_ellipsis().id("name").child(genre.name.clone()).full_text_tip(&t, genre.name.clone()))
             .child(div().text_size(t.text(TEXT_SM)).text_color(count_color).child(trn("{count} Album", "{count} Albums", genre.albums as usize)));
         let body = div()
             .relative()
@@ -154,8 +154,7 @@ impl Shell {
             .overflow_hidden()
             .bg(crate::ui::vivid_bg(&t, bottom))
             .child(ticker)
-            .children(rest_el)
-            .children(hover_el)
+            .children(fan)
             .child(text);
         crate::ui::press_dim(div().id(("card", ix)))
             .relative()
@@ -208,7 +207,7 @@ impl Shell {
                     .flex_1()
                     .min_w(px(0.0))
                     .line_height(relative(1.3))
-                    .child(div().font_weight(FontWeight::MEDIUM).line_clamp(2).text_ellipsis().id("name").child(genre.name.clone()).full_text_tip(&t, genre.name.clone()))
+                    .child(div().font_weight(EMPHASIS_WEIGHT).line_clamp(2).text_ellipsis().id("name").child(genre.name.clone()).full_text_tip(&t, genre.name.clone()))
                     .child(div().truncate().text_size(t.text(TEXT_SM)).text_color(t.t2()).child(trn("{count} Album", "{count} Albums", genre.albums as usize))),
             )
             .when(!last, |d| d.child(div().absolute().left(t.s(pad + THUMB + gap)).right(t.s(pad)).bottom(px(0.0)).h(px(1.0)).bg(t.line())))

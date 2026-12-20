@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use std::time::{Duration, Instant};
 
-use gpui::{RenderImage, SharedString, Window};
+use gpui::{RenderImage, SharedString};
 
 pub const THUMB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -119,15 +119,21 @@ impl ThumbCache {
     pub fn forget(&mut self, key: &str) {
         let stale: Vec<ThumbKey> = self.map.keys().filter(|(k, _)| k.as_ref() == key).cloned().collect();
         for key in stale {
-            self.remove(&key);
+            let gone = self.remove(&key).and_then(|entry| entry.image);
+            self.retired.extend(gone);
         }
+    }
+
+    /// what no entry holds any more, for the shell to free.
+    pub fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
     }
 
     /// stores a decoded image for a key that's still wanted. a `placeholder` expires after the
     /// core's own `NO_STORE_TTL`.
     pub fn set_image(&mut self, key: &ThumbKey, image: Option<Arc<RenderImage>>, placeholder: bool) {
         if let Some(entry) = self.map.get_mut(key) {
-            let bytes = image.as_ref().map_or(0, image_bytes);
+            let bytes = image.as_ref().map_or(0, |image| crate::memory::image_bytes(image));
             self.bytes = self.bytes - entry.bytes + bytes;
             entry.bytes = bytes;
             // a refreshed image that's the same placeholder again doesn't fade in a second time.
@@ -141,19 +147,16 @@ impl ThumbCache {
                 entry.retry_at = Some(Instant::now() + retry_delay(entry.attempts));
                 entry.attempts = entry.attempts.saturating_add(1);
             }
-            entry.image = image;
+            self.retired.extend(std::mem::replace(&mut entry.image, image));
             entry.loading = false;
         }
     }
 
     /// Evicts least recently used entries once over budget, but never one drawn in the last two
     /// frames, so a full screen can't churn.
-    pub fn evict(&mut self, frame: u64, window: &mut Window) {
+    pub fn evict(&mut self, frame: u64) {
         // Failed lookups cost an entry but no bytes, so bound those too.
         const MAX_ENTRIES: usize = 20_000;
-        for image in self.retired.drain(..) {
-            let _ = window.drop_image(image);
-        }
         if self.bytes <= THUMB_CACHE_BYTES && self.map.len() <= MAX_ENTRIES {
             return;
         }
@@ -164,11 +167,8 @@ impl ThumbCache {
             if self.bytes <= target_bytes && self.map.len() <= MAX_ENTRIES * 3 / 4 {
                 break;
             }
-            if let Some(entry) = self.remove(&key) {
-                if let Some(image) = entry.image {
-                    let _ = window.drop_image(image);
-                }
-            }
+            let gone = self.remove(&key).and_then(|entry| entry.image);
+            self.retired.extend(gone);
         }
     }
 }
@@ -176,8 +176,4 @@ impl ThumbCache {
 /// 2, 4, 8 and so on seconds, capped at a minute.
 fn retry_delay(attempts: u32) -> Duration {
     Duration::from_secs((2u64 << attempts.min(6)).min(60))
-}
-
-fn image_bytes(image: &Arc<RenderImage>) -> usize {
-    (0..image.frame_count()).map(|i| image.as_bytes(i).map_or(0, |b| b.len())).sum()
 }

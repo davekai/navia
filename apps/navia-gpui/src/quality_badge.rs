@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, FontWeight, Hsla, Pixels, Window, anchored, deferred, div, point, px, relative, svg};
+use gpui::{AnyElement, Bounds, Context, Hsla, Pixels, Window, anchored, deferred, div, point, px, relative, svg};
 use navia_core::audio_quality::{Delivery, FileFacts, Source, Tier};
 
 use crate::i18n::{fmt_int, tr, trf};
@@ -206,14 +206,14 @@ impl Shell {
             .border_1()
             .border_color(outline)
             .text_size(t.text(text))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(QUALITY_WEIGHT)
             .line_height(relative(1.0))
             .text_color(color)
             .opacity(if bar || open { 1.0 } else { 0.85 })
             .when(open, |d| d.bg(t.hover()))
             .hover(|s| s.bg(t.hover()).opacity(1.0))
             .child(track_bounds(store))
-            .when(transcoded, |d| d.child(icon(&t, "arrows-clockwise-bold", 10.0, Hsla { a: color.a * 0.75, ..color })))
+            .when(transcoded, |d| d.child(icon(&t, "arrows-clockwise-bold", QUALITY_SYNC_GLYPH, Hsla { a: color.a * 0.75, ..color })))
             .when(waves > 0, |d| d.child(lossless_glyph(&t, text, waves, color)))
             .when(!(narrow && waves > 0), |d| d.child(info.label(bar)))
             .on_hover(cx.listener(|this, on: &bool, _, cx| {

@@ -1,0 +1,63 @@
+diff -ruN a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1299,6 +1299,8 @@
+     pub(crate) image_cache_stack: Vec<AnyImageCache>,
+     pub(crate) rendered_frame: Frame,
+     pub(crate) next_frame: Frame,
++    /// the last frame's window control areas, for hit tests that arrive while the window is being updated.
++    window_control_areas: Rc<RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>>>,
+     next_hitbox_id: HitboxId,
+     pub(crate) next_tooltip_id: TooltipId,
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+@@ -2300,8 +2302,10 @@
+                     .unwrap_or(DispatchEventResult::default())
+             })
+         });
++        let window_control_areas: Rc<RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>>> = Default::default();
+         platform_window.on_hit_test_window_control({
+             let mut cx = cx.to_async();
++            let areas = window_control_areas.clone();
+             Box::new(move |position| {
+                 handle
+                     .update(&mut cx, |_, window, _cx| {
+@@ -2315,14 +2319,11 @@
+                         }
+                         None
+                     })
+-                    .with_context(|| {
+-                        format!(
+-                            "hit-testing window controls for window {:?}",
+-                            handle.window_id()
+-                        )
++                    // a hit test can come in while a draw pumps messages and the window can't be borrowed.
++                    // the last frame's areas answer then, topmost first, so a press on a control still reaches it.
++                    .unwrap_or_else(|_| {
++                        areas.borrow().iter().rev().find(|(_, bounds)| bounds.contains(&position)).map(|(area, _)| *area)
+                     })
+-                    .log_err()
+-                    .unwrap_or(None)
+             })
+         });
+         platform_window.on_window_control_bounds({
+@@ -2419,6 +2420,7 @@
+         Ok(Window {
+             handle,
+             invalidator,
++            window_control_areas,
+             removed: false,
+             platform_window,
+             display_id,
+@@ -3841,6 +3843,12 @@
+         let previous_window_active = self.rendered_frame.window_active;
+         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+         self.next_frame.clear();
++        *self.window_control_areas.borrow_mut() = self
++            .rendered_frame
++            .window_control_hitboxes
++            .iter()
++            .map(|(area, hitbox)| (*area, hitbox.bounds))
++            .collect();
+         let current_focus_path = self.rendered_frame.focus_path();
+         let current_window_active = self.rendered_frame.window_active;
+         let mut focus_before_listeners = self.focus;

@@ -3,12 +3,13 @@ use crate::ui::FullTextTip;
 use crate::i18n::{tr, trf};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, div, px, relative};
 
 use crate::pages::{Block, CardItem, DiscoverTab, PageMetrics, Route};
 use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
-use crate::ui::icon;
+use crate::ui::{divider, glass_pill, icon};
+use crate::view_album::text_button;
 
 impl Shell {
     pub fn build_discover(&mut self, tab: DiscoverTab, layout: &Layout) -> Vec<Block> {
@@ -83,12 +84,24 @@ impl Shell {
         })
     }
 
+    /// `key`'s picture blurred behind a card of this size.
+    fn hero_glow(&mut self, key: &SharedString, width: f32, height: f32, scale: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        // it's smooth, so half the screen's pixels carry it.
+        let pixels = |v: f32| (f32::from(t.s(v)) * scale / 2.0).round() as u32;
+        let image = self.bake_for(crate::art::BakeKind::HeroGlow, key, pixels(width), pixels(height), cx);
+        let (shown, ticker) = crate::ui::ease_to(SharedString::from(format!("hero-glow:{key}")), image.is_some(), crate::theme::motion::ART_FADE, crate::theme::motion::EASE);
+        div().absolute().inset_0().child(ticker).children(image.map(|image| crate::ui::image(image).size_full().opacity(HERO_GLOW_OPACITY * shown)))
+    }
+
     fn render_features(&mut self, features: &[NewFeature], layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
         let main = f32::from(layout.main_width) / t.token_scale();
-        let single = main <= 760.0;
-        let mut row = div().flex().w_full().px(t.s(m.gutter)).gap(t.s(13.0));
+        let single = main <= BREAK_COMPACT;
+        let columns = if single { 1.0 } else { features.len().max(1) as f32 };
+        let card_w = (main - 2.0 * m.gutter - FEATURE_GAP * (columns - 1.0)) / columns;
+        let mut row = div().flex().w_full().px(t.s(m.gutter)).gap(t.s(FEATURE_GAP));
         row = if single { row.flex_col() } else { row.flex_row() };
         for (slot, feature) in features.iter().enumerate() {
             let (key, title, artist, route, menu, tint) = match &feature.kind {
@@ -101,7 +114,7 @@ impl Shell {
             };
             let cover_px = (f32::from(t.s(240.0)) * layout.scale).round() as u32;
             let cover = self.thumb_faded(&key, cover_px);
-            let wash = self.thumb_faded(&key, 24);
+            let glow = self.hero_glow(&key, card_w, FEATURE_H, layout.scale, cx);
             let group = format!("feature-{slot}");
             row = row.child(
                 crate::ui::press_dim(div().id(("feature", slot)))
@@ -116,22 +129,22 @@ impl Shell {
                         FeatureMenu::Album(id) => this.open_album_menu(id.clone(), event.position, cx),
                         FeatureMenu::Upcoming(album) => this.open_menu_rows(this.upcoming_rows(album), event.position, cx),
                     }))
-                    .child(div().text_size(t.text(TEXT_SM)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).child(feature.label.to_uppercase()))
-                    .child(div().mt(t.s(4.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::MEDIUM).truncate().id("name").child(title.clone()).full_text_tip(&t, title))
-                    .child(div().mb(t.s(14.0)).text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).text_color(t.t2()).truncate().id("artist").child(artist.clone()).full_text_tip(&t, artist))
+                    .child(div().text_size(t.text(TEXT_SM)).font_weight(LABEL_WEIGHT).text_color(t.t2()).child(feature.label.to_uppercase()))
+                    .child(div().mt(t.s(4.0)).text_size(t.text(TEXT_FEATURE)).font_weight(EMPHASIS_WEIGHT).truncate().id("name").child(title.clone()).full_text_tip(&t, title))
+                    .child(div().mb(t.s(14.0)).text_size(t.text(TEXT_FEATURE)).font_weight(STRONG_WEIGHT).text_color(t.t2()).truncate().id("artist").child(artist.clone()).full_text_tip(&t, artist))
                     .child(
                         div()
                             .relative()
-                            .h(t.s(284.0))
+                            .h(t.s(FEATURE_H))
                             .rounded(t.s(R_MD))
                             .overflow_hidden()
                             .bg(tint.hsla(1.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(wash, |d, (wash, fade)| d.child(crate::ui::image(wash).absolute().inset_0().size_full().opacity(HERO_GLOW_OPACITY * fade)))
+                            .child(glow)
                             .when_some(cover, |d, (cover, fade)| {
-                                d.child(crate::ui::hero_art_frame(&t, R_SM, crate::ui::image(cover).size(t.s(284.0 * 0.8)).rounded(t.s(R_SM))).opacity(fade))
+                                d.child(crate::ui::hero_art_frame(&t, R_SM, crate::ui::image(cover).size(t.s(FEATURE_H * 0.8)).rounded(t.s(R_SM))).opacity(fade))
                             }),
                     )
                     .child(crate::ui::card_track(&group)),
@@ -142,70 +155,188 @@ impl Shell {
 
     fn build_radio(&mut self, m: PageMetrics, _layout: &Layout) -> Vec<Block> {
         let stations = self.library.as_ref().map(|l| l.radio_stations()).unwrap_or_default();
-        let mut sections: Vec<Vec<Block>> = Vec::new();
-        if !stations.is_empty() {
-            let mut block = vec![Self::section_heading(tr("Stations").into())];
-            block.push(Shell::plain_block(move |this, layout, _, cx| this.render_stations(&stations, layout, cx)));
-            sections.push(block);
-        }
-        let page = Shell::sections(m.section_gap, sections);
-        if page.is_empty() {
+        if stations.is_empty() {
             return vec![Shell::plain_block(|this, _, _, _| this.library_empty_state("broadcast-regular", tr("No radio stations"), "", false).into_any_element())];
         }
-        page
+        let mut sections: Vec<Vec<Block>> = Vec::new();
+        let last = self.prefs.last_station.clone();
+        let on_air = self.player.station.clone().or_else(|| last.and_then(|url| stations.iter().find(|s| s.url.as_ref() == url).cloned()));
+        if let Some(station) = on_air {
+            sections.push(vec![Shell::plain_block(move |this, layout, _, cx| this.render_on_air(&station, layout, cx))]);
+        }
+        let list = stations.clone();
+        sections.push(vec![Shell::plain_block(move |this, layout, _, cx| this.render_station_list(&list, layout, cx))]);
+        Shell::sections(m.section_gap, sections)
     }
 
-    fn render_stations(&mut self, stations: &[crate::model::RadioStation], layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+    /// a station's picture: the server's cover, else its homepage's icon, else the radio glyph.
+    fn station_art(&mut self, station: &crate::model::RadioStation, side: f32, radius: f32, scale: f32) -> AnyElement {
+        let t = self.theme;
+        let image = station.art().and_then(|key| self.thumb_faded(&key, (f32::from(t.s(side)) * scale).round() as u32));
+        let frame = div().flex_none().size(t.s(side)).rounded(t.s(radius)).overflow_hidden().bg(t.hover()).flex().items_center().justify_center();
+        match image {
+            Some((image, fade)) => frame.child(crate::ui::image(image).size_full().opacity(fade)).into_any_element(),
+            None => frame.child(icon(&t, "broadcast-regular", side * 0.45, t.t2())).into_any_element(),
+        }
+    }
+
+    /// the playing or last played station, big: ON AIR, PAUSED or LAST PLAYED, the song the stream names, and its controls.
+    fn render_on_air(&mut self, station: &crate::model::RadioStation, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = PageMetrics::of(layout);
-        let mut wrap = div().flex().flex_wrap().gap(t.s(m.card_gap)).px(t.s(m.gutter));
-        for (i, station) in stations.iter().enumerate() {
-            let (selected, menu) = (station.clone(), station.clone());
-            let label: SharedString = match self.player.station.as_ref().filter(|s| s.id == station.id) {
-                Some(_) if self.player.playing => tr("Playing now").into(),
-                Some(_) => tr("Paused").into(),
-                None => tr("Internet radio").into(),
-            };
-            let group = format!("station-{i}");
-            let (hover, ticker) = crate::ui::card_hover(&group, crate::theme::motion::FAST);
-            wrap = wrap.child(
-                crate::ui::press_dim(div().id(("station", i)))
+        let on = self.player.station.as_ref().is_some_and(|s| s.id == station.id);
+        let playing = on && self.player.playing;
+        let title = if playing { self.core.as_ref().and_then(|c| c.player.stream_title()) } else { None };
+        let facts = station_facts(self.player.station_facts.get(&station.url), station.home_host.as_ref());
+        let tint = station.art().map(|key| self.album_tint(&key)).unwrap_or(t.accent);
+        let width = f32::from(layout.main_width) / t.token_scale() - 2.0 * m.gutter;
+        let glow = station.art().map(|key| self.hero_glow(&key, width, STATION_HERO_ART + 2.0 * STATION_HERO_PAD, layout.scale, cx));
+        let art = self.station_art(station, STATION_HERO_ART, R_SM, layout.scale);
+        let (toggle, stop, menu) = (station.clone(), station.clone(), station.clone());
+        let label = if playing { tr("Pause") } else { tr("Play") };
+        let mut play = glass_pill(&t).child(
+            text_button(&t, "on-air-play", if playing { "pause-fill" } else { "play-fill" }, label, true).stop(&t).on_click(cx.listener(move |this, _, _, cx| this.core_play_or_toggle_station(toggle.clone(), cx))),
+        );
+        if on {
+            play = play.child(divider(&t)).child(crate::ui::icon_button(&t, "on-air-stop", tr("Stop Station"), "stop-fill", false).stop(&t).on_click(cx.listener(move |this, _, _, cx| {
+                let _ = &stop;
+                this.core_stop_station(cx)
+            })));
+        }
+        let home = station.home_page_url.clone().map(|url| {
+            glass_pill(&t).child(text_button(&t, "on-air-home", "arrow-up-right-regular", tr("Homepage"), true).stop(&t).on_click(move |_, _, cx| cx.open_url(&url)))
+        });
+        let mut label_row = div().flex().flex_row().items_center().gap(t.s(STATION_HERO_LINE_GAP));
+        if playing {
+            label_row = label_row.child(div().size(t.s(STATION_LIVE_DOT)).rounded_full().bg(crate::color::Srgb::hex(crate::theme::STATION_ON_AIR).hsla(1.0)));
+        }
+        label_row = label_row.child(div().text_size(t.text(TEXT_SM)).font_weight(LABEL_WEIGHT).text_color(t.t2()).child(match (on, playing) {
+            (true, true) => tr("On Air"),
+            (true, false) => tr("Paused"),
+            (false, _) => tr("Last Played"),
+        }.to_uppercase()));
+        let name = station.name.clone();
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(t.s(STATION_HERO_LINE_GAP))
+            .child(label_row)
+            .child(div().id("on-air-name").text_size(t.text(STATION_HERO_TITLE)).font_weight(TITLE_WEIGHT).truncate().child(name.clone()).full_text_tip(&t, name))
+            .when_some(title, |d, title| {
+                let title = SharedString::from(title);
+                d.child(div().flex().flex_row().items_center().gap(t.s(8.0)).min_w(px(0.0)).child(icon(&t, "music-note-fill", 16.0, t.t1())).child(div().id("on-air-title").text_size(t.text(TEXT_LG)).font_weight(EMPHASIS_WEIGHT).truncate().child(title.clone()).full_text_tip(&t, title)))
+            })
+            .when(!facts.is_empty(), |d| d.child(div().text_size(t.text(TEXT_MD)).text_color(t.t2()).truncate().child(facts)))
+            .child(div().flex().flex_row().gap(t.s(BAR_TOOL_GAP)).mt(t.s(STATION_HERO_LINE_GAP)).child(play).children(home));
+        div()
+            .px(t.s(m.gutter))
+            .child(
+                div()
+                    .id("on-air")
                     .relative()
                     .flex()
-                    .flex_col()
-                    .justify_end()
-                    .w(t.s(300.0))
-                    .h(t.s(150.0))
-                    .p(t.s(16.0))
-                    .rounded(t.s(R_MD))
-                    .bg(gpui::linear_gradient(135.0, gpui::linear_color_stop(t.accent.hsla(1.0), 0.0), gpui::linear_color_stop(t.accent.mix(crate::color::Srgb::hex(0), 0.4).hsla(1.0), 1.0)))
-                    .stop(&t).on_click(cx.listener(move |this, _, _, cx| this.core_play_or_toggle_station(selected.clone(), cx)))
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(STATION_HERO_PAD))
+                    .p(t.s(STATION_HERO_PAD))
+                    .rounded(t.s(R_LG))
+                    .overflow_hidden()
+                    .bg(tint.mix(crate::color::Srgb::hex(0), STATION_HERO_SHADE).hsla(1.0))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(this.station_rows(menu.clone()), event.position, false, cx)))
-                    .child(div().text_size(t.text(TEXT_FEATURE)).font_weight(FontWeight::SEMIBOLD).truncate().id("name").child(station.name.clone()).full_text_tip(&t, station.name.clone()))
-                    .child(div().text_color(t.t2()).child(label))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(t.s(14.0))
-                            .right(t.s(14.0))
-                            .size(t.s(34.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(t.hover())
-                            .opacity(hover)
-                            .child(icon(&t, "play-fill", 16.0, t.t_on_art())),
-                    )
-                    .child(ticker)
-                    .child(crate::ui::card_track(&group)),
+                    .children(glow)
+                    .child(crate::ui::hero_art_frame(&t, R_SM, art))
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
+    /// every station as a row, grouped by a shared name or homepage, narrowed by the page's search.
+    fn render_station_list(&mut self, stations: &[crate::model::RadioStation], layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let m = PageMetrics::of(layout);
+        let pairs: Vec<(&str, Option<&str>)> = stations.iter().map(|s| (s.name.as_ref(), s.home_page_url.as_deref())).collect();
+        let groups = navia_core::internet_radio::group(&pairs);
+        let named = groups.iter().any(|g| g.name.is_some());
+        let needle = navia_core::library::text::Needle::new(&self.station_query);
+        let heading = self.section_title(tr("Stations").into(), None, cx);
+        let count = crate::i18n::trn("{count} station", "{count} stations", stations.len());
+        let search = self.search_pill(tr("Search Stations"), self.station_query.clone(), cx);
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s(SHELF_HEAD_GAP))
+                    .px(t.s(m.gutter))
+                    .pb(t.s(SHELF_HEAD_GAP))
+                    .child(div().flex_1().min_w(px(0.0)).child(heading).child(div().mt(t.s(2.0)).text_size(t.text(TEXT_SM)).text_color(t.t2()).child(count)))
+                    .child(search),
             );
+        let mut list = div().flex().flex_col().px(t.s(m.gutter));
+        let mut shown = 0;
+        let mut ix = 0;
+        for group in &groups {
+            let rows: Vec<(usize, &String)> = group.members.iter().zip(&group.short_names).filter(|(i, _)| needle.matches_any([stations[**i].name.as_ref(), stations[**i].home_host.as_deref().unwrap_or("")])).map(|(i, n)| (*i, n)).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            shown += rows.len();
+            if groups.len() > 1 {
+                let name: SharedString = group.name.clone().map(Into::into).unwrap_or_else(|| if named { tr("Other Stations") } else { tr("Stations") }.into());
+                let icon_el = group.name.as_ref().and(stations[rows[0].0].art()).map(|_| self.station_art(&stations[rows[0].0], STATION_GROUP_ICON, R_SM, layout.scale));
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s(SPLIT_ROW_GAP))
+                        .pt(t.s(STATION_GROUP_TOP))
+                        .pb(t.s(STATION_GROUP_BOTTOM))
+                        .children(icon_el)
+                        .child(div().text_size(t.text(TEXT_LG)).font_weight(HEADING_WEIGHT).child(name))
+                        .child(div().text_color(t.t3()).child(rows.len().to_string())),
+                );
+            }
+            let len = rows.len();
+            for (k, (i, short)) in rows.into_iter().enumerate() {
+                let station = stations[i].clone();
+                let on = self.player.station.as_ref().is_some_and(|s| s.id == station.id);
+                let line: SharedString = if on {
+                    if self.player.playing { self.core.as_ref().and_then(|c| c.player.stream_title()).unwrap_or_else(|| tr("Playing now").to_string()).into() } else { tr("Paused").into() }
+                } else {
+                    station.home_host.clone().unwrap_or_else(|| tr("Internet radio").into())
+                };
+                let genre = self.player.station_facts.get(&station.url).and_then(|f| f.genre.clone());
+                let art = self.station_art(&station, SPLIT_ART, R_SM, layout.scale);
+                let (play, menu) = (station.clone(), station.clone());
+                let row = self
+                    .split_row("station-row", ix, on, k + 1 == len, art, short.clone().into(), line, cx, move |this, cx| this.core_play_or_toggle_station(play.clone(), cx))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| this.open_menu(this.station_rows(menu.clone()), event.position, false, cx)))
+                    .when_some(genre, |d, genre| d.child(div().flex_1()).child(div().relative().flex_none().text_color(t.t3()).child(genre)));
+                list = list.child(row);
+                ix += 1;
+            }
         }
-        wrap.into_any_element()
+        if shown == 0 {
+            let query = self.station_query.trim().to_string();
+            page = page.child(self.empty_state("magnifying-glass-regular", tr("No stations match"), trf("No stations match “{query}”.", &[("query", &query)]), true));
+        }
+        page.child(list).into_any_element()
     }
 }
 
-const RECENT_ALBUMS: usize = 22;
+/// genre, format, bit rate and host, as far as the stream and the server say.
+fn station_facts(facts: Option<&navia_core::audio::live::StreamFacts>, host: Option<&SharedString>) -> String {
+    let bitrate = facts.and_then(|f| f.bitrate).map(|b| trf("{n} kbps", &[("n", &b.to_string())]));
+    [facts.and_then(|f| f.genre.clone()), facts.and_then(|f| f.format.clone()), bitrate, host.map(|h| h.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" • ")
+}
+
+use navia_core::library::home::DISCOVER_RECENT_ALBUMS as RECENT_ALBUMS;
 
 enum FeatureMenu {
     Album(SharedString),

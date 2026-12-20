@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, px, relative};
+use gpui::{AnyElement, Context, SharedString, Window, div, px, relative};
 
 use crate::focus::FocusStop;
 use crate::i18n::{tr, trn};
@@ -169,7 +169,7 @@ impl Shell {
                     .text_center()
                     .truncate()
                     .text_size(t.text(TEXT_MD))
-                    .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .font_weight(if picked { STRONG_WEIGHT } else { EMPHASIS_WEIGHT })
                     .text_color(if picked { t.t_em() } else { t.t1() })
                     .child(name.clone())
                     .full_text_tip(&t, name),

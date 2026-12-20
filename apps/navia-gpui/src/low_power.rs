@@ -57,22 +57,76 @@ pub fn watch(shell: gpui::WeakEntity<crate::shell::Shell>, cx: &mut App) {
     .detach();
 }
 
+/// Linux: the power-saver profile, through the desktop portal (also in a sandbox) and from power-profiles-daemon
+/// itself, which GNOME and KDE both switch (tuned-ppd serves the same names), for desktops without the portal.
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use futures::channel::mpsc::UnboundedSender;
+    use zbus::zvariant::OwnedValue;
+
+    #[derive(Default)]
+    struct Sources {
+        portal: AtomicBool,
+        profiles: AtomicBool,
+    }
+
+    impl Sources {
+        fn send(&self, tx: &UnboundedSender<bool>) -> bool {
+            tx.unbounded_send(self.portal.load(Ordering::Relaxed) || self.profiles.load(Ordering::Relaxed)).is_ok()
+        }
+    }
 
     pub fn watch(tx: UnboundedSender<bool>) {
-        let _ = std::thread::Builder::new().name("navia-power-profile".into()).spawn(move || {
+        let sources = Arc::new(Sources::default());
+        let (portal_tx, portal_sources) = (tx.clone(), sources.clone());
+        let _ = std::thread::Builder::new().name("navia-power-portal".into()).spawn(move || {
             let Ok(connection) = zbus::blocking::Connection::session() else { return };
             let Ok(proxy) = zbus::blocking::Proxy::new(&connection, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.PowerProfileMonitor") else { return };
             for change in proxy.receive_property_changed::<bool>("power-saver-enabled") {
                 if let Ok(value) = change.get() {
-                    if tx.unbounded_send(value).is_err() {
+                    portal_sources.portal.store(value, Ordering::Relaxed);
+                    if !portal_sources.send(&portal_tx) {
                         return;
                     }
                 }
             }
         });
+        let _ = std::thread::Builder::new().name("navia-power-profiles".into()).spawn(move || watch_profiles(&tx, &sources));
+    }
+
+    fn watch_profiles(tx: &UnboundedSender<bool>, sources: &Sources) {
+        let Ok(connection) = zbus::blocking::Connection::system() else { return };
+        let Ok(bus) = zbus::blocking::fdo::DBusProxy::new(&connection) else { return };
+        // only a daemon already running: asking would start one through activation.
+        let running = [("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles"), ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles")]
+            .into_iter()
+            .find(|(name, _)| zbus::names::BusName::try_from(*name).is_ok_and(|n| bus.name_has_owner(n).unwrap_or(false)));
+        let Some((name, path)) = running else { return };
+        let Ok(interface) = zbus::names::InterfaceName::try_from(name) else { return };
+        let Ok(properties) = zbus::blocking::fdo::PropertiesProxy::builder(&connection).destination(name).and_then(|b| b.path(path)).and_then(|b| b.build()) else { return };
+        let Ok(changes) = properties.receive_properties_changed() else { return };
+        let apply = |values: &HashMap<String, OwnedValue>| {
+            if let Some(profile) = values.get("ActiveProfile").and_then(|v| String::try_from(v.clone()).ok()) {
+                sources.profiles.store(profile == "power-saver", Ordering::Relaxed);
+                sources.send(tx);
+            }
+            if let Some(reasons) = values.get("PerformanceDegraded").and_then(|v| String::try_from(v.clone()).ok()) {
+                crate::thermal::profiles_degraded(&reasons);
+            }
+        };
+        let Ok(all) = properties.get_all(interface.clone().into()) else { return };
+        apply(&all);
+        for change in changes {
+            let Ok(args) = change.args() else { continue };
+            if args.interface_name == interface {
+                let values: HashMap<String, OwnedValue> = args.changed_properties.iter().filter_map(|(k, v)| Some((k.to_string(), v.try_to_owned().ok()?))).collect();
+                apply(&values);
+            }
+        }
     }
 }
 

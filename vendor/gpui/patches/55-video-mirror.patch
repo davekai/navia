@@ -1,0 +1,115 @@
+--- a/crates/gpui/src/damage.rs
++++ b/crates/gpui/src/damage.rs
+@@ -459,7 +459,8 @@
+         }
+         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+         for s in &scene.surfaces {
+-            let fade = s.fade.map_or([0., 0., s.opacity], |(a, b)| [a.0, b.0, s.opacity]);
++            let mirrored = f32::from(u8::from(s.mirrored));
++            let fade = s.fade.map_or([0., 0., s.opacity, mirrored], |(a, b)| [a.0, b.0, s.opacity, mirrored]);
+             self.add(8, &[bytes_of(&s.order), bytes_of(&s.bounds), bytes_of(&s.content_mask), &s.video.source.id().to_le_bytes(), bytes_of(&fade)], s.rounded_clip, s.bounds, &s.content_mask.bounds);
+         }
+         for b in &scene.backdrop_blurs {
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -1504,6 +1504,9 @@
+     /// the element opacity it was painted under.
+     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     pub opacity: f32,
++    /// drawn flipped left to right, in place.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub mirrored: bool,
+ }
+ 
+ /// a video picture in memory, 4:2:0: full-size luma, then half-size chroma with Cb and Cr interleaved. one byte a
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5995,6 +5995,12 @@
+     /// [`Self::paint_video`], fading from opaque at `fade.0` to clear at `fade.1` (window y), as a mask would.
+     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     pub fn paint_video_faded(&mut self, bounds: Bounds<Pixels>, video: crate::VideoFrame, fade: Option<(Pixels, Pixels)>) {
++        self.paint_video_mirrored(bounds, video, fade, false);
++    }
++
++    /// [`Self::paint_video_faded`], flipped left to right within `bounds` when `mirrored`.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub fn paint_video_mirrored(&mut self, bounds: Bounds<Pixels>, video: crate::VideoFrame, fade: Option<(Pixels, Pixels)>, mirrored: bool) {
+         use crate::PaintSurface;
+ 
+         self.invalidator.debug_assert_paint();
+@@ -6011,6 +6017,7 @@
+             video,
+             fade,
+             opacity: self.element_opacity(),
++            mirrored,
+         });
+     }
+ 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1744,7 +1744,7 @@
+     color: u32,
+     sample_scale: f32,
+     clip_pad0: u32,
+-    // opaque at device y fade.x, clear at fade.y, no fade when equal. fade.z is the opacity.
++    // opaque at device y fade.x, clear at fade.y, no fade when equal. fade.z is the opacity, fade.w 1 when flipped.
+     fade: vec4<f32>,
+ }
+ 
+@@ -1768,7 +1768,7 @@
+ 
+     var out = SurfaceVarying();
+     out.position = to_device_position(unit_vertex, surface_locals.bounds);
+-    out.texture_position = unit_vertex;
++    out.texture_position = vec2<f32>(mix(unit_vertex.x, 1.0 - unit_vertex.x, surface_locals.fade.w), unit_vertex.y);
+     out.clip_distances = distance_from_clip_rect(unit_vertex, surface_locals.bounds, surface_locals.content_mask);
+     out.rounded_clip = surface_locals.rounded_clip;
+     return out;
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -3280,7 +3280,8 @@
+                 });
+                 textures.bind_group = Some((params_buffer.1, bind_group));
+             }
+-            let fade = surface.fade.map_or([0.0, 0.0, surface.opacity, 0.0], |(from, to)| [from.0, to.0, surface.opacity, 0.0]);
++            let mirrored = f32::from(u8::from(surface.mirrored));
++            let fade = surface.fade.map_or([0.0, 0.0, surface.opacity, mirrored], |(from, to)| [from.0, to.0, surface.opacity, mirrored]);
+             let params = SurfaceParams {
+                 bounds: surface.bounds.into(),
+                 content_mask: surface.content_mask.bounds.into(),
+--- a/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
++++ b/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
+@@ -17,7 +17,7 @@
+     uint color;
+     uint video_rounded_clip;
+     float video_pad;
+-    // opaque at target y x, clear at y, no fade when equal. z is the opacity.
++    // opaque at target y x, clear at y, no fade when equal. z is the opacity, w 1 when flipped.
+     float4 video_fade;
+     // the picture's size in texels, then its texture's (larger for a decoder's padded surfaces).
+     float4 luma_size;
+@@ -34,6 +34,7 @@
+ 
+ float4 video_pixel(float4 position: SV_Position): SV_Target {
+     float2 uv = (position.xy - video_bounds.xy) / video_bounds.zw;
++    uv.x = lerp(uv.x, 1.0 - uv.x, video_fade.w);
+     // the edge texels hold, so a padded surface's rows past the picture never show.
+     float2 luma_uv = clamp(uv * luma_size.xy, 0.5, luma_size.xy - 0.5) / luma_size.zw;
+     float2 chroma_uv = clamp(uv * chroma_size.xy, 0.5, chroma_size.xy - 0.5) / chroma_size.zw;
+@@ -352,6 +353,7 @@
+             let views = textures.views.clone();
+             let [(lw, lh), (cw, ch)] = textures.extents;
+             let (width, height) = picture.size();
++            let mirrored = f32::from(u8::from(surface.mirrored));
+             let params = VideoParams {
+                 luma_size: [width as f32, height as f32, lw as f32, lh as f32],
+                 chroma_size: [width.div_ceil(2) as f32, height.div_ceil(2) as f32, cw as f32, ch as f32],
+@@ -360,7 +362,7 @@
+                 color: u32::from(picture.bt709()) | (u32::from(picture.full_range()) << 1),
+                 rounded_clip: surface.rounded_clip,
+                 pad: 0.0,
+-                fade: surface.fade.map_or([0.0, 0.0, surface.opacity, 0.0], |(from, to)| [from.0, to.0, surface.opacity, 0.0]),
++                fade: surface.fade.map_or([0.0, 0.0, surface.opacity, mirrored], |(from, to)| [from.0, to.0, surface.opacity, mirrored]),
+             };
+             update_buffer(context, &params_buffer, slice::from_ref(&params))?;
+             let left = cut.origin.x.0.floor();

@@ -87,6 +87,49 @@ impl Shell {
     /// Each cache drops its record of requests too. Otherwise an image released while its request
     /// stays on record would never be drawn again.
     pub fn release_hidden_memory(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let images = self.take_images(cx);
+        self.motion.release(self.frame, cx);
+        self.song_filters.release();
+        self.album_filters.release();
+        if let Some(library) = self.library.clone() {
+            cx.background_executor().spawn(async move { library.release_hidden() }).detach();
+        }
+        let bytes: usize = images.iter().map(|image| image_bytes(image)).sum();
+        if let Some(window) = window {
+            for image in images {
+                let _ = window.drop_image(image);
+            }
+            window.release_render_targets();
+        } else {
+            drop(images);
+        }
+        if std::env::var_os("NAVIA_MEMORY_LOG").is_some() || cfg!(target_os = "windows") {
+            eprintln!("navia: hidden, released {} MB of images", bytes / (1024 * 1024));
+        }
+        return_free_memory(true);
+        cx.notify();
+    }
+
+    /// hands images over to be freed. the atlas keeps one until it's told, so each has to come here when it's replaced.
+    pub fn retire_images(&mut self, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+        let frame = self.frame;
+        self.retired_images.extend(images.into_iter().map(|image| (frame, image)));
+    }
+
+    /// frees the retired images that a frame still on screen can't use.
+    pub fn drop_retired_images(&mut self, window: &mut Window) {
+        let frame = self.frame;
+        self.retired_images.retain(|(retired, image)| {
+            let kept = retired + 2 >= frame;
+            if !kept {
+                let _ = window.drop_image(image.clone());
+            }
+            kept
+        });
+    }
+
+    /// every decoded image, taken out of where it was kept. each is asked for again when it's next drawn.
+    pub fn take_images(&mut self, cx: &mut Context<Self>) -> Vec<Arc<RenderImage>> {
         let mut images: Vec<Arc<RenderImage>> = self.thumbs.release_images();
         images.extend(self.hero_bakes.release());
         if let Some((_, bake)) = self.dock_bake.take() {
@@ -97,24 +140,16 @@ impl Shell {
         if let Some((_, _, _, image)) = self.expanded_bg.take() {
             images.push(image);
         }
+        images.extend(self.expanded_bg_before.take().map(|(_, image)| image));
         self.expanded_requested = None;
         images.extend(self.release_lyrics());
         if let Some(glow) = self.bar_glow.clone() {
             images.extend(glow.update(cx, |glow, _| glow.release()));
         }
-        let bytes: usize = images.iter().map(|image| image_bytes(image)).sum();
-        if let Some(window) = window {
-            for image in images {
-                let _ = window.drop_image(image);
-            }
-        } else {
-            drop(images);
-        }
-        if std::env::var_os("NAVIA_MEMORY_LOG").is_some() || cfg!(target_os = "windows") {
-            eprintln!("navia: hidden, released {} MB of images", bytes / (1024 * 1024));
-        }
-        return_free_memory(true);
-        cx.notify();
+        images.extend(self.release_moving_covers(cx));
+        images.extend(self.duet_light.release());
+        images.extend(self.retired_images.drain(..).map(|(_, image)| image));
+        images
     }
 }
 
@@ -137,8 +172,5 @@ mod tests {
 }
 
 pub fn image_bytes(image: &RenderImage) -> usize {
-    (0..image.frame_count()).map(|frame| {
-        let size = image.size(frame);
-        size.width.0 as usize * size.height.0 as usize * 4
-    }).sum()
+    (0..image.frame_count()).map(|frame| image.as_bytes(frame).map_or(0, <[u8]>::len)).sum()
 }

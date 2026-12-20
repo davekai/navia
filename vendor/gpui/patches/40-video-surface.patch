@@ -1,0 +1,855 @@
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -209,6 +209,10 @@
+             Primitive::Surface(p) => {
+                 p.bounds = self.bounds(p.bounds);
+                 p.content_mask = self.mask(p.content_mask.clone());
++                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++                if let Some((from, to)) = p.fade {
++                    p.fade = Some((self.point(point(ScaledPixels(0.), from)).y, self.point(point(ScaledPixels(0.), to)).y));
++                }
+             }
+         }
+     }
+@@ -1433,6 +1437,97 @@
+     pub content_mask: ContentMask<ScaledPixels>,
+     #[cfg(any(target_os = "macos", target_os = "ios"))]
+     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
++    /// the picture, where there's no CoreVideo.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub video: VideoFrame,
++    /// the picture fades from opaque at the first device y to clear at the second.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub fade: Option<(ScaledPixels, ScaledPixels)>,
++}
++
++/// a video picture in memory, 4:2:0: full-size luma, then half-size chroma with Cb and Cr interleaved. one byte a
++/// sample (NV12) or two (P010 and other 16-bit layouts).
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++pub trait VideoPicture: Send + Sync {
++    /// luma size in pixels.
++    fn size(&self) -> (u32, u32);
++    /// the luma plane and its row stride in bytes.
++    fn luma(&self) -> (&[u8], u32);
++    /// the chroma plane and its row stride in bytes.
++    fn chroma(&self) -> (&[u8], u32);
++    /// two bytes a sample.
++    fn wide(&self) -> bool;
++    /// what a sample read as 0..1 is multiplied by to give its code value as 0..1 (10 bits low in 16 need 64x).
++    fn sample_scale(&self) -> f32;
++    /// BT.709 colors, else BT.601.
++    fn bt709(&self) -> bool;
++    /// 0-255 code values, else the limited 16-235 range.
++    fn full_range(&self) -> bool;
++}
++
++/// a video's newest picture, shared with the renderer, which reads it each time it draws. setting a picture and asking
++/// [`crate::Window::request_present`] shows it without rendering any view.
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++pub struct VideoSource {
++    id: u64,
++    current: std::sync::Mutex<Option<(u64, std::sync::Arc<dyn VideoPicture>)>>,
++    drawn: std::sync::atomic::AtomicU64,
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++impl VideoSource {
++    /// a source with no picture yet.
++    pub fn new() -> std::sync::Arc<Self> {
++        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++        std::sync::Arc::new(Self {
++            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++            current: std::sync::Mutex::new(None),
++            drawn: std::sync::atomic::AtomicU64::new(0),
++        })
++    }
++
++    /// unique for the run: a renderer keeps one set of textures a source, while it's drawn.
++    pub fn id(&self) -> u64 {
++        self.id
++    }
++
++    /// shows `picture` from the next draw on. returns its serial.
++    pub fn show(&self, picture: std::sync::Arc<dyn VideoPicture>) -> u64 {
++        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
++        let serial = current.as_ref().map_or(1, |(s, _)| s + 1);
++        *current = Some((serial, picture));
++        serial
++    }
++
++    /// the newest picture and its serial.
++    pub fn current(&self) -> Option<(u64, std::sync::Arc<dyn VideoPicture>)> {
++        self.current.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    }
++
++    /// the serial a renderer last drew, 0 before the first.
++    pub fn drawn(&self) -> u64 {
++        self.drawn.load(std::sync::atomic::Ordering::Relaxed)
++    }
++
++    /// for renderers: the picture with this serial has been drawn.
++    pub fn mark_drawn(&self, serial: u64) {
++        self.drawn.store(serial, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// a video source painted with [`crate::Window::paint_video`].
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++#[derive(Clone)]
++pub struct VideoFrame {
++    /// read as the renderer draws, so the newest picture shows.
++    pub source: std::sync::Arc<VideoSource>,
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
++impl std::fmt::Debug for VideoFrame {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("VideoFrame").field("source", &self.source.id).finish()
++    }
+ }
+ 
+ impl From<PaintSurface> for Primitive {
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5924,6 +5924,45 @@
+         });
+     }
+ 
++    /// paints a video picture over `bounds`, stretched to fill it, at the current z-index. cut to the content mask, so
++    /// a picture larger than its box shows its middle.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub fn paint_video(&mut self, bounds: Bounds<Pixels>, video: crate::VideoFrame) {
++        self.paint_video_faded(bounds, video, None);
++    }
++
++    /// draws the last frame again on the next frame, without rendering any view: for video sources whose pictures
++    /// change on their own (see [`crate::VideoSource`]).
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub fn request_present(&self) {
++        self.needs_present.set(true);
++        self.platform_window.schedule_frame();
++        self.invalidator.wake_platform();
++    }
++
++    /// [`Self::paint_video`], fading from opaque at `fade.0` to clear at `fade.1` (window y), as a mask would.
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++    pub fn paint_video_faded(&mut self, bounds: Bounds<Pixels>, video: crate::VideoFrame, fade: Option<(Pixels, Pixels)>) {
++        use crate::PaintSurface;
++
++        self.invalidator.debug_assert_paint();
++
++        let bounds = self.snap_bounds(bounds);
++        let content_mask = self.snapped_content_mask();
++        let scale = self.scale_factor();
++        let fade = fade.map(|(from, to)| (from.scale(scale), to.scale(scale)));
++        self.next_frame.scene.insert_primitive(PaintSurface {
++            order: 0,
++            rounded_clip: 0,
++            bounds,
++            content_mask,
++            video,
++            fade,
++        });
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {
+--- a/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+@@ -4,7 +4,7 @@
+ use collections::FxHashMap;
+ use gpui::{
+     AtlasTextureId, BackdropBlur, Background, DrawOrder, FilterGroup, ShaderField, ShaderProgram, Bounds, DevicePixels, GpuSpecs, Path, Point,
+-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
++    PaintSurface, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+ };
+ use log::warn;
+ #[cfg(not(target_family = "wasm"))]
+@@ -102,7 +102,34 @@
+     bounds: PodBounds,
+     content_mask: PodBounds,
+     rounded_clip: u32,
+-    _clip_padding: [u32; 3],
++    /// bit 0: BT.709 (else BT.601), bit 1: full range (else limited).
++    color: u32,
++    sample_scale: f32,
++    _clip_padding: u32,
++    /// opaque at device y `fade[0]`, clear at `fade[1]`, no fade when they're equal.
++    fade: [f32; 4],
++}
++
++/// a video source's textures, kept while it's drawn and refilled when its picture changes.
++struct VideoTextures {
++    size: (u32, u32),
++    wide: bool,
++    luma: wgpu::Texture,
++    chroma: wgpu::Texture,
++    luma_view: wgpu::TextureView,
++    chroma_view: wgpu::TextureView,
++    serial: u64,
++    /// bound to the textures and the shared parameter buffer of this `generation`.
++    bind_group: Option<(u64, wgpu::BindGroup)>,
++}
++
++/// every video draw's parameters in one uniform buffer, at dynamic offsets. it grows and is never rebuilt per frame.
++struct VideoParams {
++    buffer: wgpu::Buffer,
++    /// draws it holds.
++    capacity: u64,
++    /// bumped when the buffer is replaced, so bind groups made on the old one are made again.
++    generation: u64,
+ }
+ 
+ #[repr(C)]
+@@ -291,6 +318,12 @@
+     filter_placeholder: Option<FilterTarget>,
+     /// the app's shader programs drawn last frame, by `ShaderProgram::id`.
+     shader_fields: FxHashMap<u64, ShaderFieldPasses>,
++    /// video sources drawn last frame, by `VideoSource::id`.
++    video_sources: FxHashMap<u64, VideoTextures>,
++    /// this frame's video draws, by the address of their `PaintSurface` in the scene: their source and offset.
++    video_draws: FxHashMap<usize, (u64, u32)>,
++    video_sampler: Option<wgpu::Sampler>,
++    video_params: Option<VideoParams>,
+ }
+ 
+ struct FilterTarget {
+@@ -824,7 +857,7 @@
+                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                     ty: wgpu::BindingType::Buffer {
+                         ty: wgpu::BufferBindingType::Uniform,
+-                        has_dynamic_offset: false,
++                        has_dynamic_offset: true,
+                         min_binding_size: NonZeroU64::new(
+                             std::mem::size_of::<SurfaceParams>() as u64
+                         ),
+@@ -1677,6 +1710,10 @@
+                 filter_targets: Vec::new(),
+                 filter_placeholder: None,
+                 shader_fields: FxHashMap::default(),
++                video_sources: FxHashMap::default(),
++                video_draws: FxHashMap::default(),
++                video_sampler: None,
++                video_params: None,
+             },
+             atlas,
+             path_globals_offset,
+@@ -1879,6 +1916,7 @@
+                 )
+             })?;
+         self.prepare_texture_bind_groups(scene);
++        self.prepare_video(scene);
+         self.ensure_backdrop_params_capacity(effect_count(scene));
+         let target_is_copy_source = target_texture
+             .usage()
+@@ -2043,9 +2081,21 @@
+                         &mut pass,
+                     )?;
+                 }
+-                // surfaces are macOS-only for video playback and are not
+-                // implemented by the WGPU renderer.
+-                PrimitiveBatch::Surfaces(_surfaces) => {}
++                PrimitiveBatch::Surfaces(range) => {
++                    let resources = self.resources();
++                    for surface in &scene.surfaces[range] {
++                        let Some((source, offset)) = resources.video_draws.get(&(surface as *const PaintSurface as usize)) else {
++                            continue;
++                        };
++                        let Some((_, bind_group)) = resources.video_sources.get(source).and_then(|t| t.bind_group.as_ref()) else {
++                            continue;
++                        };
++                        pass.set_pipeline(&resources.pipelines.surfaces);
++                        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
++                        pass.set_bind_group(1, bind_group, &[*offset]);
++                        pass.draw(0..4, 0..1);
++                    }
++                }
+             }
+         }
+ 
+@@ -2957,6 +3007,153 @@
+         }
+     }
+ 
++    /// uploads each video source's new picture and writes this frame's draw parameters. sources not drawn let their
++    /// textures go.
++    fn prepare_video(&mut self, scene: &Scene) {
++        fn collect<'a>(scene: &'a Scene, out: &mut Vec<&'a PaintSurface>) {
++            out.extend(scene.surfaces.iter());
++            for group in &scene.filter_groups {
++                collect(&group.scene, out);
++            }
++        }
++        let mut surfaces = Vec::new();
++        collect(scene, &mut surfaces);
++        let resources = self.resources_mut();
++        resources.video_draws.clear();
++        resources.video_sources.retain(|source, _| surfaces.iter().any(|s| s.video.source.id() == *source));
++        if surfaces.is_empty() {
++            resources.video_sampler = None;
++            resources.video_params = None;
++            return;
++        }
++        let device = resources.device.clone();
++        let queue = resources.queue.clone();
++        let sampler = resources
++            .video_sampler
++            .get_or_insert_with(|| {
++                device.create_sampler(&wgpu::SamplerDescriptor {
++                    label: Some("video_sampler"),
++                    mag_filter: wgpu::FilterMode::Linear,
++                    min_filter: wgpu::FilterMode::Linear,
++                    ..Default::default()
++                })
++            })
++            .clone();
++        let size = std::mem::size_of::<SurfaceParams>() as u64;
++        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
++        let stride = size.div_ceil(alignment) * alignment;
++        let wanted = surfaces.len() as u64;
++        if resources.video_params.as_ref().is_none_or(|p| p.capacity < wanted) {
++            let capacity = wanted.next_power_of_two().max(4);
++            let generation = resources.video_params.as_ref().map_or(0, |p| p.generation + 1);
++            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("video_params"),
++                size: capacity * stride,
++                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++            resources.video_params = Some(VideoParams { buffer, capacity, generation });
++        }
++        let Some(params_buffer) = resources.video_params.as_ref().map(|p| (p.buffer.clone(), p.generation)) else { return };
++        let mut bytes = vec![0u8; (wanted * stride) as usize];
++        let wide_ok = device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
++        for (index, surface) in surfaces.into_iter().enumerate() {
++            let source = &surface.video.source;
++            let Some((serial, picture)) = source.current() else { continue };
++            let picture = &*picture;
++            let (width, height) = picture.size();
++            let wide = picture.wide();
++            if width == 0 || height == 0 || (wide && !wide_ok) {
++                continue;
++            }
++            let entry = resources.video_sources.entry(source.id());
++            let textures = match entry {
++                std::collections::hash_map::Entry::Occupied(slot) if slot.get().size == (width, height) && slot.get().wide == wide => slot.into_mut(),
++                entry => {
++                    let make = |label, w: u32, h: u32, format| {
++                        let texture = device.create_texture(&wgpu::TextureDescriptor {
++                            label: Some(label),
++                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
++                            mip_level_count: 1,
++                            sample_count: 1,
++                            dimension: wgpu::TextureDimension::D2,
++                            format,
++                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++                            view_formats: &[],
++                        });
++                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++                        (texture, view)
++                    };
++                    let (luma_format, chroma_format) = if wide {
++                        (wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm)
++                    } else {
++                        (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
++                    };
++                    let (luma, luma_view) = make("video_luma", width, height, luma_format);
++                    let (chroma, chroma_view) = make("video_chroma", width.div_ceil(2), height.div_ceil(2), chroma_format);
++                    let textures = VideoTextures { size: (width, height), wide, luma, chroma, luma_view, chroma_view, serial: u64::MAX, bind_group: None };
++                    match entry {
++                        std::collections::hash_map::Entry::Occupied(mut slot) => {
++                            slot.insert(textures);
++                            slot.into_mut()
++                        }
++                        std::collections::hash_map::Entry::Vacant(slot) => slot.insert(textures),
++                    }
++                }
++            };
++            if textures.serial != serial {
++                let bytes_per = if wide { 2 } else { 1 };
++                for (texture, (data, row), w, h, channels) in [
++                    (&textures.luma, picture.luma(), width, height, 1),
++                    (&textures.chroma, picture.chroma(), width.div_ceil(2), height.div_ceil(2), 2),
++                ] {
++                    let needed = row as usize * (h as usize - 1) + (w * channels * bytes_per) as usize;
++                    if data.len() < needed {
++                        continue;
++                    }
++                    queue.write_texture(
++                        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
++                        data,
++                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
++                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
++                    );
++                }
++                textures.serial = serial;
++                source.mark_drawn(serial);
++            }
++            if textures.bind_group.as_ref().is_none_or(|(g, _)| *g != params_buffer.1) {
++                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++                    label: Some("video_bind_group"),
++                    layout: &resources.bind_group_layouts.surfaces,
++                    entries: &[
++                        wgpu::BindGroupEntry {
++                            binding: 0,
++                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params_buffer.0, offset: 0, size: NonZeroU64::new(size) }),
++                        },
++                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&textures.luma_view) },
++                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&textures.chroma_view) },
++                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
++                    ],
++                });
++                textures.bind_group = Some((params_buffer.1, bind_group));
++            }
++            let fade = surface.fade.map_or([0.0; 4], |(from, to)| [from.0, to.0, 0.0, 0.0]);
++            let params = SurfaceParams {
++                bounds: surface.bounds.into(),
++                content_mask: surface.content_mask.bounds.into(),
++                rounded_clip: surface.rounded_clip,
++                color: u32::from(picture.bt709()) | (u32::from(picture.full_range()) << 1),
++                sample_scale: if wide { picture.sample_scale() } else { 1.0 },
++                _clip_padding: 0,
++                fade,
++            };
++            let at = index as u64 * stride;
++            bytes[at as usize..(at + size) as usize].copy_from_slice(bytemuck::bytes_of(&params));
++            resources.video_draws.insert(surface as *const PaintSurface as usize, (source.id(), at as u32));
++        }
++        queue.write_buffer(&params_buffer.0, 0, &bytes);
++    }
++
+     fn draw_instances(
+         &self,
+         instances: &InstanceBinding,
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1714,9 +1714,12 @@
+     bounds: Bounds,
+     content_mask: Bounds,
+     rounded_clip: u32,
++    // bit 0: BT.709 (else BT.601), bit 1: full range (else limited).
++    color: u32,
++    sample_scale: f32,
+     clip_pad0: u32,
+-    clip_pad1: u32,
+-    clip_pad2: u32,
++    // opaque at device y fade.x, clear at fade.y, no fade when equal.
++    fade: vec4<f32>,
+ }
+ 
+ @group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
+@@ -1724,12 +1727,6 @@
+ @group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
+ @group(1) @binding(3) var s_surface: sampler;
+ 
+-const ycbcr_to_RGB = mat4x4<f32>(
+-    vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),
+-    vec4<f32>( 0.0000f, -0.3441f,  1.7720f, 0.0),
+-    vec4<f32>( 1.4020f, -0.7141f,  0.0000f, 0.0),
+-    vec4<f32>(-0.7010f,  0.5291f, -0.8860f, 1.0),
+-);
+ 
+ struct SurfaceVarying {
+     @builtin(position) position: vec4<f32>,
+@@ -1762,12 +1759,25 @@
+         return vec4<f32>(0.0);
+     }
+ 
+-    let y_cb_cr = vec4<f32>(
+-        textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r,
+-        textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
+-        1.0);
+-
+-    return ycbcr_to_RGB * y_cb_cr;
++    let scale = surface_locals.sample_scale;
++    var y = textureSampleLevel(t_y, s_surface, input.texture_position, 0.0).r * scale;
++    var c = textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg * scale - vec2<f32>(128.0 / 255.0);
++    if ((surface_locals.color & 2u) == 0u) {
++        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
++        c = c * (255.0 / 224.0);
++    }
++    var rgb: vec3<f32>;
++    if ((surface_locals.color & 1u) != 0u) {
++        rgb = vec3<f32>(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
++    } else {
++        rgb = vec3<f32>(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x);
++    }
++    var alpha = 1.0;
++    let fade = surface_locals.fade;
++    if (fade.y > fade.x) {
++        alpha = 1.0 - saturate((input.position.y - fade.x) / (fade.y - fade.x));
++    }
++    return blend_color(vec4<f32>(saturate(rgb), 1.0), alpha);
+ }
+ 
+ // --- rounded clips --- //
+--- a/crates/gpui_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_wgpu/src/wgpu_context.rs
+@@ -430,6 +430,10 @@
+             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+ 
+         let mut required_features = wgpu::Features::empty();
++        // 10-bit video pictures upload as 16-bit planes.
++        if adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
++            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
++        }
+         if dual_source_blending {
+             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
+         } else {
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -24,11 +24,13 @@
+ use backdrop_blur::BackdropBlurs;
+ use filter_groups::{FilterGroups, SceneBases};
+ use shader_fields::ShaderFields;
++use video_surfaces::VideoSurfaces;
+ use gpui::*;
+ 
+ mod backdrop_blur;
+ mod filter_groups;
+ mod shader_fields;
++mod video_surfaces;
+ 
+ pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+ const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+@@ -70,6 +72,8 @@
+     target_override: Option<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
+     /// the app's shader programs and what they draw with.
+     shader_fields: ShaderFields,
++    /// video sources' textures and the shader that draws them.
++    video_surfaces: VideoSurfaces,
+ }
+ 
+ /// Direct3D objects
+@@ -254,6 +258,7 @@
+             filter_groups,
+             target_override: None,
+             shader_fields: ShaderFields::default(),
++            video_surfaces: VideoSurfaces::default(),
+         })
+     }
+ 
+@@ -385,6 +390,7 @@
+         self.backdrop_blurs = BackdropBlurs::new(&self.devices.as_ref().context("devices missing")?.device);
+         self.filter_groups = FilterGroups::new(&self.devices.as_ref().context("devices missing")?.device);
+         self.shader_fields = ShaderFields::default();
++        self.video_surfaces = VideoSurfaces::default();
+         self.direct_composition = direct_composition;
+         self.skip_draws = true;
+         Ok(())
+@@ -405,6 +411,7 @@
+         self.backdrop_blurs.note_frame(has_effects);
+         self.filter_groups.note_frame(!scene.filter_groups.is_empty());
+         self.shader_fields.retire(scene);
++        self.video_surfaces.retire();
+         self.present()
+     }
+ 
+@@ -972,7 +979,7 @@
+         if surfaces.is_empty() {
+             return Ok(());
+         }
+-        Ok(())
++        self.draw_video_surfaces(surfaces)
+     }
+ 
+     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+--- /dev/null
++++ b/crates/gpui_windows/src/directx_renderer/video_surfaces.rs
+@@ -0,0 +1,293 @@
++use super::*;
++use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
++
++/// `register(b4)` in the video shader.
++const VIDEO_PARAMS_SLOT: u32 = 4;
++/// the luma and chroma planes, `register(t6)` and `register(t7)`.
++const VIDEO_LUMA_SLOT: u32 = 6;
++/// its linear clamped sampler, `register(s3)`.
++const VIDEO_SAMPLER_SLOT: u32 = 3;
++
++/// after GPUI's own shaders, for their rounded clips (`t2`).
++const VIDEO_HLSL: &str = r#"
++cbuffer VideoParams: register(b4) {
++    float4 video_bounds;
++    float sample_scale;
++    // bit 0: BT.709 (else BT.601), bit 1: full range (else limited).
++    uint color;
++    uint video_rounded_clip;
++    float video_pad;
++    // opaque at target y x, clear at y, no fade when equal.
++    float4 video_fade;
++};
++Texture2D<float> t_luma: register(t6);
++Texture2D<float2> t_chroma: register(t7);
++SamplerState s_video: register(s3);
++
++float4 video_vertex(uint id: SV_VertexID): SV_Position {
++    float2 uv = float2((id << 1) & 2, id & 2);
++    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++}
++
++float4 video_pixel(float4 position: SV_Position): SV_Target {
++    float2 uv = (position.xy - video_bounds.xy) / video_bounds.zw;
++    float y = t_luma.SampleLevel(s_video, uv, 0) * sample_scale;
++    float2 c = t_chroma.SampleLevel(s_video, uv, 0) * sample_scale - 128.0 / 255.0;
++    if ((color & 2u) == 0u) {
++        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
++        c = c * (255.0 / 224.0);
++    }
++    float3 rgb = (color & 1u) != 0u
++        ? float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x)
++        : float3(y + 1.402 * c.y, y - 0.3441 * c.x - 0.7141 * c.y, y + 1.772 * c.x);
++    float alpha = rounded_clip_coverage(video_rounded_clip, position.xy);
++    if (video_fade.y > video_fade.x) {
++        alpha *= 1.0 - saturate((position.y - video_fade.x) / (video_fade.y - video_fade.x));
++    }
++    return float4(saturate(rgb), alpha);
++}
++"#;
++
++#[repr(C, align(16))]
++#[derive(Clone, Copy)]
++struct VideoParams {
++    bounds: [f32; 4],
++    sample_scale: f32,
++    color: u32,
++    rounded_clip: u32,
++    pad: f32,
++    fade: [f32; 4],
++}
++
++/// a video source's planes, refilled when its picture changes.
++struct VideoTextures {
++    size: (u32, u32),
++    wide: bool,
++    luma: ID3D11Texture2D,
++    chroma: ID3D11Texture2D,
++    views: [Option<ID3D11ShaderResourceView>; 2],
++    serial: u64,
++    drawn: u64,
++}
++
++/// video sources by `VideoSource::id`, with the shader they share. built on first use.
++#[derive(Default)]
++pub(super) struct VideoSurfaces {
++    sources: std::collections::HashMap<u64, VideoTextures>,
++    shaders: Option<(ID3D11VertexShader, ID3D11PixelShader)>,
++    blend: Option<ID3D11BlendState>,
++    params: Option<ID3D11Buffer>,
++    sampler: Option<ID3D11SamplerState>,
++    frame: u64,
++    failed: bool,
++}
++
++fn compile(entry: &str, target: &str) -> Result<ID3DBlob> {
++    let entry = std::ffi::CString::new(entry)?;
++    let target = std::ffi::CString::new(target)?;
++    let source = include_str!("../shaders.hlsl").replace("#include \"alpha_correction.hlsl\"", include_str!("../alpha_correction.hlsl")) + VIDEO_HLSL;
++    let mut blob = None;
++    let mut errors = None;
++    let result = unsafe {
++        D3DCompile(
++            source.as_ptr() as *const std::ffi::c_void,
++            source.len(),
++            windows::core::PCSTR::from_raw(c"video.hlsl".as_ptr() as *const u8),
++            None,
++            None,
++            windows::core::PCSTR::from_raw(entry.as_ptr() as *const u8),
++            windows::core::PCSTR::from_raw(target.as_ptr() as *const u8),
++            D3DCOMPILE_OPTIMIZATION_LEVEL3,
++            0,
++            &mut blob,
++            Some(&mut errors),
++        )
++    };
++    if let Err(error) = result {
++        let message = errors
++            .map(|errors| unsafe { std::ffi::CStr::from_ptr(errors.GetBufferPointer() as *const i8).to_string_lossy().into_owned() })
++            .unwrap_or_else(|| error.to_string());
++        anyhow::bail!("video shader compile error: {message}");
++    }
++    blob.context("video shader compile gave no code")
++}
++
++fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
++    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
++}
++
++fn plane(device: &ID3D11Device, width: u32, height: u32, format: DXGI_FORMAT) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
++    let desc = D3D11_TEXTURE2D_DESC {
++        Width: width,
++        Height: height,
++        MipLevels: 1,
++        ArraySize: 1,
++        Format: format,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Usage: D3D11_USAGE_DEFAULT,
++        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
++        CPUAccessFlags: 0,
++        MiscFlags: 0,
++    };
++    let mut texture = None;
++    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
++    let texture = texture.context("creating a video plane")?;
++    let mut view = None;
++    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
++    Ok((texture, view.context("video plane view")?))
++}
++
++impl VideoSurfaces {
++    /// lets go of the sources the last frame didn't draw. called once a frame.
++    pub(super) fn retire(&mut self) {
++        let frame = self.frame;
++        self.sources.retain(|_, source| source.drawn == frame);
++        if self.sources.is_empty() {
++            self.shaders = None;
++            self.params = None;
++            self.sampler = None;
++            self.blend = None;
++        }
++        self.frame += 1;
++    }
++
++    pub(super) fn clear(&mut self) {
++        *self = Self::default();
++    }
++
++    fn ensure_shared(&mut self, device: &ID3D11Device) -> Result<()> {
++        if self.shaders.is_none() {
++            let vertex_blob = compile("video_vertex", "vs_4_1")?;
++            let pixel_blob = compile("video_pixel", "ps_4_1")?;
++            let (mut vertex, mut pixel) = (None, None);
++            unsafe {
++                device.CreateVertexShader(blob_bytes(&vertex_blob), None, Some(&mut vertex))?;
++                device.CreatePixelShader(blob_bytes(&pixel_blob), None, Some(&mut pixel))?;
++            }
++            self.shaders = Some((vertex.context("video vertex shader")?, pixel.context("video pixel shader")?));
++        }
++        if self.params.is_none() {
++            self.params = create_constant_buffer::<VideoParams>(device)?;
++        }
++        if self.blend.is_none() {
++            self.blend = Some(create_blend_state(device)?);
++        }
++        if self.sampler.is_none() {
++            let desc = D3D11_SAMPLER_DESC {
++                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
++                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
++                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
++                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
++                MipLODBias: 0.0,
++                MaxAnisotropy: 1,
++                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
++                BorderColor: [0.0; 4],
++                MinLOD: 0.0,
++                MaxLOD: D3D11_FLOAT32_MAX,
++            };
++            let mut sampler = None;
++            unsafe { device.CreateSamplerState(&desc, Some(&mut sampler))? };
++            self.sampler = sampler;
++        }
++        Ok(())
++    }
++
++    /// the source's textures holding `video`'s picture, uploaded if it's new.
++    fn textures(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext, source: &VideoSource, serial: u64, picture: &dyn VideoPicture) -> Result<&VideoTextures> {
++        let (width, height) = picture.size();
++        let wide = picture.wide();
++        let frame = self.frame;
++        let fresh = self.sources.get(&source.id()).is_none_or(|t| t.size != (width, height) || t.wide != wide);
++        if fresh {
++            let (luma_format, chroma_format) = if wide { (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM) } else { (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM) };
++            let (luma, luma_view) = plane(device, width, height, luma_format)?;
++            let (chroma, chroma_view) = plane(device, width.div_ceil(2), height.div_ceil(2), chroma_format)?;
++            self.sources.insert(source.id(), VideoTextures { size: (width, height), wide, luma, chroma, views: [Some(luma_view), Some(chroma_view)], serial: u64::MAX, drawn: frame });
++        }
++        let textures = self.sources.get_mut(&source.id()).context("video source missing")?;
++        textures.drawn = frame;
++        if textures.serial != serial {
++            let bytes = if wide { 2 } else { 1 };
++            for (texture, (data, stride), w, h, channels) in [
++                (&textures.luma, picture.luma(), width, height, 1u32),
++                (&textures.chroma, picture.chroma(), width.div_ceil(2), height.div_ceil(2), 2),
++            ] {
++                if data.len() < stride as usize * (h as usize - 1) + (w * channels * bytes) as usize {
++                    continue;
++                }
++                unsafe { context.UpdateSubresource(texture, 0, None, data.as_ptr() as *const std::ffi::c_void, stride, 0) };
++            }
++            textures.serial = serial;
++            source.mark_drawn(serial);
++        }
++        Ok(textures)
++    }
++}
++
++impl DirectXRenderer {
++    /// each surface's picture stretched over its bounds, cut to its content mask.
++    pub(super) fn draw_video_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
++        if self.video_surfaces.failed {
++            return Ok(());
++        }
++        if let Err(error) = self.draw_video_surfaces_inner(surfaces) {
++            log::error!("video surfaces skipped from now on: {error:#}");
++            self.video_surfaces.clear();
++            self.video_surfaces.failed = true;
++        }
++        Ok(())
++    }
++
++    fn draw_video_surfaces_inner(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let target_view = self.current_target_view(resources).clone();
++        let (device, context) = (&devices.device, &devices.device_context);
++        let target_bounds = Bounds::new(point(ScaledPixels(0.), ScaledPixels(0.)), size(ScaledPixels(self.width as f32), ScaledPixels(self.height as f32)));
++        self.video_surfaces.ensure_shared(device)?;
++        let (vertex, pixel) = self.video_surfaces.shaders.clone().context("video shaders missing")?;
++        let params_buffer = self.video_surfaces.params.clone().context("video params missing")?;
++        let sampler = self.video_surfaces.sampler.clone();
++        let blend = self.video_surfaces.blend.clone();
++        for surface in surfaces {
++            let cut = surface.bounds.intersect(&surface.content_mask.bounds).intersect(&target_bounds);
++            if !(cut.size.width.0 > 0. && cut.size.height.0 > 0. && surface.bounds.size.width.0 > 0. && surface.bounds.size.height.0 > 0.) {
++                continue;
++            }
++            let source = &surface.video.source;
++            let Some((serial, picture)) = source.current() else { continue };
++            let picture = &*picture;
++            let params = VideoParams {
++                bounds: [surface.bounds.origin.x.0, surface.bounds.origin.y.0, surface.bounds.size.width.0, surface.bounds.size.height.0],
++                sample_scale: if picture.wide() { picture.sample_scale() } else { 1.0 },
++                color: u32::from(picture.bt709()) | (u32::from(picture.full_range()) << 1),
++                rounded_clip: surface.rounded_clip,
++                pad: 0.0,
++                fade: surface.fade.map_or([0.0; 4], |(from, to)| [from.0, to.0, 0.0, 0.0]),
++            };
++            let views = self.video_surfaces.textures(device, context, source, serial, picture)?.views.clone();
++            update_buffer(context, &params_buffer, slice::from_ref(&params))?;
++            let left = cut.origin.x.0.floor();
++            let top = cut.origin.y.0.floor();
++            let viewport = D3D11_VIEWPORT { TopLeftX: left, TopLeftY: top, Width: cut.right().0.ceil() - left, Height: cut.bottom().0.ceil() - top, MinDepth: 0., MaxDepth: 1. };
++            unsafe {
++                context.OMSetRenderTargets(Some(slice::from_ref(&target_view)), None);
++                context.RSSetViewports(Some(slice::from_ref(&viewport)));
++                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                context.IASetInputLayout(None);
++                context.OMSetBlendState(blend.as_ref(), None, 0xFFFFFFFF);
++                context.VSSetShader(&vertex, None);
++                context.PSSetShader(&pixel, None);
++                context.PSSetConstantBuffers(VIDEO_PARAMS_SLOT, Some(slice::from_ref(&Some(params_buffer.clone()))));
++                context.PSSetShaderResources(VIDEO_LUMA_SLOT, Some(&views));
++                context.PSSetSamplers(VIDEO_SAMPLER_SLOT, Some(slice::from_ref(&sampler)));
++                context.Draw(3, 0);
++            }
++        }
++        unsafe {
++            context.PSSetShaderResources(VIDEO_LUMA_SLOT, Some(&[None, None]));
++            context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
++        }
++        Ok(())
++    }
++}

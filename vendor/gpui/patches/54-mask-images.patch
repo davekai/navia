@@ -1,0 +1,253 @@
+--- a/crates/gpui/src/assets.rs
++++ b/crates/gpui/src/assets.rs
+@@ -46,6 +46,8 @@
+     /// The scale factor of this image on render.
+     pub(crate) scale_factor: f32,
+     data: SmallVec<[Frame; 1]>,
++    /// set in place of `data` for an image made by [`RenderImage::mask`].
++    mask: Option<image::GrayImage>,
+ }
+ 
+ impl PartialEq for RenderImage {
+@@ -65,11 +67,29 @@
+             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+             scale_factor: 1.0,
+             data: data.into(),
++            mask: None,
+         }
+     }
+ 
++    /// an image that is white all over, as opaque at each pixel as `mask` says. it takes a quarter of the memory of the
++    /// same image in color, here and on the GPU, and is drawn the same.
++    pub fn mask(mask: image::GrayImage) -> Self {
++        Self {
++            mask: Some(mask),
++            ..Self::new(SmallVec::new())
++        }
++    }
++
++    /// whether it was made by [`RenderImage::mask`], so its bytes are one opacity a pixel.
++    pub fn is_mask(&self) -> bool {
++        self.mask.is_some()
++    }
++
+     /// Convert this image into a byte slice.
+     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
++        if let Some(mask) = &self.mask {
++            return (frame_index == 0).then(|| mask.as_raw().as_slice());
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| frame.buffer().as_raw().as_slice())
+@@ -77,6 +97,9 @@
+ 
+     /// Get the size of this image, in pixels.
+     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
++        if let Some(mask) = &self.mask {
++            return size(mask.width().into(), mask.height().into());
++        }
+         self.data
+             .get(frame_index)
+             .map(|frame| {
+@@ -102,6 +125,9 @@
+ 
+     /// Get the number of frames for this image.
+     pub fn frame_count(&self) -> usize {
++        if self.mask.is_some() {
++            return 1;
++        }
+         self.data.len()
+     }
+ }
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1775,6 +1775,8 @@
+     Glyph(RenderGlyphParams),
+     Svg(RenderSvgParams),
+     Image(RenderImageParams),
++    /// an image made by [`RenderImage::mask`].
++    Mask(RenderImageParams),
+ }
+ 
+ impl AtlasKey {
+@@ -1790,7 +1792,7 @@
+                     AtlasTextureKind::Monochrome
+                 }
+             }
+-            AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
++            AtlasKey::Svg(_) | AtlasKey::Mask(_) => AtlasTextureKind::Monochrome,
+             AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
+         }
+     }
+@@ -1808,6 +1810,14 @@
+     }
+ }
+ 
++impl AtlasKey {
++    /// the key of one frame of `image`.
++    pub(crate) fn image(image: &RenderImage, frame_index: usize) -> Self {
++        let params = RenderImageParams { image_id: image.id, frame_index };
++        if image.is_mask() { Self::Mask(params) } else { Self::Image(params) }
++    }
++}
++
+ impl From<RenderImageParams> for AtlasKey {
+     fn from(params: RenderImageParams) -> Self {
+         Self::Image(params)
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -30,6 +30,31 @@
+ #[repr(transparent)]
+ pub struct PaddedBool32(u32);
+ 
++/// how a polychrome sprite's texture becomes its color. the shaders read it from `PolychromeSprite::grayscale`.
++#[derive(Copy, Clone, Debug)]
++pub(crate) enum SpriteColor {
++    Texture = 0,
++    Grayscale = 1,
++    /// white, with the texture's one value as its opacity.
++    Mask = 2,
++}
++
++impl SpriteColor {
++    pub(crate) fn of(image: &crate::RenderImage, grayscale: bool) -> Self {
++        match (image.is_mask(), grayscale) {
++            (true, _) => Self::Mask,
++            (false, true) => Self::Grayscale,
++            (false, false) => Self::Texture,
++        }
++    }
++}
++
++impl From<SpriteColor> for PaddedBool32 {
++    fn from(value: SpriteColor) -> Self {
++        PaddedBool32(value as u32)
++    }
++}
++
+ impl From<bool> for PaddedBool32 {
+     fn from(value: bool) -> Self {
+         PaddedBool32(value as u32)
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -8,7 +8,7 @@
+ use crate::taffy::TaffyLayoutEngine;
+ use crate::{
+     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+-    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, GlassEdge, GlassEdgeShading,
++    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, GlassEdge, GlassEdgeShading,
+     Capslock, ClipFade, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+@@ -17,7 +17,7 @@
+     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels,
+     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
++    RenderImage, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+     StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+@@ -5825,14 +5825,9 @@
+             return Ok(());
+         }
+ 
+-        let params = RenderImageParams {
+-            image_id: data.id,
+-            frame_index,
+-        };
+-
+         let tile = self
+             .sprite_atlas
+-            .get_or_insert_with(params.into(), &mut || {
++            .get_or_insert_with(AtlasKey::image(&data, frame_index), &mut || {
+                 Ok(Some((
+                     data.size(frame_index),
+                     Cow::Borrowed(
+@@ -5894,7 +5889,7 @@
+         self.next_frame.scene.insert_primitive(PolychromeSprite {
+             order: 0,
+             rounded_clip: 0,
+-            grayscale: grayscale.into(),
++            grayscale: crate::scene::SpriteColor::of(&data, grayscale).into(),
+             bounds: visible_bounds_snapped,
+             content_mask,
+             corner_radii,
+@@ -5921,10 +5916,9 @@
+         if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+             return Ok(());
+         }
+-        let params = RenderImageParams { image_id: data.id, frame_index };
+         let tile = self
+             .sprite_atlas
+-            .get_or_insert_with(params.into(), &mut || {
++            .get_or_insert_with(AtlasKey::image(&data, frame_index), &mut || {
+                 Ok(Some((
+                     data.size(frame_index),
+                     Cow::Borrowed(data.as_bytes(frame_index).expect("It's the caller's job to pass a valid frame index")),
+@@ -5937,7 +5931,7 @@
+         self.next_frame.scene.insert_primitive(PolychromeSprite {
+             order: 0,
+             rounded_clip: 0,
+-            grayscale: false.into(),
++            grayscale: crate::scene::SpriteColor::of(&data, false).into(),
+             bounds: bounds.scale(self.scale_factor()),
+             content_mask,
+             corner_radii,
+@@ -6023,12 +6017,7 @@
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {
+-            let params = RenderImageParams {
+-                image_id: data.id,
+-                frame_index,
+-            };
+-
+-            self.sprite_atlas.remove(&params.clone().into());
++            self.sprite_atlas.remove(&AtlasKey::image(&data, frame_index));
+         }
+ 
+         Ok(())
+@@ -6039,13 +6028,7 @@
+     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
+         data.frame_count() > 0
+             && (0..data.frame_count()).all(|frame_index| {
+-                self.sprite_atlas.contains(
+-                    &RenderImageParams {
+-                        image_id: data.id,
+-                        frame_index,
+-                    }
+-                    .into(),
+-                )
++                self.sprite_atlas.contains(&AtlasKey::image(data, frame_index))
+             })
+     }
+ 
+--- a/crates/gpui_wgpu/src/shaders.wgsl
++++ b/crates/gpui_wgpu/src/shaders.wgsl
+@@ -1532,7 +1532,10 @@
+     let distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
+ 
+     var color = sample;
+-    if (sprite.grayscale != 0u) {
++    // a mask: white, with the texture's one value as its opacity.
++    if (sprite.grayscale == 2u) {
++        color = vec4<f32>(1.0, 1.0, 1.0, sample.r);
++    } else if (sprite.grayscale != 0u) {
+         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
+         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
+     }
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -1499,7 +1499,10 @@
+     float distance = quad_sdf(input.local_position, sprite.bounds, sprite.corner_radii);
+ 
+     float4 color = sample;
+-    if (sprite.grayscale != 0u) {
++    // a mask: white, with the texture's one value as its opacity.
++    if (sprite.grayscale == 2u) {
++        color = float4(1.0, 1.0, 1.0, sample.r);
++    } else if (sprite.grayscale != 0u) {
+         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
+         color = float4(grayscale, sample.a);
+     }

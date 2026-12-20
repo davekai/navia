@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, ListAlignment, ListState, Pixels, ScrollHandle, SharedString, Window, div, list, px};
 
-use crate::shell::{Layout, ListId, Shell};
+use crate::shell::{Layout, Shell};
 use crate::theme::size::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,8 +20,8 @@ pub enum DiscoverTab {
 #[derive(Clone, PartialEq, Debug)]
 pub enum AlbumScope {
     All,
-    /// One section of an artist's discography, from the artist page's "See all".
-    Artist(SharedString, crate::model::ReleaseSection),
+    /// one section of an artist's discography, or all of it without one.
+    Artist(SharedString, Option<crate::model::ReleaseSection>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -116,9 +116,8 @@ pub struct Shelf {
     pub sub_lines: u32,
     /// A quiet line under the title, such as On This Day's date.
     pub note: Option<SharedString>,
-    /// A text button at the heading's right that opens `link` instead of the title, such as an
-    /// album's "See Discography".
-    pub more: Option<&'static str>,
+    /// a button at the heading's right and the page it opens, such as "See Discography".
+    pub more: Option<(&'static str, Route)>,
     pub head: bool,
     pub paged: bool,
     pub pick: Option<ShelfPick>,
@@ -136,6 +135,7 @@ pub struct PageMetrics {
     pub section_gap: f32,
     pub section_title: f32,
     pub title: f32,
+    pub hero: f32,
     pub hero_art: f32,
     /// The genre rows' narrowest width.
     pub genre_chip_w: f32,
@@ -146,9 +146,9 @@ impl PageMetrics {
         // A narrow window shrinks the sizes, except the gutter. The page beside the split list uses
         // the split's gutter.
         let mut m = if f32::from(layout.viewport.width) <= NARROW_WINDOW {
-            Self { gutter: GUTTER, card_w: NARROW_CARD_W, card_gap: NARROW_CARD_GAP, tile_gap: NARROW_TILE_GAP, grid_card: NARROW_GRID_CARD, section_gap: NARROW_SECTION_GAP, section_title: NARROW_TEXT_SECTION, title: NARROW_TEXT_TITLE, hero_art: NARROW_HERO_ART, genre_chip_w: NARROW_GENRE_CHIP_W }
+            Self { gutter: GUTTER, card_w: NARROW_CARD_W, card_gap: NARROW_CARD_GAP, tile_gap: NARROW_TILE_GAP, grid_card: NARROW_GRID_CARD, section_gap: NARROW_SECTION_GAP, section_title: NARROW_TEXT_SECTION, title: NARROW_TEXT_TITLE, hero: NARROW_TEXT_HERO, hero_art: NARROW_HERO_ART, genre_chip_w: NARROW_GENRE_CHIP_W }
         } else {
-            Self { gutter: GUTTER, card_w: CARD_W, card_gap: CARD_GAP, tile_gap: TILE_GAP, grid_card: GRID_CARD, section_gap: SECTION_GAP, section_title: TEXT_SECTION, title: TEXT_TITLE, hero_art: HERO_ART, genre_chip_w: GENRE_CHIP_W }
+            Self { gutter: GUTTER, card_w: CARD_W, card_gap: CARD_GAP, tile_gap: TILE_GAP, grid_card: GRID_CARD, section_gap: SECTION_GAP, section_title: TEXT_SECTION, title: TEXT_TITLE, hero: TEXT_HERO, hero_art: HERO_ART, genre_chip_w: GENRE_CHIP_W }
         };
         if layout.embedded {
             m.gutter = SPLIT_GUTTER;
@@ -168,6 +168,20 @@ pub struct Page {
     pub tint: Option<crate::color::Srgb>,
     width_bucket: i32,
     data: u64,
+}
+
+impl Page {
+    fn add_list(&mut self, songs: Vec<u32>) -> usize {
+        self.lists.push(Arc::new(songs));
+        self.list_sources.push(None);
+        self.lists.len() - 1
+    }
+
+    /// a list and what it plays from go together, or the next page's lists would play from this one's.
+    fn clear_lists(&mut self) {
+        self.lists.clear();
+        self.list_sources.clear();
+    }
 }
 
 impl Default for Page {
@@ -225,7 +239,7 @@ impl Shell {
         // the top spacer and at most a header and a placeholder: the page was waiting for its content.
         let before = self.page.blocks.len();
         let was_waiting = before <= LAND_WAITING_BLOCKS;
-        self.page.lists.clear();
+        self.page.clear_lists();
         self.insert_list = None;
         let mut blocks = self.build_page(layout);
         if keep_scroll {
@@ -243,7 +257,13 @@ impl Shell {
         self.page.width_bucket = bucket;
         if keep_scroll {
             let top = self.page.state.logical_scroll_top();
-            self.page.state.reset(count);
+            // each block keeps its last height until it's measured again, so the page's scroll in pixels, which the
+            // backdrop and its tone follow, holds while blocks above the view are rebuilt unseen.
+            let old = self.page.state.item_count();
+            self.page.state.remeasure_items(0..old.min(count));
+            if count != old {
+                self.page.state.splice(old.min(count)..old, count.saturating_sub(old));
+            }
             self.page.state.scroll_to(gpui::ListOffset { item_ix: top.item_ix.min(count.saturating_sub(1)), offset_in_item: top.offset_in_item });
         } else {
             self.page.state.reset(count);
@@ -307,7 +327,9 @@ impl Shell {
             Route::Search => self.search_view.scope_row,
             _ => false,
         };
-        blocks.push(Block::Spacer(TOPBAR_H + if filter_row { CHIP_GAP } else { CONTENT_TOP }));
+        // over a banner the page starts at the window's top.
+        let banner = matches!(&self.route, Route::Artist(id) if self.banner_shows(id));
+        blocks.push(Block::Spacer(if banner { 0.0 } else { TOPBAR_H + if filter_row { CHIP_GAP } else { CONTENT_TOP } }));
         blocks.extend(content);
         // A split fills the window, and each side keeps its own end padding.
         let split = match self.route {
@@ -340,9 +362,7 @@ impl Shell {
     }
 
     pub fn add_list(&mut self, songs: Vec<u32>) -> usize {
-        self.page.lists.push(Arc::new(songs));
-        self.page.list_sources.push(None);
-        self.page.lists.len() - 1
+        self.page.add_list(songs)
     }
 
     pub fn next_shelf_id(&mut self) -> usize {
@@ -454,10 +474,6 @@ impl Shell {
         Some((*songs.get(pos)?, songs))
     }
 
-    pub fn page_list_id(list: usize) -> ListId {
-        ListId::Page(list)
-    }
-
     /// Whether the main area has moved from its resting position.
     pub fn page_scrolled(&self) -> bool {
         self.page_uses_list() && self.page.route.is_some() && f32::from(self.page.state.scroll_px_offset_for_scrollbar().y) < -0.5
@@ -472,4 +488,17 @@ impl Shell {
 pub fn grid_fit(width: f32, cell: f32, gap: f32) -> (usize, f32) {
     let columns = (((width + gap) / (cell + gap)).floor() as usize).max(1);
     (columns, (width - gap * (columns - 1) as f32) / columns as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_new_page_s_lists_dont_keep_the_last_page_s_names() {
+        let mut page = super::Page::default();
+        let list = page.add_list(vec![1]);
+        page.list_sources[list] = Some(navia_core::queue_order::QueueSource { name: "Shelf".into(), radio: false, link: None });
+        page.clear_lists();
+        let list = page.add_list(vec![2]);
+        assert!(page.list_sources[list].is_none());
+    }
 }

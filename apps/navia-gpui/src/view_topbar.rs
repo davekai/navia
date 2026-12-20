@@ -3,7 +3,7 @@
 use crate::i18n::{tr, trn};
 use gpui::prelude::*;
 use crate::focus::FocusStop;
-use gpui::{AnyElement, Context, FontWeight, Pixels, SharedString, canvas, div, px};
+use gpui::{AnyElement, Context, Pixels, SharedString, canvas, div, px};
 
 use crate::persist::PlayerMode;
 use crate::shell::{Layout, Route, Shell, SortKey};
@@ -15,6 +15,7 @@ use crate::view_window_buttons::Side;
 pub struct PageStep {
     pub search_query: String,
     albums_query: String,
+    albums_part: Option<crate::model::ReleaseSection>,
     artists_query: String,
     playlists_query: String,
     playlists_kind: crate::view_playlists::PlaylistKind,
@@ -46,7 +47,7 @@ impl Shell {
         let tokens_w = layout.tokens_w;
         let main_tokens = f32::from(layout.main_width) / t.token_scale();
         // Narrow windows give the left group its real width so the center pill can't cover it.
-        let tight = main_tokens <= 620.0;
+        let tight = main_tokens <= BREAK_STACK;
         let songs_page = self.route == Route::Songs;
         let settings_page = self.route == Route::Settings;
         let corner_buttons = (layout.mode != PlayerMode::Dock || !layout.player) && self.has_window_buttons(Side::Right);
@@ -85,7 +86,7 @@ impl Shell {
             left = left.child(self.render_nav_pill(cx));
         }
         // the page's title and its detail: whole or not at all, since a cut title says nothing
-        let heading: Option<(SharedString, Option<SharedString>)> = if main_tokens <= 620.0 {
+        let heading: Option<(SharedString, Option<SharedString>)> = if main_tokens <= BREAK_STACK {
             None
         } else if settings_page {
             Some((tr("Settings").into(), None))
@@ -95,22 +96,22 @@ impl Shell {
             } else {
                 trn("{count} match", "{count} matches", self.order.len())
             };
-            Some((tr("Songs").into(), (main_tokens > 900.0).then(|| count.into())))
+            Some((tr("Songs").into(), (main_tokens > BREAK_WIDE).then(|| count.into())))
         } else {
-            self.page_title().map(|title| (title, self.page_title_detail().filter(|_| main_tokens > 900.0)))
+            self.page_title().map(|title| (title, self.page_title_detail().filter(|_| main_tokens > BREAK_WIDE)))
         };
         let (title_in, title_ticker) = crate::ui::swap("bar-title", &heading.as_ref().map(|(title, _)| title.clone()), motion::PAGE_FADE);
         if let Some((title, detail)) = heading {
             let size = t.text(TEXT_MD);
-            let need = crate::ui::text_width_app(cx, &title, size, FontWeight::SEMIBOLD).ceil()
-                + detail.as_ref().map_or(px(0.0), |d| t.s(TITLE_DETAIL_GAP) + crate::ui::text_width_app(cx, d, size, FontWeight::NORMAL).ceil());
+            let need = crate::ui::text_width_app(cx, &title, size, HEADING_WEIGHT).ceil()
+                + detail.as_ref().map_or(px(0.0), |d| t.s(TITLE_DETAIL_GAP) + crate::ui::text_width_app(cx, d, size, BODY_WEIGHT).ceil());
             let store = self.bounds_store("page-title");
             let room = store.borrow().size.width;
             let fits = room + px(0.5) >= need;
             let mut slot = div().relative().flex().flex_row().flex_1().w(px(0.0)).min_w(px(0.0)).h_full().items_center().when(title_in.shown < 1.0, |d| d.opacity(title_in.shown)).child(crate::ui::watch_fit(store, need, fits));
             if fits {
                 slot = slot
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.chrome_ink(t.t_em())).flex_none().whitespace_nowrap().child(title))
+                    .child(div().font_weight(HEADING_WEIGHT).text_color(t.chrome_ink(t.t_em())).flex_none().whitespace_nowrap().child(title))
                     .children(detail.map(|d| div().ml(t.s(TITLE_DETAIL_GAP)).text_color(t.chrome_ink(t.t2())).flex_none().whitespace_nowrap().child(d)));
             }
             left = left.child(slot);
@@ -133,7 +134,7 @@ impl Shell {
             let search_w = crate::ui::pill_search_width(main_tokens);
             let compact = self.compact;
             let query = self.query.clone();
-            let search = self.fitted_search(["search-pill", "search-pill-clear", "songs-query"], tr("Search Songs"), query, search_w, cx);
+            let search = self.fitted_search(crate::ui_controls::TextTarget::Page, ["search-pill", "search-pill-clear", "songs-query"], tr("Search Songs"), query, search_w, cx);
             div()
                 .flex()
                 .flex_row()
@@ -213,11 +214,12 @@ impl Shell {
 
     pub fn render_nav_pill(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.chrome_theme();
+        let (can_back, can_forward) = (self.history_pos > 0, self.history_pos + 1 < self.history.len());
         glass_pill(&t)
             .occlude()
-            .child(icon_button(&t, "back", tr("Back"), "caret-left-bold", false).stop(&t).on_click(cx.listener(|this, _, _, cx| this.go_back(cx))))
+            .child(icon_button(&t, "back", tr("Back"), "caret-left-bold", false).stop(&t).when(!can_back, |d| d.opacity(ICON_DISABLED)).when(can_back, |d| d.on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))))
             .child(divider(&t))
-            .child(icon_button(&t, "forward", tr("Forward"), "caret-right-bold", false).stop(&t).on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))))
+            .child(icon_button(&t, "forward", tr("Forward"), "caret-right-bold", false).stop(&t).when(!can_forward, |d| d.opacity(ICON_DISABLED)).when(can_forward, |d| d.on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))))
             .into_any_element()
     }
 
@@ -251,6 +253,8 @@ impl Shell {
         if route == Route::Liked && !self.favorites_on {
             return;
         }
+        // a page opened from the expanded player would be hidden under it
+        self.expanded = false;
         if self.route != route {
             self.keep_page_step();
             self.history.truncate(self.history_pos + 1);
@@ -300,14 +304,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// `navigate` from the sidebar or the top bar's pages.
+    pub fn switch_to(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.navigate(route, cx);
+        self.page_switched = true;
+    }
+
     fn page_entered(&mut self, direction: f32) {
         self.page_entry = (self.page_entry.0 + 1, direction);
+        self.page_switched = false;
         // the old page's link never sees the pointer leave.
         self.hovered_link = None;
     }
 
-    /// Pages read fresh each time they're opened.
+    /// pages read fresh each time they're opened. what was opened over the old page closes.
     fn route_arrival(&mut self, cx: &mut Context<Self>) {
+        // back and forward arrive as a new visit too, so an artist's header is chosen again from what's known now.
+        self.artist_detail.head = None;
+        self.artist_detail.head_wake = None;
+        self.controls.select = None;
+        self.close_new_playlist(cx);
         match &self.route {
             Route::CachedSongs => self.refresh_cached(cx),
             Route::Album(id) => {
@@ -322,6 +338,12 @@ impl Shell {
     /// Browse and Search open with focus in their field.
     fn focus_arrival(&mut self) {
         self.search_active = matches!(self.route, Route::Browse | Route::Search);
+        // the search index is built when first needed, so Search starts it as it opens.
+        if self.search_active
+            && let Some(library) = self.library.clone()
+        {
+            library.warm_search();
+        }
         let query = if self.route == Route::Search { self.page_steps.get(&self.history_pos).map(|step| step.search_query.clone()).unwrap_or_default() } else { String::new() };
         if query != self.search_query {
             self.search_query = query;
@@ -335,6 +357,7 @@ impl Shell {
         let step = PageStep {
             search_query: if self.route == Route::Search { self.search_query.clone() } else { String::new() },
             albums_query: self.albums_view.query.clone(),
+            albums_part: self.albums_view.part,
             artists_query: self.artists_view.query.clone(),
             playlists_query: self.playlists_view.query.clone(),
             playlists_kind: self.playlists_view.kind,
@@ -362,6 +385,7 @@ impl Shell {
             return;
         };
         self.albums_view.query = step.albums_query.clone();
+        self.albums_view.part = step.albums_part;
         self.artists_view.query = step.artists_query.clone();
         self.playlists_view.query = step.playlists_query.clone();
         self.playlists_view.kind = step.playlists_kind;
@@ -434,7 +458,7 @@ impl Shell {
 
     pub fn render_icon_nav_public(&mut self, main_tokens: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = self.chrome_theme();
-        let width = if main_tokens <= 620.0 {
+        let width = if main_tokens <= BREAK_STACK {
             42.0
         } else if main_tokens <= 900.0 {
             54.0
@@ -461,7 +485,7 @@ impl Shell {
             .h(t.s(PILL_H))
             .p(t.s(PILL_PAD))
             .rounded_full()
-            .map(|d| crate::ui::glass_layers(d, &t, crate::ui::ROUND_FULL, GLASS_BLUR, GLASS_SATURATION, t.glass(), t.glass_fill(), crate::ui::edge_and(crate::ui::shadow_pill(&t))))
+            .map(|d| crate::ui::system_glass_on(d, &t, crate::ui::GlassGround::Page, crate::ui::ROUND_FULL, vec![crate::ui::shadow_pill(&t)]))
             .occlude()
             .children(crate::ui::glide_capsule(
                 NAV_GLIDE,
@@ -483,7 +507,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .stop(&t)
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_to(route.clone(), cx)))
                     .child(icon(&t, name, 24.0, ink)),
             );
         }
@@ -493,7 +517,7 @@ impl Shell {
     pub fn render_bar_glow(&mut self, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let width = t.s(crate::view_bar::bar_width_tokens(&t, layout.main_width) + 2.0 * BAR_GLOW_SPILL);
-        let height = t.panel_gap() + t.s(BAR_H + BAR_GLOW_RISE);
+        let height = t.bar_inset() + t.s(BAR_H + BAR_GLOW_RISE);
         let colors = self.current_song().map(|s| s.album_id.clone()).and_then(|album| self.bar_glow_colors(&album));
         let shape = crate::bar_glow::Shape { width: f32::from(width), height: f32::from(height), side: f32::from(t.s(BAR_GLOW_SIDE)) };
         let glow = self.bar_glow.get_or_insert_with(|| cx.new(|_| crate::bar_glow::BarGlow::new())).clone();
@@ -515,21 +539,23 @@ impl Shell {
         if !crate::ui::has_backdrop_blur() {
             return div().into_any_element();
         }
-        let height = t.panel_gap() + t.s(BAR_UNDER_BLUR_UNDER);
-        let width = t.s(crate::view_bar::bar_width_tokens(&t, layout.main_width) + 2.0 * BAR_UNDER_BLUR_SPILL).min(layout.main_width);
-        let corners = gpui::Corners { top_left: t.s(R_LG), top_right: t.s(R_LG), ..Default::default() };
+        // shaped as the bar carried down to the window's edge, running a radius past it so the corners keep the bar's.
+        let height = t.bar_inset() + t.s(BAR_UNDER_BLUR_UNDER + BAR_R);
+        let width = t.s(crate::view_bar::bar_width_tokens(&t, layout.main_width));
+        let corners = gpui::Corners { top_left: t.s(BAR_R), top_right: t.s(BAR_R), ..Default::default() };
+        // the top and both ends fade alike, following the round corners.
+        let fade = t.s(BAR_UNDER_BLUR_FADE);
         div()
             .absolute()
             .left((layout.main_width - width) / 2.0)
-            .bottom(px(0.0))
+            .bottom(-t.s(BAR_R))
             .w(width)
             .h(height)
             .opacity(layout.bar_shown)
-            .child(crate::ui::backdrop_blur_faded(corners, t.s(BAR_UNDER_BLUR), 1.0, gpui::Edges { top: t.s(BAR_UNDER_BLUR_FADE), ..Default::default() }))
+            .child(crate::ui::backdrop_blur_faded(corners, t.s(BAR_UNDER_BLUR), 1.0, gpui::Edges { top: fade, left: fade, right: fade, bottom: px(0.0) }))
             .into_any_element()
     }
 }
-
 
 /// Records an element's window bounds so mouse x can be turned into a fraction.
 pub fn track_bounds(store: std::rc::Rc<std::cell::RefCell<gpui::Bounds<Pixels>>>) -> impl IntoElement {
