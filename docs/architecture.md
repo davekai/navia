@@ -28,9 +28,8 @@ The GPUI app calls the core directly. The Mac app reaches it through UniFFI bind
   another device can resume it.
 - `engine/`, `autoplay`, `recommend`, `artist_radio`: the recommendation engine behind Autoplay, song and artist
   radio, and mixes. See [autoplay.md](autoplay.md). `deezer` is a cached, rate-limited client for Deezer's public
-  API, used only when the user turns it on. `listenbrainz` asks ListenBrainz for similar songs under the same
-  switch. `upcoming` (announced albums by library artists) and `album_heat` (each album song's popularity) also
-  come from Deezer.
+  API, used only when the user turns it on. `upcoming` (announced albums by library artists) and `album_heat` (each
+  album song's popularity) also come from Deezer.
 - `reporting`: scrobbles and now playing. Reports made offline are sent later.
 - `downloads`, `songcache`: offline downloads, and the cache of played songs.
 - `artwork`, `covers`: cover art on disk, animated covers (`artwork/animated.rs`), and the ready-made playlist
@@ -39,6 +38,14 @@ The GPUI app calls the core directly. The Mac app reaches it through UniFFI bind
   Their labels are translation keys, so both apps share them.
 - `listen_along`, `lanyard/`: listening along with someone on the same server, or with a friend's Spotify
   through Lanyard.
+- `settings_transfer/`: the settings file that Export and Import in Settings use, one format for every platform.
+  `registry.rs` lists every setting with each app's name for it, its allowed values and its default. Tests fail when a
+  setting, `meta` key or table is missing from it, so adding one means deciding whether it belongs in the file. An
+  import is staged and applied at the next start, before the app reads its settings. The account's own file makes the
+  app like the one it came from, with only the plays added together. Any other file brings its settings and adds its
+  equalizer presets. A new file `version` is only needed when a key is renamed, removed or changes type, with a step in
+  `migrate.rs` and a sample file in `tests/fixtures/settings/`.
+- `accounts`: which data on this computer is an account's. See [Where data is stored](#where-data-is-stored).
 - `session`, `connect`: signing in and checking a server address.
 
 ### `crates/navia-integrations`
@@ -96,5 +103,26 @@ SwiftUI, with AppKit for very large song lists (`NSTableView`) and menus. It lin
 ## Where data is stored
 
 The library, caches and downloads go in the platform's data folder: XDG on Linux, Application Support on macOS
-and `%LocalAppData%\NaviaData` on Windows. Settings go in the config folder. Passwords are kept in the system
+and `%LocalAppData%\NaviaData` on Windows. Settings go in the config folder, on macOS in the user defaults. Before an
+import, the old settings are saved beside them as `settings-before-import.json`. Passwords are kept in the system
 keyring: Secret Service on Linux, the Keychain on macOS and Credential Manager on Windows.
+
+Each account's data has a folder named after a key, an MD5 of the server address and the username it was first used
+with. Its settings use the same key. Navidrome's account id is kept in that folder's library. Signing in at another
+address or under a new name finds the folder by that id, and `accounts.json` beside the folders then maps the new
+address to it. Folders are never renamed, so an older Navia still finds them. Only a native login gives the id, so on
+other servers the address and username decide.
+
+Navidrome 0.64 gives every older account, song, playlist, album and artist a new id, worked out from the old one
+(`client/account_id.rs`). Account ids are compared in the new form. For the rest, `library/new_ids.rs` asks the server
+once per version which ids it has and moves the library to them, with everything kept under the old ones. That has to
+come after a read of the server and before its answer changes anything: to a copy with the old ids everything looks
+removed, and downloads, playlist links and favorites would go with it. `Syncer::follow_ids` sits in every read that can
+remove something, so a new one needs it too. The move runs in short parts that are each complete, so the app can write
+in between and a move that was cut short goes on later.
+
+Joining an older set of the same account and other long work on the library runs in the background after the window is
+up (`accounts::bring_over`). The window's thread must not wait for the library's single writer.
+
+An older Navia can open a library that a newer one has upgraded. For that, no index or trigger may call one of
+Navia's own SQL functions, and a new column needs a default.

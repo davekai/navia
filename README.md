@@ -35,12 +35,12 @@
 ## Features
 
 - **Listen along**: two ways, in sync. With someone on the same Navidrome server, or with a friend's Spotify through Discord.
-- **Custom Autoplay and radios**: when your music ends, Navia keeps going with songs that match what you were playing, from your listening, the server, Deezer, ListenBrainz and Spotify.
+- **Custom Autoplay and radios**: when your music ends, Navia keeps going with songs that match what you were playing, from your listening, the server, Deezer and Spotify.
 - **Mixes and For You**: daily mixes, Smart Shuffle, new releases and upcoming albums.
 - **Roundup**: a year in review of your listening.
 - **Lyrics**: synced and word-by-word, with duets, backing vocals, translations and right-to-left scripts.
 - **Island** (macOS): the playing song around the camera, with word-by-word lyrics and controls on hover.
-- **Spotify**: connect an account to import playlists and Liked Songs, keep them in sync both ways, and get recommendations from Spotify.
+- **Spotify**: connect an account to import playlists and Liked Songs and keep them in sync both ways.
 - **Playlist import**: from a Spotify or Deezer link, matched to the songs on the server. Paste a link into Search to open the playlist.
 - **AirPlay**: play to AirPlay 2 TVs and speakers, including from Linux and Windows.
 - **Gapless, crossfade and Mix**: gapless playback, crossfade, and transitions that blend songs on the beat.
@@ -68,7 +68,8 @@ sudo dnf install navia
 
 ## Build from source
 
-See [docs/building.md](docs/building.md).
+See [docs/building.md](docs/building.md). Loop videos on Linux and Windows need FFmpeg: run `packaging/ffmpeg/build.sh target/ffmpeg`,
+then build with `FFMPEG_DIR=$PWD/target/ffmpeg` and `--features video,navia-video/static`.
 
 ## Contributing
 

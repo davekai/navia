@@ -27,6 +27,9 @@ The Mac app and packaging: read `docs/building.md`.
 Shared behaviour goes in `crates/navia-core`; the apps only draw it. Read `docs/architecture.md` when crossing
 crates, the FFI or the apps.
 
+A new setting, `meta` key or library table goes in `crates/navia-core/src/settings_transfer/registry.rs`, as part of the
+settings file or as left out of it with the reason. Tests fail until it does.
+
 ## Design system
 
 - Colors, sizes, radii, shadows, glass, motion and fonts come from the tokens and shared components:

@@ -48,6 +48,16 @@ cargo run --release -p navia-gpui
 
 `apps/navia-gpui/run.sh` does the same, and also installs a desktop entry so the window gets Navia's icon.
 
+Loop videos need FFmpeg 9.1 and are left out of a plain build. To include them, with the FFmpeg the packages use
+(this also needs `nasm`, `bzip2` and `xz`):
+
+```sh
+packaging/ffmpeg/build.sh target/ffmpeg
+FFMPEG_DIR=$PWD/target/ffmpeg cargo build --release -p navia-gpui --features video,navia-video/static
+```
+
+With a distro's FFmpeg 9.1 development files, `--features video` alone is enough.
+
 Your login is stored through the Secret Service API, so you need a keyring such as GNOME Keyring or KWallet.
 
 ### Environment variables
@@ -98,6 +108,9 @@ cargo install --locked cargo-xwin
 vendor/gpui/fetch-gpui.sh
 cargo xwin build --release --target x86_64-pc-windows-msvc -p navia-gpui
 ```
+
+For loop videos, build FFmpeg with `packaging/ffmpeg/build.sh --target x86_64-windows <folder>`, then set `FFMPEG_DIR`
+to that folder and add `--features video,navia-video/static`.
 
 `packaging/windows/build-installer.sh` builds the installer with [Velopack](https://velopack.io). The top of the
 script lists what it needs. `--arch arm64` builds for Windows on ARM, with the `aarch64-pc-windows-msvc` target.
