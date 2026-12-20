@@ -58,7 +58,7 @@ struct ConnectScreen: View {
                               detail: L("Your password and music travel in the clear over plain HTTP. That's fine at home, but use HTTPS if this server is on the internet."), theme: theme)
             } else if let line = model.serverLine {
                 HStack(spacing: T.connectHeadingGap) {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: T.px(16))).foregroundStyle(theme.accentSoft.color)
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: T.connectGlyph)).foregroundStyle(theme.accentSoft.color)
                     Text(L("Server found") + " · " + line).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.leading, T.fieldPad)
@@ -109,16 +109,16 @@ struct ConnectScreen: View {
                 model.reveal.toggle()
                 passwordFocused = true
             } content: {
-                Image(systemName: model.reveal ? "eye.slash" : "eye").font(.system(size: T.px(16)))
+                Image(systemName: model.reveal ? "eye.slash" : "eye").font(.system(size: T.connectGlyph))
             }
         }
     }
 
     @ViewBuilder private var deezerStep: some View {
-        heading(L("Use Deezer and ListenBrainz for recommendations?"), L("Better Autoplay and Artist Radio, with suggestions from Deezer and ListenBrainz added to the server’s, and a Heat column showing each album’s most popular songs."))
+        heading(L("Use Spotify and Deezer for recommendations?"), L("Better Autoplay and Artist Radio, with suggestions from Spotify and Deezer, and a Heat column showing each album’s most popular songs."))
         ConnectFacts {
-            fact("paperplane", L("Sends artist and song names to Deezer and ListenBrainz from this computer."))
-            fact("key", L("No Deezer account needed. Your login is never sent."))
+            fact("paperplane", L("Sends artist and song names to Spotify and Deezer from this computer."))
+            fact("key", L("No account needed. Your login is never sent."))
         }
         DialogNote(text: L("You can change this any time in Settings > Playback."))
         HStack(spacing: T.dialogActionsGap) {
@@ -150,7 +150,7 @@ struct ConnectHeading: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.connectHeadingGap) {
-            Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.tEm.color)
+            Text(title).font(.navia(T.textSection, T.sectionWeight)).tracking(-0.012 * T.textSection).foregroundStyle(T.tEm.color)
             Text(lead).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineSpacing(T.px(3)).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, T.connectHeadingGap)
@@ -175,7 +175,7 @@ struct ConnectFact: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: T.statusGap) {
-            Image(systemName: symbol).font(.system(size: T.px(16))).foregroundStyle(T.t2.color).frame(width: T.px(20))
+            Image(systemName: symbol).font(.system(size: T.connectGlyph)).foregroundStyle(T.t2.color).frame(width: T.px(20))
             Text(text).font(.navia(T.textMD)).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -189,7 +189,7 @@ struct LabeledField<Field: View, Message: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: T.fieldMessageGap) {
             VStack(alignment: .leading, spacing: T.fieldLabelGap) {
-                Text(label).font(.navia(T.textSM, .medium)).foregroundStyle(T.t2.color)
+                Text(label).font(.navia(T.textSM, T.emphasisWeight)).foregroundStyle(T.t2.color)
                 field
             }
             message
@@ -207,7 +207,7 @@ struct FieldAction<Content: View>: View {
     var body: some View {
         Button(action: action) {
             content
-                .font(.navia(T.textSM, .medium))
+                .font(.navia(T.textSM, T.buttonWeight))
                 .foregroundStyle((hovering && enabled ? T.t1 : T.t2).color)
                 .frame(minWidth: T.iconW, minHeight: T.controlH - T.fieldInset * 2)
                 .padding(.horizontal, T.fieldPad / 2 - T.fieldInset)
@@ -249,10 +249,10 @@ struct ConnectStatus: View {
     var body: some View {
         HStack(alignment: .top, spacing: T.statusGap) {
             if let symbol {
-                Image(systemName: symbol).font(.system(size: T.px(18))).foregroundStyle(iconColor).frame(width: T.px(20)).padding(.top, T.px(1))
+                Image(systemName: symbol).font(.system(size: T.connectOptionGlyph)).foregroundStyle(iconColor).frame(width: T.px(20)).padding(.top, T.px(1))
             }
             VStack(alignment: .leading, spacing: T.px(2)) {
-                Text(title).font(.navia(T.textMD, .medium))
+                Text(title).font(.navia(T.textMD, T.emphasisWeight))
                 if let detail { Text(detail).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true) }
             }
             .lineSpacing(T.px(1))

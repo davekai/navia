@@ -66,6 +66,12 @@ struct PlayerDock: View {
     @Environment(\.isSnapshot) private var isSnapshot
     @State private var artScrolled: CGFloat = 0
     @State private var coverPixels: [UInt8]?
+    /// the song whose motion video has dissolved in over its cover. it stays across Lyrics and Queue, so coming back to
+    /// Artwork continues the video rather than showing the cover first again.
+    @State private var motionShown: String?
+    /// the largest box the video was asked at for this song: a smaller dock keeps the larger variant until the next song.
+    @State private var motionBox: (song: String, box: CGSize)?
+    @State private var motionSize: CGSize = .zero
     private var player: any PlayerViewModel { shell.player }
     private var artHeight: CGFloat { min(T.px(502), windowHeight * 0.56 * T.scale) } // 56vh inside the mockup's root zoom.
 
@@ -123,11 +129,11 @@ struct PlayerDock: View {
             TopBand().frame(height: T.topbarH).frame(maxHeight: .infinity, alignment: .top)
             ZStack {
                 HStack {
-                    FullScreenButton(shell: shell, size: T.px(18))
-                    MiniPlayerButton(shell: shell, size: T.px(18))
+                    FullScreenButton(shell: shell, size: T.dockHeadGlyph)
+                    MiniPlayerButton(shell: shell, size: T.dockHeadGlyph)
                     Spacer()
                     if LyricLayerButton.shows(shell) { LyricLayerButton(shell: shell).transition(.opacity) }
-                    IconButton(symbol: "rectangle.bottomthird.inset.filled", label: L("Move player to the bottom"), size: T.px(18)) { shell.playerMode = .bar }
+                    IconButton(symbol: "rectangle.bottomthird.inset.filled", label: L("Move player to the bottom"), size: T.dockHeadGlyph) { shell.playerMode = .bar }
                 }
                 ViewSwitcher(shell: shell)
             }
@@ -138,17 +144,48 @@ struct PlayerDock: View {
         }
     }
 
+    /// the cover view, then the album's motion video dissolving in behind it, taking the cover and Featured Artists
+    /// with it, on every song change and every return to Artwork.
     private func artworkScroll(tint: Tint) -> some View {
+        let song = player.current
+        // the video's own box once laid out, the dock's height until then.
+        let own = motionSize.width > 0 ? motionSize : CGSize(width: width, height: windowHeight - 2 * T.panelGap)
+        let kept = motionBox.flatMap { $0.song == song?.id ? $0.box : nil }
+        let box = kept.map { CGSize(width: max($0.width, own.width), height: max($0.height, own.height)) } ?? own
+        return AppleArtRead(shell: shell, kind: .album, id: shell.expanded || !AppleArt.motionAllowed ? nil : song?.albumID, tall: true, box: { _ in box }) { shown in
+            let video = shown?.art?.video
+            let moved = video != nil && song != nil && motionShown == song?.id
+            ZStack(alignment: .top) {
+                if let video, let song, let core = (shell.library as? CoreLibraryModel)?.core {
+                    // one player per album, so it carries on across the album's songs, each new song showing its cover first.
+                    MotionVideo(key: "dock:\(song.albumID)", video: video, core: core, still: shown?.art?.picture?.url, wait: T.motionHandoffWait,
+                                fade: T.motionHandoffFade, reveal: motionShown != song.id, playing: player.isPlaying) {
+                        withAnimation(T.ease(T.motionHandoffFade)) { motionShown = song.id }
+                    }
+                    .id(song.id)
+                    .overlay(LinearGradient(stops: [.init(color: .black.opacity(T.motionShadeTop), location: 0), .init(color: .black.opacity(T.motionShade), location: 1)],
+                                            startPoint: .top, endPoint: .bottom))
+                    .mask(LinearGradient(stops: [.init(color: .black, location: T.motionFadeFrom), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                }
+                artworkPane(tint: tint, moved: moved)
+            }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { motionSize = $0 }
+        }
+        .onChange(of: [box.width, box.height], initial: true) { if let id = song?.id, kept != box { motionBox = (id, box) } }
+        // stopped and allowed again, the video comes back as on a new song: cover first, then dissolving in.
+        .onChange(of: AppleArt.motionAllowed) { _, allowed in if !allowed { motionShown = nil } }
+    }
+
+    private func artworkPane(tint: Tint, moved: Bool) -> some View {
         let kind: ArtworkKind = player.station == nil ? .album : .station
         let content = VStack(alignment: .leading, spacing: 0) {
             Swap(key: player.current?.id, kind: .song) {
             ZStack(alignment: .top) {
-                ArtworkView(url: player.current?.artworkURL, kind: kind, alignment: .bottom, blurred: true)
+                BlurredArtwork(url: player.current?.artworkURL, radius: T.reflectBlur, alignment: .bottom)
                     .frame(width: settledWidth, height: T.px(240))
                     .scaleEffect(x: width / max(1, settledWidth), y: -1)
                     .frame(width: width)
                     .saturation(T.reflectSaturation)
-                    .blur(radius: T.reflectBlur)
                     .opacity(T.reflectOpacity)
                     // The mask flips with the image, so it runs from the top: strongest at the cover, gone at the bottom edge.
                     .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.2), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
@@ -160,8 +197,9 @@ struct PlayerDock: View {
             }
             }
             .frame(height: artHeight, alignment: .top)
+            .opacity(moved ? 0 : 1)
 
-            if !player.featuredArtists.isEmpty { featured.padding(.top, T.px(-8)) }
+            if !player.featuredArtists.isEmpty { featured.padding(.top, T.px(-8)).opacity(moved ? 0 : 1).allowsHitTesting(!moved) }
         }
         // On short windows Featured Artists scrolls, fading out above the title and at the top once scrolled.
         let topFade = min(1, max(0, artScrolled / T.px(28)))
@@ -184,7 +222,7 @@ struct PlayerDock: View {
     private var featured: some View {
         VStack(alignment: .leading, spacing: T.px(14)) {
             Text(L("Featured Artists"))
-                .font(.navia(T.textSection, .semibold))
+                .font(.navia(T.textSection, T.sectionWeight))
                 .tracking(-0.012 * T.textSection)
                 .foregroundStyle(T.tOnArt.color)
             HScrollRow(leading: T.px(32), trailing: T.px(32), spacing: T.px(20), arrowMid: T.px(60), edgeFade: T.px(40)) {
@@ -255,7 +293,7 @@ struct PlayerControls: View {
                     if let song = player.current {
                         MarqueeText {
                             HStack(spacing: T.textLG * ExplicitMark.gap) {
-                                LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textLG, .medium)).foregroundStyle(T.tOnArt.color)
+                                LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textLG, T.playerTitleWeight)).foregroundStyle(T.tOnArt.color)
                                 if song.isExplicit { ExplicitMark(size: T.textLG) }
                             }
                         }
@@ -281,7 +319,7 @@ struct PlayerControls: View {
             ScrubberStacked(shell: shell)
 
             HStack {
-                ShuffleButton(shell: shell, size: T.px(24))
+                ShuffleButton(shell: shell, size: T.playerModeGlyph)
                 Spacer()
                 SkipButton(symbol: "backward.fill", size: skipSize, label: L("Previous"), disabled: player.station != nil) { player.previous() }
                 Spacer()
@@ -289,14 +327,14 @@ struct PlayerControls: View {
                 Spacer()
                 SkipButton(symbol: "forward.fill", size: skipSize, label: L("Next"), disabled: player.station != nil) { player.next() }
                 Spacer()
-                RepeatButton(shell: shell, size: T.px(24))
+                RepeatButton(shell: shell, size: T.playerModeGlyph)
             }
             .padding(.top, T.playerTransportGap)
             .padding(.horizontal, T.px(-8))
 
             HStack(spacing: T.px(6)) {
                 VolumeRow(player: player)
-                OutputButton(shell: shell, size: T.px(17)).playerDim(dim)
+                OutputButton(shell: shell, size: T.playerOutputGlyph).playerDim(dim)
             }
             .padding(.top, T.playerVolumeGap)
             .padding(.horizontal, T.px(-8))
@@ -322,11 +360,15 @@ struct ViewSwitcher: View {
         .padding(T.switcherInset)
         .plainGlass(Capsule(), flat: T.glassOn)
         .overlay(alignment: .trailing) {
-            if layerButton && LyricLayerButton.shows(shell) {
-                LyricLayerButton(shell: shell, round: true)
-                    .offset(x: T.switcherH + T.switcherSideGap)
-                    .transition(.opacity)
+            let layers = layerButton && LyricLayerButton.shows(shell)
+            ZStack {
+                if layers {
+                    LyricLayerButton(shell: shell, round: true)
+                        .offset(x: T.switcherH + T.switcherSideGap)
+                        .transition(.opacity)
+                }
             }
+            .animation(T.ease(T.viewFade), value: layers)
         }
     }
 
@@ -338,14 +380,14 @@ struct ViewSwitcher: View {
             shell.playerView = view
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: T.px(18)))
+                .font(.system(size: T.playerViewGlyph))
                 .symbolVariant(on && view == .artwork ? .fill : .none)
                 // The selected segment's icon is pure white. The others keep the player's ink.
-                .foregroundStyle(on ? AnyShapeStyle(T.tEm.color) : AnyShapeStyle(.foreground))
+                .foregroundStyle(on ? AnyShapeStyle(T.tEm.color) : AnyShapeStyle(.controlInk))
                 .frame(width: T.switcherCellW, height: T.switcherCellH)
                 .animation(T.toggle, value: on)
                 .contentShape(Capsule())
-                .opacity(disabled ? 0.3 : on ? 1 : T.switcherRest)
+                .opacity(disabled ? T.iconDisabled : on ? 1 : T.switcherRest)
         }
         .buttonStyle(HoverBrightenStyle(selected: on, key: label, pressing: on ? { pressed = $0 } : nil))
         .modifier(QueueTabDrop(view: view, shell: shell))
@@ -375,7 +417,7 @@ struct LyricLayerButton: View {
         }
         let glyph = Image(systemName: "translate")
             .font(.system(size: round ? T.px(17) : T.px(18)))
-            .foregroundStyle(on ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.foreground))
+            .foregroundStyle(on ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.controlInk))
             .frame(width: round ? T.switcherH : T.iconW, height: round ? T.switcherH : T.iconButtonH)
             .background { if on { (round ? AnyShape(Circle()) : AnyShape(Capsule())).fill(T.glassOn.color) } }
             .animation(T.toggle, value: on)
@@ -431,9 +473,9 @@ private struct ScrubberStacked: View {
         #endif
         VStack(spacing: T.px(4)) {
             if player.station != nil {
-                Capsule().fill(.foreground).opacity(T.liveLine).frame(height: 4).padding(.vertical, T.px(5))
+                Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.scrubLine).padding(.vertical, (T.scrubSlot - T.scrubLine) / 2)
                 HStack {
-                    Text(L("Live")).fontWeight(.semibold)
+                    LiveTag()
                     PrivateBadge(player: player)
                     SleepBadge(player: player).padding(.leading, T.px(8))
                     Spacer()
@@ -492,7 +534,7 @@ struct PrivateBadge: View {
     var body: some View {
         if player.privateMode {
             HStack(spacing: T.px(4)) {
-                Image(systemName: "eye.slash").font(.system(size: T.px(13)))
+                Image(systemName: "eye.slash").font(.system(size: T.playerStateGlyph))
                 Text(L("Private"))
             }
             .font(.navia(T.textXS))
@@ -523,7 +565,7 @@ struct VolumeRow: View {
     var body: some View {
         HStack(spacing: T.px(6)) {
             // The icon takes the dimmer step; the level keeps the bright one.
-            IconButton(symbol: volumeSymbol(player), label: player.isMuted ? L("Unmute") : L("Mute"), size: T.px(16), level: volumeLevel(player)) { player.isMuted.toggle() }.playerDim(dim)
+            IconButton(symbol: volumeSymbol(player), label: player.isMuted ? L("Unmute") : L("Mute"), size: T.playerVolumeGlyph, level: volumeLevel(player)) { player.isMuted.toggle() }.playerDim(dim)
             // on AirPlay the slider drives the receiver's own volume.
             let receiver = AirPlayModel.shared.active
             TrackSlider(value: player.isMuted ? 0 : player.volume, total: 100, rest: T.playerTrack, onWheel: { player.stepVolume($0) }) { player.setVolumeFromSlider($0) }
@@ -605,24 +647,26 @@ struct ModeButton: View {
     let onAccent: RGBA
     let disabled: Bool
     var help: String? = nil
+    /// the button's square when it differs from the glyph plus margin (the bottom bar).
+    var box: CGFloat? = nil
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        let box = size + T.px(12)
+        let box = box ?? size + T.px(12)
         Button(action: action) {
             ZStack {
                 if sparkle {
-                    ShuffleGlyph(smart: true, size: size * 0.78, weight: .bold)
+                    ShuffleGlyph(smart: true, size: size * 0.78, weight: T.glyphWeight)
                 } else {
-                    Image(systemName: symbol).font(.system(size: size * 0.78, weight: .bold))
+                    Image(systemName: symbol).font(.system(size: size * 0.78, weight: T.glyphWeight))
                 }
                 if on {
                     Circle().frame(width: T.modeDot, height: T.modeDot).frame(maxHeight: .infinity, alignment: .bottom)
                 }
                 if badge {
                     Text("1")
-                        .font(.navia(T.modeBadgeText, .bold).monospacedDigit())
+                        .font(.navia(T.modeBadgeText, T.glyphWeight).monospacedDigit())
                         .foregroundStyle(onAccent.color)
                         .frame(minWidth: T.px(13), minHeight: T.px(13))
                         .padding(.horizontal, T.px(2))
@@ -633,7 +677,7 @@ struct ModeButton: View {
                 }
             }
             .frame(width: box, height: box)
-            .foregroundStyle(on || lit ? AnyShapeStyle(accent.color) : AnyShapeStyle(.foreground))
+            .foregroundStyle(on || lit ? AnyShapeStyle(accent.color) : AnyShapeStyle(.controlInk))
             .animation(T.toggle, value: on)
             .animation(T.toggle, value: lit)
             .animation(T.toggle, value: badge)
@@ -655,7 +699,7 @@ struct SmartSparkle: View {
     let size: CGFloat
     var body: some View {
         Image(systemName: "sparkle")
-            .font(.system(size: size * T.smartSparkle, weight: .bold))
+            .font(.system(size: size * T.smartSparkle, weight: T.glyphWeight))
             .offset(x: size * T.smartSparkleOut, y: -size * T.smartSparkleOut)
     }
 }
@@ -663,7 +707,7 @@ struct SmartSparkle: View {
 struct ShuffleGlyph: View {
     let smart: Bool
     let size: CGFloat
-    var weight: Font.Weight = .regular
+    var weight: Font.Weight = T.symbolWeight
     var body: some View {
         Image(systemName: "shuffle").font(.system(size: size, weight: weight))
             .overlay(alignment: .topTrailing) { if smart { SmartSparkle(size: size) } }
@@ -674,7 +718,7 @@ struct RecommendedMark: View {
     let accent: RGBA
 
     var body: some View {
-        Image(systemName: "sparkle").font(.system(size: T.recommendedGlyph, weight: .semibold))
+        Image(systemName: "sparkle").font(.system(size: T.recommendedGlyph, weight: T.inlineGlyphWeight))
             .foregroundStyle(accent.color)
             .padding(.trailing, T.recommendedGap)
             .fixedSize()
@@ -710,8 +754,8 @@ struct SleepBadge: View {
         if player.sleepTimer != nil {
             TimelineView(.seconds(live: live)) { _ in
                 HStack(spacing: T.px(4)) {
-                    Image(systemName: "moon.zzz").font(.system(size: T.px(13)))
-                    if let ms = player.sleepRemainingMs() { Text(sleepClock(ms)).monospacedDigit() }
+                    Image(systemName: "moon.zzz").font(.system(size: T.playerStateGlyph))
+                    if let ms = player.sleepRemainingMs() { Text(clock(Double((ms + 999) / 1000))).monospacedDigit() }
                 }
             }
             .font(.navia(T.textXS))
@@ -730,30 +774,31 @@ struct SleepBadge: View {
     }
 }
 
-func sleepClock(_ ms: UInt64) -> String {
-    let s = Int((ms + 999) / 1000)
-    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
-}
 
 struct ShuffleButton: View {
     let shell: ShellModel
     let size: CGFloat
+    var box: CGFloat? = nil
+    /// the queue's Next from heading: it orders the waiting list, so it stays live during a station.
+    var list = false
     var body: some View {
         let player = shell.player
         let mode = player.shuffleMode
+        let locked = player.station != nil && !list
         ModeButton(symbol: "shuffle", label: mode.title, size: size, on: mode != .off, sparkle: mode == .smart, accent: shell.theme.accentSoft, onAccent: shell.theme.onAccent,
-                   disabled: player.station != nil, help: player.station != nil ? L(noStationModes) : nil) { player.cycleShuffle() }
+                   disabled: locked, help: locked ? L(noStationModes) : nil, box: box) { player.cycleShuffle() }
     }
 }
 
 struct RepeatButton: View {
     let shell: ShellModel
     let size: CGFloat
+    var box: CGFloat? = nil
     var body: some View {
         let player = shell.player
         ModeButton(symbol: "repeat", label: player.repeatMode.title, size: size, on: player.repeatMode != .off, badge: player.repeatMode == .one,
                    accent: shell.theme.accentSoft, onAccent: shell.theme.onAccent, disabled: player.station != nil,
-                   help: player.station != nil ? L(noStationModes) : nil) { player.repeatMode = player.repeatMode.next }
+                   help: player.station != nil ? L(noStationModes) : nil, box: box) { player.repeatMode = player.repeatMode.next }
     }
 }
 
@@ -771,7 +816,7 @@ struct SkipButton: View {
         }
         .buttonStyle(HoverGrowStyle(key: label, glyph: size * 0.8))
         .disabled(disabled)
-        .opacity(disabled ? 0.35 : 1)
+        .opacity(disabled ? T.modeDisabled : 1)
         .help(disabled ? L("Stations can't be skipped") : label)
         .accessibilityLabel(label)
     }
@@ -796,6 +841,21 @@ struct PlayPauseButton: View {
     }
 }
 
+/// the strip between the bar and the window's bottom edge, blurred, shaped as the bar carried down to the edge.
+struct BarUnderBlur: View {
+    @Environment(\.isSnapshot) private var isSnapshot
+
+    var body: some View {
+        if !isSnapshot {
+            EdgeBlurView(edge: .bottom, radius: T.barUnderBlur, fade: T.barUnderBlurFade, corner: T.barR)
+                .frame(height: T.barUnderBlurH)
+                .frame(maxWidth: T.barW)
+                .padding(.horizontal, T.panelGap)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 struct BarGlow: View {
     let cover: URL?
     let tintHex: String?
@@ -805,7 +865,7 @@ struct BarGlow: View {
         let single = [Tint(hex: tintHex).barGlow]
         let known = cover.flatMap { PlaylistTints.shared.cachedPalette($0) }
         BarGlowLayer(colors: known.map { $0.isEmpty ? single : $0 } ?? held ?? single, still: Motion.shared.reduced)
-            .frame(height: T.panelGap + T.barH + T.barGlowRise)
+            .frame(height: T.barInset + T.barH + T.barGlowRise)
             .padding(.horizontal, -T.barGlowSpill)
             .frame(maxWidth: T.barW)
             .padding(.horizontal, T.panelGap)
@@ -814,20 +874,6 @@ struct BarGlow: View {
                 guard let cover else { held = nil; return }
                 if let found = await PlaylistTints.shared.readPalette(cover) { held = found.isEmpty ? single : found }
             }
-    }
-}
-
-struct BarUnderBlur: View {
-    @Environment(\.isSnapshot) private var isSnapshot
-
-    var body: some View {
-        if !isSnapshot {
-            EdgeBlurView(edge: .bottom, radius: T.barUnderBlur, fade: T.barUnderBlurFade, corner: T.rLG)
-                .frame(height: T.barUnderBlurH)
-                .frame(maxWidth: T.barW + 2 * T.barUnderBlurSpill)
-                .padding(.horizontal, max(0, T.panelGap - T.barUnderBlurSpill))
-                .allowsHitTesting(false)
-        }
     }
 }
 
@@ -979,8 +1025,8 @@ struct PlayerBar: View {
             .frame(height: T.barH)
             .frame(maxWidth: T.barW)
             .padding(.horizontal, T.panelGap)
-            .padding(.bottom, T.panelGap)
-            .offset(y: (T.barH + T.panelGap) * (1 - shown))
+            .padding(.bottom, T.barInset)
+            .offset(y: (T.barH + T.barInset) * (1 - shown))
         }
         .frame(maxWidth: .infinity)
         .environment(\.activeFills, true)
@@ -1014,13 +1060,13 @@ struct PlayerBar: View {
     private func bar(drop: Int, compact: Bool) -> some View {
         // the bar is neutral, never the cover tint.
         let fg = T.tOnArt.color, dim = T.barInk.color
-        return CenteredRow(gap: T.px(BarFit.gap)) {
+        return CenteredRow(gap: T.barPad) {
             // over the progress line it rises and the times show over the rows, blurred behind them.
             let timesShown = player.station == nil && barScrubHover
             // the line's slot is taller than the line, so it overlaps upward by its empty half.
             VStack(alignment: .leading, spacing: T.barLineGap - (T.scrubSlot - T.barScrubRest) / 2) {
                 ZStack(alignment: .bottomLeading) {
-                    HStack(spacing: T.px(BarFit.gap)) {
+                    HStack(spacing: T.barInfoPad) {
                         Button { openExpanded() } label: {
                             Swap(key: player.current?.id, kind: .song) {
                                 ArtworkView(url: player.current?.artworkURL, kind: player.station == nil ? .album : .station)
@@ -1028,10 +1074,10 @@ struct PlayerBar: View {
                                 .frame(width: T.barArt, height: T.barArt)
                                 .overlay {
                                     ArtOverlay(shown: barArtHover) {
-                                        Image(systemName: "arrow.down.left.and.arrow.up.right").font(.system(size: T.barArtExpand, weight: .bold))
+                                        Image(systemName: "arrow.down.left.and.arrow.up.right").font(.system(size: T.barArtExpand, weight: T.glyphWeight))
                                     }
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: T.barArtR, style: .continuous))
                                 .scaleEffect(barArtHover ? T.barArtGrow : 1)
                                 .animation(T.hover(barArtHover), value: barArtHover)
                                 .contentShape(Rectangle())
@@ -1045,11 +1091,12 @@ struct PlayerBar: View {
                             HStack(spacing: T.px(10)) {
                                 MarqueeText { HStack(spacing: 0) {
                                     if let song = player.current {
-                                        LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textMD, .medium)).foregroundStyle(T.barTitle.color).layoutPriority(1)
+                                        LinkedText(pieces: [LinkPiece.title(song)], shell: shell).font(.navia(T.textMD, T.barTitleWeight)).foregroundStyle(T.barTitle.color).layoutPriority(1)
                                         if song.isExplicit { ExplicitMark(size: T.textMD).padding(.leading, T.textMD * ExplicitMark.gap) }
                                     }
                                 } }
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                if player.station != nil { LiveTag().foregroundStyle(dim) }
                                 SleepBadge(player: player).foregroundStyle(dim)
                                 QualityBadge(shell: shell, bar: true, glyphOnly: drop >= 1).foregroundStyle(dim)
                                 PrivateBadge(player: player).foregroundStyle(dim)
@@ -1097,12 +1144,8 @@ struct PlayerBar: View {
                 }
                 .animation(T.reveal(timesShown), value: timesShown)
                 if player.station != nil {
-                    HStack(spacing: T.px(12)) {
-                        Text(L("Live")).fontWeight(.semibold).lineLimit(1).fixedSize()
-                        Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.barScrubRest)
-                    }
-                    .font(.navia(T.textSM))
-                    .foregroundStyle(dim)
+                    // in the progress line's slot, its "Live" tag in the title row.
+                    Capsule().fill(dim).opacity(T.liveLine).frame(height: T.barScrubRest).frame(height: T.scrubSlot)
                 } else {
                     // hover is tracked on the unmoved slot, so the rise can't carry the line out from under the pointer.
                     ZStack {
@@ -1121,33 +1164,33 @@ struct PlayerBar: View {
                     .padding(.top, -T.barScrubReach)
                 }
             }
-            .padding(.top, T.barArtInset)
+            .padding(.top, T.barArtTop)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             // once raised, the line stays up while the pointer is anywhere over the block, so the times can be reached.
             .onHover { if !$0 { barScrubWait?.cancel(); barScrubHover = false } }
-            .padding(.leading, T.barArtInset)
+            .padding(.leading, T.barArtLead)
         } center: {
-            HStack(spacing: T.px(6)) {
-                if drop < 3 { ShuffleButton(shell: shell, size: T.px(20)) }
-                SkipButton(symbol: "backward.fill", size: T.px(23), label: L("Previous"), disabled: player.station != nil) { player.previous() }
-                PlayPauseButton(player: player, size: T.px(32))
-                SkipButton(symbol: "forward.fill", size: T.px(23), label: L("Next"), disabled: player.station != nil) { player.next() }
-                if drop < 3 { RepeatButton(shell: shell, size: T.px(20)) }
+            HStack(spacing: 0) {
+                if drop < 3 { ShuffleButton(shell: shell, size: T.barMode, box: T.barTransportBox) }
+                SkipButton(symbol: "backward.fill", size: T.barSkip, label: L("Previous"), disabled: player.station != nil, box: T.barTransportBox) { player.previous() }
+                PlayPauseButton(player: player, size: T.barPlay, box: T.barPlayBox)
+                SkipButton(symbol: "forward.fill", size: T.barSkip, label: L("Next"), disabled: player.station != nil, box: T.barTransportBox) { player.next() }
+                if drop < 3 { RepeatButton(shell: shell, size: T.barMode, box: T.barTransportBox) }
             }
             .foregroundStyle(fg)
             .anchorPreference(key: BarTransportAnchor.self, value: .bounds) { $0 }
         } trailing: {
-            HStack(spacing: 0) {
+            HStack(spacing: T.barIconGap) {
                 if !compact {
                     if drop < 1 { TrackMenuButton(shell: shell) }
                     if drop < 2 {
                         FavoriteButton(player: player)
-                        Spacer().frame(width: T.px(16))
+                        Spacer().frame(width: T.barGroupGap)
                     }
-                    if drop < 1 { OutputButton(shell: shell, size: T.px(17)) }
+                    if drop < 1 { OutputButton(shell: shell, size: T.barIcon) }
                     if drop < 2 {
                         BarVolumeButton(player: player, hover: volumeHover)
-                        Spacer().frame(width: T.px(16))
+                        Spacer().frame(width: T.barGroupGap)
                     }
                     let hasLyrics = player.mayHaveLyrics && player.station == nil
                     IconButton(symbol: "quote.bubble", label: hasLyrics ? L("Lyrics") : L("No lyrics for this song"), disabled: !hasLyrics) { openSide(.lyrics) }
@@ -1161,11 +1204,12 @@ struct PlayerBar: View {
             }
             // The side buttons take the bar's ink, like the transport.
             .foregroundStyle(fg)
-            .padding(.trailing, T.px(BarFit.padTrailing))
+            .environment(\.iconButtonSize, IconButtonSize(glyph: T.barIcon, width: T.barIconBox, height: T.barIconBox))
+            .padding(.trailing, T.barPad)
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(maxHeight: .infinity)
-        .plainGlass(RoundedRectangle(cornerRadius: T.rLG, style: .continuous), flat: T.floatGlass)
+        .plainGlass(Capsule(), flat: T.floatGlass)
         .shadow(T.shadowFloat)
     }
 }
@@ -1174,21 +1218,19 @@ struct PlayerBar: View {
 /// in half of what's left. Extras drop in order (Output and More, heart and volume, shuffle and repeat, then the
 /// whole group) at fixed widths, or sooner if they don't fit. Matches GPUI's `bar_fit`.
 struct BarFit {
-    static let padTrailing: CGFloat = 14, gap: CGFloat = 18
-    private static let icon: CGFloat = 38, spacer: CGFloat = 16, skip: CGFloat = 23, play: CGFloat = 32, transportGap: CGFloat = 6
-    private static let mode: CGFloat = 20 + 12
     let extras: Bool, optional: Bool, modes: Bool, side: Bool
 
     /// `heart`: the server has favorites, so the optional group holds the heart beside the volume.
     init(width: CGFloat, canDock: Bool, heart: Bool) {
-        let base = (canDock ? 4 : 3) * Self.icon
+        // the bar's tokens in design px, as `width`.
+        let icon = (T.barIconBox + T.barIconGap) / T.scale, spacer = T.barGroupGap / T.scale, pad = T.barPad / T.scale
+        let box = T.barTransportBox / T.scale, play = T.barPlayBox / T.scale
+        let base = (canDock ? 4 : 3) * icon
         func right(extras: Bool, optional: Bool) -> CGFloat {
-            base + (optional ? (heart ? 2 : 1) * Self.icon + 2 * Self.spacer : 0) + (extras ? 2 * Self.icon : 0) + Self.padTrailing
+            base + (optional ? (heart ? 2 : 1) * icon + 2 * spacer : 0) + (extras ? 2 * icon : 0) + pad
         }
-        func transport(_ modes: Bool) -> CGFloat {
-            2 * Self.skip + Self.play + 2 * Self.transportGap + (modes ? 2 * (Self.mode + Self.transportGap) : 0)
-        }
-        func fits(_ right: CGFloat, _ modes: Bool) -> Bool { right <= (width - transport(modes) - 2 * Self.gap) / 2 }
+        func transport(_ modes: Bool) -> CGFloat { 2 * box + play + (modes ? 2 * box : 0) }
+        func fits(_ right: CGFloat, _ modes: Bool) -> Bool { right <= (width - transport(modes) - 2 * pad) / 2 }
         modes = width > 600 && fits(right(extras: false, optional: false), true)
         extras = width > 880 && fits(right(extras: true, optional: true), modes)
         optional = width > 760 && fits(right(extras: false, optional: true), modes)
@@ -1314,6 +1356,13 @@ private struct BarVolumePanel: View {
     }
 }
 
+/// "Live" where a station's times would be.
+struct LiveTag: View {
+    var body: some View {
+        Text(L("Live")).font(.navia(T.textSM, T.labelWeight)).lineLimit(1).fixedSize()
+    }
+}
+
 private extension View {
     /// Applies the player's dimmer ink when there is one.
     @ViewBuilder func playerDim(_ dim: Color?) -> some View {
@@ -1331,6 +1380,18 @@ struct FullScreenButton: View {
                    label: on ? L("Collapse player") : L("Expand player"), size: size,
                    help: "\(on ? L("Collapse player") : L("Expand player")) (⇧⌘F)") { shell.setExpanded(!on) }
             .contentTransition(.symbolEffect(.replace))
+    }
+}
+
+struct CoverVideoButton: View {
+    let shell: ShellModel
+    let size: CGFloat
+    var body: some View {
+        let on = shell.expandedVideo
+        IconButton(symbol: on ? "play.rectangle.fill" : "play.rectangle", label: on ? L("Show cover") : L("Show video"), size: size) {
+            withAnimation(T.ease(T.motionReveal)) { shell.expandedVideo.toggle() }
+        }
+        .contentTransition(.symbolEffect(.replace))
     }
 }
 

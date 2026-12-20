@@ -12,8 +12,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
 /// The real player. Commands go to the core, and state comes back through events.
 @Observable final class CorePlayerModel: PlayerViewModel {
-    /// Song rows kept for the queue's view. Past this, only rows still in the queue are kept.
-    private let songCacheMax = 20000
+    /// song rows kept beyond the queue's own. past this, only rows still in the queue are kept.
+    private let songCacheExtra = 500
     /// seconds a seek ignores position reports, until the engine catches up.
     private let seekSettle = 1.5
 
@@ -60,6 +60,11 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private(set) var station: RadioStation? {
         didSet { queue?.setHolding(on: holdsPlayer) }
     }
+    private(set) var stationNow: StationNow?
+    private(set) var lastStationURL: String? = UserDefaults.standard.string(forKey: "lastStation") {
+        didSet { UserDefaults.standard.set(lastStationURL, forKey: "lastStation") }
+    }
+    private(set) var stationFacts: [String: StationNow] = [:]
     /// A station or a followed song holds the player, and queue edits wait until it is released.
     private var holdsPlayer: Bool { station != nil || along != nil }
     private(set) var isWaitingForServer = false
@@ -74,7 +79,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     /// Names the next list played, when its starter knows better than the page.
     @ObservationIgnored var nextSource: PlaySource?
     @ObservationIgnored var sourceProvider: (() -> PlaySource?)?
-    @ObservationIgnored private var lastEqPlan: EqPlan??
+    @ObservationIgnored private var lastEqPlan: EqSettingsRow??
 
     var current: SongRow? {
         guard let currentSong else { return nil }
@@ -216,8 +221,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         }
     }
 
-    /// Settings > Share what I'm playing. Off by default. When on, playback reports carry the share mark and
-    /// Listening Now shows, unless Private mode is on.
+    /// Settings > Share what I'm playing. off by default. when on, playback reports say so and Listening Now shows,
+    /// unless Private mode is on.
     var shareListening: Bool {
         didSet {
             UserDefaults.standard.set(shareListening, forKey: "shareListening")
@@ -255,12 +260,27 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         guard let along else { return nil }
         return FollowLocal(songId: along.entry?.song.id ?? "", positionMs: UInt64(max(0, heardPosition) * 1000), playing: isPlaying,
                            held: along.held, ownChangeMs: along.ownChangeMs, lead: along.lead, seen: along.seen, ended: status == "stopped",
-                           viewer: core?.username() ?? "", twoWaySince: along.twoWaySince, nowMs: listenNowMs())
+                           settling: player?.settling() ?? false, viewer: core?.username() ?? "", twoWaySince: along.twoWaySince, nowMs: listenNowMs())
+    }
+
+    /// the last start or seek landed `driftMs` off the followed player, under the resync drift: seek once more to
+    /// where they are, within bytes already here, so it lands at once.
+    private func landAgain(driftMs: Int64) {
+        guard let player else { return }
+        let at = UInt64(max(0, Int64(heardPosition * 1000) - driftMs))
+        player.seekMs(ms: at)
+        setPosition(Double(at) / 1000)
+        session.noteStart(playing: true)
+    }
+
+    /// a start or seek asked of the player reached the speakers: how long it took is the next catch-up.
+    private func noteLanding() {
+        if player?.settling() == false { session.noteLanded() }
     }
 
     func noteSeen(_ seen: FollowSeen?, twoWay: Bool) {
         guard var current = along else { return }
-        current.seen = seen
+        current.seen = seen ?? current.seen
         current.twoWaySince = twoWay ? (current.twoWaySince ?? listenNowMs()) : nil
         along = current
     }
@@ -274,19 +294,10 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         led = nil
     }
 
-    /// from asking the player to start a song mid-way to it playing, measured on the last start.
-    @ObservationIgnored private var startLatencyMs: UInt64 = 0
-    @ObservationIgnored private var startingSince: CFAbsoluteTime?
-
-    /// where a song started mid-way should start so it lands where the other side is by then.
-    private func catchUpMs(_ ms: UInt64, playing: Bool) -> UInt64 { playing && ms > 0 ? ms + startLatencyMs : ms }
-
     // MARK: Listening session
 
-    /// who plays the next session song at a song's end.
-    @ObservationIgnored let handover = SessionHandover()
-    /// the player ends after the playing song: the other side's session song comes next.
-    @ObservationIgnored private var sessionHolding = false
+    /// the hand-over at a song's end, the host's hold and the catch-up of a mid-way start.
+    @ObservationIgnored let session = SessionDriver()
 
     var sessionOn: Bool { listen?.sessionOn ?? false }
     var sessionTheirs: [String] { listen?.sessionTheirs ?? [] }
@@ -299,57 +310,26 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     /// each check: the turn for the coming end, the host's hold while it's the other side's, and the bounded wait.
     func sessionCheck() {
-        guard sessionOn else {
-            setSessionHold(false)
-            handover.reset()
-            return
-        }
-        let host = along == nil
-        if !handover.waiting() {
-            let turn = handover.plan(mine: sessionMine, theirs: !sessionTheirs.isEmpty, host: host)
-            if host { setSessionHold(turn == .theirs) }
-        }
-        if handover.waitOver(), host {
-            // their song didn't come: the host's own queue carries on
-            setSessionHold(false)
-            player?.next()
-        }
+        apply(session.check(on: sessionOn, host: along == nil, mine: sessionMine, theirs: !sessionTheirs.isEmpty))
     }
 
-    private func setSessionHold(_ on: Bool) {
-        guard sessionHolding != on else { return }
-        sessionHolding = on
-        player?.setHoldAfterCurrent(on: on)
-    }
-
-    /// the host's song ended while holding for the other side's song: wait (bounded), or carry on.
-    private func sessionQueueEnded() {
-        if sessionOn, handover.atEnd(mine: sessionMine, theirs: !sessionTheirs.isEmpty, host: true) == .theirs {
-            listen?.checkNow()
-            return
-        }
-        setSessionHold(false)
-        player?.next()
-    }
-
-    /// the host moved to the next song: its own session song, when that was the turn.
-    private func sessionTrackChanged() {
-        guard along == nil, sessionOn else { return }
-        setSessionHold(false)
-        if queueView?.currentQueued == true, handover.turn() == .mine, let id = currentSong?.id {
-            handover.startedMine(songId: id)
-        } else if !handover.waiting() {
-            handover.songChanged()
+    private func apply(_ actions: [SessionActionRow]) {
+        for action in actions {
+            switch action {
+            case .hold(let on): player?.setHoldAfterCurrent(on: on)
+            case .next: player?.next()
+            case .checkNow: listen?.checkNow()
+            }
         }
     }
 
     /// the followed song ended here: on this side's turn its first queued song plays, and the host takes it.
     private func sessionFollowedEnded() {
-        guard sessionOn, handover.atEnd(mine: sessionMine, theirs: !sessionTheirs.isEmpty, host: false) == .mine else { return }
+        guard session.followedEnded(on: sessionOn, mine: sessionMine, theirs: !sessionTheirs.isEmpty) else { return }
         guard let id = queue?.takeQueuedNext() else { return }
         mirror()
         guard let row = core?.songById(id: id), alongPlay(SongRow(core: row)) else { return }
-        handover.startedMine(songId: id)
+        session.startedMine(songId: id)
     }
 
     /// a session song of this side's that didn't get played goes back to the front of its queue.
@@ -369,7 +349,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     /// Whether the followed person lets listeners control playback.
-    var alongControls: Bool { along.map { lanyardFriendOf(player: $0.player) == nil && allowsControl(player: $0.player) } ?? false }
+    var alongControls: Bool { along.map { lanyardFriendOf(player: $0.player) == nil && allowsControl(rate: listen?.alongRate) } ?? false }
 
     /// Play or pause while following. A pause holds, and play catches up with the host at once.
     /// If the host allows listener control, their Navia mirrors it.
@@ -436,17 +416,17 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .seek(let ms): seek(ms)
         case .song(let id, let ms, let playing):
             guard let row = core?.songById(id: id) else { return }
-            let clash = handover.theirsArrived()
-            setSessionHold(false)
+            let arrival = session.theirsArrived()
+            if arrival.releaseHold { apply([.hold(on: false)]) }
             // it plays now, as a queued song; the host's queue carries on after it
-            playNext(SongRow(core: row))
-            startingSince = CFAbsoluteTimeGetCurrent()
+            playNext([SongRow(core: row)])
+            session.noteStart(playing: playing)
             player.next()
-            let at = catchUpMs(ms, playing: playing)
+            let at = session.catchUpMs(positionMs: ms, playing: playing)
             if at > 0 { player.seekMs(ms: at) }
             if playing { player.play() } else { player.pause() }
             // both sides started a session song at once: the listener's plays, the host's waits next
-            if let clash { sessionPutBack(clash) }
+            if let clash = arrival.putBack { sessionPutBack(clash) }
         }
     }
 
@@ -678,8 +658,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     private func applyRepeat() {
-        let mode: RepeatMode = switch repeatMode { case .off: .off; case .all: .all; case .one: .one }
-        player?.setRepeat(mode: mode)
+        player?.setRepeat(mode: repeatCore)
     }
 
     private func publishModes() { nowPlaying.setModes(repeatMode: repeatMode, shuffle: shuffle) }
@@ -713,7 +692,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             // anything else means a song took over and the station ended.
             if item.id == liveItemID { return }
             if along != nil { return }
-            if station != nil { station = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
+            if station != nil { station = nil; stationNow = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
             // The model follows the change, the rest of the list feeds in when it runs low, and the player then counts
             // its indexes without the song that left.
             queue?.trackChanged(index: index, leftIndex: left.map(\.index), leftSeq: left.map(\.seq))
@@ -731,17 +710,14 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             setPosition(Double(player?.quickPositionMs() ?? 0) / 1000)
             queueEnded = false
             if let song = currentSong { autoplayCore?.heard(song: Self.autoplaySong(song)) }
-            sessionTrackChanged()
+            apply(session.trackChanged(on: sessionOn, following: along != nil, currentQueued: queueView?.currentQueued == true, songId: currentSong?.id ?? ""))
             publishNowPlaying()
             saveSession()
         case .statusChanged(let status):
             switch status {
             case .playing:
                 isPlaying = true; self.status = "playing"
-                if let since = startingSince {
-                    startingSince = nil
-                    startLatencyMs = min(UInt64((CFAbsoluteTimeGetCurrent() - since) * 1000), listenAlongTiming().resyncDriftMs)
-                }
+                noteLanding()
             case .buffering: isPlaying = true; self.status = "buffering"
             case .paused:
                 isPlaying = false; self.status = "paused"
@@ -757,14 +733,15 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
                 if abs(Int64(ms) - Int64(guardPos.ms)) > 900, CFAbsoluteTimeGetCurrent() - guardPos.at < seekSettle { return }
                 seekGuard = nil
             }
+            noteLanding()
             setPosition(Double(ms) / 1000)
             refreshQuality()
             if station != nil { updateLiveTitle() }
             if CFAbsoluteTimeGetCurrent() - lastSaved > 5 { saveSession() }
-        case .queueEnded where sessionHolding:
+        case .queueEnded where session.holding():
             isPlaying = false
             status = "stopped"
-            sessionQueueEnded()
+            apply(session.queueEnded(on: sessionOn, mine: sessionMine, theirs: !sessionTheirs.isEmpty))
         case .queueEnded where along != nil:
             // The followed song ended here. Ask the server now so the next one follows at once.
             isPlaying = false
@@ -854,8 +831,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         loadTint(for: song)
     }
 
-    private func loadTint(for song: SongRow) {
-        guard let core, let key = song.artworkURL.map({ _ in song.albumID }), !key.isEmpty else { return }
+    private func loadTint(for song: SongRow, key: String? = nil) {
+        guard let core, let key = key ?? song.artworkURL.map({ _ in song.albumID }), !key.isEmpty else { return }
         let id = song.id
         let pixels = CoreArt.tintPixels
         Task.detached(priority: .utility) { [weak self] in
@@ -896,11 +873,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     private func show(_ found: LyricsRow?, for id: String) {
         let layers = found?.layers.map { LyricLayer(kind: $0.translation ? .translation : .pronunciation, lang: $0.lang) } ?? []
-        let lines = found?.lines.map { row in
-            LyricLine(start: row.startMs.map(Int.init), text: row.text, endMs: row.endMs.map(Int.init),
-                      words: row.words.map { LyricWord(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: Int($0.voice)) }, voice: Int(row.voice),
-                      layers: layers, seconds: row.layers)
-        } ?? []
+        let lines = found?.lines.map { LyricLine(row: $0, layers: layers) } ?? []
         lyrics = lines
         lyricsSynced = found?.synced ?? false
         guard var song = currentSong, song.id == id, song.hasLyrics != !lines.isEmpty else { return }
@@ -922,12 +895,22 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private func updateLiveTitle() {
         guard let player, let station else { return }
         let title = player.streamTitle()
+        let facts = player.streamFacts()
+        let now = StationNow(title: title, genre: facts?.genre, format: facts?.format, bitrateKbps: facts?.bitrateKbps)
+        if now != stationNow { stationNow = now }
+        let heard = StationNow(genre: now.genre, format: now.format, bitrateKbps: now.bitrateKbps)
+        if facts != nil, stationFacts[station.url] != heard { stationFacts[station.url] = heard }
         guard title != liveTitle else { return }
         liveTitle = title
-        guard var song = currentSong, song.id == liveItemID else { return }
-        song = SongRow(id: song.id, title: station.name, artist: title ?? L("Internet radio"), album: "", albumID: "", duration: 0, genre: "", year: nil, plays: 0, isFavorite: false, isDownloaded: false, artworkURL: nil, tintHex: nil)
-        currentSong = song
+        guard let song = currentSong, song.id == liveItemID else { return }
+        currentSong = Self.stationRow(station, id: song.id, line: title, tint: song.tintHex)
         publishNowPlaying()
+    }
+
+    /// its picture stands in for a cover.
+    private static func stationRow(_ station: RadioStation, id: String, line: String?, tint: String?) -> SongRow {
+        SongRow(id: id, title: station.name, artist: line ?? L("Internet radio"), album: "", albumID: "", duration: 0, genre: "", year: nil, plays: 0,
+                isFavorite: false, isDownloaded: false, artworkURL: station.artURL, tintHex: tint)
     }
 
     /// Skip, previous, seek and play or pause end following first.
@@ -954,7 +937,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     func follow(_ entry: NowPlayingRow) {
         guard entry.canListenAlong, player != nil else { return }
         let back = ownPosition()
-        if station != nil { station = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
+        if station != nil { station = nil; stationNow = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
         along = Along(user: entry.user, player: entry.player, entry: entry, back: back)
         loadFollowed(entry)
     }
@@ -995,11 +978,12 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .ended:
             settleAlong(pause: true)
             listen?.followingEnded(user: current.user)
-        case .keep(_, let name):
+        case .keep(let drift, let name):
             current.player = name
             current.ownChangeMs = nil
             current.sending = false
             along = current
+            if session.landedDrift(driftMs: drift, playing: isPlaying) { landAgain(driftMs: drift) }
         case .sending(let name):
             current.player = name
             current.sending = true
@@ -1011,9 +995,9 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         case .notInLibrary(let key, let song, let artist):
             skipMissing(key: key, song: song, artist: artist)
         case .notTaken(let entry, let name):
-            let mine = currentSong?.id
+            let mine = session.notTaken(playing: currentSong?.id)
             applyFollowStep(.resync(entry: entry, player: name))
-            if let mine, handover.theirsArrived() == mine { sessionPutBack(mine) }
+            if let mine { sessionPutBack(mine) }
             library.onNotice?(L("{user} didn’t take your change", ["user": current.user]))
         case .resync(let entry, let name):
             let sameSong = entry.song.id == current.entry?.song.id
@@ -1026,18 +1010,22 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             current.sending = false
             along = current
             guard sameSong else {
-                _ = handover.theirsArrived()
+                _ = session.theirsArrived()
                 loadFollowed(entry)
                 return
             }
             // the follower's own moves go straight to the player, not through the controls that end following
             let playing = entry.state.map { $0 != .paused } ?? false
-            let at = catchUpMs(entry.positionMs ?? 0, playing: playing)
-            if abs(heardPosition * 1000 - Double(at)) > Double(listenAlongTiming().resyncDriftMs) {
+            let at = session.catchUpMs(positionMs: entry.positionMs ?? 0, playing: playing)
+            // a start or seek still on its way isn't asked again, which would only start it over
+            if !player.settling(), abs(heardPosition * 1000 - Double(entry.positionMs ?? 0)) > Double(listenAlongTiming().resyncDriftMs) {
                 player.seekMs(ms: at)
                 setPosition(Double(at) / 1000)
+                session.noteStart(playing: playing)
             }
-            if playing != isPlaying { if playing { player.play() } else { player.pause() } }
+            if playing != isPlaying {
+                if playing { player.play(); session.noteResumed() } else { player.pause() }
+            }
         }
     }
 
@@ -1046,8 +1034,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         guard let player else { return }
         let song = SongRow(core: entry.song)
         let playing = entry.state.map { $0 != .paused } ?? false
-        let at = catchUpMs(entry.positionMs ?? 0, playing: playing)
-        startingSince = CFAbsoluteTimeGetCurrent()
+        let at = session.catchUpMs(positionMs: entry.positionMs ?? 0, playing: playing)
+        session.noteStart(playing: playing)
         // no crossfade while following, so the followed song changes cut in at once.
         player.setFollowing(on: true)
         player.setQueue(items: [Self.item(song)], startIndex: 0, startMs: at, paused: !playing)
@@ -1167,12 +1155,15 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             let order = await Task.detached(priority: .userInitiated) { core.songOrderWithFilters(order: .mostPlayed, query: nil, filters: filters) }.value
             guard !order.isEmpty else { return }
             shuffle = wanted
-            let start = wanted ? Int.random(in: 0..<order.count) : 0
+            let start = Self.startIndex(count: order.count, shuffle: wanted)
             let first = core.songsByRowid(rowids: [order[start]]).first.map { library.collection.apply(SongRow(core: $0)) }
             nextSource = PlaySource(name: genre, link: .songs(genre: genre))
             startList(.rowids(order), at: start, first: first, shuffle: wanted)
         }
     }
+
+    /// where a whole list starts: the top, or a random song when shuffling.
+    nonisolated static func startIndex(count: Int, shuffle: Bool) -> Int { shuffle && count > 0 ? Int.random(in: 0..<count) : 0 }
 
     func play(_ songs: [SongRow], at index: Int, shuffle wanted: Bool?) {
         guard !songs.isEmpty else { return }
@@ -1202,7 +1193,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         noteHostChange()
         dropAlong()
         // Any song played ends a station for good.
-        if station != nil { station = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
+        if station != nil { station = nil; stationNow = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
         setSource(named ?? sourceProvider?())
         generation &+= 1
         if let first { setCurrent(first) }
@@ -1246,12 +1237,16 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     /// Keeps song rows for the queue's view. `fresh: false` keeps rows already held, which may be newer.
     private func remember(_ songs: [SongRow], fresh: Bool = true) {
-        if songCache.count > songCacheMax {
-            let wanted = Set(entries.map(\.song.id))
-            songCache = songCache.filter { wanted.contains($0.key) }
-        }
         for song in songs where fresh || songCache[song.id] == nil { songCache[song.id] = song }
     }
+
+    private func trimSongCache() {
+        var wanted = Set(entries.map(\.song.id))
+        if let id = current?.id { wanted.insert(id) }
+        songCache = songCache.filter { wanted.contains($0.key) }
+    }
+
+    func releaseHidden() { trimSongCache() }
 
     private func mirror() {
         guard let queue else { return }
@@ -1265,6 +1260,15 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
             return QueueEntry(id: Int(truncatingIfNeeded: e.id), song: song, queued: e.kind == .queued, auto: e.kind == .other, recommended: e.kind == .recommended)
         }
         queueIndex = entries.isEmpty ? 0 : pos
+        if songCache.count > entries.count + songCacheExtra { trimSongCache() }
+    }
+
+    /// the queue and the playing song take the new ids their server gave them. what plays goes on.
+    func followNewIds() {
+        guard let queue, let core else { return }
+        if queue.followIds() { mirror() }
+        guard let old = currentSong?.id, let new = core.newIds(ids: [old])[old], let row = core.songsById(ids: [new]).first else { return }
+        setCurrent(SongRow(core: row))
     }
 
     /// Runs a quick change on the queue's model here and mirrors the result.
@@ -1298,22 +1302,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         return QueueSource(name: s.name, radio: s.radio, link: link)
     }
 
-    private static func playSource(_ s: QueueSource) -> PlaySource {
-        let link: Route? = switch s.link {
-        case .album(let id): .album(id)
-        case .playlist(let id): .playlist(id)
-        case .artist(let id): .artist(id)
-        case .artistTop(let id): .artistTop(id)
-        case .mix(let id): .mix(id)
-        case .liked: .liked
-        case .genre(let name): .songs(genre: name)
-        case .songs: .songs(genre: nil)
-        case .publicPlaylist(let id): .publicPlaylist(id)
-        case nil: nil
-        }
-        return PlaySource(name: s.name, radio: s.radio, link: link)
-    }
-
     var queuedCount: Int {
         _ = queueVersion
         return min(upcomingCount, Int(queueView?.queuedRun ?? 0))
@@ -1339,7 +1327,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     /// Clear <source>. Removes the rest of the list after Next in Queue and keeps Autoplay's songs. Returns an Undo
     /// that restores it if nothing changed since.
     func clearList() -> (@MainActor () -> Void)? {
-        guard station == nil, let queue, queue.clearList() else { return nil }
+        guard let queue, queue.clearList() else { return nil }
         mirror()
         scheduleAutoplayUpdate()
         saveSession()
@@ -1388,16 +1376,16 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         return true
     }
 
-    /// Play Next. Puts the song right after the one playing, ahead of earlier queued songs.
-    func playNext(_ song: SongRow) {
+    /// Play Next. puts the songs, in order, right after the one playing, ahead of earlier queued songs.
+    func playNext(_ songs: [SongRow]) {
         guard player != nil else { return }
-        queueSongs([song], at: 0, queued: true)
+        queueSongs(songs, at: 0, queued: true)
     }
 
-    /// Add to Queue. Puts the song after earlier queued songs, still ahead of the rest of the list.
-    func addToQueue(_ song: SongRow) {
+    /// Add to Queue. puts the songs after earlier queued songs, still ahead of the rest of the list.
+    func addToQueue(_ songs: [SongRow]) {
         guard player != nil else { return }
-        queueSongs([song], at: queuedCount, queued: true)
+        queueSongs(songs, at: queuedCount, queued: true)
     }
 
     /// Inserts songs at Up Next offset `at`, into Next in Queue when `queued` and into the list otherwise.
@@ -1429,23 +1417,17 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     /// Sends the EQ chain to the player. Nil bypasses it, so off stays bit-exact.
-    func applyEqualizer(_ plan: EqPlan?) {
+    func applyEqualizer(_ plan: EqSettingsRow?) {
         guard lastEqPlan != .some(plan) else { return }
         lastEqPlan = .some(plan)
-        guard let plan else { player?.setEq(settings: nil); return }
-        player?.setEq(settings: EqSettingsRow(preampDb: Float(plan.preampDb),
-                                              bands: plan.filters.map { filter in
-                                                  EqBandRow(shape: filter.kind == .lowShelf ? .lowShelf : filter.kind == .highShelf ? .highShelf : .peaking,
-                                                            freqHz: Float(filter.freq), gainDb: Float(filter.gainDb), q: Float(filter.q))
-                                              },
-                                              limiter: plan.limiter, balance: Float(plan.balance), mono: plan.mono, crossfeed: plan.crossfeed.map { Float($0) }))
+        player?.setEq(settings: plan)
     }
 
     #if DEBUG
     var debugEqDescription: String {
         guard case .some(let plan) = lastEqPlan else { return "never" }
         guard let plan else { return "off" }
-        return "preamp \(plan.preampDb) filters \(plan.filters.count) gains \(plan.filters.map { (String(format: "%.1fL(", $0.gainDb)) }.joined(separator: "),")) limiter \(plan.limiter) balance \(plan.balance) mono \(plan.mono)"
+        return "preamp \(plan.preampDb) filters \(plan.bands.count) gains \(plan.bands.map { (String(format: "%.1fL(", $0.gainDb)) }.joined(separator: "),")) limiter \(plan.limiter) balance \(plan.balance) mono \(plan.mono) compressor \(plan.compressor.map { "\($0)" } ?? "off") reverb \(plan.reverb.map { "\($0.preset) \($0.mix)" } ?? "off")"
     }
     #endif
 
@@ -1476,7 +1458,11 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         liveItemID = itemID
         if self.station == nil { songBeforeStation = currentSong }
         self.station = station
-        currentSong = SongRow(id: itemID, title: station.name, artist: L("Internet radio"), album: "", albumID: "", duration: 0, genre: "", year: nil, plays: 0, isFavorite: false, isDownloaded: false, artworkURL: nil, tintHex: nil)
+        stationNow = nil
+        lastStationURL = station.url
+        let song = Self.stationRow(station, id: itemID, line: nil, tint: station.artURL.flatMap { CoreArt.shared.tint(for: $0) })
+        currentSong = song
+        loadTint(for: song, key: station.artURL.map(CoreArt.key(of:)))
         lyrics = []
         lyricsSynced = false
         lyricsFor = nil
@@ -1495,6 +1481,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     private func leaveStation() {
         station = nil
+        stationNow = nil
         liveItemID = nil
         liveTitle = nil
         if let song = songBeforeStation { currentSong = song }
@@ -1528,7 +1515,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         guard entries.indices.contains(index) else { return }
         // During a station the player isn't holding this queue, so it starts again from that song.
         if station != nil {
-            station = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil
+            station = nil; stationNow = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil
             edit { $0.restartAt(index: UInt64(index)) }
             if entries.indices.contains(queueIndex) { setCurrent(entries[queueIndex].song) }
             setPosition(0)
@@ -1570,8 +1557,6 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     @ObservationIgnored private var queueEnded = false
     /// How many Autoplay rows show.
     private static let autoplayShownMax = Int(autoplayRowsShown())
-    /// How many of the context's last songs Autoplay uses as anchors.
-    private static let anchorCount: UInt64 = 12
 
     nonisolated private static func autoplaySong(_ song: SongRow) -> AutoplaySong {
         AutoplaySong(id: song.id, title: song.title, artist: song.credits.first?.name ?? song.artist)
@@ -1588,12 +1573,12 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     }
 
     private var autoplayAllowed: Bool { autoplayEnabled && station == nil && repeatMode == .off }
+    private var repeatCore: RepeatMode { switch repeatMode { case .off: .off; case .all: .all; case .one: .one } }
 
     /// Whether the Autoplay section shows. It does once the list's last song plays, ignoring queued songs.
     var autoplayShown: AutoplayShown {
         _ = queueVersion
         guard currentSong != nil else { return .hidden }
-        let repeatCore: RepeatMode = switch repeatMode { case .off: .off; case .all: .all; case .one: .one }
         let listLeft = max(0, leftAfterCurrent - queuedCount)
         let has = pendingAutoCount > 0 || !autoplaySongs.isEmpty
         switch autoplaySection(enabled: autoplayEnabled, repeat: repeatCore, station: station != nil, hasSongs: has, listLeft: UInt64(listLeft), ready: autoplayReady) {
@@ -1617,7 +1602,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         if let source = queueSource, source.radio || source.link != nil {
             if case .songs(genre: nil)? = source.link {} else { return source.title }
         }
-        guard let id = queue?.anchorSongs(count: 1).last else { return nil }
+        guard let id = queue?.anchorSongs().last else { return nil }
         return songTitle(id)
     }
 
@@ -1695,7 +1680,7 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         // While something else holds the player, only the model changes. The whole queue is rebuilt below.
         queue.playOther(song: Self.item(entry.song))
         if held {
-            if station != nil { station = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
+            if station != nil { station = nil; stationNow = nil; liveItemID = nil; liveTitle = nil; songBeforeStation = nil }
             dropAlong()
             queue.restartAt(index: queue.view().pos)
         }
@@ -1748,13 +1733,14 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         }
         // Anchors come from the end of the listener's list, never from Autoplay's songs, so one that plays doesn't
         // start a new context.
-        if let queue { autoplay.setContext(key: queue.context(), anchors: queue.anchorSongs(count: Self.anchorCount)) }
+        if let queue { autoplay.setContext(queue: queue.id(), key: queue.context(), anchors: queue.anchorSongs()) }
         refreshAutoplaySongs()
-        if (queueVisible || leftAfterCurrent <= 2), !autoplayAsking, !radioWaiting {
+        if !autoplayAsking, autoplayWantsFetch(enabled: autoplayEnabled, repeat: repeatCore, station: station != nil, radioWaiting: radioWaiting, queueVisible: queueVisible, ownLeft: UInt64(leftAfterCurrent)) {
             autoplayAsking = true
-            let (playing, listLeft) = (currentSong?.id, UInt64(max(0, leftAfterCurrent - queuedCount)))
+            let playing = currentSong?.id
+            let held = entries.map { Self.autoplaySong($0.song) }
             Task { [weak self] in
-                let changed = await autoplay.fetch(playingId: playing, listLeft: listLeft)
+                let changed = await autoplay.fetch(playingId: playing, queue: held)
                 guard let self else { return }
                 self.autoplayAsking = false
                 if changed { self.updateAutoplay() }
@@ -1766,7 +1752,8 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
     private func refreshAutoplaySongs() {
         guard let autoplay = autoplayCore, autoplayAllowed else { return }
         let queue = entries.map { Self.autoplaySong($0.song) }
-        let songs = autoplay.songs(queue: queue, limit: UInt32(Self.autoplayShownMax)).map { SongRow(core: $0) }
+        let onShow = queueVisible && leftAfterCurrent <= queuedCount
+        let songs = autoplay.songs(queue: queue, limit: UInt32(Self.autoplayShownMax), onShow: onShow).map { SongRow(core: $0) }
         if songs.map(\.id) != autoplaySongs.map(\.id) { autoplaySongs = songs }
         let ready = autoplay.ready()
         if ready != autoplayReady { autoplayReady = ready }
@@ -1778,9 +1765,9 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
 
     /// Puts Autoplay's first song in the player once nothing of the listener's own is left, so the join is gapless.
     private func startAutoplayIfNeeded() {
-        guard pendingAutoCount == 0, !radioWaiting, entries.indices.contains(queueIndex), let first = autoplaySongs.first,
-              autoplayStartsNow(enabled: autoplayEnabled, repeat: repeatMode == .off ? .off : repeatMode == .all ? .all : .one,
-                                station: station != nil, leftAfterCurrent: UInt64(leftAfterCurrent)) else { return }
+        guard entries.indices.contains(queueIndex), let first = autoplaySongs.first,
+              autoplayStartsNow(enabled: autoplayEnabled, repeat: repeatCore, station: station != nil, leftAfterCurrent: UInt64(leftAfterCurrent),
+                                handedOver: UInt64(pendingAutoCount), radioWaiting: radioWaiting) else { return }
         // Only a sealed plan's song plays, even when the list has ended.
         guard autoplayReady else { return }
         let play = queueEnded
@@ -1892,7 +1879,9 @@ private nonisolated final class CorePlayerEvents: PlayerListener, @unchecked Sen
         let queuePath = queueFileURL?.path
         Task { [weak self] in
             let found = await Task.detached(priority: .utility) { () -> (SavedSession, [SongRow])? in
-                guard let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(SavedSession.self, from: data), !saved.ids.isEmpty, saved.index < saved.ids.count else { return nil }
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                let now = core.withNewIds(json: String(decoding: data, as: UTF8.self)).map { Data($0.utf8) } ?? data
+                guard let saved = try? JSONDecoder().decode(SavedSession.self, from: now), !saved.ids.isEmpty, saved.index < saved.ids.count else { return nil }
                 // Something already started playing, so that queue stays.
                 guard queue.view().entries.isEmpty else { return nil }
                 if let queuePath, queue.restore(path: queuePath, currentId: saved.ids[saved.index]) {
@@ -2099,13 +2088,22 @@ nonisolated enum PlaybackHelpers {
 }
 
 extension LyricLine {
+    nonisolated init(row: LyricLineRow, layers: [LyricLayer] = []) {
+        self.init(start: row.startMs.map(Int.init), text: row.text, endMs: row.endMs.map(Int.init),
+                  words: row.words.map { LyricWord(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: Int($0.voice)) }, voice: Int(row.voice),
+                  layers: layers, seconds: row.layers)
+    }
+
+    nonisolated var row: LyricLineRow {
+        LyricLineRow(startMs: start.map { UInt32(max(0, $0)) }, text: text, endMs: endMs.map { UInt32(max(0, $0)) },
+                     words: words.map { LyricWordRow(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: UInt32(max(0, $0.voice))) }, voice: UInt32(max(0, voice)),
+                     layers: seconds)
+    }
+
     /// How much of the line is sung at `ms`, as a fraction of its characters, from the server's word timing.
     /// Nil without timing, in which case the fill is estimated from the line's span.
     nonisolated func sungFraction(atMs ms: Int) -> Double? {
         guard !words.isEmpty else { return nil }
-        let row = LyricLineRow(startMs: start.map { UInt32(max(0, $0)) }, text: text, endMs: endMs.map { UInt32(max(0, $0)) },
-                               words: words.map { LyricWordRow(start: $0.start, end: $0.end, startMs: $0.startMs, endMs: $0.endMs, voice: UInt32(max(0, $0.voice))) }, voice: UInt32(max(0, voice)),
-                               layers: [])
         return lyricSungFraction(line: row, ms: UInt32(max(0, ms))).map(Double.init)
     }
 }

@@ -56,6 +56,15 @@ import SwiftUI
         CGFloat(row) * rowHeight + (limit.map { row >= $0 } == true ? limitGap : 0) + (split.map { row >= $0 } == true ? splitGap : 0)
     }
 
+    /// the row at a height in the list, nil on a heading or past the last row.
+    func row(at y: CGFloat) -> Int? {
+        for gap in [0, splitGap, limitGap, splitGap + limitGap] where y >= gap {
+            let row = Int((y - gap) / rowHeight)
+            if row < count, rowTop(row) <= y, y < rowTop(row) + rowHeight { return row }
+        }
+        return nil
+    }
+
     func isCarried(_ row: Int) -> Bool { pressed != nil && pressed != row && rows.contains(row) }
 
     /// Where the rows that take a drop end.

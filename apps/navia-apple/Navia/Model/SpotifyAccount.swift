@@ -121,7 +121,6 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     @ObservationIgnored let sources: PlaylistSources
     @ObservationIgnored private let core: NaviaCore
     private(set) var state: State
-    private(set) var forRecommendations: Bool
     private(set) var account: SpotifyAccountInfo?
     private(set) var busyUntil: Date?
     private(set) var pairs: Set<String> = []
@@ -134,6 +133,9 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     }
     @ObservationIgnored var onFavorites: () -> Void = {}
     private(set) var editable: Set<String>?
+    /// whether the Spotify playlist a two-way playlist syncs with is public, for those this account owns.
+    private(set) var publicOnSpotify: [String: Bool] = [:]
+    @ObservationIgnored private var visibilityRead: Set<String> = []
     private(set) var rowsRevision = 0
     @ObservationIgnored private var signIn: Task<Void, Never>?
     @ObservationIgnored var foundPlaylists: [String: FoundPlaylistInfo] = [:]
@@ -142,7 +144,6 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         connection = core.spotifyConnection(secrets: SpotifyKeychain())
         self.sources = sources
         self.core = core
-        forRecommendations = core.spotifyRecommendations()
         state = connection.signedIn() ? .on : .off(problem: nil)
         refreshPairs()
         readLikedMode()
@@ -205,7 +206,6 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
             do {
                 _ = try await connection.signIn(opener: BrowserOpener())
                 state = .on
-                forRecommendations = core.spotifyRecommendations()
                 NSApp.activate()
                 await loadAccount()
             } catch let e as ConnectFailure {
@@ -225,11 +225,6 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         }
     }
 
-    func setForRecommendations(_ on: Bool) {
-        guard (try? core.setSpotifyRecommendations(on: on)) != nil else { return }
-        forRecommendations = on
-    }
-
     func cancelSignIn() {
         connection.cancelSignIn()
         signIn?.cancel()
@@ -240,6 +235,8 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
         await connection.signOut()
         state = .off(problem: nil)
         account = nil
+        publicOnSpotify = [:]
+        visibilityRead = []
         refreshPairs()
         readLikedMode()
     }
@@ -347,6 +344,31 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     func opened(_ playlistID: String) async {
         guard isOn, let source = sources.source(of: playlistID), source.service == .spotify else { return }
         await loadEditable()
+        await readPublicOnSpotify(playlistID, again: false)
+    }
+
+    /// reads `publicOnSpotify` for a two-way playlist, unless it was read before and `again` is off.
+    func readPublicOnSpotify(_ playlistID: String, again: Bool) async {
+        guard isOn, !isBusy, isTwoWay(playlistID), again || !visibilityRead.contains(playlistID) else { return }
+        visibilityRead.insert(playlistID)
+        do {
+            publicOnSpotify[playlistID] = try await connection.publicOnSpotify(playlistId: playlistID)
+        } catch let e as SyncFailure {
+            noteFailure(e)
+        } catch {}
+    }
+
+    /// makes the Spotify playlist a two-way playlist syncs with public or private, answers why not.
+    func setPublicOnSpotify(_ playlistID: String, _ on: Bool) async -> String? {
+        do {
+            try await connection.setPublicOnSpotify(playlistId: playlistID, makePublic: on)
+            publicOnSpotify[playlistID] = on
+            return nil
+        } catch let e as SyncFailure {
+            return noteFailure(e)
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     func loadEditable() async {
@@ -433,8 +455,7 @@ private nonisolated final class LiveEvents: LiveListener, @unchecked Sendable {
     }
 
     nonisolated static func openSource(_ sourceID: String) {
-        let path = sourceID == likedID ? "collection/tracks" : "playlist/\(sourceID)"
-        guard let link = URL(string: "https://open.spotify.com/\(path)") else { return }
+        guard let link = URL(string: playlistSourceLink(service: .spotify, sourceId: sourceID)) else { return }
         Task { @MainActor in NSWorkspace.shared.open(link) }
     }
 

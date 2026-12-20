@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 enum IslandMode { case rest, peek, open }
@@ -15,12 +16,15 @@ struct IslandPlace: Equatable {
     let bar: CGFloat
     /// at rest, the wings fold to the camera while menu bar items would sit under them.
     var folded = false
+    /// the open island has a lyric line under the title (Settings > Island > Lyrics).
+    var lyrics = true
 
-    init(_ screen: NSScreen) {
+    init(_ screen: NSScreen, lyrics: Bool = true) {
         let f = screen.frame
         let top = screen.safeAreaInsets.top
         let reported = f.maxY - screen.visibleFrame.maxY
         self.screen = f
+        self.lyrics = lyrics
         bar = reported > 0 ? reported : T.islandMenuBarFallback
         // The areas beside the camera start at the screen's edges, so their widths place it in any coordinate space.
         if top > 0, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
@@ -45,12 +49,13 @@ struct IslandPlace: Equatable {
         switch mode {
         case .rest: CGSize(width: middle + (folded && hangs ? 0 : T.islandWing * 2), height: band)
         case .peek: CGSize(width: max(T.islandPeekW, middle + T.islandWing * 2), height: hangs ? band + T.islandPeekLineH : band)
-        case .open: CGSize(width: max(T.islandOpenW, middle + T.islandWing * 4), height: (hangs ? band : 0) + Self.openBody)
+        case .open: CGSize(width: max(T.islandOpenW, middle + T.islandWing * 4), height: (hangs ? band : 0) + openBody)
         }
     }
 
-    static var openBody: CGFloat {
-        T.islandOpenTopGap + T.islandOpenArt + T.islandOpenGap + T.islandLyricH + T.islandOpenGap + T.islandProgressH + T.islandButton + T.islandOpenPad
+    var openBody: CGFloat {
+        let lyric = lyrics ? T.islandLyricH + T.islandOpenGap : 0
+        return T.islandOpenTopGap + T.islandOpenArt + T.islandOpenGap + lyric + T.islandProgressH + T.islandButton + T.islandOpenPad
     }
 
     var restArt: CGFloat { hangs ? T.islandRestArt : T.islandCapsuleArt }
@@ -163,6 +168,7 @@ private struct IslandLyric: View {
         let sweep = shell.lyricSweepOn, pace = shell.lyricPaceOn
         // The player's gaps, so the album shows while nothing is sung.
         let lines = all.withGaps(paced: pace)
+        let directions = synced ? lyricLineDirections(texts: lines.map(\.text)) : []
         let _ = clock.follow(player.playhead) { [shell] in shell.player.isPlaying && !shell.player.isWaitingForServer }
         PlayheadReader(playhead: player.playhead, key: { synced ? lines.lit(atMs: Int($0 * 1000), sweep: sweep, pace: pace, clock: clock, playing: false)?.index : nil }) { seconds in
             let lit = synced ? lines.lit(atMs: Int(seconds * 1000), sweep: sweep, pace: pace, clock: clock, playing: playing) : nil
@@ -170,7 +176,7 @@ private struct IslandLyric: View {
             Group {
                 if let lit, !text.isEmpty {
                     let line = lines[lit.index].text
-                    let rtl = LyricDirection.rtl(line) ?? false
+                    let rtl = directions[lit.index]
                     TimelineView(.animation(paused: !playing || lit.timing.whole)) { _ in
                         Text(verbatim: line)
                             .textRenderer(LyricSweepRenderer(progress: lit.timing.progress(), active: !lit.timing.whole, timed: lit.timing.line != nil, text: line, rtl: rtl))
@@ -184,7 +190,7 @@ private struct IslandLyric: View {
             .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: T.islandLyricRise)),
                                     removal: .opacity.combined(with: .offset(y: -T.islandLyricRise))))
         }
-        .font(.navia(T.textMD, .medium))
+        .font(.navia(T.textMD, T.emphasisWeight))
         .foregroundStyle(ink.opacity(T.islandLyricInk))
         .lineLimit(1)
         .clipped()
@@ -234,6 +240,7 @@ struct IslandView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(T.islandSpring, value: mode)
         .animation(T.islandSpring, value: place.folded)
+        .animation(T.islandSpring, value: place.lyrics)
         .animation(T.islandSpring, value: player.current?.id)
         .animation(T.easeOut(T.islandGlowFade), value: glow)
         .environment(\.colorScheme, .dark)
@@ -285,7 +292,7 @@ struct IslandView: View {
 
     private var peekLine: some View {
         HStack(spacing: T.islandPeekGap) {
-            Text(player.current?.title ?? "").font(.navia(T.textMD, .semibold)).foregroundStyle(T.t1.color)
+            Text(player.current?.title ?? "").font(.navia(T.textMD, T.strongWeight)).foregroundStyle(T.t1.color)
             Text(player.current?.artist ?? "").font(.navia(T.textMD)).foregroundStyle(inkDim)
         }
         .lineLimit(1)
@@ -305,7 +312,7 @@ struct IslandView: View {
                             .frame(width: T.islandOpenArt, height: T.islandOpenArt)
                         VStack(alignment: .leading, spacing: T.islandTitleGap) {
                             HStack(spacing: T.textLG * ExplicitMark.gap) {
-                                Text(player.current?.title ?? "").font(.navia(T.textLG, .semibold)).foregroundStyle(T.t1.color)
+                                Text(player.current?.title ?? "").font(.navia(T.textLG, T.strongWeight)).foregroundStyle(T.t1.color)
                                 if player.current?.isExplicit == true { ExplicitMark(size: T.textLG) }
                             }
                             Text(player.current?.artist ?? "").font(.navia(T.textMD)).foregroundStyle(inkDim)
@@ -323,7 +330,9 @@ struct IslandView: View {
                     .matchedGeometryEffect(id: "wave", in: ns)
             }
             .padding(.top, T.islandOpenTopGap)
-            IslandLyric(shell: shell, ink: ink).frame(height: T.islandLyricH).padding(.top, T.islandOpenGap)
+            if place.lyrics {
+                IslandLyric(shell: shell, ink: ink).frame(height: T.islandLyricH).padding(.top, T.islandOpenGap).transition(.opacity)
+            }
             progress.padding(.top, T.islandOpenGap)
             transport
         }
@@ -335,7 +344,7 @@ struct IslandView: View {
         Group {
             if player.station != nil {
                 HStack(spacing: T.islandProgressGap) {
-                    Text(L("Live")).fontWeight(.semibold).fixedSize()
+                    Text(L("Live")).fontWeight(T.labelWeight).fixedSize()
                     Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.scrubThin)
                 }
             } else {

@@ -1,7 +1,9 @@
+import NaviaCoreFFI
 import SwiftUI
 
 struct ServiceButton: View {
     let title: String
+    var compact = false
     var enabled = true
     var fill = false
     var busy = false
@@ -19,12 +21,12 @@ struct ServiceButton: View {
                 }
                 Text(title).lineLimit(1)
             }
-            .font(.navia(T.textMD, .semibold))
+            .font(.navia(T.textMD, T.serviceButtonWeight))
             .foregroundStyle(T.spotifyInk.color)
             .fixedSize()
             .frame(maxWidth: fill ? .infinity : nil)
         }
-        .controlSize(fill ? .extraLarge : .large)
+        .controlSize(compact ? .large : .extraLarge)
         .buttonStyle(.glassProminent)
         .tint(T.spotifyFill.color)
         .disabled(!enabled)
@@ -38,7 +40,6 @@ struct SpotifySection: View {
         if let spotify = shell.library.spotify {
             SettingsSection(title: L("Spotify")) {
                 SpotifyAccountRow(spotify: spotify, shell: shell)
-                SpotifyRecommendationsRow(spotify: spotify, shell: shell)
             }
         }
     }
@@ -57,7 +58,8 @@ private struct SpotifyAccountRow: View {
             }
         case .on:
             SettingsRow(label: spotify.account?.name ?? L("Spotify account"),
-                        hint: spotify.busyText ?? L("Connected. Used for your playlists, private ones too, Liked Songs and two-way sync."),
+                        hint: spotify.busyText ?? (shell.deezerChoice == true ? L("Connected. Used for Autoplay, your playlists, private ones too, Liked Songs and two-way sync.")
+                            : L("Connected. Used for your playlists, private ones too, Liked Songs and two-way sync.")),
                         problem: spotify.busyText != nil, keywords: L("Spotify account"), lead: AnyView(lead)) {
                 TextPillButton(symbol: nil, title: L("Show Playlists")) { shell.openImport() }
                 TextPillButton(symbol: nil, title: L("Disconnect")) { confirmDisconnect() }
@@ -66,7 +68,7 @@ private struct SpotifyAccountRow: View {
             SettingsRow(label: L("Spotify account"),
                         hint: problem ?? spotify.busyText ?? L("Connect to import your playlists, private ones too, and Liked Songs, and to keep the ones you choose in sync both ways."),
                         problem: problem != nil || spotify.busyText != nil, lead: AnyView(ServiceMark(service: "Spotify"))) {
-                ServiceButton(title: L("Connect Spotify"), enabled: !spotify.isBusy) { spotify.connect() }
+                ServiceButton(title: L("Connect Spotify"), compact: true, enabled: !spotify.isBusy) { spotify.connect() }
             }
         }
     }
@@ -92,20 +94,6 @@ private struct SpotifyAccountRow: View {
     }
 }
 
-private struct SpotifyRecommendationsRow: View {
-    let spotify: SpotifyAccountModel
-    let shell: ShellModel
-
-    var body: some View {
-        let label = L("Use for recommendations")
-        GatedSettingsRow(label: label, hint: L(Self.hint), blocked: settingsNeeds(spotify.isOn, L("Connect Spotify first."))) { enabled in
-            ToggleSwitch(isOn: Binding(get: { enabled && spotify.forRecommendations }, set: { spotify.setForRecommendations($0) }), accent: shell.theme.accent, label: label)
-        }
-    }
-
-    private static let hint = N_("Adds Spotify's song radio to Autoplay, Song Radio and your mixes. Sends song names to Spotify from this computer.")
-}
-
 struct SpotifyConnectOffer: View {
     let spotify: SpotifyAccountModel
 
@@ -122,7 +110,7 @@ struct SpotifyConnectOffer: View {
                     .foregroundStyle((problem != nil || spotify.busyText != nil ? T.dangerInk : T.t2).color)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                ServiceButton(title: L("Connect Spotify"), enabled: !spotify.isBusy) { spotify.connect() }
+                ServiceButton(title: L("Connect Spotify"), compact: true, enabled: !spotify.isBusy) { spotify.connect() }
             case .on:
                 EmptyView()
             }
@@ -131,13 +119,14 @@ struct SpotifyConnectOffer: View {
     }
 }
 
+/// the Connect Spotify question, in the sign-in card after a first sign-in or in a dialog over Home.
 struct SpotifyStep: View {
     enum Host { case card, dialog }
     let spotify: SpotifyAccountModel
     let shell: ShellModel
     var host = Host.card
 
-    static func title(_ spotify: SpotifyAccountModel) -> String { spotify.isOn ? L("Spotify is connected") : L("Have a Spotify account?") }
+    static func title(_ spotify: SpotifyAccountModel) -> String { spotify.isOn ? L("Spotify is connected") : L("Connect Spotify?") }
 
     var body: some View {
         if spotify.isOn { connected } else { offer }
@@ -159,19 +148,13 @@ struct SpotifyStep: View {
 
     @ViewBuilder private var offer: some View {
         let waiting = spotify.state == .connecting
-        heading(host == .card ? L("Connect it and Navia gets to know your taste better.")
-                : L("Similar songs from Last.fm aren't free anymore. Connect Spotify to keep Autoplay, radios and mixes as good as before."))
-        ConnectFacts {
-            ConnectFact(symbol: "sparkles", text: L("Better Autoplay, radios, mixes and Recommended."))
-            ConnectFact(symbol: "music.note.list", text: L("Your playlists, private ones too, ready to import."))
-            ConnectFact(symbol: "magnifyingglass", text: L("Public playlists in Search."))
-        }
+        heading(L("Connect your account for better Autoplay recommendations, and sync your private and Spotify-generated playlists if you'd like."))
         if waiting {
             ConnectFact(symbol: "globe.americas", text: L("Finish signing in in your browser…")).padding(.horizontal, T.statusPadX)
         } else if case .off(let problem) = spotify.state, let text = problem ?? spotify.busyText {
             ConnectStatus(kind: .bad, symbol: "exclamationmark.circle.fill", title: text, detail: nil, theme: shell.theme)
         }
-        DialogNote(text: L("Sends song names to Spotify from this computer. You sign in on Spotify’s own page. Change it any time in Settings > Spotify."))
+        DialogNote(text: L("Sends your queue data to Spotify to generate suggestions."))
         actions { fill in
             ActionButton(title: waiting ? L("Cancel") : L("Not Now"), fill: fill) {
                 if waiting { spotify.cancelSignIn() } else { shell.answerSpotifyStep() }
@@ -183,21 +166,24 @@ struct SpotifyStep: View {
     }
 
     @ViewBuilder private var connected: some View {
-        heading(L("Autoplay, radios and mixes now get suggestions from Spotify too."))
+        // with recommendations off, Autoplay doesn't ask Spotify.
+        let feedsAutoplay = shell.deezerChoice == true
+        let playlists = L("Bring over your playlists any time from Settings > Spotify.")
+        heading(feedsAutoplay ? L("Autoplay now uses Spotify's own suggestions.") : playlists)
         HStack(spacing: T.statusGap) {
             ServiceMark(service: "Spotify")
             if let picture = spotify.account?.picture { OwnerPicture(url: picture) }
             VStack(alignment: .leading, spacing: T.px(2)) {
-                Text(verbatim: spotify.account?.name ?? L("Spotify account")).font(.navia(T.textMD, .medium)).foregroundStyle(T.tEm.color)
+                Text(verbatim: spotify.account?.name ?? L("Spotify account")).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.tEm.color)
                 if spotify.account != nil { Text(L("Spotify account")).font(.navia(T.textSM)).foregroundStyle(T.t2.color) }
             }
             Spacer(minLength: 0)
-            Image(systemName: "checkmark.circle.fill").font(.system(size: T.px(18))).foregroundStyle(T.spotifyFill.color)
+            Image(systemName: "checkmark.circle.fill").font(.system(size: T.spotifyConnectedGlyph)).foregroundStyle(T.spotifyFill.color)
         }
         .padding(.vertical, T.statusPadY)
         .padding(.horizontal, T.statusPadX)
         .background(T.statusFill.color, in: RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
-        DialogNote(text: L("Bring over your playlists any time from Settings > Spotify."))
+        if feedsAutoplay { DialogNote(text: playlists) }
         actions { fill in
             ActionButton(title: L("Continue"), kind: .prominent(tint: shell.theme.accent), fill: fill) { shell.answerSpotifyStep() }
         }
@@ -219,7 +205,7 @@ struct ImportModeMark: View {
     let mode: ImportMode
     let theme: Theme
     var body: some View {
-        Image(systemName: mode.symbol).font(.system(size: T.syncBadgeGlyph * 1.3, weight: .semibold))
+        Image(systemName: mode.symbol).font(.system(size: T.syncBadgeGlyph * 1.3, weight: T.inlineGlyphWeight))
             .foregroundStyle((mode == .once ? T.t3 : theme.accent).color)
             .accessibilityLabel(mode.label)
     }
@@ -323,8 +309,8 @@ struct AccountImportSheet: View {
     }
 
     private var shown: [AccountPlaylistInfo] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return (lists ?? []).filter { needle.isEmpty || $0.name.lowercased().contains(needle) }
+        let needle = SearchNeedle(query)
+        return (lists ?? []).filter { needle.matches($0.name) }
     }
 
     private func imported(_ p: AccountPlaylistInfo) -> PlaylistSourceInfo? { shell.library.sources?.imported(from: p.id, service: .spotify) }
@@ -485,7 +471,7 @@ private struct AccountBatchSheet: View {
             DialogRowText(name: job.playlist.name) { status(job) }
             ImportModeMark(mode: job.mode, theme: shell.theme)
             if job.outcome?.playlistID != nil {
-                Image(systemName: "chevron.right").font(.system(size: T.px(12), weight: .semibold)).foregroundStyle(T.t3.color)
+                Image(systemName: "chevron.right").font(.system(size: T.rowChevronGlyph, weight: T.inlineGlyphWeight)).foregroundStyle(T.t3.color)
             }
         }
         if let id = job.outcome?.playlistID, !running {

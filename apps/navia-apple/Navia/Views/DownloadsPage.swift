@@ -6,6 +6,7 @@ struct DownloadsPage: View {
     let shell: ShellModel
     @State private var entries: [DownloadEntry]?
     @State private var singles: Set<String> = []
+    @State private var selection = RowSelection()
     @Environment(\.pageContext) private var ctx
 
     var body: some View {
@@ -15,6 +16,7 @@ struct DownloadsPage: View {
         .task(id: "\(shell.library.collectionRevision)-\(shell.library.synced?.revision ?? 0)") {
             entries = await shell.library.downloadEntries()
             singles = shell.library.synced?.singleIDs() ?? Set(entries?.map(\.song.id) ?? [])
+            selection.clear()
         }
     }
 
@@ -34,7 +36,7 @@ struct DownloadsPage: View {
         let compact = columns.compact
         return VStack(alignment: .leading, spacing: T.px(16)) {
             HStack(spacing: T.px(16)) {
-                (Text(countLabel(entries.count)).foregroundStyle(T.t1.color).fontWeight(.medium)
+                (Text(countLabel(entries.count)).foregroundStyle(T.t1.color).fontWeight(T.emphasisWeight)
                     + Text(" · " + L("{size} on this device", ["size": formatSize(total)])).foregroundStyle(T.t2.color))
                     .font(.navia(T.textMD))
                 Spacer(minLength: 0)
@@ -43,7 +45,7 @@ struct DownloadsPage: View {
             let own = entries.filter { singles.contains($0.song.id) }
             if !kept.isEmpty {
                 VStack(alignment: .leading, spacing: T.px(6)) {
-                    Text(L("Playlists and Albums")).font(.navia(T.textSection, .semibold)).foregroundStyle(T.t1.color)
+                    Text(L("Playlists and Albums")).font(.navia(T.textSection, T.sectionWeight)).foregroundStyle(T.t1.color)
                     Text(L("Kept in step with the server: songs added download by themselves, and songs taken out are removed unless another download holds them."))
                         .font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true).padding(.bottom, T.px(4))
                     VStack(spacing: 0) {
@@ -56,13 +58,14 @@ struct DownloadsPage: View {
             }
             if !own.isEmpty {
                 VStack(alignment: .leading, spacing: T.px(6)) {
-                    if !kept.isEmpty { Text(L("Songs")).font(.navia(T.textSection, .semibold)).foregroundStyle(T.t1.color).padding(.top, T.px(14)) }
+                    if !kept.isEmpty { Text(L("Songs")).font(.navia(T.textSection, T.sectionWeight)).foregroundStyle(T.t1.color).padding(.top, T.px(14)) }
                     LazyVStack(spacing: 0) {
                         ForEach(Array(own.enumerated()), id: \.element.song.id) { index, entry in
-                            DownloadRow(shell: shell, entry: entry, compact: compact, nameWidth: columns.name, albumWidth: columns.side) {
-                                shell.player.play(own.map(\.song), at: index, shuffle: false)
-                            }
+                            songRow(entry, index: index, rows: own, columns: columns)
                         }
+                    }
+                    .rowClicks(selection, RowActions(play: { play(own, at: $0) }, menu: { songMenu(own, at: $0) }, onDelete: { removeSongs(chosenOr($0, own)) })) { point, size in
+                        RowPlace.row(at: point, in: size, height: T.listRowH, count: own.count)
                     }
                 }
             }
@@ -70,6 +73,47 @@ struct DownloadsPage: View {
         .padding(.horizontal, T.gutter)
         .frame(maxWidth: T.px(980))
         .frame(maxWidth: .infinity)
+    }
+
+    /// a song downloaded on its own, selectable like Cached Songs: click, Shift and Cmd-click, the arrows, Return, Delete
+    /// and a menu acting on the selection.
+    private func songRow(_ entry: DownloadEntry, index: Int, rows: [DownloadEntry], columns: ListColumns) -> some View {
+        let playing = entry.song.id == shell.player.current?.id
+        return SelectableRow(index: index, selection: selection, height: T.listRowH, radius: T.rRow, hoverFill: T.row.color,
+                             selectedFill: shell.theme.rowSelected.color, leadWidth: T.thumb,
+                             onPlay: { play(rows, at: $0) }, leadPad: T.listRowPadX, trailPad: T.listRowPadX) {
+            ListSongArt(song: entry.song).allowsHitTesting(false)
+        } text: {
+            ListSongCells(song: entry.song, bytes: entry.bytes, compact: columns.compact, nameWidth: columns.name, albumWidth: columns.side,
+                          playing: playing ? shell.theme.accentSoft.color : nil)
+        } trailing: {
+            ListRowButton(symbol: "xmark", help: L("Remove Download"), label: L("Remove download of {title}", ["title": entry.song.title])) { removeSongs([entry]) }
+        }
+    }
+
+    private func chosenOr(_ index: Int, _ rows: [DownloadEntry]) -> [DownloadEntry] {
+        let picked = selection.selected.contains(index) ? selection.selected.sorted() : [index]
+        return picked.filter { $0 < rows.count }.map { rows[$0] }
+    }
+
+    private func songMenu(_ rows: [DownloadEntry], at index: Int) -> [MenuEntry] {
+        let chosen = chosenOr(index, rows)
+        var entries: [MenuEntry] = []
+        if chosen.count == 1 { entries.append(MenuEntry(title: L("Play"), symbol: "play.fill") { play(rows, at: index) }) }
+        let title = chosen.count == 1 ? L("Remove Download") : Ln("Remove {count} Download", "Remove {count} Downloads", chosen.count)
+        entries.append(MenuEntry(title: title, symbol: "xmark") { removeSongs(chosen) })
+        return entries
+    }
+
+    private func play(_ rows: [DownloadEntry], at index: Int) {
+        guard rows.indices.contains(index) else { return }
+        shell.player.play(rows.map(\.song), at: index, shuffle: false)
+    }
+
+    private func removeSongs(_ chosen: [DownloadEntry]) {
+        guard !chosen.isEmpty else { return }
+        selection.clear()
+        shell.library.setDownloaded(songs: chosen.map(\.song), false)
     }
 
     /// kept Liked Songs stays on disk while the server has favorites off, unlisted until they're back.
@@ -96,27 +140,6 @@ struct DownloadsPage: View {
     private func countLabel(_ n: Int) -> String { Ln("{count} song", "{count} songs", n) }
 }
 
-private struct DownloadRow: View {
-    let shell: ShellModel
-    let entry: DownloadEntry
-    let compact: Bool
-    let nameWidth: CGFloat
-    let albumWidth: CGFloat
-    let onPlay: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        HStack(spacing: T.px(14)) {
-            ListSongCells(song: entry.song, bytes: entry.bytes, compact: compact, nameWidth: nameWidth, albumWidth: albumWidth, playing: entry.song.id == shell.player.current?.id ? shell.theme.accentSoft.color : nil, onName: onPlay)
-            ListRowButton(symbol: "xmark", help: L("Remove Download"), label: L("Remove download of {title}", ["title": entry.song.title])) { shell.library.setDownloaded(songs: [entry.song], false) }
-        }
-        .padding(.horizontal, T.listRowPadX)
-        .frame(height: T.listRowH)
-        .background(RoundedRectangle(cornerRadius: T.rRow, style: .continuous).fill(hovering ? T.row.color : .clear))
-        .onHover { hovering = $0 }
-    }
-}
-
 private struct CollectionRow: View {
     let shell: ShellModel
     let row: SyncedDownloads.Row
@@ -132,7 +155,7 @@ private struct CollectionRow: View {
         let name = liked ? L("Liked Songs") : playlist?.name ?? album?.name ?? ""
         let kind = liked ? nil : playlist.map { $0.isSmart ? L("Smart Playlist") : L("Playlist") } ?? L("Album")
         let count = liked ? Int(row.status.total) : playlist?.songCount ?? album?.songCount ?? 0
-        let sub = ([kind].compactMap { $0 } + (album.map { [$0.artist] } ?? []) + [Ln("{count} song", "{count} songs", count)]).joined(separator: " • ")
+        let sub = LinkPiece.joined([LinkPiece.plain(kind ?? ""), album.map { LinkPiece.artist($0) } ?? [], LinkPiece.plain(Ln("{count} song", "{count} songs", count))], separator: " • ")
         let route: Route = switch row.kind {
         case .playlist: .playlist(row.collectionID)
         case .album: .album(row.collectionID)
@@ -144,15 +167,15 @@ private struct CollectionRow: View {
             }
             .frame(width: T.px(42), height: T.px(42))
             .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
-            Button { shell.go(route) } label: {
-                VStack(alignment: .leading, spacing: T.px(1)) {
-                    Text(name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(name)
-                    Text(sub).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(sub)
-                }
-                .frame(maxWidth: compact ? .infinity : nameWidth, alignment: .leading)
-                .contentShape(Rectangle())
+            let label = VStack(alignment: .leading, spacing: T.px(1)) {
+                Text(name).font(.navia(T.textMD, T.rowTitleWeight)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(name)
+                LinkedText(pieces: sub, shell: shell).font(.navia(T.textSM)).foregroundStyle(T.t2.color)
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: compact ? .infinity : nameWidth, alignment: .leading)
+            .contentShape(Rectangle())
+            Button { shell.go(route) } label: { label }
+                .buttonStyle(.plain)
+                .linkedLabel(LinkPiece.spoken(name, sub)) { label }
             if !compact {
                 HStack(spacing: T.downloadMarkGap) {
                     if row.status.phase != .done {
@@ -190,29 +213,18 @@ struct ListColumns {
     }
 }
 
-/// A list page's song cells: art, title over artist, the album when there's room, and the size. `onName` plays the
-/// song where the list has no selection. Without it, clicks go to the row.
+/// a list page row's text cells: title over artist, the album when there's room, and the size. clicks go to the row.
 struct ListSongCells: View {
     let song: SongRow
     let bytes: Int64
     let compact: Bool
     let nameWidth: CGFloat
     let albumWidth: CGFloat
-    /// The title's color while it's the song playing.
+    /// the title's color while it's the song playing.
     var playing: Color? = nil
-    var onName: (() -> Void)? = nil
-    /// off where the row draws the art itself.
-    var art = true
 
     var body: some View {
-        if art { ListSongArt(song: song).allowsHitTesting(onName != nil) }
-        if let onName {
-            Button(action: onName) { name }
-                .buttonStyle(.plain)
-                .help(L("Play {title}", ["title": song.title]))
-        } else {
-            name.allowsHitTesting(false)
-        }
+        name.allowsHitTesting(false)
         if !compact {
             Text(song.album).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(song.album)
                 .frame(width: albumWidth, alignment: .leading)
@@ -225,11 +237,10 @@ struct ListSongCells: View {
 
     private var name: some View {
         VStack(alignment: .leading, spacing: T.px(1)) {
-            Text(song.title).font(.navia(T.textMD, .medium)).foregroundStyle(playing ?? T.t1.color).lineLimit(1).fullTextHelp(song.title)
+            Text(song.title).font(.navia(T.textMD, T.rowTitleWeight)).foregroundStyle(playing ?? T.t1.color).lineLimit(1).fullTextHelp(song.title)
             Text(song.artist).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(song.artist)
         }
         .frame(maxWidth: compact ? .infinity : nameWidth, alignment: .leading)
-        .contentShape(Rectangle())
     }
 }
 
@@ -254,10 +265,10 @@ struct ListRowButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: T.px(13), weight: .medium))
+                .font(.system(size: T.downloadsRowGlyph, weight: T.softGlyphWeight))
                 .foregroundStyle((hovering ? T.t1 : T.t2).color)
                 .frame(width: T.px(38), height: T.px(34))
-                .background(Capsule().fill(hovering ? T.hover.color : .clear))
+                .background(HoverFillBackground(on: hovering))
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -267,9 +278,10 @@ struct ListRowButton: View {
     }
 }
 
-func formatSize(_ bytes: Int64) -> String {
+/// a size in bytes: "34 MB" in lists, or `fine` as file browsers show a file, "34.2 MB". nothing is "0 KB".
+func formatSize(_ bytes: Int64, fine: Bool = false) -> String {
     let value = Double(bytes)
-    if value >= 1e9 { return "\(fmtDec(value / 1e9, 1)) GB" }
-    if value >= 1e6 { return "\(fmtInt(Int((value / 1e6).rounded()))) MB" }
-    return "\(fmtInt(max(1, Int((value / 1e3).rounded())))) KB"
+    if value >= 1e9 { return L("{size} GB", ["size": fmtDec(value / 1e9, fine ? 2 : 1)]) }
+    if value >= 1e6 { return L("{size} MB", ["size": fine ? fmtDec(value / 1e6, 1) : fmtInt(Int((value / 1e6).rounded()))]) }
+    return L("{size} KB", ["size": fmtInt(bytes <= 0 ? 0 : max(1, Int((value / 1e3).rounded())))])
 }

@@ -13,6 +13,7 @@ struct SearchPage: View {
     @State private var onlineFor: OnlineKey?
     @State private var grown = Grown()
     @Environment(\.pageContext.gutter) private var gutter
+    @Environment(\.pageContext.gridWidth) private var gridWidth
     @Environment(\.isSnapshot) private var isSnapshot
     @Environment(\.pageInk) private var ink
 
@@ -81,7 +82,7 @@ struct SearchPage: View {
                 sortButton
                 if shell.library.favoritesOn {
                     GlassDivider()
-                    MenuIconButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), size: T.px(16)) { filterEntries }
+                    MenuIconButton(symbol: "line.3.horizontal.decrease", label: L("Filter"), size: T.menuButtonGlyph) { filterEntries }
                 }
             }
             .opacity(searching ? 1 : 0)
@@ -92,13 +93,29 @@ struct SearchPage: View {
             if !searching {
                 browse
             } else if let shown = isSnapshot ? (shell.library as? SampleLibrary)?.search(query, sort: sort, favoritesOnly: favoritesOnly) : results {
+                let likely = likelyArtists(shown)
                 resultsView(ordered(shown), settled: isSnapshot || resultsFor == key)
+                    .task(id: likely) {
+                        try? await Task.sleep(for: .seconds(T.searchPrefetchWait))
+                        guard !Task.isCancelled else { return }
+                        shell.prefetchRecords(artists: likely)
+                    }
             } else {
                 Color.clear
             }
         }
         .task(id: key) { await runSearch(for: key) }
+        .onAppear { shell.library.warmSearch() }
         .task(id: onlineKey) { await askOnline(onlineKey) }
+    }
+
+    /// the top artist and the artists in view, likely to be opened next.
+    private func likelyArtists(_ results: SearchResults) -> [String] {
+        let columns = gridFit(width: max(T.gridCard, gridWidth - 2 * gutter), cell: T.gridCard, gap: T.cardGap).columns
+        var ids: [String] = []
+        if allResults, case .artist(let artist)? = results.top { ids.append(artist.id) }
+        for artist in results.artists.prefix(columns) where !ids.contains(artist.id) { ids.append(artist.id) }
+        return ids
     }
 
     private var sortButton: some View {
@@ -169,7 +186,7 @@ struct SearchPage: View {
                                 shell.library.rememberSearch(query)
                                 shell.go(.search(query))
                             }) { Text(query) }
-                            .rightClickMenu { [MenuEntry(title: L("Remove from Recent Searches")) { shell.library.forgetSearch(query) }] }
+                            .hoverMenu { [MenuEntry(title: L("Remove from Recent Searches")) { shell.library.forgetSearch(query) }] }
                         }
                     }
                     .padding(.horizontal, gutter)
@@ -243,7 +260,7 @@ struct SearchPage: View {
         let showTop = top != nil
         var inCard = Set(topSongs.prefix(T.topResultSongs).map(\.id))
         if case .song(let song)? = top { inCard.insert(song.id) }
-        let songs = results.songs.filter { !inCard.contains($0.id) }
+        let songs = results.songsListed(inCard: showTop ? inCard : [], allResults: allResults)
         let showSongs = show(L("Songs")) && !songs.isEmpty
         let showArtists = show(L("Artists")) && !results.artists.isEmpty
         let upcoming = favoritesOnly ? [] : shell.library.upcomingMatching(query)
@@ -368,7 +385,7 @@ struct SearchPage: View {
 
     private func onlineCard(_ found: FoundPlaylistInfo, width: CGFloat) -> some View {
         PlaylistCard(playlist: found.row, width: width, subtitle: found.owner.isEmpty ? "" : L("By {name}", ["name": found.owner]),
-                     menu: { PublicPlaylistMenu.entries(found, shell: shell) }) { shell.go(.publicPlaylist(found.id)) }
+                     menu: { PublicPlaylistMenu.entries(id: found.id, name: found.name, shell: shell) }) { shell.go(.publicPlaylist(found.id)) }
     }
 
     private func topResult(_ top: RecentItem, songs: [SongRow]) -> some View {
@@ -376,20 +393,12 @@ struct SearchPage: View {
         let playable: [SongRow] = if case .song(let song) = top { [song] } else { songs }
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: T.topResultSpace) {
-                Button { openTop(top) } label: {
-                    HStack(spacing: T.topResultArtGap) {
-                        topArt(top)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(top.name).font(.navia(T.topResultName, .semibold)).lineLimit(1).fullTextHelp(top.name)
-                            if top.kind != .artist {
-                                Text(top.line).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(1)
-                            }
-                        }
+                Button { openTop(top) } label: { topLabel(top) { topArt(top) } }
+                    .buttonStyle(.plain)
+                    .linkedLabel(LinkPiece.spoken(top.name, top.kind != .artist ? top.line : [])) {
+                        topLabel(top) { Color.clear.frame(width: T.topResultArt, height: T.topResultArt) }
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .rightClickMenu { topMenu(top, toolbar: false) }
+                    .hoverMenu { topMenu(top, toolbar: false) }
                 Spacer(minLength: 0)
                 GlassGroup {
                     TextPillButton(symbol: "play.fill", title: L("Play"), disabled: playable.isEmpty) { playTop(top, songs: playable) }
@@ -409,6 +418,19 @@ struct SearchPage: View {
         .padding(.bottom, T.topResultSpace)
         .background(T.panel2.color, in: RoundedRectangle(cornerRadius: T.rLG, style: .continuous))
         .padding(.horizontal, T.gutter)
+    }
+
+    private func topLabel(_ top: RecentItem, @ViewBuilder art: () -> some View) -> some View {
+        HStack(spacing: T.topResultArtGap) {
+            art()
+            VStack(alignment: .leading, spacing: 0) {
+                Text(top.name).font(.navia(T.topResultName, T.strongWeight)).lineLimit(1).fullTextHelp(top.name)
+                if top.kind != .artist {
+                    LinkedText(pieces: top.line, shell: shell).font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
+                }
+            }
+        }
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder private func topArt(_ top: RecentItem) -> some View {
@@ -450,7 +472,7 @@ struct SearchPage: View {
              MenuEntry(title: L("Artist Radio"), enabled: !shell.library.similarSongs(for: artist).isEmpty) { shell.startArtistRadio(artist) }]
             + [shell.notRecommendedEntry(artist: artist)].compactMap { $0 }
             + [shell.shareEntry(artist: artist),
-               SongMenu.info(.artist(artist.id), shell: shell)]
+               SongMenu.info(artist: artist.id, shell: shell)]
         case .album(let album): AlbumMenu.entries(album, shell: shell)
         case .song(let song): SongMenu.single(song, shell: shell, play: { playTop(top, songs: [song]) })
         default: []
@@ -467,20 +489,9 @@ private struct RecentItemRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: open) {
-                HStack(spacing: T.px(12)) {
-                    cover.frame(width: T.thumb, height: T.thumb)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(item.name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(item.name)
-                        Text(item.line).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.leading, T.px(5))
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            Button(action: open) { label { cover } }
+                .buttonStyle(.plain)
+                .linkedLabel(LinkPiece.spoken(item.name, item.line)) { label { Color.clear } }
             ListRowButton(symbol: "xmark", help: L("Remove from Recently Opened"), label: L("Remove from Recently Opened")) { shell.library.forgetOpened(item) }
                 .opacity(hovering ? 1 : 0)
                 .padding(.trailing, T.px(12))
@@ -488,7 +499,21 @@ private struct RecentItemRow: View {
         .frame(height: T.miniRowH)
         .background(RoundedRectangle(cornerRadius: T.rMD, style: .continuous).fill(hovering ? ink.row.color : .clear))
         .onHover { hovering = $0 }
-        .rightClickMenu { itemMenu + [.divider, MenuEntry(title: L("Remove from Recently Opened")) { shell.library.forgetOpened(item) }] }
+        .hoverMenu { itemMenu + [.divider, MenuEntry(title: L("Remove from Recently Opened")) { shell.library.forgetOpened(item) }] }
+    }
+
+    private func label(@ViewBuilder art: () -> some View) -> some View {
+        HStack(spacing: T.px(12)) {
+            art().frame(width: T.thumb, height: T.thumb)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(item.name).font(.navia(T.textMD, T.rowTitleWeight)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(item.name)
+                LinkedText(pieces: item.line, shell: shell).font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, T.px(5))
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
     }
 
     private var itemMenu: [MenuEntry] {

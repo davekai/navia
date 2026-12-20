@@ -81,30 +81,28 @@ nonisolated enum LoginKeychain {
 }
 
 /// App state that belongs to one server and user, such as local stars, Private mode and the player's session.
-/// UserDefaults keys and files are namespaced by the core's account key, so accounts never see each other's state.
+/// UserDefaults keys and files are namespaced by the core's key for the account's data, so accounts never see each other's
+/// state.
 enum AccountPrefs {
     /// The active account's key, or empty without a login.
     private(set) static var current = ""
 
     /// Call when a login becomes active. The first account ever signed in takes over state saved before accounts existed.
     static func activate(_ login: CoreLogin?) {
-        current = login.map { accountKey(serverUrl: $0.url, username: $0.user) } ?? ""
+        current = login.map { accountKey(dataDir: CoreMode.dataDir, serverUrl: $0.url, username: $0.user) } ?? ""
         if login != nil {
             migrateLegacyState()
-            migrateSpotifyStep()
+            dropOldSpotifyAnswer()
         }
     }
 
-    /// whether the active account was shown the first-run connect step.
-    static let spotifyStepAsked = "spotifyStepAsked"
+    /// whether the active account has answered the question about connecting one, or had one connected.
+    static let spotifyAsked = "spotifyAsked"
 
-    /// an install from before per-account asks: the account active now was asked if the old flag says true.
-    private static func migrateSpotifyStep() {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: spotifyStepAsked) != nil, !CoreMode.isTestRun else { return }
-        let asked = defaults.bool(forKey: spotifyStepAsked)
-        defaults.removeObject(forKey: spotifyStepAsked)
-        if asked { defaults.set(true, forKey: key(spotifyStepAsked)) }
+    /// 0.4.1 asked about other things, so its answer doesn't count.
+    private static func dropOldSpotifyAnswer() {
+        guard !CoreMode.isTestRun else { return }
+        for name in ["spotifyStepAsked", key("spotifyStepAsked")] { UserDefaults.standard.removeObject(forKey: name) }
     }
 
     /// The `UserDefaults` key for `name` under the active account.
@@ -113,10 +111,35 @@ enum AccountPrefs {
     /// This account's folder inside the core's data folder. Nil without a login, or in a test run with no data folder.
     static var folder: URL? {
         guard !current.isEmpty else { return nil }
-        if let dir = UserDefaults.standard.string(forKey: "naviaDataDir"), !dir.isEmpty {
-            return URL(fileURLWithPath: dir).appending(path: current)
-        }
+        if let dir = CoreMode.dataDir { return URL(fileURLWithPath: dir).appending(path: current) }
         return CoreMode.isTestRun ? nil : URL.applicationSupportDirectory.appending(path: "Navia/\(current)")
+    }
+
+    /// moves what this account keeps by a song's or playlist's id to the new one its server gave it. true when any did.
+    @discardableResult static func followNewIds(_ core: NaviaCore) -> Bool {
+        let defaults = UserDefaults.standard
+        let (sortsKey, starsKey) = (key(ListSortMemory.name), key("localStars"))
+        let order = SidebarOrder.load(account: current), pins = SidebarPins.load(account: current)
+        let sorts = defaults.dictionary(forKey: sortsKey) ?? [:], stars = defaults.dictionary(forKey: starsKey) ?? [:]
+        let new = core.newIds(ids: order + pins.pinned + pins.unpinned + Array(sorts.keys) + stars.keys.map { String($0.split(separator: ":", maxSplits: 1).last ?? "") })
+        guard !new.isEmpty else { return false }
+        SidebarOrder.save(SidebarOrder.follow(new, in: [order])[0], account: current)
+        let moved = SidebarOrder.follow(new, in: [pins.pinned, pins.unpinned])
+        SidebarPins(pinned: moved[0], unpinned: moved[1]).save(account: current)
+        func follow(_ kept: [String: Any], _ name: String) {
+            var out = kept
+            for (old, value) in kept {
+                let parts = old.split(separator: ":", maxSplits: 1).map(String.init)
+                guard let id = parts.last, let now = new[id] else { continue }
+                out[old] = nil
+                let key = (parts.dropLast() + [now]).joined(separator: ":")
+                if out[key] == nil { out[key] = value }
+            }
+            if !kept.isEmpty { defaults.set(out, forKey: name) }
+        }
+        follow(sorts, sortsKey)
+        follow(stars, starsKey)
+        return true
     }
 
     private static func migrateLegacyState() {
@@ -150,6 +173,12 @@ enum CoreMode {
     static var isTestRun: Bool {
         ["naviaCoreCheck", "naviaPages", "naviaDiagnostics", "naviaTranslucencyCheck"].contains { UserDefaults.standard.object(forKey: $0) != nil }
     }
+
+    /// another place for every account's data, for checks.
+    static var dataDir: String? { UserDefaults.standard.string(forKey: "naviaDataDir").flatMap { $0.isEmpty ? nil : $0 } }
+
+    /// a scripted run never logs in on its own, unless it runs against a stand-in server.
+    static var mayLogIn: Bool { !isTestRun || ProcessInfo.processInfo.environment["NAVIA_TEST_SERVER_TOTALS"] == "1" }
 
     /// The player's session file, in the account's folder.
     static var sessionFile: URL? { AccountPrefs.folder?.appending(path: "session.json") }

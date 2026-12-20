@@ -44,6 +44,8 @@ import Observation
     @ObservationIgnored private var hasPlayed = false
     @ObservationIgnored var onLost: (() -> Void)?
     @ObservationIgnored var setOutput: ((String?) -> Void)?
+    /// the names of the receivers found, by id.
+    @ObservationIgnored var onReceivers: (([String: String]) -> Void)?
     /// The receiver's volume changed, 0 to 1, or a remote button was pressed.
     @ObservationIgnored var onRemote: ((AirPlayRemote) -> Void)?
 
@@ -85,6 +87,7 @@ import Observation
             Receiver(id: row.id, name: row.name, model: row.model, support: row.unsupported.flatMap(Receiver.Support.init(rawValue:)) ?? .ready,
                      paired: row.paired, needsPin: row.needsPin, found: row.found, state: row.state.flatMap(Receiver.State.init(rawValue:)))
         }
+        onReceivers?(Dictionary(receivers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }))
         followActive()
     }
 
@@ -268,7 +271,6 @@ import Observation
         }
         receivers = list
     }
-    var isSample: Bool { sampleState != nil }
     #endif
 }
 

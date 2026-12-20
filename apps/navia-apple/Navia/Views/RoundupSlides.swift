@@ -92,7 +92,7 @@ struct RoundupFact: View {
     @Environment(\.roundupInks) private var given
     private var inks: RoundupInks { given ?? .plain }
     var body: some View {
-        Text(verbatim: text).font(.navia(size, .medium)).foregroundStyle((dim ? inks.dim : inks.body).color)
+        Text(verbatim: text).font(.navia(size, T.roundupTextWeight)).foregroundStyle((dim ? inks.dim : inks.body).color)
     }
 }
 
@@ -103,7 +103,7 @@ struct RoundupStat: View {
     private var inks: RoundupInks { given ?? .plain }
     var body: some View {
         VStack(alignment: .leading, spacing: T.px(6)) {
-            Text(label).font(.system(size: T.roundupLabel, weight: .bold)).textCase(.uppercase).tracking(T.roundupLabelTracking)
+            Text(label).font(.system(size: T.roundupLabel, weight: T.roundupLabelWeight)).textCase(.uppercase).tracking(T.roundupLabelTracking)
                 .foregroundStyle(inks.dim.color).fixedSize()
             RoundupDisplay(text: value, size: T.roundupStat, fit: false).monospacedDigit()
         }

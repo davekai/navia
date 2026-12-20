@@ -17,7 +17,7 @@ struct SpotifyPublicPage: View {
             .padding(.top, PagePadding.top)
             .padding(.bottom, T.sectionGap)
             .background(alignment: .top) { PageBackdrop(top: .toneTint) }
-        PageFrame(shell: shell, nav: .icons, edgeFade: true) {
+        PageFrame(shell: shell, nav: .icons) {
             ZStack(alignment: .top) {
                 if isSnapshot || model.songs.count == 0 {
                     VStack(spacing: 0) {
@@ -147,10 +147,7 @@ private struct PublicPlaylistHeader: View {
             HStack(spacing: T.actionRowGap) {
                 PlayActions(songs: tracks, shell: shell) {
                     saveButton(tracks)
-                    MenuIconButton(symbol: "ellipsis", label: L("More")) {
-                        [SongMenu.addToPlaylist(tracks, name: name, shell: shell)]
-                            + (spotify ? [MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(model.id) }] : [])
-                    }
+                    MenuIconButton(symbol: "ellipsis", label: L("More")) { PublicPlaylistMenu.entries(id: model.id, name: name, songs: tracks, shell: shell) }
                 }
                 Spacer(minLength: 0)
             }

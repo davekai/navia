@@ -125,7 +125,7 @@ private struct ImportMatchStep: View {
     private var status: some View {
         HStack(spacing: T.importStatusGap) {
             if !flow.matched && flow.matchProblem == nil { Spinner(side: T.importSpinner) }
-            Text(statusText).font(.navia(T.textMD, .semibold).monospacedDigit()).foregroundStyle(T.t1.color)
+            Text(statusText).font(.navia(T.textMD, T.strongWeight).monospacedDigit()).foregroundStyle(T.t1.color)
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)

@@ -1,4 +1,5 @@
 import AppKit
+import notify
 import Synchronization
 import SwiftUI
 
@@ -6,7 +7,7 @@ import SwiftUI
 struct RGBA: Equatable, Sendable {
     var r, g, b, a: Double
 
-    init(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) {
+    nonisolated init(_ r: Double, _ g: Double, _ b: Double, _ a: Double = 1) {
         self.r = r; self.g = g; self.b = b; self.a = a
     }
 
@@ -40,22 +41,22 @@ struct RGBA: Equatable, Sendable {
         return RGBA(r + m, g + m, b + m)
     }
 
-    var color: Color { Color(.sRGB, red: r, green: g, blue: b, opacity: a) }
+    nonisolated var color: Color { Color(.sRGB, red: r, green: g, blue: b, opacity: a) }
     var ns: NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
 
     func opacity(_ value: Double) -> RGBA { RGBA(r, g, b, value) }
 
     /// CSS `color-mix(in srgb, self amount, other)`.
-    func mixed(with other: RGBA, amount: Double) -> RGBA {
+    nonisolated func mixed(with other: RGBA, amount: Double) -> RGBA {
         RGBA(r * amount + other.r * (1 - amount), g * amount + other.g * (1 - amount), b * amount + other.b * (1 - amount), a * amount + other.a * (1 - amount))
     }
 
-    var luminance: Double {
+    nonisolated var luminance: Double {
         func channel(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
         return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
     }
 
-    func contrast(against other: RGBA) -> Double {
+    nonisolated func contrast(against other: RGBA) -> Double {
         let (a, b) = (luminance, other.luminance)
         return (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
@@ -99,6 +100,8 @@ enum T {
     static func px(_ value: CGFloat) -> CGFloat { value * scale }
     static func pt(_ value: CGFloat) -> CGFloat { value * baseScale / 0.875 * zoom }
     static func textStyle(_ points: CGFloat) -> CGFloat { points * zoom }
+    /// a size taken from a system control, in its points at 100%.
+    static func systemPt(_ points: CGFloat) -> CGFloat { points * zoom }
     static func displayText(_ value: CGFloat) -> CGFloat { (value * baseScale).rounded() * zoom }
 
     static let bg = RGBA(hex: "171718")!
@@ -117,6 +120,9 @@ enum T {
     static let pressDim = 0.7
     /// A disabled control keeps its shape and colors at this opacity.
     static let disabledOpacity = 0.4
+    static let iconDisabled = 0.3
+    /// a section that does nothing while its switch is off, like the Equalizer's controls.
+    static let sectionOffOpacity = 0.45
     /// The player's mode buttons at rest, and disabled.
     static let modeRest = 0.62
     static let modeDisabled = 0.35
@@ -187,7 +193,6 @@ enum T {
     static let glassEdge = RGBA.css(255, 255, 255, 0.16)
     /// A flat glass fill under the pointer and held down, and the line between segments of a glass group.
     static let glassHover = RGBA.css(92, 92, 98, 0.52)
-    static let glassPress = RGBA.css(112, 112, 118, 0.58)
     static let glassDivider = RGBA.css(255, 255, 255, 0.22)
     /// Behind a dialog and the sidebar drawer.
     static let scrim = RGBA(0, 0, 0, 0.45)
@@ -196,7 +201,7 @@ enum T {
     static let floatGlass = RGBA.css(38, 38, 42, 0.82)
     static let dialogFill = panel
     /// `--menu-glass`: menus and popovers; on the system's glass, so only offscreen check images draw it.
-    static let menuGlass = RGBA.css(95, 95, 100, 0.41)
+    static let menuGlass = RGBA.css(50, 50, 50, 0.69)
     /// download marks (`--download-*`): the ring's track, a waiting download, the mark, the glyph and the gap before a mark.
     static let downloadTrack = RGBA.css(255, 255, 255, 0.22)
     static var downloadPaused: RGBA { t3 }
@@ -244,8 +249,25 @@ enum T {
     static var sheetCoverOverlap: CGFloat { px(120) }
     static let sheetCoverFocusY: CGFloat = 0.22
     static let sheetCoverFadeFrom: CGFloat = 0.45
+    /// the sheet with Apple's picture of the artist on top, square across it: where the text starts over it, as a share
+    /// of the sheet's width.
+    static let sheetPortraitTextTop: CGFloat = 0.69
     static var sheetSectionGap: CGFloat { px(22) }
     static var sheetLabelGap: CGFloat { px(8) }
+    /// the Keyboard Shortcuts list: a row's text to its keys, alternative keys apart, a group's head over its rows,
+    /// the In Other Apps title over its groups and that part below the app's own, a glyph key's size to the text's, and the
+    /// fn key's globe to its key.
+    static var shortcutRowGap: CGFloat { px(16) }
+    static var shortcutKeyGap: CGFloat { px(10) }
+    static var shortcutHeadGap: CGFloat { px(4) }
+    static var shortcutTitleGap: CGFloat { px(16) }
+    static var shortcutPartGap: CGFloat { px(40) }
+    static let shortcutGlyphScale: CGFloat = 0.85
+    static var shortcutGlyphGap: CGFloat { px(1) }
+    /// a shortcut field: its width, its clear mark's inset and the room the text leaves for it.
+    static var keyFieldW: CGFloat { px(140) }
+    static var keyClearInset: CGFloat { px(8) }
+    static var keyClearRoom: CGFloat { px(26) }
     static var importStatusGap: CGFloat { px(8) }
     static var importToolsGap: CGFloat { px(12) }
     static var importRowGap: CGFloat { px(12) }
@@ -273,7 +295,6 @@ enum T {
     static var checkboxR: CGFloat { rXS }
     static var checkboxGlyph: CGFloat { px(13) }
     static var settingsChoiceW: CGFloat { px(240) }
-    static var settingsGrantedMark: CGFloat { px(16) }
     /// a hovered link's underline and its gap below the baseline.
     static var linkUnderline: CGFloat { px(1) }
     static var linkUnderlineGap: CGFloat { px(2) }
@@ -315,6 +336,7 @@ enum T {
     static let menuHeaderH: CGFloat = 48
     static let menuAvatar: CGFloat = 30
     static let menuGap: CGFloat = 10
+    static let menuButtonGap: CGFloat = 4
     static let menuQuickGapRatio: CGFloat = 0.4
     static let menuQuickSize: CGFloat = 34
     static let menuQuickIconRatio: CGFloat = 20.0 / 42
@@ -393,6 +415,54 @@ enum T {
     static var sidebarCover: CGFloat { px(22) }
     static var sidebarCoverR: CGFloat { px(5) }
     static var sidebarCoverGlyph: CGFloat { px(12) }
+    /// symbol sizes, each named for its place. GPUI's icons of the same name are drawn in their own box sizes.
+    static var iconButtonGlyph: CGFloat { px(17) }
+    static var pillGlyph: CGFloat { px(16) }
+    static var menuButtonGlyph: CGFloat { px(16) }
+    static var roundButtonGlyph: CGFloat { px(16) }
+    static var editorButtonGlyph: CGFloat { px(14) }
+    static var topNavGlyph: CGFloat { px(20) }
+    static var searchPillGlyph: CGFloat { px(19) }
+    static var filterSearchGlyph: CGFloat { px(13) }
+    static var offlineGlyph: CGFloat { px(20) }
+    static var popupGlyph: CGFloat { px(11) }
+    static var selectCheckGlyph: CGFloat { px(13) }
+    static var accentCheckGlyph: CGFloat { px(12) }
+    static var disclosureGlyph: CGFloat { px(10) }
+    static var sectionChevronGlyph: CGFloat { px(17) }
+    static var settingsChevronGlyph: CGFloat { px(14) }
+    static var rowChevronGlyph: CGFloat { px(12) }
+    static var albumArtistChevronGlyph: CGFloat { px(16) }
+    static var hiResGlyph: CGFloat { px(14) }
+    static var discGlyph: CGFloat { px(15) }
+    static var qualitySyncGlyph: CGFloat { px(9) }
+    static var rowPlayGlyph: CGFloat { px(15) }
+    static var tilePlayGlyph: CGFloat { px(17) }
+    static var rowRemoveGlyph: CGFloat { px(9) }
+    static var downloadsRowGlyph: CGFloat { px(13) }
+    static var noticeGlyph: CGFloat { px(13) }
+    static var copyGlyph: CGFloat { px(13) }
+    static var queueOfferGlyph: CGFloat { px(12) }
+    static var queueOfferCloseGlyph: CGFloat { px(10) }
+    static var queueGripGlyph: CGFloat { px(15) }
+    static var smartHeadGlyph: CGFloat { px(14) }
+    static var smartWarningGlyph: CGFloat { px(15) }
+    static var smartHintGlyph: CGFloat { px(13) }
+    static var smartNoteGlyph: CGFloat { px(12) }
+    static var smartPillGlyph: CGFloat { px(11) }
+    static var smartPillCaretGlyph: CGFloat { px(9) }
+    static var smartPopupActionGlyph: CGFloat { px(14) }
+    static var infoSmartGlyph: CGFloat { px(12) }
+    static var connectGlyph: CGFloat { px(16) }
+    static var connectOptionGlyph: CGFloat { px(18) }
+    static var spotifyConnectedGlyph: CGFloat { px(18) }
+    static var dockHeadGlyph: CGFloat { px(18) }
+    static var playerModeGlyph: CGFloat { px(24) }
+    static var playerOutputGlyph: CGFloat { px(17) }
+    static var playerViewGlyph: CGFloat { px(18) }
+    static var playerVolumeGlyph: CGFloat { px(16) }
+    static var playerStateGlyph: CGFloat { px(13) }
+    static var fullScreenButtonGlyph: CGFloat { px(20) }
     /// `--search-clear`, `--search-clear-lg`, `--search-clear-sm`: the clear button at the end of a search field with text.
     static var searchClear: CGFloat { px(16) }
     static var searchClearLG: CGFloat { px(20) }
@@ -406,6 +476,8 @@ enum T {
     /// the system text field's own room each side of its text.
     static let fieldTextInset: CGFloat = 2
     static var settingsSectionGap: CGFloat { px(30) }
+    static var settingsButtonsGap: CGFloat { px(10) }
+    static var settingsCardR: CGFloat { px(14) }
     /// `--settings-text-min`: the least a Settings row's text keeps beside its control; narrower, the control goes under the text.
     static var settingsTextMin: CGFloat { px(240) }
     /// `--toast-gap`: how far a toast floats above the bottom of the content column (the window inset, or the bar).
@@ -559,6 +631,14 @@ enum T {
     /// "Written By" after the lyrics (`--lyrics-credit-*`): its size and ink as shares of the lyrics'.
     static let lyricsCreditScale: CGFloat = 0.5
     static let lyricsCreditOpacity = 0.6
+    /// `--cover-tall-ratio`: the full screen cover's height over its width with a tall loop video.
+    static let coverTallRatio: CGFloat = 4 / 3
+    /// how far the cover has grown, as a share, once the tall loop has fully taken over from the square one.
+    static let coverFadeShare: CGFloat = 0.85
+    /// a tall loop matching at less than this scale is cut from the square one, which then fills the growing cover.
+    static let coverFitWhole: CGFloat = 0.9
+    /// how far ahead of the loop it takes over from the other shape starts, in seconds.
+    nonisolated static let coverJoinLead = 0.15
     /// `--cover-paused-scale`: the full screen cover while paused.
     static let coverPausedScale: CGFloat = 0.73
     nonisolated static let coverPause = 0.5
@@ -572,14 +652,14 @@ enum T {
     static let marqueePause = 3.0
     static var marqueeFade: CGFloat { px(18) }
     static var marqueeGap: CGFloat { px(48) }
-    /// how long the leading edge's fade takes to come in once a roll starts.
-    static let marqueeFadeIn = 0.15
+    /// a rolling line's leading fade: as wide as the gap, so the copy leaving is faded out by the time the next one rests.
+    static var marqueeRollFade: CGFloat { marqueeGap }
     /// the truncated line under a running marquee: unseen, but not 0, so its links still take clicks.
     static let marqueeRestOpacity = 0.001
     /// `--sidebar-active-weight`: the current page's label in the sidebar.
-    static let sidebarActiveWeight = Font.Weight.semibold
+    static let sidebarActiveWeight = strongWeight
     /// `--bar-scrub-rest`, `--bar-scrub-hover`: the bar's progress line at rest and under the pointer.
-    static var barScrubRest: CGFloat { px(2) }
+    static var barScrubRest: CGFloat { systemPt(2) }
     static var barScrubHover: CGFloat { px(5) }
     /// `--bar-scrub-rise`, `--bar-rows-blur`, `--bar-rows-dim`: the line's rise on hover and the title rows behind the times.
     static var barScrubRise: CGFloat { px(6) }
@@ -587,29 +667,47 @@ enum T {
     static let barRowsDim = 0.45
     /// `--bar-art-expand`: the glyph over the bar's artwork on hover; `--bar-scrub-reach` keeps the thin line easy to hit.
     static var barArtExpand: CGFloat { px(22) }
-    /// `--bar-art`: the bar's artwork.
-    static var barArt: CGFloat { px(38) }
-    /// `--bar-art-inset`: the artwork's distance from the bar's top and leading edges, the same on both.
-    static var barArtInset: CGFloat { px(11) }
+    static var barArt: CGFloat { systemPt(34) }
+    static var barArtR: CGFloat { systemPt(5) }
+    static var barArtTop: CGFloat { systemPt(10) }
+    static var barArtLead: CGFloat { barPad + barInfoPad }
     /// `--bar-line-gap`: between the artwork and the progress line under it.
-    static var barLineGap: CGFloat { px(5) }
+    static var barLineGap: CGFloat { systemPt(3.5) }
     /// `--bar-art-grow`: how much the bar's artwork grows under the pointer.
     static let barArtGrow: CGFloat = 1.08
     /// `--bar-scrub-delay`: how long the pointer rests on the bar's line before it rises and the times show.
     static let barScrubDelay = 0.35
     static var barScrubReach: CGFloat { px(8) }
-    static var edgeBlur: CGFloat { px(24) }
     /// Soft copies of artwork: the dock's reflection, the hero wash, the page glow and the player's backdrop.
     static var reflectBlur: CGFloat { px(32) }
+    /// soft copies are blurred once into a small image (`BlurredArtwork`): samples per blur radius kept, how much finer
+    /// it's worked out, how many are kept, and how long a changing box waits before blurring again.
+    nonisolated static let preBlurPitch: CGFloat = 6
+    nonisolated static let preBlurWork = 4
+    nonisolated static let preBlurKept = 12
+    nonisolated static let preBlurSettle = 0.25
     /// The reflection's opacity and the soft copies' saturation.
     static let reflectOpacity = 0.52
     static let reflectSaturation = 1.2
-    /// An artist's name over the glow or a cover.
-    static let heroTitleShadow = Shadow(color: RGBA(0, 0, 0, 0.4), blur: 22, y: 2)
     /// The hero wash behind Discover.
     static var heroGlowBlur: CGFloat { px(44) }
+    /// the art under the hero wash and the player's glow fills a box this much larger than the space, centered.
+    static let glowOversize: CGFloat = 1.4
     static let heroGlowSaturation = 1.3
     static let heroGlowOpacity = 0.6
+    /// the Radio page's On Air card (`--station-*`): the station's picture, its padding and line gap, the live dot, and
+    /// how far the picture's tint is darkened under the glow.
+    static var stationHeroArt: CGFloat { px(186) }
+    static var stationHeroPad: CGFloat { px(32) }
+    static var stationHeroLineGap: CGFloat { px(6) }
+    static var stationHeroTitle: CGFloat { displayText(32) }
+    static var stationLiveDot: CGFloat { px(7) }
+    static let stationOnAir = danger
+    static let stationHeroShade = 0.55
+    /// a group's heading in the station list: its icon and the room above and below it.
+    static var stationGroupIcon: CGFloat { px(24) }
+    static var stationGroupTop: CGFloat { px(18) }
+    static var stationGroupBottom: CGFloat { px(6) }
     /// The page glow and the expanded player's glow. Brightness multiplies, as CSS `brightness()` does.
     static var pageGlowBlur: CGFloat { px(90) }
     static let pageGlowSaturation = 1.2
@@ -638,13 +736,10 @@ enum T {
     static let barGlowFalloff = 1.5
     static let barGlowMaskStep: CGFloat = 4
     static var barUnderBlur: CGFloat { px(10) }
-    static var barUnderBlurUnder: CGFloat { rLG }
+    /// `--bar-under-blur-under`: how far the strip reaches up behind the bar, to its middle, where its round ends are widest.
+    static var barUnderBlurUnder: CGFloat { barR }
     static var barUnderBlurFade: CGFloat { px(8) }
-    static var barUnderBlurH: CGFloat { panelGap + barUnderBlurUnder }
-    static var barUnderBlurSpill: CGFloat { px(28) }
-    nonisolated static let barGlowColors = 3
-    nonisolated static let barGlowHueGap = 45.0
-    nonisolated static let barGlowMinShare: Float = 0.12
+    static var barUnderBlurH: CGFloat { barInset + barUnderBlurUnder }
     static let barGlowSpreadStart = 0.3
     static let barGlowSpread = 0.4
     static let barGlowDriftPeriod = 18.0
@@ -657,6 +752,10 @@ enum T {
     static let pageToneFloorL = 0.18
     static let pageToneStep = 0.01
     static let pageToneContrast = 4.5
+    /// a page in a picture's own color keeps it, and its dim inks brighten to `pageToneContrast` over the page and to
+    /// this over glass, at most to `pageInkBrightest`.
+    static let pagePillContrast = 3.0
+    static let pageInkBrightest = 0.96
     static let pageGlassLight = 0.12
     static let gamutFitMinC = 0.02
     static let gamutFitStep = 0.005
@@ -779,6 +878,9 @@ enum T {
     static let titleMarkRatio: CGFloat = 0.4
     static var titleMarkMin: CGFloat { displayText(13) }
     static let tintFallback = RGBA(hex: "34506b")!
+    /// seconds between tries at reading artwork that isn't there yet: the first wait, doubling up to the longest.
+    nonisolated static let artRetryFirst = 2.0
+    nonisolated static let artRetryMax = 60.0
 
     /// Timing. Every hover change takes `hoverIn` going on and `hoverOut` going off, and a press `hoverPress`, all on
     /// the `hoverEase` cubic-bezier. The same values as GPUI.
@@ -792,6 +894,9 @@ enum T {
     nonisolated static let med = 0.34
     nonisolated static let dragSlide = 0.17
     nonisolated static let tintFade = 0.32
+    /// `--banner-arrive`: a banner answering after the page is drawn: the photo header fades out, the banner header fades
+    /// in and the page below moves down to it, on `easeOut`.
+    nonisolated static let bannerArrive = 0.32
     nonisolated static let toggleFade = 0.2
     nonisolated static let playerEnter = 0.38
     nonisolated static let shelfScroll = 0.3
@@ -802,6 +907,10 @@ enum T {
     /// a panel waiting to slide in: above 0, so it's drawn, and too faint to see.
     nonisolated static let panelWarmOpacity = 0.002
     nonisolated static let pressureReleaseGap = 10.0
+    /// seconds after a release that freed pages are handed back again, once view and video teardown has finished.
+    nonisolated static let releaseSettle = 1.0
+    /// seconds the window's backdrops are swept after a page, panel, sheet, click or key, as new materials appear.
+    nonisolated static let backdropSweepFor = 0.6
     /// `--art-fade`: artwork fading in as it arrives.
     nonisolated static let artFade = 0.18
     nonisolated static let pillSlide = 0.5
@@ -819,6 +928,8 @@ enum T {
     nonisolated static let switchDipBack = 0.24
     /// `--page-fade`, `--page-rise`: a new page fading in rising, or falling after Back.
     nonisolated static let pageFade = 0.15
+    /// `--page-swap`: a page left from the sidebar fading out over the next one.
+    nonisolated static let pageSwap = 0.12
     static var pageRise: CGFloat { px(6) }
     /// `--land-fade`, `--land-stagger`: a page's sections fading in as their content arrives, one after another; those
     /// past `landStaggerMax` share its delay.
@@ -832,6 +943,8 @@ enum T {
     nonisolated static let pillLeaveScale: CGFloat = 0.8
     /// `--row-flash`: rows lit as songs are queued or added to a playlist, fading back.
     nonisolated static let rowFlash = 0.35
+    /// how long a list must hold still before the row under the pointer shows its buttons.
+    static let rowHoverRest = 0.1
     /// every animation is nil (instant) while motion is reduced, so views never check the setting.
     nonisolated static func ease(_ duration: Double) -> Animation? { Motion.isReduced ? nil : .timingCurve(0.2, 0.7, 0.2, 1, duration: duration) }
     nonisolated static func easeOut(_ duration: Double) -> Animation? { Motion.isReduced ? nil : .easeOut(duration: duration) }
@@ -849,9 +962,6 @@ enum T {
     nonisolated static func activeFill(_ held: Bool) -> Animation? { easeOut(held ? activeFillGrow : activeFillFade) }
     nonisolated static func hoverCurve(_ duration: Double) -> Animation? {
         Motion.isReduced ? nil : .timingCurve(hoverEase.0, hoverEase.1, hoverEase.2, hoverEase.3, duration: duration)
-    }
-    nonisolated static var pillCurve: Animation? {
-        Motion.isReduced ? nil : .timingCurve(pillEase.0, pillEase.1, pillEase.2, pillEase.3, duration: pillSlide)
     }
     /// A toggle's on state (shuffle, repeat, a switcher's segment, a view button) easing in and out, `toggleFade` both ways.
     nonisolated static var toggle: Animation? { hoverCurve(toggleFade) }
@@ -890,10 +1000,63 @@ enum T {
     static var textSM: CGFloat { textStyle(12) }
     static var textMD: CGFloat { textStyle(13) }
     static var textLG: CGFloat { textStyle(15) }
-    static var textSection: CGFloat { displayText(25) }
+    static var textSection: CGFloat { textStyle(18) }
     static var textFeature: CGFloat { textStyle(17) }
     static var textSubtitle: CGFloat { displayText(23) }
-    static var textTitle: CGFloat { displayText(42) }
+    /// `--text-title`: album, playlist and mix titles, `--text-hero`: the artist's name.
+    static var textTitle: CGFloat { textStyle(26) }
+    static var textHero: CGFloat { textStyle(42) }
+    /// `--body-weight`: plain text where a weight has to be named.
+    static let bodyWeight = Font.Weight.regular
+    /// `--emphasis-weight`: a line or word that stands out a little: names in short lists, counts, field labels, status lines.
+    static let emphasisWeight = Font.Weight.medium
+    /// `--strong-weight`: a line that stands out clearly without heading anything: a picked or current name, figures, the top result.
+    static let strongWeight = Font.Weight.semibold
+    /// `--label-weight`: small labels: kinds, uppercase labels, tags, badges, group headings in menus and lists, MORE.
+    static let labelWeight = Font.Weight.semibold
+    /// `--heading-weight`: headings of panels, dialogs, notices and empty states.
+    static let headingWeight = Font.Weight.semibold
+    static let sectionWeight = Font.Weight.semibold
+    /// `--editor-section-weight`: the smart playlist editor's section headings, bolder than a page's.
+    static let editorSectionWeight = Font.Weight.bold
+    /// `--title-weight`: page, hero and sheet titles, names on station and mix tiles.
+    static let titleWeight = Font.Weight.bold
+    /// `--display-weight`: Roundup's big figures and year, the wordmark's fallback.
+    static let displayWeight = Font.Weight.heavy
+    static let buttonWeight = Font.Weight.medium
+    static let primaryButtonWeight = Font.Weight.semibold
+    /// `--service-button-weight`: a button in a connected service's colors.
+    static let serviceButtonWeight = Font.Weight.semibold
+    static let playerTitleWeight = Font.Weight.medium
+    static let qualityWeight = Font.Weight.medium
+    /// `--lyric-weight`: timed lyric lines and backing vocals, `--lyric-plain-weight`: untimed lyrics, `--lyric-second-weight`: a translation or pronunciation line.
+    static let lyricWeight = Font.Weight.bold
+    static let lyricPlainWeight = Font.Weight.semibold
+    static let lyricSecondWeight = Font.Weight.semibold
+    static let roundupTextWeight = Font.Weight.medium
+    static let roundupLabelWeight = Font.Weight.bold
+    /// `--symbol-weight`: a symbol at its plain stroke.
+    static let symbolWeight = Font.Weight.regular
+    /// `--glyph-weight`: small marks in controls: checks, crosses, plus, carets, disclosure chevrons, the explicit E.
+    static let glyphWeight = Font.Weight.bold
+    /// `--inline-glyph-weight`: symbols set in a line: row marks and actions, a menu button's caret, Back and Forward.
+    static let inlineGlyphWeight = Font.Weight.semibold
+    /// `--soft-glyph-weight`: a popup's up-down chevrons, the Downloads rows' buttons.
+    static let softGlyphWeight = Font.Weight.medium
+    static let rowTitleWeight = bodyWeight
+    static var cardText: CGFloat { textSM }
+    static let cardTitleWeight = bodyWeight
+    static let settingsLabelWeight = bodyWeight
+    static let albumArtistWeight = bodyWeight
+    static var albumMetaText: CGFloat { textSM }
+    static let albumMetaWeight = labelWeight
+    static var tableHeadText: CGFloat { textSM }
+    static let tableHeadWeight = labelWeight
+    static var latestYearText: CGFloat { textXS }
+    static let latestYearWeight = labelWeight
+    static var latestTitleText: CGFloat { textLG }
+    static let latestTitleWeight = bodyWeight
+    static var latestCountText: CGFloat { textLG }
     static var badgeText: CGFloat { displayText(12) }
     static var qualityText: CGFloat { displayText(12) }
     static var qualityBarText: CGFloat { displayText(11.5) }
@@ -907,9 +1070,26 @@ enum T {
     /// the top result card's bottom padding, the gap under its header and between its buttons.
     static var topResultSpace: CGFloat { px(12) }
     static let topResultSongs = 6
+    static var songColumnGap: CGFloat { px(38) }
 
     static var rSM: CGFloat { px(8) }
     static var rMD: CGFloat { px(12) }
+    /// a menu or popup row, and the find field at the top of a popup list.
+    static var menuRowR: CGFloat { px(10) }
+    static var popupFindH: CGFloat { px(34) }
+    static var popupFindPadX: CGFloat { px(11) }
+    /// a select's pill: its text inset, the room after the caret and the gap between them.
+    static var selectPadLead: CGFloat { px(16) }
+    static var selectPadTrail: CGFloat { px(12) }
+    static var selectPillGap: CGFloat { px(6) }
+    /// a select's list under its pill: taller rows than a menu's, the chosen one marked at its end in the accent. it
+    /// flips above the pill when it fits better there, keeping at least `selectMinH`.
+    static var selectGap: CGFloat { px(6) }
+    static var selectMinW: CGFloat { px(240) }
+    static var selectMinH: CGFloat { px(160) }
+    static var selectRowH: CGFloat { px(34) }
+    static var selectRowPadX: CGFloat { px(11) }
+    static var selectCheckGap: CGFloat { px(10) }
     static var rRow: CGFloat { px(13) }
     static var rLG: CGFloat { px(22) }
 
@@ -948,8 +1128,29 @@ enum T {
     static let windowControlsW: CGFloat = 101
     static let sidebarRowInset: CGFloat = 10
     static var barToolGap: CGFloat { px(10) }
+    /// `--bar-w`: the bottom bar's widest, narrower pages keep `panelGap` at its sides.
     static var barW: CGFloat { px(1010) }
-    static var barH: CGFloat { px(62) }
+    static var barH: CGFloat { systemPt(54) }
+    static var barR: CGFloat { barH / 2 }
+    static var barInset: CGFloat { panelGap }
+    /// `--bar-pad`: inside the bar's ends and between its three groups, `--bar-info-pad` around the artwork and title.
+    static var barPad: CGFloat { systemPt(9) }
+    static var barInfoPad: CGFloat { systemPt(8) }
+    /// `--bar-transport-box`, `--bar-play-box`: previous, next, shuffle and repeat, and play, side by side with no gap.
+    static var barTransportBox: CGFloat { systemPt(28) }
+    static var barPlayBox: CGFloat { systemPt(36) }
+    /// `--bar-skip`, `--bar-play`: the button sizes that draw a 14 pt skip and an 18 pt play glyph.
+    static var barSkip: CGFloat { systemPt(17.5) }
+    static var barPlay: CGFloat { systemPt(22.5) }
+    /// `--bar-mode`: the shuffle and repeat size that draws an 11 pt glyph.
+    static var barMode: CGFloat { systemPt(14) }
+    /// `--bar-icon-box`, `--bar-icon`, `--bar-icon-gap`: the bar's other buttons and the space between them.
+    static var barIconBox: CGFloat { systemPt(36) }
+    static var barIcon: CGFloat { systemPt(15) }
+    static var barIconGap: CGFloat { systemPt(1) }
+    /// `--bar-group-gap`: between the right group's clusters, 9 pt with the icon gap on each side.
+    static var barGroupGap: CGFloat { systemPt(7) }
+    static let barTitleWeight = strongWeight
     /// The player chip over the bar, centered above the play controls.
     static var chipAboveMaxW: CGFloat { px(360) }
     static var chipAboveGap: CGFloat { px(10) }
@@ -969,11 +1170,15 @@ enum T {
     static var scrollArrowW: CGFloat { px(34) }
     static var scrollArrowH: CGFloat { px(62) }
     static var scrollArrowGlyph: CGFloat { px(31) }
+    static let scrollArrowWeight = Font.Weight.light
     static let scrollArrowMaterial: Material = .thinMaterial
     static let scrollArrowFill = RGBA.css(45, 46, 50, 0.55)
     static var iconW: CGFloat { px(38) }
     static var iconButtonH: CGFloat { px(34) }
     static var actionW: CGFloat { px(41) }
+    static var songActionsPad: CGFloat { px(12) }
+    /// a compact song row's length to its actions, with the row's gap.
+    static var rowTimeGap: CGFloat { px(4) }
     /// song table number columns: Time and Plays, right-aligned with `numCellPad` after them; the song name ends with `nameCellPad`, other cells with `cellPad`.
     static var timeColW: CGFloat { px(78) }
     static var playsColW: CGFloat { px(76) }
@@ -1022,6 +1227,7 @@ enum T {
     static var artistHeadTitleGap: CGFloat { px(16) }
     static var artistColumnsGap: CGFloat { px(44) }
     static var artistColumnsStackGap: CGFloat { px(24) }
+    static let artistTopRows = 6
     static var sectionGap: CGFloat { px(42) }
     static var headMetaGap: CGFloat { px(14) }
     static var headActionsGap: CGFloat { sectionGap + px(6) }
@@ -1032,6 +1238,9 @@ enum T {
     /// The gap below a playlist's sort note. The table follows the note directly.
     static var orderNoteGap: CGFloat { px(28) }
     static var miniRowH: CGFloat { px(65) }
+    /// room before a compact row's art, and between its art, text and actions.
+    static var miniRowLead: CGFloat { px(5) }
+    static var miniRowGap: CGFloat { px(12) }
     static var wideRowMinW: CGFloat { px(225) }
     static let wideRowRows = 3
     static var wideRowH: CGFloat { px(64) }
@@ -1179,6 +1388,8 @@ enum T {
     static var albumArtistGap: CGFloat { px(14) }
     static var albumMetaGap: CGFloat { px(12) }
     static var albumSectionGap: CGFloat { px(32) }
+    static var albumFooterTop: CGFloat { px(20) }
+    static var albumFooterLineGap: CGFloat { px(4) }
     /// `--countdown-*`; `countdownPadX` once it says "Out now".
     static var countdownR: CGFloat { rFloat }
     static var countdownGap: CGFloat { px(20) }
@@ -1210,6 +1421,8 @@ enum T {
     static let essentialsPaper = RGBA(hex: "c9c9c9")!
     /// `--card-text-gap`: from a card's art (or tile) to the text under it.
     static var cardTextGap: CGFloat { px(10) }
+    /// most lines of the artist line under a mix or station tile.
+    static let tileLines = 2
     /// Artist Radio tiles (`--station-*`), as shares of the tile's width. the shade runs from the tint mixed toward black
     /// (`stationShade`) at the bottom to clear at `stationShadeEnd` of the height; `scrim` behind the mark clears at
     /// `stationMarkShadeEnd`. `stationInset` is the photo's hover inset and corner radius.
@@ -1274,7 +1487,24 @@ enum T {
 }
 
 extension Font {
-    static func navia(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight) }
+    static func navia(_ size: CGFloat, _ weight: Font.Weight = T.bodyWeight) -> Font { .system(size: size, weight: weight) }
+}
+
+extension Font.Weight {
+    /// the same weight for AppKit text.
+    var ns: NSFont.Weight {
+        switch self {
+        case .ultraLight: .ultraLight
+        case .thin: .thin
+        case .light: .light
+        case .medium: .medium
+        case .semibold: .semibold
+        case .bold: .bold
+        case .heavy: .heavy
+        case .black: .black
+        default: .regular
+        }
+    }
 }
 
 let accentPresets = ["5a93f5", "50ffff", "8b7cf6", "e879a6", "f2685c", "f5a33d", "4cc38a"]
@@ -1398,10 +1628,44 @@ extension EnvironmentValues {
     @Entry var chromeInactive = false
     /// false while the main window isn't shown: its motion lands at once instead of animating unseen.
     @Entry var motionLive = true
+    /// the full screen player or the roundup covers the page, so its videos hold still.
+    @Entry var pageCovered = false
     /// The user's colors, for shared views that aren't handed the shell (the sync meter under an empty state).
     @Entry var theme: Theme? = nil
-    @Entry var pageTone: PageTone? = nil
+    @Entry var pageToneReach = PageToneReach.fade
+    nonisolated var pageTone: PageTone? {
+        get { self[PageToneKey.self] }
+        set { self[PageToneKey.self] = newValue }
+    }
     var pageInk: PageInk { pageTone?.ink ?? .neutral }
+}
+
+nonisolated private struct PageToneKey: EnvironmentKey {
+    static let defaultValue: PageTone? = nil
+}
+
+nonisolated private struct ControlHoverInkKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+
+extension EnvironmentValues {
+    /// set by `HoverBrighten` while hovered, so `ControlInk` inside it brightens too.
+    nonisolated var controlHoverInk: Color? {
+        get { self[ControlHoverInkKey.self] }
+        set { self[ControlHoverInkKey.self] = newValue }
+    }
+}
+
+/// controls' ink: the page ink on a toned page, else the system's.
+nonisolated struct ControlInk: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+        if let hover = environment.controlHoverInk { return AnyShapeStyle(hover) }
+        return environment.pageTone.map { AnyShapeStyle($0.ink.t2.color) } ?? AnyShapeStyle(.foreground)
+    }
+}
+
+extension ShapeStyle where Self == ControlInk {
+    static var controlInk: ControlInk { ControlInk() }
 }
 
 /// Reduce Motion. Follows the system's Accessibility setting live, and the animation tokens in `T` read it.
@@ -1462,6 +1726,64 @@ extension EnvironmentValues {
     private func update() {
         let value = forced ?? ProcessInfo.processInfo.isLowPowerModeEnabled
         if on != value { on = value }
+    }
+}
+
+/// the system's thermal pressure, read from `kOSThermalNotificationPressureLevelName`, which moves sooner than
+/// `ProcessInfo.thermalState`. `hot` from Heavy up, and for `heatHold` after it drops, so motion art doesn't flicker.
+@Observable final class Heat {
+    static let shared = Heat()
+    private(set) var hot = false
+    /// the system's own level, nil until read.
+    @ObservationIgnored private(set) var level: UInt64?
+    @ObservationIgnored private var forced: UInt64?
+    @ObservationIgnored private var token: Int32 = 0
+    @ObservationIgnored private var cooling: Task<Void, Never>?
+
+    private init() {
+        #if DEBUG
+        if UserDefaults.standard.object(forKey: "naviaThermal") != nil { forced = UInt64(max(0, UserDefaults.standard.integer(forKey: "naviaThermal"))) }
+        #endif
+        guard let name = kOSThermalNotificationPressureLevelName,
+              notify_register_dispatch(name, &token, .main, { token in MainActor.assumeIsolated { Heat.shared.read(token) } }) == NOTIFY_STATUS_OK
+        else { update(); return }
+        read(token)
+    }
+
+    private static let heavy = UInt64(kOSThermalPressureLevelHeavy.rawValue)
+
+    /// check runs: a level to stand in for the system's, or nil to follow it again.
+    func force(_ value: UInt64?) {
+        forced = value
+        update()
+    }
+
+    private func read(_ token: Int32) {
+        var state: UInt64 = 0
+        guard notify_get_state(token, &state) == NOTIFY_STATUS_OK else { return }
+        if state != level { Log.app.info("thermal pressure level \(state)") }
+        level = state
+        update()
+    }
+
+    private func update() {
+        if (forced ?? level ?? 0) >= Self.heavy {
+            cooling?.cancel()
+            cooling = nil
+            set(true)
+        } else if hot, cooling == nil {
+            cooling = Task {
+                try? await Task.sleep(for: .seconds(T.heatHold))
+                guard !Task.isCancelled else { return }
+                cooling = nil
+                set(false)
+            }
+        }
+    }
+
+    private func set(_ value: Bool) {
+        guard hot != value else { return }
+        withAnimation(T.ease(T.motionReveal)) { hot = value }
     }
 }
 
@@ -1673,4 +1995,90 @@ extension T {
     static var roundupExportEdge: CGFloat { px(56) }
     static let roundupArtShadow = Shadow(color: RGBA(0, 0, 0, 0.35), blur: 60, y: 16)
     static let roundupLightShadow = Shadow(color: RGBA(0, 0, 0, 0.18), blur: 36, y: 10)
+}
+
+// MARK: Apple art
+
+extension T {
+    /// the artist banner's art: across the page from the window's top, this tall per width, filled from its center.
+    static let appleBannerAspect: CGFloat = 1 / 2
+    /// the banner's header, where its title and buttons sit, grows by this share of the page width over `HeadBase`.
+    static let appleBannerHeadShare: CGFloat = 11 / 32
+    static var appleBannerHeadBase: CGFloat { systemPt(219) }
+    /// Apple's art fades evenly into the color under it from `FadeFrom` to `FadeTo` of its height, its last row
+    /// stretched down past its foot to there. nothing darkens it.
+    static let appleBannerFadeFrom = 0.5
+    static let appleBannerFadeTo = 1.3
+    /// the blur at its foot, from none at `From` to full at `Full`, shares of its height.
+    static var appleBannerFootBlur: CGFloat { px(36) }
+    static let appleBannerFootBlurFrom = 0.8
+    static let appleBannerFootBlurFull = 1.15
+    /// how many stacked blurs it's made of.
+    static let appleBannerFootBlurSteps = 2
+    static var appleBannerContentBottom: CGFloat { px(40) }
+    static var appleLogoMaxW: CGFloat { px(420) }
+    static var appleLogoMaxH: CGFloat { px(120) }
+    /// the logo keeps its own color only with this contrast over the banner's lower part and the page.
+    static let appleLogoContrastMin = 3.0
+    static let appleLogoSampleFrom = 0.55
+    /// art drawn as a band inside black bars shows whole at the banner's width, only its band seen, the band's foot
+    /// reaching this share of the title's height into the title.
+    static let appleBandTitleReach: CGFloat = 0.22
+    /// black bars: edge rows and columns with this share of their pixels at or under `appleBarInk` (0-255), at least
+    /// `appleBarLeast` of the picture on some side, read at `appleBarSample` pixels a side.
+    nonisolated static let appleBarInk: UInt8 = 8
+    nonisolated static let appleBarShare = 0.98
+    nonisolated static let appleBarLeast: CGFloat = 0.05
+    nonisolated static let appleBarSample = 384
+    /// the banner moves at this share of the scroll.
+    static let appleBannerParallax: CGFloat = 0.5
+    /// the banner blurs and fades into the page color while these shares of its art's height scroll by.
+    static let appleCollapseFrom: CGFloat = 0.28
+    static let appleCollapseTo: CGFloat = 0.6
+    static var appleCollapseBlur: CGFloat { px(40) }
+    /// art is asked for at sizes rounded up to this many pixels, so a resize asks again only now and then.
+    nonisolated static let appleArtSizeStep: CGFloat = 64
+    /// Apple's art is decoded this much over the pixels it fills on screen, never under.
+    static let appleDecodeSlack: CGFloat = 1.02
+    /// how many of Home's artists keep their banners and top songs ready.
+    static let artistPrefetchHome = 8
+    /// seconds Home rests before its prefetch, and the pointer rests on an artist card before its own.
+    nonisolated static let homePrefetchWait = 1.5
+    nonisolated static let hoverPrefetchWait = 0.15
+    /// `--banner-wait`, `--search-prefetch-wait`: an artist page nothing is known of waits this long for Apple's answer
+    /// before it draws without it, and search results are looked up once typing has stopped this long.
+    nonisolated static let bannerWait = 0.4
+    nonisolated static let searchPrefetchWait = 0.3
+    /// a motion video fading in over its picture, or out over its still.
+    nonisolated static let motionReveal = 0.6
+    /// how far ahead of the picture on screen a new size of a motion video opens, in seconds.
+    nonisolated static let motionSwapLead = 0.4
+    /// how often a new size that isn't ready yet is looked at, in seconds.
+    nonisolated static let motionSwapPoll = 0.05
+    /// how long a video's view that came in outside the window, with a page or player sliding in, looks whether it's inside.
+    nonisolated static let motionEntrance = 2.0
+    nonisolated static let motionSwapLimit = 2.0
+    /// art on screen is asked for at a new size once the size has held this long, in seconds.
+    nonisolated static let appleArtSettle = 0.3
+    /// seconds motion art stays still after the thermal pressure drops below heavy.
+    static let heatHold = 30.0
+    /// the side player's cover holds this long after the video is ready, then the video dissolves in over it.
+    nonisolated static let motionHandoffWait = 1.4
+    nonisolated static let motionHandoffFade = 1.2
+    /// the side player's video: shade from top to bottom, faded out from `motionFadeFrom` down.
+    static let motionShadeTop = 0.0
+    static let motionShade = 0.0
+    static let motionFadeFrom = 0.75
+    /// the opacity of something faded out that stays in place, since SwiftUI drops a backdrop at 0 and rebuilds it each time.
+    static let hiddenKeep = 0.001
+    /// the soft scroll edge under the top bar (`ScrollEdge`, `SCROLL_EDGE_*`): the page's backdrop over the content at
+    /// this opacity at the top, fading to none `scrollEdgeReach` below the bar. it shows once content is this far under.
+    static let scrollEdgeOpacity = 0.85
+    static let scrollEdgeReach: CGFloat = 10
+    static let scrollEdgeStart: CGFloat = 0.5
+    /// the capture is taken at half resolution, as the system's is.
+    static let scrollEdgeScale = 0.5
+    /// a slight blur of what's right under the bar, fading out by `scrollEdgeBlurReach` below the window's top.
+    static let scrollEdgeBlur: CGFloat = 3
+    static let scrollEdgeBlurReach: CGFloat = 24
 }

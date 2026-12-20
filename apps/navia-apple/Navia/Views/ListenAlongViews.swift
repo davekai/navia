@@ -58,7 +58,7 @@ struct PersonRow: View {
                         .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: T.px(6)) {
-                            Text(entry.user).font(.navia(T.textMD, .medium)).foregroundStyle(T.tNav.color).lineLimit(1)
+                            Text(entry.user).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.tNav.color).lineLimit(1)
                             LiveMark(state: entry.state, accent: shell.theme.accent)
                         }
                         Text("\(song.title) – \(song.artist)").font(.navia(T.textXS)).foregroundStyle(T.tNav.color).lineLimit(1).truncationMode(.tail)
@@ -130,7 +130,7 @@ struct FriendAvatar: View {
     var body: some View {
         ZStack {
             Circle().fill(T.panel2.color)
-            Text(friend.initials).font(.navia(T.friendInitials, .semibold)).foregroundStyle(T.t2.color)
+            Text(friend.initials).font(.navia(T.friendInitials, T.labelWeight)).foregroundStyle(T.t2.color)
             if let url = friend.avatarUrl.flatMap(URL.init(string:)) {
                 AvatarImage(url: url, pixels: Int(T.personArt * 2))
             }
@@ -140,7 +140,7 @@ struct FriendAvatar: View {
         .overlay(alignment: .bottomTrailing) {
             ZStack {
                 Circle().fill(theme.accent.color)
-                Image(systemName: "link").font(.system(size: T.friendMarkGlyph, weight: .semibold)).foregroundStyle(theme.onAccent.color)
+                Image(systemName: "link").font(.system(size: T.friendMarkGlyph, weight: T.inlineGlyphWeight)).foregroundStyle(theme.onAccent.color)
             }
             .frame(width: T.friendMark, height: T.friendMark)
             .offset(x: T.px(2), y: T.px(2))
@@ -181,7 +181,7 @@ struct FriendRow: View {
                     FriendAvatar(friend: friend, theme: shell.theme)
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: T.px(6)) {
-                            Text(friend.name).font(.navia(T.textMD, .medium)).foregroundStyle(T.tNav.color).lineLimit(1)
+                            Text(friend.name).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.tNav.color).lineLimit(1)
                             if song != nil { LiveMark(state: .playing, accent: shell.theme.accent) }
                         }
                         Text(song != nil ? line : "\(L("Not in the library")) · \(line)")

@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 /// The smart playlist mark on the playlist header. With the rules known it shows their count and opens them.
@@ -43,8 +44,8 @@ struct SmartRulesPill: View {
 
     private var label: some View {
         HStack(spacing: T.px(5)) {
-            Image(systemName: "bolt.fill").font(.system(size: T.px(11))).foregroundStyle(shell.theme.accent.color)
-            Text(L("Smart")).font(.navia(T.textSM, .medium)).foregroundStyle(T.t1.color)
+            Image(systemName: "bolt.fill").font(.system(size: T.smartPillGlyph)).foregroundStyle(shell.theme.accent.color)
+            Text(L("Smart")).font(.navia(T.textSM, T.buttonWeight)).foregroundStyle(T.t1.color)
         }
     }
 
@@ -52,7 +53,7 @@ struct SmartRulesPill: View {
         HStack(spacing: T.px(5)) {
             label
             Text("· " + Ln("{count} rule", "{count} rules", count)).font(.navia(T.textSM)).foregroundStyle(T.t2.color)
-            Image(systemName: "chevron.down").font(.system(size: T.px(9), weight: .bold)).foregroundStyle(T.t2.color)
+            Image(systemName: "chevron.down").font(.system(size: T.smartPillCaretGlyph, weight: T.glyphWeight)).foregroundStyle(T.t2.color)
         }
         .lineLimit(1)
         .fixedSize()
@@ -161,7 +162,7 @@ struct SmartRulesLayer: View {
                     onEdit()
                 } label: {
                     HStack(spacing: T.px(11)) {
-                        Image(systemName: request.copy ? "doc.on.doc" : "pencil").font(.system(size: T.px(14)))
+                        Image(systemName: request.copy ? "doc.on.doc" : "pencil").font(.system(size: T.smartPopupActionGlyph))
                         Text(request.copy ? L("Edit a Copy") : L("Edit Rules")).font(.navia(T.textMD))
                         Spacer(minLength: 0)
                     }
@@ -201,7 +202,7 @@ private struct HoverRow<Label: View>: View {
     var body: some View {
         label
             .foregroundStyle(T.t1.color)
-            .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(hovering || pressed ? T.hover.color : .clear))
+            .background(RoundedRectangle(cornerRadius: T.menuRowR, style: .continuous).fill(hovering || pressed ? T.hover.color : .clear))
             .onHover { hovering = $0 }
     }
 }

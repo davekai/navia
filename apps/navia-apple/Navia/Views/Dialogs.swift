@@ -37,9 +37,9 @@ struct DialogLayer<Content: View>: View {
 extension View {
     /// The dialog's panel, with its edge and shadow. Taps inside stay inside. The platform glass lightens what it
     /// shows, so the dialog's own color is laid inside it to keep the panel dark.
-    func dialogPanel(_ shape: RoundedRectangle) -> some View {
+    func dialogPanel(_ shape: RoundedRectangle, fill: RGBA = T.dialogFill) -> some View {
         self
-            .background(T.dialogFill.color, in: shape)
+            .background(fill.color, in: shape)
             .shadow(T.shadowFloat)
             .contentShape(Rectangle())
             .onTapGesture {}
@@ -105,6 +105,9 @@ struct DialogSheet<Head: View, Content: View, Actions: View>: View {
 struct DialogCoverSheet<Content: View>: View {
     /// fills the band at the top, already cropped to its focus.
     let art: AnyView?
+    var band: CoverBand = .photo
+    /// takes the place of the dialog's own color, as the artist page's tone does under Apple's still.
+    var fill: RGBA = T.dialogFill
     let dismiss: () -> Void
     @ViewBuilder var content: Content
     @State private var bodyHeight: CGFloat = 0
@@ -119,9 +122,9 @@ struct DialogCoverSheet<Content: View>: View {
                         VStack(alignment: .leading, spacing: 0) {
                             if let art {
                                 art
-                                    .frame(height: T.sheetCoverH)
-                                    .mask(LinearGradient(stops: [.init(color: .black, location: T.sheetCoverFadeFrom), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-                                    .padding(.bottom, -T.sheetCoverOverlap)
+                                    .frame(height: band.height)
+                                    .mask(LinearGradient(stops: [.init(color: .black, location: band.fadeFrom), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                                    .padding(.bottom, -band.overlap)
                             }
                             content
                                 .padding(.horizontal, T.dialogPad)
@@ -139,11 +142,22 @@ struct DialogCoverSheet<Content: View>: View {
                 }
                 .frame(width: min(T.sheetW, geo.size.width - T.px(40)), alignment: .leading)
                 .clipShape(shape)
-                .dialogPanel(shape)
+                .dialogPanel(shape, fill: fill)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
     }
+}
+
+/// a cover sheet's picture: the server's photo, or Apple's picture of the artist square across the sheet with its
+/// stretched foot, faded as Apple's art is.
+enum CoverBand {
+    case photo, portrait
+
+    var height: CGFloat { self == .photo ? T.sheetCoverH : (T.sheetW * T.appleBannerFadeTo).rounded() }
+    /// how far the text below rises over the picture's fade.
+    var overlap: CGFloat { self == .photo ? T.sheetCoverOverlap : height - (T.sheetW * T.sheetPortraitTextTop).rounded() }
+    var fadeFrom: CGFloat { self == .photo ? T.sheetCoverFadeFrom : T.appleBannerFadeFrom / T.appleBannerFadeTo }
 }
 
 enum CoverSheet {
@@ -154,7 +168,7 @@ enum CoverSheet {
 struct DialogTitle: View {
     let text: String
     var body: some View {
-        Text(text).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection).foregroundStyle(T.t1.color)
+        Text(text).font(.navia(T.textSection, T.sectionWeight)).tracking(-0.012 * T.textSection).foregroundStyle(T.t1.color)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -167,7 +181,7 @@ struct DialogSectionHead<Sub: View>: View {
     var body: some View {
         HStack(spacing: T.serviceMarkGap) {
             if let mark { ServiceMark(service: mark) }
-            Text(title).font(.navia(T.textMD, .semibold)).foregroundStyle(T.t1.color)
+            Text(title).font(.navia(T.textMD, T.headingWeight)).foregroundStyle(T.t1.color)
             sub().font(.navia(T.textSM)).foregroundStyle(T.t3.color).lineLimit(1)
         }
         .accessibilityElement(children: .combine)
@@ -188,9 +202,9 @@ struct SheetHead<Art: View, Sub: View>: View {
             VStack(alignment: .leading, spacing: T.px(2)) {
                 HStack(spacing: T.serviceMarkGap) {
                     if let mark { ServiceMark(service: mark) }
-                    Text(kind).font(.navia(T.textXS, .semibold)).foregroundStyle(T.tSection.color)
+                    Text(kind).font(.navia(T.textXS, T.labelWeight)).foregroundStyle(T.tSection.color)
                 }
-                Text(title).font(.navia(T.textFeature, .bold)).foregroundStyle(T.tEm.color).lineLimit(3).fullTextHelp(title)
+                Text(title).font(.navia(T.textFeature, T.titleWeight)).foregroundStyle(T.tEm.color).lineLimit(3).fullTextHelp(title)
                 sub().font(.navia(T.textMD)).foregroundStyle(T.t2.color)
             }
         }
@@ -236,7 +250,7 @@ struct DialogDisclosure<Content: View>: View {
         VStack(alignment: .leading, spacing: T.px(8)) {
             Button { open.toggle() } label: {
                 HStack(spacing: T.px(6)) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: T.px(10), weight: .bold))
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: T.disclosureGlyph, weight: T.glyphWeight))
                     Text(label).font(.navia(T.textSM))
                 }
                 .foregroundStyle((hovering ? T.hoverInk : T.t2).color)
@@ -256,7 +270,7 @@ struct DialogRowText<Line: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.px(1)) {
-            Text(name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(name)
+            Text(name).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(name)
             line().font(.navia(T.textSM)).foregroundStyle(T.t2.color)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,11 +339,11 @@ struct DialogPin: View {
         let shape = RoundedRectangle(cornerRadius: T.rMD, style: .continuous)
         let current = focused && !disabled && i == min(chars.count, length - 1)
         return Text(i < chars.count ? String(chars[i]) : "")
-            .font(.navia(T.pinText, .semibold).monospacedDigit())
+            .font(.navia(T.pinText, T.strongWeight).monospacedDigit())
             .foregroundStyle(T.t1.color)
             .frame(width: T.pinBoxW, height: T.pinBoxH)
             .background(shape.fill(T.glass.color))
-            .overlay(shape.strokeBorder(T.glassEdge.color, lineWidth: 1))
+            .glassEdge(shape)
             .overlay(shape.strokeBorder((invalid ? T.invalidRing : accent).color, lineWidth: invalid ? T.invalidRingW : T.focusRingWidth).padding(invalid ? -T.invalidRingW : -T.focusRingWidth).opacity(invalid || current ? 1 : 0))
             .opacity(disabled ? T.disabledOpacity : 1)
     }
@@ -343,7 +357,7 @@ struct DialogSwitch: View {
     var body: some View {
         HStack(spacing: T.px(16)) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(label).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color)
+                Text(label).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.t1.color)
                 Text(hint).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -507,6 +521,8 @@ struct EditPlaylistLayer: View {
     @State private var name: String
     @State private var description: String
     @State private var isPublic: Bool
+    /// the Spotify switch once flipped here, until then it follows what was read.
+    @State private var spotifyPublic: Bool?
     @State private var slot: Int
     @State private var picked: URL?
     @State private var saving = false
@@ -528,6 +544,7 @@ struct EditPlaylistLayer: View {
     private var canSave: Bool { !trimmedName.isEmpty && !saving }
     /// another cover than the current one, with a picture to upload behind it.
     private var newCover: Bool { covers && !Self.slots.isCurrent(slot) && (slot != Self.slots.upload || picked != nil) }
+    private var spotifyRead: Bool? { shell.library.spotify?.publicOnSpotify[playlist.id] }
 
     var body: some View {
         DialogLayer(title: L("Edit Details"), dismiss: { shell.closeEditPlaylist() }) {
@@ -542,6 +559,10 @@ struct EditPlaylistLayer: View {
                 PillTextField(placeholder: L("Optional"), text: $description, accent: shell.theme.accent, onSubmit: save, onEscape: { shell.closeEditPlaylist() })
             }
             DialogSwitch(label: L("Public"), hint: L("Other people on this server can see it."), isOn: $isPublic, accent: shell.theme.accent)
+            if let read = spotifyRead {
+                DialogSwitch(label: L("Public on Spotify"), hint: L("Anyone can find it on Spotify."),
+                             isOn: Binding(get: { spotifyPublic ?? read }, set: { spotifyPublic = $0 }), accent: shell.theme.accent)
+            }
             if let problem { ErrorText(text: problem) }
             DialogActions {
                 ActionButton(title: L("Cancel"), enabled: !saving) { shell.closeEditPlaylist() }
@@ -549,6 +570,7 @@ struct EditPlaylistLayer: View {
             }
         }
         .onChange(of: shell.dialogSubmit) { save() }
+        .task { await shell.library.spotify?.readPublicOnSpotify(playlist.id, again: true) }
     }
 
     private func save() {
@@ -558,22 +580,30 @@ struct EditPlaylistLayer: View {
         let newText = text != playlist.summary ? text : nil
         let newPublic = isPublic != shell.isPublic(playlist) ? isPublic : nil
         let details = newName != nil || newText != nil || newPublic != nil
-        if !details, !newCover {
+        let newSpotifyPublic = spotifyPublic.flatMap { on in spotifyRead.flatMap { on != $0 ? on : nil } }
+        if !details, !newCover, newSpotifyPublic == nil {
             shell.closeEditPlaylist()
             return
         }
         saving = true
         problem = nil
+        let retitle = newName != nil && !newCover
         Task { @MainActor in
             var failed = details ? await shell.library.updatePlaylistDetails(id: playlist.id, name: newName, comment: newText, isPublic: newPublic) : nil
             if failed == nil, newCover {
                 failed = await uploadChosenCover(slot: slot, slots: Self.slots, picked: picked, title: trimmedName, playlist: playlist.id, library: shell.library)
             }
+            if failed == nil, let on = newSpotifyPublic, let spotify = shell.library.spotify {
+                failed = await spotify.setPublicOnSpotify(playlist.id, on)
+            }
             if let failed {
                 saving = false
                 problem = failed
-            } else {
-                shell.closeEditPlaylist()
+                return
+            }
+            shell.closeEditPlaylist()
+            if retitle, let problem = await shell.library.retitlePlaylistCover(id: playlist.id) {
+                shell.showToast(problem)
             }
         }
     }

@@ -121,7 +121,7 @@ private struct ArtistPickTile: View {
                     .padding(T.pickRing + T.pickRingGap)
                     .overlay { Circle().strokeBorder(accent.color, lineWidth: T.pickRing).opacity(picked ? 1 : 0) }
                     .overlay(alignment: .bottomTrailing) { check(photo) }
-                Text(artist.name).font(.navia(T.textMD, picked ? .semibold : .medium)).foregroundStyle((picked ? T.tEm : T.t1).color)
+                Text(artist.name).font(.navia(T.textMD, picked ? T.strongWeight : T.emphasisWeight)).foregroundStyle((picked ? T.tEm : T.t1).color)
                     .lineLimit(1).frame(width: width).fullTextHelp(artist.name)
             }
             .contentShape(Rectangle())
@@ -134,7 +134,7 @@ private struct ArtistPickTile: View {
     }
 
     private func check(_ photo: CGFloat) -> some View {
-        Image(systemName: "checkmark").font(.system(size: T.pickCheckGlyph, weight: .bold)).foregroundStyle(onAccent.color)
+        Image(systemName: "checkmark").font(.system(size: T.pickCheckGlyph, weight: T.glyphWeight)).foregroundStyle(onAccent.color)
             .frame(width: T.pickCheck, height: T.pickCheck)
             .background(Circle().fill(accent.color))
             .background(Circle().fill(T.panel.color).padding(-T.pickRingGap))

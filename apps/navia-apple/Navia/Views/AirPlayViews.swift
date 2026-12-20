@@ -70,7 +70,7 @@ struct OutputBadge: View {
             HStack(spacing: T.outputBadgeGap) {
                 Image(systemName: AirPlayGlyph.symbol)
                     .font(.system(size: compact ? T.px(12) : T.px(13)))
-                    .foregroundStyle(state == .playing ? AnyShapeStyle(shell.theme.accent.color) : AnyShapeStyle(.foreground))
+                    .foregroundStyle(state == .playing ? AnyShapeStyle(shell.theme.accent.color) : AnyShapeStyle(.controlInk))
                 if !glyphOnly {
                     Text(compact ? receiver.name : text).lineLimit(1).truncationMode(.tail)
                 }

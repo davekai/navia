@@ -34,6 +34,16 @@ import Observation
         } catch { throw ShareError.failed(Self.words(error)) }
     }
 
+    /// the user's working link for `target`, or a new one with the server's defaults.
+    func link(for target: ShareTargetRow) async throws -> ShareLinkRow {
+        guard let core else { throw ShareError.noServer }
+        do {
+            let link = try await core.shareLinkFor(target: target)
+            refresh()
+            return link
+        } catch { throw ShareError.failed(Self.words(error)) }
+    }
+
     func update(_ link: ShareLinkRow, description: String, expires: UInt64?, downloadable: Bool) async throws {
         guard let core else { throw ShareError.noServer }
         do {
@@ -70,15 +80,8 @@ import Observation
 
     static func nowMs() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
 
-    static func day(_ ms: UInt64) -> String { fmtDate(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double(ms) / 1000))) }
+    static func day(_ ms: UInt64) -> String { fmtDate(Date(timeIntervalSince1970: Double(ms) / 1000)) }
 
-    /// The description, or empty when it's only the server's stand-in label.
-    static func ownDescription(_ description: String, title: String) -> String {
-        let d = description.trimmingCharacters(in: .whitespaces)
-        let cut = d.hasSuffix("...") ? String(d.dropLast(3)) : d
-        if d.isEmpty || title == d || (description.count >= 30 && title.hasPrefix(cut)) { return "" }
-        return d
-    }
 }
 
 enum ShareError: LocalizedError {

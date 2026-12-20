@@ -1,5 +1,5 @@
 import AppKit
-import simd
+import NaviaCoreFFI
 
 @MainActor enum PictureColors {
     private static var known: [URL: [Cluster]] = [:]
@@ -7,6 +7,7 @@ import simd
     struct Cluster {
         let color: RGBA
         let share: Double
+        let found: PictureCluster
     }
 
     static func clusters(_ url: URL, _ image: NSImage) -> [Cluster] {
@@ -17,8 +18,8 @@ import simd
     }
 
     private static func measure(_ image: NSImage) -> [Cluster] {
-        kmeans(oklab(image)).map { p, share in
-            Cluster(color: OKLCH.rgb(l: p.x, c: (p.y * p.y + p.z * p.z).squareRoot(), h: atan2(p.z, p.y)), share: share)
+        pictureClusters(oklab: oklab(image).flatMap { [$0.x, $0.y, $0.z] }, k: UInt32(T.roundupColorK)).map { p in
+            Cluster(color: OKLCH.rgb(l: p.l, c: (p.a * p.a + p.b * p.b).squareRoot(), h: atan2(p.b, p.a)), share: p.share, found: p)
         }
     }
 
@@ -40,32 +41,9 @@ import simd
         return px
     }
 
-    private static func kmeans(_ px: [SIMD3<Double>]) -> [(center: SIMD3<Double>, share: Double)] {
-        let k = T.roundupColorK
-        guard px.count >= k else { return [] }
-        let sorted = px.sorted { $0.x < $1.x }
-        var centers = (0..<k).map { sorted[(2 * $0 + 1) * sorted.count / (2 * k)] }
-        var members = [Int](repeating: 0, count: px.count)
-        for _ in 0..<12 {
-            for (i, p) in px.enumerated() {
-                members[i] = centers.indices.min { a, b in simd_length_squared(p - centers[a]) < simd_length_squared(p - centers[b]) }!
-            }
-            var sums = [SIMD3<Double>](repeating: .zero, count: k)
-            var counts = [Int](repeating: 0, count: k)
-            for (i, m) in members.enumerated() {
-                sums[m] += px[i]
-                counts[m] += 1
-            }
-            for c in 0..<k where counts[c] > 0 { centers[c] = sums[c] / Double(counts[c]) }
-        }
-        var counts = [Int](repeating: 0, count: k)
-        for m in members { counts[m] += 1 }
-        return (0..<k).map { (centers[$0], Double(counts[$0]) / Double(px.count)) }.sorted { $0.share > $1.share }
-    }
-
     static func vivid(_ url: URL, _ image: NSImage) -> RGBA? {
-        func score(_ cluster: Cluster) -> Double { OKLCH.from(cluster.color).c * cluster.share.squareRoot() }
-        guard let lead = clusters(url, image).max(by: { score($0) < score($1) }) else { return nil }
+        let found = clusters(url, image)
+        guard let lead = vividCluster(clusters: found.map(\.found)).map({ found[Int($0)] }) else { return nil }
         let o = OKLCH.from(lead.color)
         let l = min(max(o.l, T.vividBottomL.lowerBound), T.vividBottomL.upperBound)
         let c = min(max(o.c * T.vividBoost, T.vividChroma.lowerBound), T.vividChroma.upperBound)

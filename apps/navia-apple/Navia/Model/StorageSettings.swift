@@ -74,6 +74,14 @@ import Observation
         refresh()
     }
 
+    func clearMotion() {
+        let core = core
+        Task {
+            await Task.detached(priority: .userInitiated) { core.clearMotionCache() }.value
+            refresh()
+        }
+    }
+
     /// Downloads and the library stay.
     func clear() {
         let core = core
@@ -89,10 +97,6 @@ import Observation
         bytes == 0 ? L("Off") : "\(fmtInt(Int(bytes / 1_000_000_000))) GB"
     }
 
-    /// Sizes as Downloads shows them, with zero as 0 KB.
-    static func sizeLabel(_ bytes: UInt64) -> String {
-        bytes == 0 ? "\(fmtInt(0)) KB" : formatSize(Int64(bytes))
-    }
 }
 
 /// A song in the song cache, with the total size of its copies and when it was last played or cached.

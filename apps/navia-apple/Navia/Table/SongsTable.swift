@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 enum SongListVariant {
@@ -107,9 +108,6 @@ struct SongColumns {
     let plays: CGFloat
     let heat: CGFloat
     let actions: CGFloat
-    var showsArtist: Bool { artist > 0 }
-    var showsAlbum: Bool { album > 0 }
-    var showsGenre: Bool { genre > 0 }
     /// an album table labels its columns only with one other than Time.
     var albumHeader: Bool { plays > 0 || heat > 0 }
 
@@ -383,6 +381,8 @@ final class SongsTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         header.controller = self
 
         scrollView.documentView = table
+        // under a page header, whose own backdrop captures the edge in its place.
+        table.addSubview(ScrollEdgeCaptureView(page: false), positioned: .below, relativeTo: nil)
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
@@ -1632,12 +1632,12 @@ final class SongHeaderView: NSView {
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
-    /// Headers are dim. The sorted column is bright and medium weight, with an arrow after it.
+    /// headers are dim. the sorted column is bright, with an arrow after it.
     private func applyEmphasis() {
         for (i, label) in labels.enumerated() {
             let on = i == sortedColumn
             label.textColor = (on ? T.tEm : ink.t2).ns
-            label.font = .systemFont(ofSize: T.textMD, weight: on ? .medium : .regular)
+            label.font = .systemFont(ofSize: T.tableHeadText, weight: T.tableHeadWeight.ns)
             label.stringValue = on ? "\(titles[i]) \(descending ? "▼" : "▲")" : titles[i]
         }
     }
@@ -1770,7 +1770,7 @@ final class SongCell: NSTableCellView {
         return button
     }
 
-    fileprivate static func symbolImage(_ symbol: String, label: String, weight: NSFont.Weight = .regular, size: CGFloat = T.px(17)) -> NSImage? {
+    fileprivate static func symbolImage(_ symbol: String, label: String, weight: NSFont.Weight = T.symbolWeight.ns, size: CGFloat = T.iconButtonGlyph) -> NSImage? {
         let key = "\(symbol)|\(label)|\(weight.rawValue)|\(size)"
         if let made = symbolImages[key] { return made }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
@@ -1790,12 +1790,12 @@ final class SongCell: NSTableCellView {
         thumb.layer?.masksToBounds = true
         thumb.layer?.backgroundColor = T.panel2.ns.cgColor
         thumb.imageScaling = .scaleProportionallyUpOrDown
-        name.font = .systemFont(ofSize: T.textMD, weight: .medium)
-        time.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: .regular)
-        plays.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: .regular)
+        name.font = .systemFont(ofSize: T.textMD, weight: T.rowTitleWeight.ns)
+        time.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: T.bodyWeight.ns)
+        plays.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: T.bodyWeight.ns)
         plays.alignment = .right
         time.alignment = .right
-        number.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: .regular)
+        number.font = .monospacedDigitSystemFont(ofSize: T.textMD, weight: T.bodyWeight.ns)
         number.alignment = .center
         for button in actions {
             button.onPress = { [weak self] in self?.refreshIconHover() }
@@ -1904,7 +1904,7 @@ final class SongCell: NSTableCellView {
         let pixels = Int(T.thumb * 2)
         if let hit = ArtworkLoader.shared.cached(url, pixels: pixels, row: true) { thumb.image = hit; return }
         Task { [weak self] in
-            var delay = 2.0
+            var retry = ArtRetry()
             for _ in 0..<8 {
                 let image = await ArtworkLoader.shared.load(url, pixels: pixels, row: true)
                 guard let self, self.artworkURL == url else { return }
@@ -1912,8 +1912,7 @@ final class SongCell: NSTableCellView {
                     self.thumb.image = image
                     return
                 }
-                try? await Task.sleep(for: .seconds(delay))
-                delay = min(delay * 2, 60)
+                await retry.wait()
             }
         }
     }
@@ -2024,61 +2023,69 @@ final class SongCell: NSTableCellView {
         let textY = (h - lineHeight) / 2
 
         let leadCenter = left + T.px(5) + (compact ? T.px(12) : T.px(21))
-        thumb.frame = NSRect(x: leadCenter - T.thumb / 2, y: (h - T.thumb) / 2, width: T.thumb, height: T.thumb)
-        playOverlay.frame = NSRect(x: leadCenter - T.thumb / 2, y: (h - T.thumb) / 2, width: T.thumb, height: T.thumb)
-        number.frame = NSRect(x: leadCenter - T.thumb / 2, y: textY, width: T.thumb, height: lineHeight)
+        thumb.settle(NSRect(x: leadCenter - T.thumb / 2, y: (h - T.thumb) / 2, width: T.thumb, height: T.thumb))
+        playOverlay.settle(NSRect(x: leadCenter - T.thumb / 2, y: (h - T.thumb) / 2, width: T.thumb, height: T.thumb))
+        number.settle(NSRect(x: leadCenter - T.thumb / 2, y: textY, width: T.thumb, height: lineHeight))
 
         var x = left + columns.lead
+        func slot(_ w: CGFloat, pad: CGFloat) -> NSRect {
+            defer { x += w }
+            return NSRect(x: x, y: textY, width: max(0, w - pad), height: lineHeight)
+        }
         func place(_ field: NSTextField, _ w: CGFloat, pad: CGFloat) {
             field.isHidden = w <= 0
-            field.frame = NSRect(x: x, y: textY, width: max(0, w - pad), height: lineHeight)
-            x += w
+            field.settle(slot(w, pad: pad))
         }
-        place(name, columns.title, pad: T.nameCellPad)
+        name.isHidden = columns.title <= 0
+        var nameFrame = slot(columns.title, pad: T.nameCellPad)
         let twoLine = variant.twoLine(compact: compact)
+        var explicitFrame: NSRect?
         if twoLine {
             let line = T.textMD * 1.32
             let top = (h - 2 * line) / 2
-            name.frame.origin.y = top + (line - lineHeight) / 2
+            nameFrame.origin.y = top + (line - lineHeight) / 2
             let side = ceil(T.textMD * 0.85)
             let mark = isExplicit ? side + T.textMD * 0.3 : 0
             explicit.isHidden = !isExplicit
-            explicit.frame = NSRect(x: name.frame.minX + 2, y: top + line + (line - side) / 2, width: side, height: side)
+            explicitFrame = NSRect(x: nameFrame.minX + 2, y: top + line + (line - side) / 2, width: side, height: side)
             artist.isHidden = false
-            artist.frame = NSRect(x: name.frame.minX + mark, y: top + line + (line - lineHeight) / 2, width: max(0, name.frame.width - mark), height: lineHeight)
+            artist.settle(NSRect(x: nameFrame.minX + mark, y: top + line + (line - lineHeight) / 2, width: max(0, nameFrame.width - mark), height: lineHeight))
         }
         // The explicit mark follows the title, and a long title truncates before it.
         if !twoLine { explicit.isHidden = !isExplicit || name.isHidden }
         if isExplicit, !name.isHidden, !twoLine {
             let side = ceil(T.textMD * 0.85)
             let gap = T.textMD * 0.27
-            let room = max(0, name.frame.width - side - gap)
+            let room = max(0, nameFrame.width - side - gap)
             let textWidth = min(room, ceil(name.attributedStringValue.size().width) + 4)
-            name.frame.size.width = textWidth
-            explicit.frame = NSRect(x: name.frame.minX + textWidth + gap - 2, y: (h - side) / 2, width: side, height: side)
+            nameFrame.size.width = textWidth
+            explicitFrame = NSRect(x: nameFrame.minX + textWidth + gap - 2, y: (h - side) / 2, width: side, height: side)
         }
+        // set once: a field resized twice in one pass dirties its cell again, and the window's layout never settles
+        name.settle(nameFrame)
+        if let explicitFrame { explicit.settle(explicitFrame) }
         if twoLine { x += columns.artist } else { place(artist, columns.artist, pad: T.cellPad) }
         place(album, columns.album, pad: T.cellPad)
         place(genre, columns.genre, pad: T.cellPad)
         place(added, columns.added, pad: T.cellPad)
         place(plays, columns.plays, pad: T.numCellPad)
         let heatColumn = columns.heat
-        heat.frame = NSRect(x: x, y: 0, width: HeatMeterView.width, height: h)
+        heat.settle(NSRect(x: x, y: 0, width: HeatMeterView.width, height: h))
         heat.isHidden = !hasHeat || heatColumn <= 0
         x += heatColumn
         place(time, columns.time, pad: T.numCellPad)
 
         let buttonH = T.iconButtonH
         let y = (h - buttonH) / 2
-        var right = bounds.width - T.gutter - trailingInset - T.px(12)
+        var right = bounds.width - T.gutter - trailingInset - T.songActionsPad
         for button in [more, star, download] where button !== star || controller?.hearts != false {
             right -= T.actionW
-            button.frame = NSRect(x: right, y: y, width: T.actionW, height: buttonH)
+            button.settle(NSRect(x: right, y: y, width: T.actionW, height: buttonH))
         }
         if trailing, let addHost {
             addHost.invalidateIntrinsicContentSize()
             let size = addHost.intrinsicContentSize
-            addHost.frame = NSRect(x: more.frame.minX - size.width, y: (h - size.height) / 2, width: size.width, height: size.height)
+            addHost.settle(NSRect(x: more.frame.minX - size.width, y: (h - size.height) / 2, width: size.width, height: size.height))
         }
         for field in [name, artist, album, genre] { field.showFullTextWhenCut() }
         refreshIconHover()
@@ -2132,7 +2139,7 @@ final class HoverPlayButton: NSButton {
         bezelStyle = .accessoryBarAction
         imagePosition = .imageOnly
         imageScaling = .scaleNone
-        image = SongCell.symbolImage("play.fill", label: L("Play"), size: T.px(15))
+        image = SongCell.symbolImage("play.fill", label: L("Play"), size: T.rowPlayGlyph)
         contentTintColor = T.tOnArt.ns
         toolTip = L("Play")
         wantsLayer = true
@@ -2165,7 +2172,7 @@ final class ExplicitBadgeView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         T.explicitFill.ns.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
-        let text = NSAttributedString(string: "E", attributes: [.font: NSFont.systemFont(ofSize: fontSize * 0.68, weight: .bold),
+        let text = NSAttributedString(string: "E", attributes: [.font: NSFont.systemFont(ofSize: fontSize * 0.68, weight: T.glyphWeight.ns),
                                                                  .foregroundColor: T.explicitInk.ns])
         let size = text.size()
         text.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2))
@@ -2185,9 +2192,9 @@ final class DiscHeaderView: NSView {
     init() {
         super.init(frame: .zero)
         icon.image = NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: T.px(15), weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: T.discGlyph, weight: T.symbolWeight.ns))
         icon.contentTintColor = T.t2.ns
-        label.font = .systemFont(ofSize: T.textMD, weight: .medium)
+        label.font = .systemFont(ofSize: T.textMD, weight: T.emphasisWeight.ns)
         label.textColor = T.t2.ns
         addSubview(icon)
         addSubview(label)

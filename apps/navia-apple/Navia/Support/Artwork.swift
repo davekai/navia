@@ -162,7 +162,6 @@ struct ArtworkView: View {
     var focusY: CGFloat? = nil
     /// only where art is large.
     var animates = false
-    var blurred = false
     var standIn: AnyView? = nil
     var size: CGSize? = nil
     @State private var loaded: Shown?
@@ -196,7 +195,7 @@ struct ArtworkView: View {
         func letGo() { image = nil }
     }
 
-    nonisolated private static let keptLengths: CGFloat = 3
+    nonisolated private static let keptLengths: CGFloat = 2
 
     nonisolated private static func isFar(_ proxy: GeometryProxy) -> Bool {
         guard let visible = proxy.bounds(of: .scrollView), visible.width > 0, visible.height > 0 else { return false }
@@ -208,11 +207,11 @@ struct ArtworkView: View {
         var aspect: CGFloat = 1
         if let loaded, loaded.url == url { aspect = loaded.aspect }
         let side = aspect >= size.width / max(size.height, 1) ? max(size.height * aspect, size.height) : max(size.width, size.width / aspect)
-        let pixels = blurred ? CoreArt.glowPixels : Int((side * scale).rounded(.up))
+        let pixels = Int((side * scale).rounded(.up))
         return CoreArt.step(for: pixels)
     }
 
-    private var forScreen: Bool { !onMaterial && !blurred }
+    private var forScreen: Bool { !onMaterial }
 
     /// art already in memory shows from the first frame; art that arrives later fades in (`T.artFade`).
     private func shown(_ pixels: Int) -> NSImage? {
@@ -261,7 +260,7 @@ struct ArtworkView: View {
             guard pixels > 0, !far else { return }
             let screen = forScreen
             let wasShown = ArtworkLoader.shared.cached(url, pixels: pixels, screen: screen) != nil || loaded?.url == url
-            var delay = 2.0
+            var retry = ArtRetry()
             while !Task.isCancelled {
                 let image = await ArtworkLoader.shared.load(url, pixels: pixels, screen: screen)
                 #if DEBUG
@@ -278,8 +277,7 @@ struct ArtworkView: View {
                 // Nothing is remembered as missing: a request can be dropped, or the network can blip.
                 if loaded?.url != url { loaded = nil }
                 guard url.scheme == CoreArt.scheme else { return }
-                try? await Task.sleep(for: .seconds(delay))
-                delay = min(delay * 2, 60)
+                await retry.wait()
             }
         }
         .task(id: plays ? Want(url: url, pixels: pixels, far: false) : nil) {
@@ -304,7 +302,7 @@ struct ArtworkView: View {
     private func fallback(in size: CGSize) -> some View {
         T.panel2.color.overlay(
             Image(systemName: kind.glyph)
-                .font(.system(size: max(10, size.width * T.artGlyph), weight: .regular))
+                .font(.system(size: max(10, size.width * T.artGlyph), weight: T.symbolWeight))
                 .foregroundStyle(T.t3.color)
         )
     }
@@ -320,3 +318,23 @@ struct ArtworkView: View {
     }
 }
 #endif
+
+/// the waits between tries at reading artwork that isn't there yet, doubling from `T.artRetryFirst` to `T.artRetryMax`.
+struct ArtRetry {
+    private var delay = T.artRetryFirst
+
+    mutating func wait() async {
+        try? await Task.sleep(for: .seconds(delay))
+        delay = min(delay * 2, T.artRetryMax)
+    }
+
+    /// asks until there's an answer or the task is cancelled.
+    static func until<Found>(_ read: () async -> Found?) async -> Found? {
+        var retry = ArtRetry()
+        while !Task.isCancelled {
+            if let found = await read() { return found }
+            await retry.wait()
+        }
+        return nil
+    }
+}

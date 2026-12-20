@@ -15,7 +15,7 @@ struct AccountButton: View {
 
     var body: some View {
         Text(initial)
-            .font(.navia(T.textMD, .semibold))
+            .font(.navia(T.textMD, T.labelWeight))
             .foregroundStyle(T.chromeInk(T.t1, inactive: inactive).color)
             .frame(width: T.controlH, height: T.controlH)
             .background(HoverFillBackground(on: hovering || HoverDebug.forced(L("Account"))))
@@ -92,12 +92,12 @@ private struct AccountHeader: View {
     var body: some View {
         HStack(spacing: T.menuGap) {
             Text(name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? "?")
-                .font(.system(size: T.menuText, weight: .semibold))
+                .font(.system(size: T.menuText, weight: T.labelWeight))
                 .frame(width: T.menuAvatar, height: T.menuAvatar)
                 .background(Circle().fill(Color.primary.opacity(0.12)))
                 .overlay(Circle().strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
             VStack(alignment: .leading, spacing: 1) {
-                Text(name).font(.system(size: T.menuText, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                Text(name).font(.system(size: T.menuText, weight: T.strongWeight)).lineLimit(1).truncationMode(.tail)
                 Text(host).font(.system(size: T.menuDetailText)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)

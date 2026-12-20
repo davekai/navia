@@ -10,6 +10,10 @@ struct NaviaCommands: Commands {
         CommandGroup(after: .appInfo) {
             Button(L("Check for Updates…")) { AppUpdates.shared.checkFromMenu(shell: shell) }
         }
+        // Navia has no help book, so the system's Navia Help item gives way to the list of shortcuts.
+        CommandGroup(replacing: .help) {
+            Button(L("Keyboard Shortcuts")) { shell.openShortcuts() }.disabled(shell.connect != nil)
+        }
         CommandGroup(replacing: .appSettings) {
             Button(L("Settings…")) { shell.openSettings() }.keyboardShortcut(",", modifiers: .command)
         }

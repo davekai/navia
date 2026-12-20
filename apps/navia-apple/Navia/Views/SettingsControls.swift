@@ -26,7 +26,7 @@ struct SettingsSection<Content: View>: View {
         Group(subviews: content) { rows in
             if !rows.isEmpty {
                 VStack(alignment: .leading, spacing: T.px(10)) {
-                    Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection)
+                    Text(title).font(.navia(T.textSection, T.sectionWeight)).tracking(-0.012 * T.textSection)
                     SettingsCard { rows }
                 }
             }
@@ -45,8 +45,8 @@ struct SettingsCard<Content: View>: View {
                 }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: T.px(14), style: .continuous))
-        .panelPlain(radius: T.px(14))
+        .clipShape(RoundedRectangle(cornerRadius: T.settingsCardR, style: .continuous))
+        .panelPlain(radius: T.settingsCardR)
     }
 }
 
@@ -88,7 +88,7 @@ struct SettingsRow<Control: View>: View {
 
     private var plainText: some View {
         VStack(alignment: .leading, spacing: T.px(1)) {
-            Text(label).font(.navia(T.textMD, .medium)).foregroundStyle((dim ? T.t2 : T.t1).color)
+            Text(label).font(.navia(T.textMD, T.settingsLabelWeight)).foregroundStyle((dim ? T.t2 : T.t1).color)
             if let hint {
                 Text(hint).font(.navia(T.textSM)).foregroundStyle((problem ? T.dangerInk : T.t2).color).fixedSize(horizontal: false, vertical: true)
             }
@@ -159,7 +159,6 @@ struct SettingsLinkRow: View {
     var value: String? = nil
     var terms: [String] = []
     let action: () -> Void
-    @State private var hovering = false
     @Environment(\.settingsQuery) private var query
 
     var body: some View {
@@ -167,21 +166,19 @@ struct SettingsLinkRow: View {
             Button(action: action) {
                 HStack(spacing: T.px(24)) {
                     VStack(alignment: .leading, spacing: T.px(1)) {
-                        Text(label).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color)
+                        Text(label).font(.navia(T.textMD, T.settingsLabelWeight)).foregroundStyle(T.t1.color)
                         Text(shown).font(.navia(T.textSM)).foregroundStyle(T.t2.color)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if let value { Text(value).font(.navia(T.textMD)).foregroundStyle(T.t2.color).fixedSize() }
-                    Image(systemName: "chevron.right").font(.system(size: T.px(14), weight: .bold)).foregroundStyle(T.t3.color)
+                    Image(systemName: "chevron.right").font(.system(size: T.settingsChevronGlyph, weight: T.glyphWeight)).foregroundStyle(T.t3.color)
                 }
                 .padding(.vertical, T.px(10))
                 .padding(.horizontal, T.px(16))
                 .frame(maxWidth: .infinity, minHeight: T.px(60))
-                .background(hovering ? T.hover.color : .clear)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onHover { hovering = $0 }
         }
     }
 
@@ -199,12 +196,12 @@ struct DisabledPill: View {
     var dimmed = true
 
     var body: some View {
-        HStack(spacing: T.px(6)) {
+        HStack(spacing: T.selectPillGap) {
             Text(value).font(.navia(T.textMD)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.up.chevron.down").font(.system(size: T.px(11), weight: .medium)).foregroundStyle(T.t2.color)
+            Image(systemName: "chevron.up.chevron.down").font(.system(size: T.popupGlyph, weight: T.softGlyphWeight)).foregroundStyle(T.t2.color)
         }
-        .padding(.leading, T.px(16))
-        .padding(.trailing, T.px(12))
+        .padding(.leading, T.selectPadLead)
+        .padding(.trailing, T.selectPadTrail)
         .frame(width: width, height: T.controlH)
         .glassPill()
         .opacity(dimmed ? T.disabledOpacity : 1)
@@ -482,7 +479,7 @@ struct AccentPicker: View {
         .accessibilityLabel(L("System"))
     }
 
-    private var check: some View { Image(systemName: "checkmark").font(.system(size: T.px(12), weight: .bold)) }
+    private var check: some View { Image(systemName: "checkmark").font(.system(size: T.accentCheckGlyph, weight: T.glyphWeight)) }
 }
 
 private extension View {

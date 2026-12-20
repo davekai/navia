@@ -53,13 +53,14 @@ enum Route: Equatable, Hashable {
         case "discover": self = .discover(DiscoverTab(rawValue: value ?? "") ?? .forYou)
         case "albums":
             switch value {
-            // `albums:<artist id>[:singles|compilations|appears]` is one section of an artist's albums.
+            // `albums:<artist id>[:singles|compilations|appears|all]` is one section of an artist's albums, or all of them.
             case let value?:
                 let pieces = value.split(separator: ":", maxSplits: 1).map(String.init)
-                let section: DiscographySection = switch pieces.count > 1 ? pieces[1] : "" {
+                let section: DiscographySection? = switch pieces.count > 1 ? pieces[1] : "" {
                 case "singles": .singlesAndEPs
                 case "compilations": .compilations
                 case "appears": .appearsOn
+                case "all": nil
                 default: .albums
                 }
                 self = .albums(.artist(pieces[0], section))
@@ -205,8 +206,9 @@ enum PlayerView: String { case lyrics, artwork, queue }
             MemoryRelief.pageChanged(bigPageClosed: oldValue.isLongList && route != oldValue)
         }
     }
-    /// counts page changes, which way the last one went (1 forward, -1 Back) and when, for the page's entrance.
-    private(set) var pageEntry: (count: Int, direction: CGFloat, since: Date) = (0, 1, Date())
+    /// counts page changes, which way the last one went (1 forward, -1 Back), when, and whether it was a switch between
+    /// the sidebar's pages (`go(_:switching:)`), for the page's entrance.
+    private(set) var pageEntry: (count: Int, direction: CGFloat, since: Date, switched: Bool) = (0, 1, Date(), false)
     @ObservationIgnored private var backStack: [HistoryStep] = []
     @ObservationIgnored private var forwardStack: [HistoryStep] = []
     private(set) var pageMemory = PageMemory()
@@ -229,7 +231,6 @@ enum PlayerView: String { case lyrics, artwork, queue }
     }
     /// nothing animates while the window is live-resized.
     var liveResizing = false
-    var pageBar: PageBar?
     var titleAreaH: CGFloat = 0
     var windowButtonsMidY: CGFloat = 0
     var chromeRowH: CGFloat { inFullScreen || windowButtonsMidY <= 0 ? T.topbarH : windowButtonsMidY * 2 }
@@ -397,6 +398,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
                 self?.outputsLoading = false
                 self?.outputsLoaded = true
                 self?.outputOptions = list
+                if !sample { self?.equalizer.noteOutputs(Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })) }
                 self?.applyEqualizer()
                 if self?.outputsChanged == true {
                     self?.outputsChanged = false
@@ -455,6 +457,22 @@ enum PlayerView: String { case lyrics, artwork, queue }
     /// bypass when it's off.
     func applyEqualizer() {
         player.applyEqualizer(equalizer.state.plan(for: playingOutput, sampleMode: CoreMode.useSample))
+    }
+
+    func toggleEqualizer() {
+        equalizer.updateAndSave { $0.enabled.toggle() }
+        applyEqualizer()
+    }
+
+    /// on the current output's profile, made first if it has none.
+    func toggleReverb() {
+        equalizer.updateAndSave { state in
+            state.ensureProfile()
+            var profile = state.current
+            profile.reverb.toggle()
+            state.current = profile
+        }
+        applyEqualizer()
     }
 
     /// a chosen output that's unplugged plays on the system default, so that's the profile heard.
@@ -592,6 +610,25 @@ enum PlayerView: String { case lyrics, artwork, queue }
     func openNotRecommended() { notRecommendedOpen = true }
     func closeNotRecommended() { notRecommendedOpen = false }
 
+    private(set) var shortcutsOpen = false
+    func openShortcuts() {
+        guard connect == nil else { return }
+        showMainWindow()
+        shortcutsOpen = true
+    }
+    func closeShortcuts() {
+        GlobalKeys.shared.cancel()
+        shortcutsOpen = false
+    }
+
+    /// in front, from the mini player or another app.
+    func showMainWindow() {
+        if MiniPlayer.shared.isOpen { MiniPlayer.shared.close() }
+        NSApp.unhide(nil)
+        MiniPlayer.shared.mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
     func allowRecommending(_ kind: NotRecommendedItem, id: String) {
         guard let list = library.notRecommended else { return }
         Task { [weak self] in
@@ -619,6 +656,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
                 shownAt = CACurrentMediaTime()
                 releasedWhileHidden = false
                 HiddenMemory.shared.set(false)
+                InAppBackdrops.pause(false, in: MiniPlayer.shared.mainWindow)
             }
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
@@ -636,9 +674,13 @@ enum PlayerView: String { case lyrics, artwork, queue }
     private func releaseHidden() {
         hiddenReleases += 1
         ArtworkLoader.shared.clear()
+        BannerImages.shared.clear()
         library.releaseHidden()
+        player.releaseHidden()
+        RowCaches.releaseHidden()
         if !windowShown, !miniPlayerShown { HiddenMemory.shared.set(true) }
-        Task { await MemoryRelief.now() }
+        if !windowShown { InAppBackdrops.pause(true, in: MiniPlayer.shared.mainWindow) }
+        MemoryRelief.afterRelease()
     }
 
     var miniOnMinimize: Bool { didSet { UserDefaults.standard.set(miniOnMinimize, forKey: "miniOnMinimize") } }
@@ -656,6 +698,20 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     var islandShown: Bool { didSet { UserDefaults.standard.set(islandShown, forKey: "islandShown") } }
     var islandGlow: Bool { didSet { UserDefaults.standard.set(islandGlow, forKey: "islandGlow") } }
+    /// the open island's line follows the lyrics, else it shows the album.
+    var islandLyrics: Bool { didSet { UserDefaults.standard.set(islandLyrics, forKey: "islandLyrics") } }
+    /// Apple's banners and logos on artist pages, and the albums' motion covers.
+    var artistArt: Bool { didSet { UserDefaults.standard.set(artistArt, forKey: "artistArt"); appleArtChanged() } }
+    var albumArt: Bool { didSet { UserDefaults.standard.set(albumArt, forKey: "albumArt"); appleArtChanged() } }
+    /// the full screen player shows an album's video in its cover's place.
+    var expandedVideo: Bool { didSet { UserDefaults.standard.set(expandedVideo, forKey: "expandedVideo") } }
+    /// that video shows in its 3:4 version where there is one.
+    var expandedVideoTall: Bool { didSet { UserDefaults.standard.set(expandedVideoTall, forKey: "expandedVideoTall") } }
+
+    private func appleArtChanged() {
+        setAppleArtSwitches(artists: artistArt, albums: albumArt)
+        AppleArt.shared.forgetAll()
+    }
     var islandFullScreen: IslandFullScreen { didSet { UserDefaults.standard.set(islandFullScreen.rawValue, forKey: "islandFullScreen") } }
     var islandDisplay: IslandDisplay { didSet { UserDefaults.standard.set(islandDisplay.key, forKey: "islandDisplay") } }
     /// off, the resting island folds to the camera where the front app's menus would sit under it.
@@ -771,7 +827,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         setLanguage(defaults.string(forKey: "language") ?? "system")
         route = Route(startName: defaults.string(forKey: "startRoute"))
         sidebarPreferred = defaults.object(forKey: "sidebarOpen") as? Bool ?? true
-        topNav = defaults.string(forKey: "topNav").flatMap(TopNav.init(rawValue:)) ?? .always
+        topNav = defaults.string(forKey: "topNav").flatMap(TopNav.init(rawValue:)) ?? .auto
         playerMode = defaults.string(forKey: "playerMode").flatMap(PlayerMode.init(rawValue:)) ?? .dock
         playerView = defaults.string(forKey: "playerView").flatMap(PlayerView.init(rawValue:)) ?? .artwork
         dockWidthSaved = min(T.dockMaxW, max(T.dockMinW, CGFloat(defaults.object(forKey: "dockWidth") as? Double ?? T.dockW)))
@@ -794,6 +850,13 @@ enum PlayerView: String { case lyrics, artwork, queue }
         miniLine = defaults.string(forKey: "miniLine").flatMap(MiniLine.init(rawValue:)) ?? .lyrics
         islandShown = defaults.object(forKey: "islandShown") as? Bool ?? true
         islandGlow = defaults.object(forKey: "islandGlow") as? Bool ?? false
+        islandLyrics = defaults.object(forKey: "islandLyrics") as? Bool ?? true
+        let (artistArt, albumArt) = (defaults.object(forKey: "artistArt") as? Bool ?? true, defaults.object(forKey: "albumArt") as? Bool ?? true)
+        self.artistArt = artistArt
+        self.albumArt = albumArt
+        expandedVideo = defaults.object(forKey: "expandedVideo") as? Bool ?? true
+        expandedVideoTall = defaults.bool(forKey: "expandedVideoTall")
+        setAppleArtSwitches(artists: artistArt, albums: albumArt)
         islandDisplay = IslandDisplay(key: defaults.string(forKey: "islandDisplay"))
         islandFullScreen = defaults.string(forKey: "islandFullScreen").flatMap(IslandFullScreen.init(rawValue:)) ?? .hide
         islandCoversMenus = defaults.object(forKey: "islandCoversMenus") as? Bool ?? true
@@ -807,6 +870,8 @@ enum PlayerView: String { case lyrics, artwork, queue }
         MemoryRelief.onPressure { [weak self] in self?.releaseHidden() }
         // Space plays and pauses everywhere except while typing.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            // a recording shortcut field takes every key first.
+            if GlobalKeys.shared.recording != nil { GlobalKeys.shared.press(event); return nil }
             if let self, self.zoomKey(event) { return nil }
             // ⌥⌘M toggles the mini player outside text fields. It's caught here, before the menus, so AppKit's
             // Minimize All, which has the same keys, never gets it.
@@ -824,6 +889,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
             if event.keyCode == 53, let self, self.stopDownload != nil { self.closeStopDownload(); return nil }
             if event.keyCode == 53, let self, self.duplicates != nil { self.closeDuplicates(); return nil }
             if event.keyCode == 53, let self, self.notRecommendedOpen { self.closeNotRecommended(); return nil }
+            if event.keyCode == 53, let self, self.shortcutsOpen { self.closeShortcuts(); return nil }
             if event.keyCode == 53, let self, self.popups.quality != nil { self.popups.closeQuality(unlessPinned: false); return nil }
             // Space and ⌘ arrows are menu shortcuts too; in a text field or on a focused button they stay there.
             if let window = event.window, window.firstResponder is NSText || window.firstResponder is NSButton, NaviaCommands.passesToFocus(event) {
@@ -835,6 +901,16 @@ enum PlayerView: String { case lyrics, artwork, queue }
             self?.player.togglePlayPause()
             return nil
         }
+        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .leftMouseDown]) { event in
+            let keys = GlobalKeys.shared
+            guard keys.recording != nil else { return event }
+            if event.type == .flagsChanged { keys.flags(event) } else { keys.click(event) }
+            return event
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { GlobalKeys.shared.cancel() }
+        }
+        GlobalKeys.shared.start(shell: self)
         NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { [weak self] event in
             guard let self, !(event.window is MiniPanel), [3, 4].contains(event.buttonNumber) else { return event }
             if event.buttonNumber == 3 { self.goBack() } else { self.goForward() }
@@ -870,6 +946,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
     /// remote buttons and volume.
     private func configureAirPlay() {
         airplay.setOutput = { [weak self] in self?.outputDevice = $0 }
+        airplay.onReceivers = { [weak self] in self?.equalizer.noteOutputs($0) }
         airplay.onLost = { [weak self] in
             guard let player = self?.player, player.isPlaying else { return }
             player.togglePlayPause()
@@ -920,6 +997,10 @@ enum PlayerView: String { case lyrics, artwork, queue }
         player.setViewsLive(viewsLive)
         (library as? CoreLibraryModel)?.onNotice = { [weak self] in self?.showToast($0) }
         (library as? CoreLibraryModel)?.onLoginRejected = { [weak self] in self?.loginRejected() }
+        (library as? CoreLibraryModel)?.onSynced = { [weak self] newIds in
+            if newIds { self?.forgetPins() }
+            (self?.player as? CorePlayerModel)?.followNewIds()
+        }
         (player as? CorePlayerModel)?.sourceProvider = { [weak self] in self?.routeSource() }
     }
 
@@ -945,10 +1026,12 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     /// Saves the login and switches to that account. The old account's data stays in its own folder.
     /// After a first sign-in, the Deezer step follows if this account hasn't chosen.
-    func signIn(address: String, user: String, password: String) {
-        let saved = LoginKeychain.save(.init(url: address, user: user, password: password))
+    func signIn(address: String, user: String, password: String) async {
         let form = connect
-        activate(CoreLogin(url: address, user: user, password: password, origin: .keychain))
+        let signedIn = CoreMode.mayLogIn ? await NaviaCoreFFI.signIn(dataDir: CoreMode.dataDir, serverUrl: address, username: user, password: password) : nil
+        guard connect === form else { return }
+        let saved = LoginKeychain.save(.init(url: address, user: user, password: password))
+        activate(CoreLogin(url: address, user: user, password: password, origin: .keychain), signedIn: signedIn)
         if !saved { showToast(L("Couldn't save this login in the Keychain, so Navia will ask again next launch")) }
         let core = (library as? CoreLibraryModel)?.core != nil
         if let form, form.mode == .firstRun, core, deezerChoice == nil {
@@ -967,21 +1050,32 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     private var asksSpotifyAccount: Bool {
         guard let spotify = (library as? CoreLibraryModel)?.spotify else { return false }
-        return !spotify.isOn && !UserDefaults.standard.bool(forKey: AccountPrefs.key(AccountPrefs.spotifyStepAsked))
+        return !spotify.isOn && !UserDefaults.standard.bool(forKey: AccountPrefs.key(AccountPrefs.spotifyAsked))
     }
 
-    func answerSpotifyStep() {
-        UserDefaults.standard.set(true, forKey: AccountPrefs.key(AccountPrefs.spotifyStepAsked))
-        if let spotify = (library as? CoreLibraryModel)?.spotify, spotify.state == .connecting { spotify.cancelSignIn() }
-        connect = nil
-        spotifyAskOpen = false
+    /// the question may come over Home: for people who were signed in already, who never see the sign-in step.
+    /// Autoplay takes a connected account's suggestions only while recommendations are on, so it isn't asked before.
+    var spotifyAskDue: Bool {
+        guard connect == nil, route == .home, deezerChoice == true, let library = library as? CoreLibraryModel, library.state == .ready, !library.isOffline else { return false }
+        return !player.privateMode && asksSpotifyAccount
     }
 
     private(set) var spotifyAskOpen = false
 
-    func considerSpotifyAsk() {
-        guard connect == nil, library.state == .ready, asksSpotifyAccount else { return }
-        spotifyAskOpen = true
+    func openSpotifyAsk() {
+        if spotifyAskDue { spotifyAskOpen = true }
+    }
+
+    /// asked once: an answer, a click outside, or an account connected.
+    func noteSpotifyAsked() {
+        UserDefaults.standard.set(true, forKey: AccountPrefs.key(AccountPrefs.spotifyAsked))
+    }
+
+    func answerSpotifyStep() {
+        noteSpotifyAsked()
+        if let spotify = (library as? CoreLibraryModel)?.spotify, spotify.state == .connecting { spotify.cancelSignIn() }
+        connect = nil
+        spotifyAskOpen = false
     }
 
     private(set) var deezerChoice: Bool?
@@ -1175,8 +1269,36 @@ enum PlayerView: String { case lyrics, artwork, queue }
     func openAbout(_ text: AboutText) { about = .text(text) }
     func closeAbout() { about = nil }
 
+    /// keeps an artist's banner, page tone and top songs ready, for an artist about to be opened.
+    func prefetch(artist id: String) {
+        AppleArt.shared.prefetch(artist: id)
+        library.prefetchTopSongs(artistID: id)
+        if !(artistArt && AppleArt.shared.known(.artist, id: id)?.shows == true) {
+            Task { if let photo = CoreArt.url(for: "ar-\(id)") { await PlaylistTints.shared.read(.photo(photo)) } }
+        }
+    }
+
+    /// search results likely to be opened next: their records, once typing stops.
+    func prefetchRecords(artists ids: [String]) {
+        guard artistArt else { return }
+        for id in ids { AppleArt.shared.prefetchRecord(artist: id) }
+    }
+
+    @ObservationIgnored private var hoverPrefetch: Task<Void, Never>?
+
+    /// prefetch for the card under the pointer once it rests there, not for every card it sweeps over.
+    func prefetch(hovering id: String?) {
+        hoverPrefetch?.cancel()
+        guard let id else { hoverPrefetch = nil; return }
+        hoverPrefetch = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(T.hoverPrefetchWait))
+            guard !Task.isCancelled else { return }
+            self?.prefetch(artist: id)
+        }
+    }
+
     var sheetShown: Bool {
-        confirmation != nil || newPlaylistOpen || playlistImport != nil || about != nil || connect != nil || notRecommendedOpen || editingPlaylist != nil
+        confirmation != nil || newPlaylistOpen || playlistImport != nil || about != nil || connect != nil || notRecommendedOpen || shortcutsOpen || editingPlaylist != nil
             || shareRequest != nil || duplicates != nil || stopDownload != nil || listenAlongAsk != nil || listenAlongFriendAsk != nil
     }
 
@@ -1199,23 +1321,25 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     func infoShortcut() {
         if info != nil { info = nil; return }
+        if case .artist = about { closeAbout(); return }
         guard !sheetShown else { return }
         if let song = selectedSong { info = .song(song.id); return }
         switch route {
         case .album(let id): info = .album(id)
         case .playlist(let id): info = .playlist(id)
-        case .artist(let id): info = .artist(id)
+        case .artist(let id): openAbout(id)
         default:
             if player.station == nil, let song = player.current { info = .song(song.id) }
         }
     }
     func dismissConfirmation() { confirmation = nil }
 
-    private func activate(_ login: CoreLogin?) {
+    private func activate(_ login: CoreLogin?, signedIn: NaviaSignIn? = nil) {
         closeAccountSheets()
         (player as? CorePlayerModel)?.shutdown()
         (library as? CoreLibraryModel)?.shutdown()
         popups.close()
+        spotifyAskOpen = false
         expanded = false
         drawerOpen = false
         toast = nil
@@ -1229,7 +1353,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
         AccountPrefs.activate(login)
         // Reading this before any write means `didSet` can't store it under the wrong account.
         let scrobble = Self.storedScrobble()
-        let next = CoreLibraryModel(login: login, reportPlays: CoreLogin.reportOverride || (scrobble && !CoreMode.isTestRun))
+        let next = CoreLibraryModel(login: login, reportPlays: CoreLogin.reportOverride || (scrobble && !CoreMode.isTestRun), signedIn: signedIn)
         library = next
         tellHome()
         songs = next.allSongs
@@ -1252,7 +1376,6 @@ enum PlayerView: String { case lyrics, artwork, queue }
 
     func openSettings() {
         guard connect == nil else { return }
-        expanded = false
         go(.settings)
     }
 
@@ -1276,14 +1399,28 @@ enum PlayerView: String { case lyrics, artwork, queue }
     var linkPage: String?
 
     /// sidebar pins by account, read from the device the first time each is asked for.
-    private var pinsByAccount: [String: SidebarPins] = [:]
+    @ObservationIgnored private var pinsByAccount: [String: SidebarPins] = [:]
+    private var pinsChanged = 0
 
-    var sidebarPins: SidebarPins { pinsByAccount[library.accountKey] ?? SidebarPins.load(account: library.accountKey) }
+    var sidebarPins: SidebarPins {
+        _ = pinsChanged
+        let account = library.accountKey
+        if let pins = pinsByAccount[account] { return pins }
+        let pins = SidebarPins.load(account: account)
+        pinsByAccount[account] = pins
+        return pins
+    }
+
+    private func forgetPins() {
+        pinsByAccount.removeAll()
+        pinsChanged &+= 1
+    }
 
     func setSidebarPinned(_ row: PlaylistRef, _ on: Bool) {
         var pins = sidebarPins
         pins.set(row, on: on)
         pinsByAccount[library.accountKey] = pins
+        pinsChanged &+= 1
         pins.save(account: library.accountKey)
     }
 
@@ -1299,19 +1436,22 @@ enum PlayerView: String { case lyrics, artwork, queue }
         library.pageOpened(route)
     }
 
-    func go(_ next: Route) {
+    /// `switching`: from the sidebar or the top bar's pages, which cross-fade instead of entering.
+    func go(_ next: Route, switching: Bool = false) {
         MiniPlayer.shared.close()
+        setExpanded(false)
         drawerOpen = false
         info = nil
         about = nil
         selectedSong = nil
+        leaveTransient()
         if case .browse = next { searchFocus += 1 }
         guard next != route, next != .liked || library.favoritesOn else { return }
         backStack.append(leave())
         forwardStack.removeAll()
         pageMemory = PageMemory()
         route = next
-        pageEntry = (pageEntry.count + 1, 1, Date())
+        pageEntry = (pageEntry.count + 1, 1, Date(), switching)
         syncHistory()
     }
 
@@ -1321,21 +1461,29 @@ enum PlayerView: String { case lyrics, artwork, queue }
         route = next
     }
 
+    /// a page change closes what was opened over the page: pop-up lists and the New Playlist sheet.
+    private func leaveTransient() {
+        popups.close()
+        if newPlaylistOpen { closeNewPlaylist() }
+    }
+
     func goBack() {
         guard let previous = backStack.popLast() else { return }
+        leaveTransient()
         forwardStack.append(leave())
         pageMemory = previous.memory
         route = previous.route
-        pageEntry = (pageEntry.count + 1, -1, Date())
+        pageEntry = (pageEntry.count + 1, -1, Date(), false)
         syncHistory()
     }
 
     func goForward() {
         guard let next = forwardStack.popLast() else { return }
+        leaveTransient()
         backStack.append(leave())
         pageMemory = next.memory
         route = next.route
-        pageEntry = (pageEntry.count + 1, 1, Date())
+        pageEntry = (pageEntry.count + 1, 1, Date(), false)
         syncHistory()
     }
 
@@ -1347,7 +1495,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
             // in place of Liked Songs, so Back can't return to it.
             pageMemory = PageMemory()
             route = .home
-            pageEntry = (pageEntry.count + 1, 1, Date())
+            pageEntry = (pageEntry.count + 1, 1, Date(), false)
         }
         syncHistory()
     }
@@ -1370,7 +1518,7 @@ enum PlayerView: String { case lyrics, artwork, queue }
     /// from the top, or from a random song when shuffling.
     func playAll(_ songs: [SongRow], shuffle: Bool = false) {
         guard !songs.isEmpty else { return }
-        player.play(songs, at: shuffle ? Int.random(in: 0..<songs.count) : 0, shuffle: shuffle)
+        player.play(songs, at: CorePlayerModel.startIndex(count: songs.count, shuffle: shuffle), shuffle: shuffle)
     }
 
     /// Plays a list named by its starter, such as a shelf or an artist radio, rather than by the page.

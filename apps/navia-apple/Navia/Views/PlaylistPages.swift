@@ -64,7 +64,7 @@ struct PlaylistsPage: View {
 
     private func row(_ playlist: PlaylistRow, last: Bool) -> some View {
         PlaylistListRow(playlist: playlist, shell: shell, last: last) { shell.go(.playlist(playlist.id)) }
-            .rightClickMenu { PlaylistMenu.entries(playlist, shell: shell) }
+            .hoverMenu { PlaylistMenu.entries(playlist, shell: shell) }
             .songDropTarget(.playlist(playlistRef(playlist), place: "row"), shell: shell)
     }
 }
@@ -82,7 +82,7 @@ private struct PlaylistListRow: View {
                 PlaylistCover(playlist: playlist, small: true)
                     .frame(width: T.thumb, height: T.thumb)
                     .frame(width: T.px(55), alignment: .leading)
-                Text(playlist.name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(playlist.name)
+                Text(playlist.name).font(.navia(T.textMD, T.rowTitleWeight)).foregroundStyle(T.t1.color).lineLimit(1).fullTextHelp(playlist.name)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(3)
                 HStack(spacing: T.downloadMarkGap) {
@@ -149,7 +149,7 @@ struct PlaylistPage: View {
             .padding(.top, PagePadding.top)
             .padding(.bottom, OrderNote.shows(p, songs) ? 0 : T.sectionGap)
             .background(alignment: .top) { PageBackdrop(top: .toneTint) }
-        return PageFrame(shell: shell, nav: .icons, edgeFade: true) {
+        return PageFrame(shell: shell, nav: .icons) {
             ZStack(alignment: .top) {
                 if isSnapshot {
                     header.frame(maxHeight: .infinity, alignment: .top)
@@ -255,7 +255,7 @@ struct CoverHead<Cover: View, Meta: View>: View {
                 .frame(width: T.heroArt, height: T.heroArt)
                 .artShadow()
             VStack(alignment: .leading, spacing: T.headMetaGap) {
-                Text(title).font(.navia(T.textTitle, .bold)).foregroundStyle(T.tEm.color).tracking(-0.024 * T.textTitle).lineLimit(2).truncationMode(.tail).fullTextHelp(title)
+                Text(title).font(.navia(T.textTitle, T.titleWeight)).foregroundStyle(T.tEm.color).lineLimit(2).truncationMode(.tail).fullTextHelp(title)
                 meta
             }
         }
@@ -290,7 +290,7 @@ private struct PlaylistHeader: View {
                         DownloadToggle(kind: .playlist, id: playlist.id, name: playlist.name, hasSongs: !tracks.isEmpty, shell: shell)
                         // Share, and for the owner whether the playlist is public on the server.
                         MenuIconButton(symbol: "person.badge.plus", label: L("Share")) {
-                            (playlist.isOwned ? [MenuEntry(title: L("Public on this server"), checked: shell.isPublic(playlist)) { shell.togglePublic(playlist) }] : []) + [shell.shareEntry(playlist: playlist)]
+                            (playlist.isOwned ? [MenuEntry(title: L("Public on this server"), checked: shell.isPublic(playlist)) { shell.togglePublic(playlist) }] : []) + shell.shareEntries(playlist: playlist)
                         }
                         if playlist.isOwned {
                             MenuIconButton(symbol: "pencil", label: L("Edit")) {
@@ -307,7 +307,7 @@ private struct PlaylistHeader: View {
                                 return items
                             }
                         }
-                        MenuIconButton(symbol: "ellipsis", label: L("More")) { PlaylistMenu.sourceItems(playlist, shell: shell) + [SongMenu.addToPlaylist(tracks, name: playlist.name, shell: shell), SongMenu.info(.playlist(playlist.id), shell: shell)] + [shell.pinEntry(playlist.id)].compactMap { $0 } }
+                        MenuIconButton(symbol: "ellipsis", label: L("More")) { PlaylistMenu.entries(playlist, shell: shell) }
                     }
                     Spacer(minLength: 0)
                     GlassGroup {
@@ -328,7 +328,8 @@ private struct PlaylistHeader: View {
 
 /// a song list's sort, remembered per playlist (and for Liked Songs) for this account.
 @MainActor enum ListSortMemory {
-    private static var key: String { AccountPrefs.key("playlistSorts") }
+    nonisolated static let name = "playlistSorts"
+    private static var key: String { AccountPrefs.key(name) }
     static let liked = "liked"
 
     static func restore(_ songs: any SongsViewModel, list id: String) {
@@ -378,11 +379,11 @@ struct ListNote: View {
 
     var body: some View {
         HStack(spacing: T.px(8)) {
-            Image(systemName: symbol).font(.system(size: T.px(13)))
+            Image(systemName: symbol).font(.system(size: T.noticeGlyph))
             Text(text)
             Button(action: perform) {
                 Text(action)
-                    .font(.navia(T.textSM, .medium))
+                    .font(.navia(T.textSM, T.buttonWeight))
                     .foregroundStyle(T.t1.color)
                     .padding(.horizontal, T.px(10))
                     .padding(.vertical, T.px(3))

@@ -15,10 +15,6 @@ nonisolated struct MixInfo: Identifiable, Sendable {
     let covers: [URL]
 
     var title: String { L("{name} Mix", ["name": name]) }
-    var artistsLine: String {
-        let names = artists.prefix(3).joined(separator: ", ")
-        return artists.count > 3 ? L("{names} and more", ["names": names]) : names
-    }
     var duration: Int { songs.reduce(0) { $0 + $1.duration } }
 }
 
@@ -93,9 +89,24 @@ nonisolated func coreLocalDay() -> Int { Int(NaviaCoreFFI.localDay()) }
 
 /// A day of the year, such as "November 11", in the user's language. `day` is days since 1970, local.
 nonisolated func dayAndMonth(day: Int) -> String {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: currentLanguage())
-    f.timeZone = TimeZone(identifier: "UTC")
-    f.setLocalizedDateFormatFromTemplate("MMMMd")
-    return f.string(from: Date(timeIntervalSince1970: Double(day) * 86_400))
+    DayAndMonth.text(day)
+}
+
+/// one formatter for every day-and-month, made again when the language changes.
+nonisolated private enum DayAndMonth {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var made: (language: String, formatter: DateFormatter)?
+
+    static func text(_ day: Int) -> String {
+        lock.lock(); defer { lock.unlock() }
+        let language = currentLanguage()
+        if made?.language != language {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: language)
+            f.timeZone = TimeZone(identifier: "UTC")
+            f.setLocalizedDateFormatFromTemplate("MMMMd")
+            made = (language, f)
+        }
+        return made!.formatter.string(from: Date(timeIntervalSince1970: Double(day) * 86_400))
+    }
 }

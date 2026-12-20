@@ -134,6 +134,11 @@ nonisolated private final class Catalogs: @unchecked Sendable {
         return text
     }
 
+    func date(_ at: Date) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return Self.withNBSP(at.formatted(dateStyle))
+    }
+
     private func moment(_ iso: String) -> Date? { isoFractional.date(from: iso) ?? isoPlain.date(from: iso) }
 
     func dateTime(_ iso: String?) -> String {
@@ -204,12 +209,15 @@ nonisolated func pluralTemplate(_ one: String, _ other: String, _ n: Int) -> Str
 /// A date from an ISO 8601 time with a short month, like Mar 4, 2025.
 nonisolated func fmtDate(_ iso: String?) -> String { Catalogs.shared.date(iso) }
 
+/// a moment's day with a short month, like Mar 4, 2025.
+nonisolated func fmtDate(_ at: Date) -> String { Catalogs.shared.date(at) }
+
 nonisolated func fmtDay(_ day: Int) -> String {
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(identifier: "UTC")!
     let parts = utc.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: Double(day) * 86_400))
     guard let local = Calendar.current.date(from: parts) else { return "" }
-    return fmtDate(ISO8601DateFormatter().string(from: local))
+    return fmtDate(local)
 }
 
 /// like 12.5 or 12,5.

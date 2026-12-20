@@ -55,6 +55,7 @@ struct SettingsPage: View {
         StorageSection(shell: shell)
         connections
         if let listen = shell.player.listen { SpotifyFriendsSection(listen: listen, theme: theme) }
+        backup
         about
     }
 
@@ -87,17 +88,17 @@ struct SettingsPage: View {
                 ToggleSwitch(isOn: Binding(get: { shell.player.autoplayEnabled }, set: { shell.player.autoplayEnabled = $0 }), accent: theme.accent, label: L("Autoplay"))
             }
             if shell.player.autoplayEnabled {
-                SettingsRow(label: L("Autoplay mode"), hint: shell.player.autoplayMode == .navia ? L(spotifyRecommends ? autoplayNaviaSpotifyHint : autoplayNaviaHint) : L(autoplayServerHint)) {
+                SettingsRow(label: L("Autoplay mode"), hint: shell.player.autoplayMode == .navia ? L(autoplayNaviaHint) : L(autoplayServerHint)) {
                     SegmentedChoice(look: .settings, value: shell.player.autoplayMode,
                                     options: [.init(value: .navia, label: L("Navia")), .init(value: .server, label: L("Server"))],
                                     accent: theme.accent, label: L("Autoplay mode")) { shell.player.autoplayMode = $0 }
                 }
             }
-            SettingsRow(label: L("Use Deezer and ListenBrainz for recommendations"),
+            SettingsRow(label: L("Use Spotify and Deezer for recommendations"),
                         hint: shell.player.autoplayEnabled && shell.player.autoplayMode == .navia
-                            ? L("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")
-                            : L("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Deezer and ListenBrainz from this computer. No account needed.")) {
-                ToggleSwitch(isOn: Binding(get: { shell.deezerChoice == true }, set: { shell.setDeezerChoice($0) }), accent: theme.accent, label: L("Use Deezer and ListenBrainz for recommendations"))
+                            ? L("Better Autoplay and Artist Radio, and a Heat column on albums. Sends artist and song names to Spotify and Deezer from this computer. No account needed.")
+                            : L("Better Artist Radio, and a Heat column on albums. Sends artist and song names to Spotify and Deezer from this computer. No account needed.")) {
+                ToggleSwitch(isOn: Binding(get: { shell.deezerChoice == true }, set: { shell.setDeezerChoice($0) }), accent: theme.accent, label: L("Use Spotify and Deezer for recommendations"))
             }
             NotRecommendedSettingsRow(shell: shell)
             VolumeLevelingRow(shell: shell)
@@ -128,6 +129,12 @@ struct SettingsPage: View {
                 SegmentedChoice(look: .settings, value: shell.topNav,
                                 options: [.init(value: .always, label: L("Always")), .init(value: .auto, label: L("Auto")), .init(value: .off, label: L("Off"))],
                                 accent: theme.accent, label: L("Top navigation")) { shell.topNav = $0 }
+            }
+            SettingsRow(label: L("Artist banners"), hint: L("Banners and logos at the top of artist pages.")) {
+                ToggleSwitch(isOn: Binding(get: { shell.artistArt }, set: { shell.artistArt = $0 }), accent: theme.accent, label: L("Artist banners"))
+            }
+            SettingsRow(label: L("Motion covers"), hint: L("Album covers from Apple Music that play in motion, on album pages and in the player.")) {
+                ToggleSwitch(isOn: Binding(get: { shell.albumArt }, set: { shell.albumArt = $0 }), accent: theme.accent, label: L("Motion covers"))
             }
             SettingsRow(label: L("Language"), hint: L("Follows your system's language unless you pick one.")) {
                 GlassSelect(shell: shell, label: L("Language"), value: shell.language,
@@ -178,35 +185,35 @@ struct SettingsPage: View {
             SettingsRow(label: L("Show the island"), hint: L("Shows the song around the camera at the top of the screen. Hover it for controls and lyrics.")) {
                 ToggleSwitch(isOn: Binding(get: { shell.islandShown }, set: { shell.islandShown = $0 }), accent: theme.accent, label: L("Show the island"))
             }
-            let needsIsland = settingsNeeds(shell.islandShown, L("Needs the island on."))
-            GatedSettingsRow(label: L("Glow"), hint: L("A glow in the cover's color around the island."), blocked: needsIsland) { _ in
-                ToggleSwitch(isOn: Binding(get: { shell.islandGlow }, set: { shell.islandGlow = $0 }), accent: theme.accent, label: L("Glow"))
-            }
-            GatedSettingsRow(label: L("In full screen"), hint: L("Hidden until hover shows it when the pointer reaches the top edge."), blocked: needsIsland) { _ in
-                SegmentedChoice(look: .settings, value: shell.islandFullScreen,
-                                options: [.init(value: .hide, label: L("Hide")), .init(value: .hover, label: L("Hidden until hover"))],
-                                accent: theme.accent, label: L("In full screen")) { shell.islandFullScreen = $0 }
-            }
-            GatedSettingsRow(label: L("Display"), hint: islandDisplayHint, blocked: needsIsland) { _ in
-                GlassSelect(shell: shell, label: L("Display"), value: shell.islandDisplay.id, options: islandDisplayOptions, width: T.settingsChoiceW,
-                            disabledReason: needsIsland) { key in
-                    shell.islandDisplay = islandDisplayChoices.first { $0.id == key } ?? .automatic
+            if shell.islandShown {
+                SettingsRow(label: L("Glow"), hint: L("A glow in the cover's color around the island.")) {
+                    ToggleSwitch(isOn: Binding(get: { shell.islandGlow }, set: { shell.islandGlow = $0 }), accent: theme.accent, label: L("Glow"))
+                }
+                SettingsRow(label: L("Lyrics"), hint: L("The line being sung when the island is open.")) {
+                    ToggleSwitch(isOn: Binding(get: { shell.islandLyrics }, set: { shell.islandLyrics = $0 }), accent: theme.accent, label: L("Lyrics"))
+                }
+                SettingsRow(label: L("In full screen"), hint: L("Hidden until hover shows it when the pointer reaches the top edge.")) {
+                    SegmentedChoice(look: .settings, value: shell.islandFullScreen,
+                                    options: [.init(value: .hide, label: L("Hide")), .init(value: .hover, label: L("Hidden until hover"))],
+                                    accent: theme.accent, label: L("In full screen")) { shell.islandFullScreen = $0 }
+                }
+                SettingsRow(label: L("Display"), hint: islandDisplayHint) {
+                    GlassSelect(shell: shell, label: L("Display"), value: shell.islandDisplay.id, options: islandDisplayOptions, width: T.settingsChoiceW) { key in
+                        shell.islandDisplay = islandDisplayChoices.first { $0.id == key } ?? .automatic
+                    }
+                }
+                SettingsRow(label: L("Cover menus"), hint: coverMenusHint) {
+                    ToggleSwitch(isOn: Binding(get: { shell.islandCoversMenus }, set: { shell.islandCoversMenus = $0 }), accent: theme.accent, label: L("Cover menus"))
+                }
+                // a permission's row shows only until the system grants it, and comes back if it's taken away.
+                if !access.granted {
+                    SettingsRow(label: L("Accessibility"), hint: L("Lets the island fold away from menu bar items under it.")) {
+                        ActionButton(title: access.asked ? L("Open System Settings") : L("Allow"), compact: true) { access.request() }
+                    }
                 }
             }
-            GatedSettingsRow(label: L("Cover menus"), hint: coverMenusHint, blocked: needsIsland) { _ in
-                ToggleSwitch(isOn: Binding(get: { shell.islandCoversMenus }, set: { shell.islandCoversMenus = $0 }), accent: theme.accent, label: L("Cover menus"))
-            }
-            GatedSettingsRow(label: L("Accessibility"), hint: access.granted ? L("Allowed. The island folds away from menu bar items under it.")
-                                                                              : L("Lets the island fold away from menu bar items under it."), blocked: needsIsland) { _ in
-                if access.granted {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: T.settingsGrantedMark)).foregroundStyle(theme.accentSoft.color)
-                        .accessibilityLabel(L("Allowed"))
-                } else {
-                    ActionButton(title: access.asked ? L("Open System Settings") : L("Allow"), compact: true) { access.request() }
-                }
-            }
-            .onAppear { access.refresh() }
         }
+        .onAppear { access.refresh() }
     }
 
     private var access: AccessibilityAccess { .shared }
@@ -262,7 +269,7 @@ struct SettingsPage: View {
     private var library: some View {
         SettingsSection(title: L("Server")) {
             SettingsRow(label: L("Account"), hint: serverHint) {
-                HStack(spacing: T.px(10)) {
+                HStack(spacing: T.settingsButtonsGap) {
                     ActionButton(title: L("Change Server"), compact: true, enabled: canChangeServer) { shell.openChangeServer() }
                     ActionButton(title: L("Sign Out"), compact: true, enabled: canChangeServer) { shell.requestSignOut() }
                 }
@@ -323,9 +330,7 @@ struct SettingsPage: View {
         return L("{host}, signed in as {user}. Set by the environment, so it can't be changed here.", values)
     }
 
-    private let autoplayNaviaHint = N_("Picks from the server's suggestions, your plays and favorites, and Deezer and ListenBrainz when they're on.")
-    private let autoplayNaviaSpotifyHint = N_("Picks from the server's suggestions, your plays and favorites, Spotify, and Deezer and ListenBrainz when they're on.")
-    private var spotifyRecommends: Bool { shell.library.spotify.map { $0.isOn && $0.forRecommendations } ?? false }
+    private let autoplayNaviaHint = N_("Picks from the server's suggestions, your plays and favorites, and Spotify and Deezer when they're on.")
     private let autoplayServerHint = N_("The server's similar songs, as they come.")
 
     // MARK: Connections
@@ -372,6 +377,26 @@ struct SettingsPage: View {
         }
     }
 
+    // MARK: Backup
+
+    private var backup: some View {
+        // the library finishing its first sync allows the import.
+        let _ = shell.library.collectionRevision
+        let (signedIn, synced) = (shell.canExportSettings, shell.canImportSettings)
+        return SettingsSection(title: L("Backup")) {
+            SettingsRow(label: L("Settings file"),
+                        hint: signedIn && !synced ? L("Import is available once your library has finished syncing.")
+                            : L("Save Navia's settings, equalizer and Autoplay memory to a file, or load them on another computer. Passwords and the Spotify sign-in aren't included."),
+                        keywords: [L("import"), L("export"), L("backup"), L("transfer")].joined(separator: " ")) {
+                HStack(spacing: T.settingsButtonsGap) {
+                    ActionButton(title: L("Export…"), compact: true, enabled: signedIn) { shell.askExportSettings() }
+                    ActionButton(title: L("Import…"), compact: true, enabled: synced) { shell.askImportSettings() }
+                }
+                .fixedSize()
+            }
+        }
+    }
+
     // MARK: About
 
     /// The version, Check for Updates and "Check for updates automatically".
@@ -379,13 +404,16 @@ struct SettingsPage: View {
         let updates = AppUpdates.shared
         return SettingsSection(title: L("About")) {
             SettingsRow(label: L("Version"), hint: updates.note) {
-                HStack(spacing: T.px(10)) {
+                HStack(spacing: T.settingsButtonsGap) {
                     Text(AppUpdates.versionLabel).font(.navia(T.textSM)).foregroundStyle(T.t2.color)
                     ActionButton(title: updates.buttonTitle, compact: true, enabled: updates.status != .checking) { updates.check() }
                 }
             }
             SettingsRow(label: L("Check for updates automatically"), hint: nil) {
                 ToggleSwitch(isOn: Binding(get: { updates.checkAutomatically }, set: { updates.checkAutomatically = $0 }), accent: theme.accent, label: L("Check for updates automatically"))
+            }
+            SettingsLinkRow(label: L("Keyboard Shortcuts"), hint: L("Also in the Help menu."), terms: [L("keys"), L("hotkeys")]) {
+                shell.openShortcuts()
             }
             SettingsRow(label: L("License"), hint: L("Licensed under GPL-3.0-or-later.")) {
                 ActionButton(title: L("View License"), compact: true) { NSWorkspace.shared.open(licenseURL) }

@@ -43,7 +43,7 @@ import NaviaCoreFFI
 
     func tint(for url: URL) -> String? { tints[Self.key(of: url)] }
 
-    private nonisolated static func key(of url: URL) -> String {
+    nonisolated static func key(of url: URL) -> String {
         let key = url.path.removingPercentEncoding.map { String($0.dropFirst()) } ?? ""
         #if DEBUG
         return alias[key] ?? key
@@ -110,11 +110,11 @@ import NaviaCoreFFI
             paths[job] = nil
             placeholderUntil[job] = nil
         }
-        // the core may have trimmed or lost the file since; then it fetches again.
+        // the core may have trimmed or lost the file since: then the decode fails, `forget` drops the path and the
+        // next ask fetches again, so nothing is checked on disk here.
         if let hit = paths[job] {
             pathUse.touch(job)
-            if FileManager.default.fileExists(atPath: hit.path) { return hit }
-            paths[job] = nil
+            return hit
         }
         return await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
             if waiting[job] != nil {

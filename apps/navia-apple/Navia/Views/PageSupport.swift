@@ -17,6 +17,8 @@ struct PageContext: Equatable {
     var dockUnder: CGFloat = 0
     /// how far the side player is in, 0 to 1, as it slides.
     var dockShown: CGFloat = 0
+    /// where the side player is going, 0 or 1, for layouts that change once rather than through the slide.
+    var dockTarget: CGFloat = 0
     var hasBar = false
     var controlsLead: CGFloat = 0
     var widths = PageWidths()
@@ -35,6 +37,7 @@ struct PageContext: Equatable {
     var tableLeading: CGFloat { gutter - T.gutter }
     var tableTrailing: CGFloat { gutter - T.gutter + end + dockUnder }
     var shelfFade: CGFloat { T.shelfFade * dockShown }
+    var settledShelfFade: CGFloat { T.shelfFade * dockTarget }
     var shelfGap: CGFloat { T.shelfGap * dockShown }
     var gridWidth: CGFloat { layoutWidth > 0 ? layoutWidth : pageWidth }
     var searchWidth: CGFloat { T.px(self[atMost: 620] ? 120 : self[atMost: 1000] ? 168 : 187) }
@@ -52,16 +55,21 @@ extension EnvironmentValues {
 }
 
 enum PagePadding {
-    static func bottom(hasBar: Bool) -> CGFloat { T.px(48) + (hasBar ? T.barH + T.panelGap + T.px(24) : 0) }
+    static func bottom(hasBar: Bool) -> CGFloat { T.px(48) + (hasBar ? T.barH + T.barInset + T.px(24) : 0) }
     static var top: CGFloat { T.topbarH + T.contentTop }
     static var rowTop: CGFloat { T.topbarH + T.chipGap }
 }
 
 struct PageScroll<Row: View, Content: View>: View {
-    var glow: URL? = nil
+    /// an artist's photo, whose colors fill the page.
+    var photo: URL? = nil
     /// Nil for a page under the top bar. A value places the page below other content, clipped at its top.
     var top: CGFloat? = nil
     var keep = "page"
+    /// the page starts at the window's top, over this banner.
+    var banner: ArtistBanner? = nil
+    /// follows how far the page has scrolled, as an artist page's banner does.
+    var scroll: BannerScroll? = nil
     @ViewBuilder var row: Row
     @ViewBuilder var content: Content
     @Environment(\.pageContext.pageSince) private var pageSince
@@ -80,18 +88,21 @@ struct PageScroll<Row: View, Content: View>: View {
                 VStack(alignment: .leading, spacing: T.sectionGap) {
                     Group(subviews: content) { sections in
                         ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                            section.modifier(LandSection(index: index, pageSince: pageSince))
+                            // each section moves as one when the page above it changes height, so its rows keep together.
+                            section.modifier(LandSection(index: index, pageSince: pageSince)).geometryGroup()
                         }
                     }
                 }
             }
-            .padding(.top, top ?? (rows.isEmpty ? PagePadding.top : PagePadding.rowTop))
+            .padding(.top, top ?? (banner != nil ? 0 : rows.isEmpty ? PagePadding.top : PagePadding.rowTop))
         }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, PagePadding.bottom(hasBar: hasBar))
             .padding(.trailing, dockUnder)
             .environment(\.inPageScroll, true)
-            .background(alignment: .top) { if let glow { PageBackdrop(top: .glow(glow)) } }
+            .background(alignment: .top) {
+                if let banner { PageBackdrop(top: .banner(banner)) } else if let photo { PageBackdrop(top: .photo(photo)) } else if top == nil { ScrollEdgeCapture() }
+            }
         if isSnapshot {
             inner.frame(maxHeight: .infinity, alignment: .top).clipped()
         } else if top != nil {
@@ -105,21 +116,21 @@ struct PageScroll<Row: View, Content: View>: View {
                 .scrollIndicators(.never)
                 .scrollEdgeEffectHidden(true, for: .top)
                 .keepsScroll(keep)
-                .scrolledTopFade()
+                .modifier(BannerScrolling(banner: banner?.scroll ?? scroll))
         }
     }
 }
 
 extension PageScroll where Row == EmptyView {
-    init(glow: URL? = nil, top: CGFloat? = nil, keep: String = "page", @ViewBuilder content: () -> Content) {
-        self.init(glow: glow, top: top, keep: keep, row: { EmptyView() }, content: content)
+    init(photo: URL? = nil, top: CGFloat? = nil, keep: String = "page", banner: ArtistBanner? = nil, scroll: BannerScroll? = nil, @ViewBuilder content: () -> Content) {
+        self.init(photo: photo, top: top, keep: keep, banner: banner, scroll: scroll, row: { EmptyView() }, content: content)
     }
 }
 
 struct PageTint: View {
     let base: RGBA
 
-    init(hex: String) { base = RGBA(hex: hex) ?? T.bg }
+    init(hex: String) { base = RGBA(hex: hex) ?? T.tintFallback }
     init(color: RGBA) { base = color }
 
     var body: some View {
@@ -132,51 +143,40 @@ struct PageTint: View {
     }
 }
 
-/// The blur and fade under the top bar for content SwiftUI's scroll edge effect can't reach.
-struct TopEdgeFade: View {
-    @Environment(\.isSnapshot) private var isSnapshot
-
-    var body: some View {
-        if !isSnapshot {
-            EdgeBlurView(radius: T.barUnderBlur)
-                .frame(height: T.topbarH + T.px(20))
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
-/// The blur itself, faded out over its lower 45%. It drops the material's tint so flat pages stay flat.
+/// a blur that fades out toward its edge, or over a band. it drops the material's tint so flat pages stay flat.
 /// SwiftUI's materials are window-server backdrops in a translucent window and can lag the content by a frame,
 /// so this uses AppKit's effect with the backdrop kept in the app. `.active` keeps it the same when unfocused.
 struct EdgeBlurView: NSViewRepresentable {
     var edge: VerticalEdge = .top
     var radius: CGFloat?
     var fade: CGFloat = 0
+    /// round top corners: then the top and both ends fade over `fade`, following the corners, and the bottom stays solid.
     var corner: CGFloat = 0
+    /// shares of the height, top down: none above the first, full from the second. replaces the edge's fade.
+    var band: (from: Double, full: Double)? = nil
 
-    func makeNSView(context: Context) -> EdgeBlurNSView { EdgeBlurNSView(edge: edge, radius: radius, fade: fade, corner: corner) }
-    func updateNSView(_ nsView: EdgeBlurNSView, context: Context) {}
+    func makeNSView(context: Context) -> EdgeBlurNSView { EdgeBlurNSView(edge: edge, radius: radius, fade: fade, corner: corner, band: band) }
+    func updateNSView(_ nsView: EdgeBlurNSView, context: Context) { nsView.radius = radius }
 }
 
 final class EdgeBlurNSView: NSView {
     private let effect = InAppEffectView()
     private let fade = CAGradientLayer()
+    private let shaped = CALayer()
     private let edge: VerticalEdge
     private let fadeIn: CGFloat
+    private let corner: CGFloat
+    private let band: (from: Double, full: Double)?
+    var radius: CGFloat? { didSet { if radius != oldValue { effect.blurRadius = radius } } }
 
-    init(edge: VerticalEdge, radius: CGFloat?, fade fadeIn: CGFloat, corner: CGFloat) {
+    init(edge: VerticalEdge, radius: CGFloat?, fade fadeIn: CGFloat, corner: CGFloat, band: (from: Double, full: Double)? = nil) {
         self.edge = edge
         self.fadeIn = fadeIn
+        self.corner = corner
+        self.band = band
+        self.radius = radius
         super.init(frame: .zero)
         wantsLayer = true
-        if corner > 0, let layer {
-            layer.cornerRadius = corner
-            layer.cornerCurve = .continuous
-            // y runs up here, so max y is the top.
-            layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-            layer.masksToBounds = true
-        }
         effect.blendingMode = .withinWindow
         effect.material = .fullScreenUI
         effect.state = .active
@@ -187,10 +187,20 @@ final class EdgeBlurNSView: NSView {
         fade.colors = edge == .top
             ? [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
             : [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor]
-        fade.locations = edge == .top ? [0, 0.55, 1] : [0, 0, 1]
+        fade.locations = [0, 0, 1]
+        if let band {
+            fade.colors = [NSColor.clear.cgColor, NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor]
+            fade.locations = [0, NSNumber(value: band.from), NSNumber(value: band.full), 1]
+        }
         fade.startPoint = CGPoint(x: 0.5, y: 1)
         fade.endPoint = CGPoint(x: 0.5, y: 0)
-        layer?.mask = fade
+        // the shaped mask is the shadow of the shape inset by half the fade: a gaussian about a quarter of the fade wide
+        // runs from clear at the edge to full a fade in.
+        shaped.shadowColor = NSColor.black.cgColor
+        shaped.shadowOpacity = 1
+        shaped.shadowOffset = .zero
+        shaped.shadowRadius = fadeIn / 2
+        layer?.mask = corner > 0 ? shaped : fade
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -203,7 +213,23 @@ final class EdgeBlurNSView: NSView {
         CATransaction.setDisableActions(true)
         effect.frame = bounds
         fade.frame = bounds
-        if edge == .bottom, bounds.height > 0 {
+        shaped.frame = bounds
+        if corner > 0 {
+            let half = fadeIn / 2
+            // y runs up here: the top is max y, and the shape runs a fade past the bottom so it stays solid there.
+            let body = CGRect(x: half, y: -fadeIn, width: max(0, bounds.width - fadeIn), height: max(0, bounds.height + half))
+            let r = max(0, min(corner - half, body.width / 2))
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: body.minX, y: body.minY))
+            path.addLine(to: CGPoint(x: body.minX, y: body.maxY - r))
+            path.addArc(tangent1End: CGPoint(x: body.minX, y: body.maxY), tangent2End: CGPoint(x: body.minX + r, y: body.maxY), radius: r)
+            path.addLine(to: CGPoint(x: body.maxX - r, y: body.maxY))
+            path.addArc(tangent1End: CGPoint(x: body.maxX, y: body.maxY), tangent2End: CGPoint(x: body.maxX, y: body.maxY - r), radius: r)
+            path.addLine(to: CGPoint(x: body.maxX, y: body.minY))
+            path.closeSubpath()
+            shaped.shadowPath = path
+        }
+        if band == nil, edge == .bottom, bounds.height > 0 {
             fade.locations = [0, NSNumber(value: min(1, fadeIn / bounds.height)), 1]
         }
         CATransaction.commit()
@@ -235,11 +261,13 @@ final class InAppEffectView: NSVisualEffectView {
                 if blurOnly, let filters = layer.filters, filters.contains(where: { !Self.isBlur($0) }) {
                     layer.filters = filters.filter(Self.isBlur)
                 }
-                if let blurRadius, let filters = layer.filters {
-                    let blurs = filters.filter(Self.isBlur).map { $0 as AnyObject }
-                    if blurs.contains(where: { ($0.value(forKey: "inputRadius") as? NSNumber)?.doubleValue != Double(blurRadius) }) {
-                        for blur in blurs { blur.setValue(blurRadius, forKey: "inputRadius") }
-                        layer.filters = filters
+                if let blurRadius, let filters = layer.filters,
+                   filters.contains(where: { Self.isBlur($0) && (($0 as AnyObject).value(forKey: "inputRadius") as? NSNumber)?.doubleValue != Double(blurRadius) }) {
+                    // a drawn backdrop keeps the radius its filter first had, so a changed radius takes a new filter.
+                    layer.filters = filters.map { filter in
+                        guard Self.isBlur(filter), let fresh = (filter as? NSObject)?.copy() as? NSObject else { return filter }
+                        fresh.setValue(blurRadius, forKey: "inputRadius")
+                        return fresh
                     }
                 }
             }
@@ -258,48 +286,211 @@ final class InAppEffectView: NSVisualEffectView {
     }
 }
 
-/// Fades `TopEdgeFade` in across the window's top once a scroll view moves. The opacity follows the scroll
-/// position over a short ramp, because an animated switch at a threshold can flicker back and forth.
-private struct ScrolledTopFade: ViewModifier {
-    @State private var opacity: Double = 0
+/// the system's soft scroll edge, drawn as the system draws it: the page's backdrop is captured where it's drawn, under the
+/// content, and replayed over the content under the top bar, from `scrollEdgeOpacity` at the top to nothing at
+/// `topbarH + scrollEdgeReach`. it shows only once content has scrolled under the bar. one per scroll view.
+@MainActor final class ScrollEdge: NSObject {
+    private static var key = 0
+    private weak var scroll: NSScrollView?
+    private let group: String
+    private let capture: CALayer
+    private let replay = ScrollEdgeReplayView()
+    /// where the capture sits, the page's backdrop before a bare fallback.
+    private var hosts: [(view: WeakView, page: Bool)] = []
+    private var shown = false
 
-    /// Over how many points the fade comes in.
-    private var ramp: CGFloat { T.px(28) }
+    static var height: CGFloat { T.topbarH + T.scrollEdgeReach }
 
-    func body(content: Content) -> some View {
-        content
-            .onScrollGeometryChange(for: Double.self, of: { geo in
-                let moved = geo.contentOffset.y + geo.contentInsets.top
-                // Steps of 1/32 so scrolling well past the ramp doesn't update the state every frame.
-                return (Double(max(0, min(1, moved / ramp))) * 32).rounded() / 32
-            }) { _, value in
-                opacity = value
-                #if DEBUG
-                EdgeFadeLog.record(value)
-                #endif
-            }
-            .overlay(alignment: .top) {
-                TopEdgeFade()
-                    // Runs the full window width so no edge shows beside the sidebar or the dock.
-                    // Never quite 0, or SwiftUI drops the material's backdrop layer and rebuilds it each time the page leaves the top.
-                    .opacity(max(opacity, 0.001))
-            }
+    /// the edge of `scroll`, made on first use.
+    static func of(_ scroll: NSScrollView) -> ScrollEdge {
+        if let edge = objc_getAssociatedObject(scroll, &key) as? ScrollEdge { return edge }
+        let edge = ScrollEdge(scroll)
+        objc_setAssociatedObject(scroll, &key, edge, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return edge
+    }
+
+    private init(_ scroll: NSScrollView) {
+        self.scroll = scroll
+        group = "navia.scrollEdge.\(UInt(bitPattern: ObjectIdentifier(scroll).hashValue))"
+        capture = InAppBackdrops.layer(group: group, captureOnly: true, scale: T.scrollEdgeScale)
+        super.init()
+        replay.group = group
+        replay.autoresizingMask = [.width, scroll.isFlipped ? .maxYMargin : .minYMargin]
+        replay.isHidden = true
+        scroll.addSubview(replay, positioned: .above, relativeTo: nil)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(moved), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        capture.isHidden = true
+    }
+
+    /// `page`: the host draws the page's backdrop, so the capture goes there over a bare host.
+    func attach(_ host: NSView, page: Bool) {
+        hosts.removeAll { $0.view.view == nil || $0.view.view === host }
+        hosts.append((WeakView(host), page))
+        place()
+    }
+
+    func detach(_ host: NSView) {
+        hosts.removeAll { $0.view.view == nil || $0.view.view === host }
+        place()
+    }
+
+    @objc private func moved() { place() }
+
+    /// puts the capture at the visible top of the scroll view, in the best host, and shows the edge once scrolled.
+    func place() {
+        guard let scroll else { return }
+        let clip = scroll.contentView
+        let under = clip.bounds.minY + scroll.contentInsets.top > T.scrollEdgeStart
+        // from the scroll view's own top, which can sit a point above its clip view's.
+        let b = scroll.bounds
+        let band = NSRect(x: b.minX, y: scroll.isFlipped ? b.minY : b.maxY - Self.height, width: b.width, height: Self.height)
+        if replay.frame != band { replay.frame = band }
+        let host = (hosts.last { $0.page && $0.view.view?.window != nil } ?? hosts.last { $0.view.view?.window != nil })?.view.view
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let host, let layer = host.layer {
+            if capture.superlayer !== layer { layer.addSublayer(capture) }
+            capture.frame = host.convert(band, from: scroll)
+        } else {
+            capture.removeFromSuperlayer()
+        }
+        let show = under && host != nil
+        capture.isHidden = !show
+        CATransaction.commit()
+        if replay.isHidden == show { replay.isHidden = !show }
+        if show != shown {
+            shown = show
+            #if DEBUG
+            ScrollEdgeLog.record(show)
+            #endif
+        }
+    }
+}
+
+private struct WeakView {
+    weak var view: NSView?
+    init(_ view: NSView) { self.view = view }
+}
+
+/// the edge's replay, over the scroll view's content and under the top bar, over a slight blur of what's right under
+/// the bar. the capture already holds the window's behind-window blur, so nothing else is drawn.
+final class ScrollEdgeReplayView: NSView {
+    var group = "" {
+        didSet {
+            blur = InAppBackdrops.layer(group: group + ".blur", captureOnly: false, scale: T.scrollEdgeScale)
+            backdrop = InAppBackdrops.layer(group: group, captureOnly: false, scale: T.scrollEdgeScale)
+        }
+    }
+    private var blur: CALayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            guard let blur, let filter = InAppBackdrops.blurFilter() else { return }
+            filter.setValue(T.scrollEdgeBlur, forKey: "inputRadius")
+            blur.filters = [filter]
+            blur.mask = blurFade
+            layer?.insertSublayer(blur, at: 0)
+            needsLayout = true
+        }
+    }
+    private let blurFade = CAGradientLayer()
+    private var backdrop: CALayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            guard let backdrop else { return }
+            backdrop.mask = fade
+            layer?.addSublayer(backdrop)
+            needsLayout = true
+        }
+    }
+    private let fade = CAGradientLayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        fade.colors = [NSColor.black.withAlphaComponent(T.scrollEdgeOpacity).cgColor, NSColor.black.withAlphaComponent(0).cgColor]
+        blurFade.colors = [NSColor.black.cgColor, NSColor.clear.cgColor]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdrop?.frame = bounds
+        fade.frame = bounds
+        let reach = CGRect(x: 0, y: 0, width: bounds.width, height: min(bounds.height, T.scrollEdgeBlurReach))
+        blur?.frame = reach
+        blurFade.frame = CGRect(origin: .zero, size: reach.size)
+        CATransaction.commit()
+    }
+}
+
+/// where a scroll view's edge captures the page: drawn last in the page's backdrop, or behind content that has none.
+struct ScrollEdgeCapture: NSViewRepresentable {
+    var page = false
+    func makeNSView(context: Context) -> ScrollEdgeCaptureView { ScrollEdgeCaptureView(page: page) }
+    func updateNSView(_ nsView: ScrollEdgeCaptureView, context: Context) {}
+}
+
+final class ScrollEdgeCaptureView: NSView {
+    let page: Bool
+    private weak var edge: ScrollEdge?
+
+    init(page: Bool) {
+        self.page = page
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        edge?.detach(self)
+        edge = nil
+        guard window != nil, let scroll = enclosingScrollView else { return }
+        let found = ScrollEdge.of(scroll)
+        edge = found
+        found.attach(self, page: page)
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        edge?.place()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        edge?.place()
     }
 }
 
 #if DEBUG
-/// Every change of the scroll fade's opacity with its time, for CoreCheck's `edgeLog`.
-@MainActor enum EdgeFadeLog {
+/// every time a scroll edge shows or hides, for CoreCheck's `edgeLog`.
+@MainActor enum ScrollEdgeLog {
     static var entries: [(CFTimeInterval, Double)] = []
-    static func record(_ value: Double) {
-        entries.append((CACurrentMediaTime(), value))
+    static func record(_ shown: Bool) {
+        entries.append((CACurrentMediaTime(), shown ? 1 : 0))
         if entries.count > 4000 { entries.removeFirst(1000) }
     }
 }
 #endif
 
-extension View {
-    func scrolledTopFade() -> some View { modifier(ScrolledTopFade()) }
+/// tells an artist banner how far its page has scrolled. one structure whatever the page.
+private struct BannerScrolling: ViewModifier {
+    let banner: BannerScroll?
+
+    func body(content: Content) -> some View {
+        content.onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, moved in banner?.scrolled(to: moved) }
+    }
 }
 
 /// A section heading that can open a page.
@@ -313,7 +504,7 @@ struct SectionTitle: View {
             Button(action: action) {
                 HStack(spacing: T.px(6)) {
                     label
-                    Image(systemName: "chevron.right").font(.system(size: T.px(17), weight: .bold)).foregroundStyle(ink.t2.color)
+                    Image(systemName: "chevron.right").font(.system(size: T.sectionChevronGlyph, weight: T.glyphWeight)).foregroundStyle(ink.t2.color)
                 }
                 .contentShape(Rectangle())
             }
@@ -324,7 +515,7 @@ struct SectionTitle: View {
     }
 
     private var label: some View {
-        Text(title).font(.navia(T.textSection, .semibold)).tracking(-0.012 * T.textSection)
+        Text(title).font(.navia(T.textSection, T.sectionWeight)).tracking(-0.012 * T.textSection)
     }
 }
 
@@ -362,7 +553,8 @@ struct PagedShelf<Cell: View>: View {
 
     var body: some View {
         let (gutter, fade, gap) = (ctx.gutter, ctx.shelfFade, ctx.shelfGap)
-        let width = ctx.gridWidth - 2 * gutter - fade
+        // laid out for where the side player is going, so the tiles reflow once, not with every step of its slide.
+        let width = ctx.gridWidth - 2 * gutter - ctx.settledShelfFade
         let (columns, fit) = gridFit(width: width, cell: T.wideRowMinW, gap: T.tileGap)
         let cellW = max(0, fit)
         let per = columns * T.wideRowRows
@@ -371,20 +563,21 @@ struct PagedShelf<Cell: View>: View {
             ShelfHead(title: title, note: note)
             HScrollRow(leading: gutter, trailing: gutter + fade, spacing: T.tileGap, arrowMid: height / 2,
                        arrowLeading: T.px(10), trailingFade: fade, trailingGap: gap, pageStep: width + T.tileGap, shelfHover: hovering) {
-                ForEach(0..<(count + per - 1) / per, id: \.self) { page in
+                // a column at a time, so scrolling builds three rows where a page would build all of them. pages fill
+                // row by row, and the last page keeps its empty columns so paging lines up.
+                ForEach(0..<(count + per - 1) / per * columns, id: \.self) { slot in
+                    let (page, column) = (slot / columns, slot % columns)
                     VStack(alignment: .leading, spacing: T.wideRowGap) {
                         ForEach(0..<T.wideRowRows, id: \.self) { row in
-                            HStack(spacing: T.tileGap) {
-                                ForEach(0..<columns, id: \.self) { column in
-                                    let index = page * per + row * columns + column
-                                    if index < count { cell(index).frame(width: cellW, height: T.wideRowH) }
-                                }
-                            }
+                            let index = page * per + row * columns + column
+                            if index < count { cell(index).frame(width: cellW, height: T.wideRowH) }
                         }
                     }
-                    .frame(width: width, height: height, alignment: .topLeading)
+                    .frame(width: cellW, height: height, alignment: .topLeading)
                 }
             }
+            // a reflow lands at once: the side player's own animation would move each tile from its old slot.
+            .transaction(value: [CGFloat(columns), cellW]) { $0.animation = nil }
         }
         .modifier(ShelfHover(hovering: $hovering))
     }
@@ -393,7 +586,13 @@ struct PagedShelf<Cell: View>: View {
 private struct ShelfHover: ViewModifier {
     @Binding var hovering: Bool
 
-    func body(content: Content) -> some View { content.contentShape(Rectangle()).onHover { hovering = $0 } }
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle()).onHover { on in
+            // the shelf's arrows come with their own material.
+            if on { InAppBackdrops.soon() }
+            hovering = on
+        }
+    }
 }
 
 struct ShelfHead: View {
@@ -435,18 +634,21 @@ struct ShelfMore {
 }
 
 /// a mask, opaque throughout at 0. it stays in place at 0, since adding or dropping a mask rebuilds the whole row.
+/// opaque, then fading out over `fade` and clear over the last `gap`, laid out without measuring the row.
 private struct TrailingFade: View {
     let fade: CGFloat
     let gap: CGFloat
 
     var body: some View {
-        GeometryReader { geo in
-            let w = max(1, geo.size.width)
-            LinearGradient(stops: [.init(color: .black, location: max(0, 1 - (fade + gap) / w)),
-                                   .init(color: .black.opacity(0.62), location: max(0, 1 - (fade * 0.62 + gap) / w)),
-                                   .init(color: .black.opacity(0.22), location: max(0, 1 - (fade * 0.28 + gap) / w)),
-                                   .init(color: .clear, location: max(0, 1 - gap / w))],
-                           startPoint: .leading, endPoint: .trailing)
+        HStack(spacing: 0) {
+            Rectangle()
+            if fade > 0 {
+                LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.62), location: 0.38),
+                                       .init(color: .black.opacity(0.22), location: 0.72), .init(color: .clear, location: 1)],
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(width: fade)
+            }
+            if gap > 0 { Color.clear.frame(width: gap) }
         }
     }
 }
@@ -506,20 +708,26 @@ struct HScrollRow<Content: View>: View {
                 .scrollIndicators(.never)
                 .scrollPosition($position)
                 .onScrollGeometryChange(for: RowGeometry.self) { g in
-                    RowGeometry(offset: g.contentOffset.x, content: g.contentSize.width, container: g.containerSize.width)
+                    // from where the row rests, a leading inset in beside the sidebar, as `scrollTo(x:)` counts
+                    RowGeometry(offset: g.contentOffset.x + g.contentInsets.leading,
+                                content: g.contentSize.width + g.contentInsets.leading + g.contentInsets.trailing,
+                                container: g.containerSize.width)
                 } action: { _, new in
                     live.geo = new
                     let next = RowEnds(left: new.canLeft, right: new.canRight)
                     if next != ends { ends = next }
                 }
+                // one mask, kept at no fade too: adding or dropping a mask would rebuild the row.
                 .mask {
-                    Group { if edgeFade > 0 { edgeMask } else { Rectangle() } }
-                        .mask(TrailingFade(fade: trailingFade, gap: trailingGap))
+                    Group { if edgeFade > 0 { edgeMask } else { TrailingFade(fade: trailingFade, gap: trailingGap) } }
                         .ignoresSafeArea(.container, edges: .leading)
                 }
                 .overlay(alignment: .topLeading) { if ends.left && ((shelfHover ?? hovering) || HoverDebug.forced("ShelfArrows")) { arrow(-1).padding(.leading, arrowLeading ?? leading - T.scrollArrowW / 2 - T.px(9)).padding(.top, arrowInset) } }
                 .overlay(alignment: .topTrailing) { if ends.right && ((shelfHover ?? hovering) || HoverDebug.forced("ShelfArrows")) { arrow(1).padding(.trailing, T.px(10) + trailingGap).padding(.top, arrowInset) } }
-                .onHover { hovering = $0 }
+                .onHover { on in
+                    if on { InAppBackdrops.soon() }
+                    hovering = on
+                }
                 #if DEBUG
                 // With `-naviaForceHover ShelfArrows` rows start scrolled, so the left arrow shows.
                 .task { if HoverDebug.forced("ShelfArrows") { try? await Task.sleep(for: .milliseconds(600)); position.scrollTo(x: T.px(400)) } }
@@ -567,7 +775,7 @@ struct ScrollArrowButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: direction < 0 ? "chevron.compact.left" : "chevron.compact.right")
-                .font(.system(size: T.scrollArrowGlyph, weight: .light))
+                .font(.system(size: T.scrollArrowGlyph, weight: T.scrollArrowWeight))
                 .frame(width: T.scrollArrowW, height: T.scrollArrowH).contentShape(Capsule())
         }
         .buttonStyle(HoverFillStyle(key: key, shrinks: false))
@@ -636,7 +844,7 @@ struct EmptyStateView: View {
             if let symbol {
                 Image(systemName: symbol).font(.system(size: T.px(compact ? 26 : 34))).foregroundStyle(ink.t3.color).padding(.bottom, T.px(4))
             }
-            Text(title).font(.navia(T.textLG, .semibold)).foregroundStyle(T.t1.color).multilineTextAlignment(.center)
+            Text(title).font(.navia(T.textLG, T.headingWeight)).foregroundStyle(T.t1.color).multilineTextAlignment(.center)
             if let hint {
                 Text(hint).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).multilineTextAlignment(.center).lineSpacing(T.px(2)).frame(maxWidth: T.px(380))
             }

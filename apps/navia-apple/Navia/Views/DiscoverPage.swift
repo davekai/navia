@@ -1,9 +1,11 @@
+import NaviaCoreFFI
 import SwiftUI
 
 struct DiscoverPage: View {
     let shell: ShellModel
     let tab: DiscoverTab
     @Environment(\.pageContext[atMost: 760]) private var one
+    @PageState("stationQuery") private var stationQuery = ""
 
     var body: some View {
         PageFrame(shell: shell, refresh: tab == .forYou ? nil : .rows) {
@@ -60,7 +62,7 @@ struct DiscoverPage: View {
         let library = shell.library
         let releases = library.newReleases()
         let upcoming = library.upcomingHome()
-        let recent = library.recentAlbums(limit: 22)
+        let recent = library.recentAlbums(limit: Int(shelfCount.discoverRecentAlbums))
         let features = NewFeature.pick(releases: releases, upcoming: upcoming, recent: recent)
         if features.isEmpty {
             LibraryEmptyState(library: library, symbol: "music.note.list", title: L("Nothing here yet"))
@@ -96,14 +98,12 @@ struct DiscoverPage: View {
     private func feature(_ item: NewFeature) -> some View {
         Button { shell.go(item.route) } label: {
             VStack(alignment: .leading, spacing: 0) {
-                Text(item.label).textCase(.uppercase).font(.navia(T.textSM, .semibold)).tracking(0.03 * T.textSM).foregroundStyle(T.t2.color)
-                Text(item.title).font(.navia(T.textFeature, .medium)).lineLimit(1).fullTextHelp(item.title).padding(.top, T.px(4))
-                Text(item.artist).font(.navia(T.textFeature, .semibold)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(item.artist).padding(.bottom, T.px(14))
+                Text(item.label).textCase(.uppercase).font(.navia(T.textSM, T.labelWeight)).tracking(0.03 * T.textSM).foregroundStyle(T.t2.color)
+                Text(item.title).font(.navia(T.textFeature, T.emphasisWeight)).lineLimit(1).fullTextHelp(item.title).padding(.top, T.px(4))
+                Text(item.artist).font(.navia(T.textFeature, T.strongWeight)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(item.artist).padding(.bottom, T.px(14))
                 ZStack {
-                    (item.tintHex.flatMap(RGBA.init(hex:)) ?? T.tintFallback).color
-                    ArtworkView(url: item.artworkURL, blurred: true)
-                        .scaleEffect(1.4)
-                        .blur(radius: T.heroGlowBlur)
+                    ((item.album.flatMap { shell.library.liveTint($0.id) } ?? item.tintHex).flatMap(RGBA.init(hex:)) ?? T.tintFallback).color
+                    BlurredArtwork(url: item.artworkURL, radius: T.heroGlowBlur, oversize: T.glowOversize)
                         .saturation(T.heroGlowSaturation)
                         .opacity(T.heroGlowOpacity)
                     ArtworkView(url: item.artworkURL, size: .square(T.px(284) * 0.8))
@@ -117,20 +117,19 @@ struct DiscoverPage: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .rightClickMenu { item.album.map { AlbumMenu.entries($0, shell: shell) } ?? item.upcoming.map { UpcomingMenu.entries($0, shell: shell) } ?? [] }
+        .hoverMenu { item.album.map { AlbumMenu.entries($0, shell: shell) } ?? item.upcoming.map { UpcomingMenu.entries($0, shell: shell) } ?? [] }
     }
 
     @ViewBuilder private var radio: some View {
         let stations = shell.library.stations
-        if !stations.isEmpty {
-            VStack(alignment: .leading, spacing: T.px(14)) {
-                SectionTitle(title: L("Stations")).padding(.leading, T.gutter)
-                HStack(spacing: T.cardGap) { ForEach(stations) { station in StationCard(shell: shell, station: station) } ; Spacer(minLength: 0) }
-                    .padding(.horizontal, T.gutter)
-            }
-        }
         if stations.isEmpty {
             LibraryEmptyState(library: shell.library, symbol: "dot.radiowaves.left.and.right", title: L("No radio stations"))
+        } else {
+            let player = shell.player
+            if let onAir = player.station ?? stations.first(where: { $0.url == player.lastStationURL }) {
+                OnAirCard(shell: shell, station: onAir)
+            }
+            StationList(shell: shell, stations: stations, query: $stationQuery)
         }
     }
 }
@@ -165,45 +164,6 @@ private struct YourTopSection: View {
                 }
             }
         }
-    }
-}
-
-private struct StationCard: View {
-    let shell: ShellModel
-    let station: RadioStation
-    @State private var hovering = false
-
-    var body: some View {
-        let on = shell.player.station == station
-        let playing = on && shell.player.isPlaying
-        Button {
-            if on { shell.player.togglePlayPause() } else { shell.player.playStation(station) }
-        } label: {
-            ZStack(alignment: .bottomLeading) {
-                LinearGradient(colors: [shell.theme.accent.color, shell.theme.accent.mixed(with: RGBA(0, 0, 0), amount: 0.4).color], startPoint: .topLeading, endPoint: .bottomTrailing)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(station.name).font(.navia(T.textFeature, .semibold)).lineLimit(1).fullTextHelp(station.name)
-                    Text(on ? (playing ? L("Playing now") : L("Paused")) : L("Internet radio")).font(.navia(T.textMD)).foregroundStyle(T.t2.color)
-                }
-                .padding(T.px(16))
-                if hovering || on {
-                    Image(systemName: playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: T.px(15)))
-                        .contentTransition(Motion.isReduced ? .identity : .symbolEffect(.replace))
-                        .frame(width: T.px(34), height: T.px(34))
-                        .background(Circle().fill(T.hover.color))
-                        .padding(T.px(14))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                }
-            }
-            .frame(width: T.px(300), height: T.px(150))
-            .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .rightClickMenu { StationMenu.entries(station, shell: shell) }
-        .accessibilityLabel(playing ? L("Pause {title}", ["title": station.name]) : L("Play {title}", ["title": station.name]))
     }
 }
 

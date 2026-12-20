@@ -60,7 +60,9 @@ import Observation
     /// Checks, and on success signs in through `shell`, which closes this form or moves on to the Deezer step.
     func connect(shell: ShellModel) async {
         guard canSubmit, let address = await check(test: false) else { return }
-        shell.signIn(address: address, user: user.trimmingCharacters(in: .whitespaces), password: password)
+        outcome = .checking(test: false)
+        await shell.signIn(address: address, user: user.trimmingCharacters(in: .whitespaces), password: password)
+        outcome = .connected
     }
 
     /// The normalized address when the server accepted the login, or nil. Sets `outcome` either way.

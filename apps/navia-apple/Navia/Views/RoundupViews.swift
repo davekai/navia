@@ -41,7 +41,7 @@ struct RoundupBanner: View {
             }
             VStack(alignment: .leading, spacing: T.roundupBannerGap) {
                 RoundupDisplay(text: roundup.title, size: T.roundupBannerTitle, width: min(T.roundupBannerTitleW, max(1, width - 2 * T.roundupBannerPadX)), align: .leading)
-                Text(L("Your year in music is ready.")).font(.navia(T.textLG, .medium)).foregroundStyle(T.t1.color).lineLimit(2)
+                Text(L("Your year in music is ready.")).font(.navia(T.textLG, T.emphasisWeight)).foregroundStyle(T.t1.color).lineLimit(2)
                 ActionButton(title: L("Play Your Story"), symbol: "play.fill", kind: .primary(fill: T.tOnArt, ink: T.roundupFaceInk)) {
                     shell.openRoundup(year: roundup.year)
                 }
@@ -96,15 +96,15 @@ struct RoundupYearCard: View {
                 ZStack(alignment: .bottomLeading) {
                     StillField(colors: flowColors(hue: T.roundupHues[(year % T.roundupHues.count + T.roundupHues.count) % T.roundupHues.count]))
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(L("Roundup")).font(.navia(T.textMD, .semibold)).opacity(0.85)
-                        FitText(text: String(year), size: T.roundupYearTile, weight: .heavy, tracking: T.roundupHugeTracking, width: width - 2 * T.mixTilePad * width)
+                        Text(L("Roundup")).font(.navia(T.textMD, T.labelWeight)).opacity(0.85)
+                        FitText(text: String(year), size: T.roundupYearTile, weight: T.displayWeight, tracking: T.roundupHugeTracking, width: width - 2 * T.mixTilePad * width)
                     }
                     .foregroundStyle(.white)
                     .padding(width * T.mixTilePad)
                 }
                 .frame(width: width, height: width)
                 .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
-                Text(L("Your {year} Roundup", ["year": String(year)])).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(1).padding(.top, T.cardTextGap)
+                Text(L("Your {year} Roundup", ["year": String(year)])).font(.navia(T.cardText)).foregroundStyle(T.t2.color).lineLimit(1).padding(.top, T.cardTextGap)
             }
             .frame(width: width, alignment: .leading)
             .contentShape(Rectangle())
@@ -207,7 +207,7 @@ struct RoundupStoryLayer: View {
     private var header: some View {
         VStack(spacing: T.roundupHeadGap) {
             ZStack {
-                Text(story.card.title(year: story.roundup.year)).font(.navia(T.textMD, .semibold)).foregroundStyle(.white.opacity(0.9))
+                Text(story.card.title(year: story.roundup.year)).font(.navia(T.textMD, T.headingWeight)).foregroundStyle(.white.opacity(0.9))
                     .lineLimit(1).padding(.horizontal, T.roundupTitleRoom)
                 HStack { Spacer(minLength: 0); pill }
             }
@@ -244,7 +244,7 @@ struct RoundupStoryLayer: View {
 
     @ViewBuilder private var footer: some View {
         if story.card != .summary {
-            Text(L("Share")).font(.navia(T.textLG, .semibold)).foregroundStyle(.black)
+            Text(L("Share")).font(.navia(T.textLG, T.primaryButtonWeight)).foregroundStyle(.black)
                 .padding(.horizontal, T.roundupButtonPad)
                 .frame(height: T.roundupButtonH)
                 .background(Capsule().fill(.white))
@@ -367,7 +367,7 @@ enum RoundupCheck {
             if let field { Image(decorative: field, scale: T.roundupSlideExportScale).resizable() } else { T.roundupFieldBase.color }
             RoundupSlideView(card: card, story: story, s: end, reduced: true)
             VStack {
-                Text(story.title).font(.navia(T.textLG, .semibold)).foregroundStyle(.white.opacity(0.9))
+                Text(story.title).font(.navia(T.textLG, T.headingWeight)).foregroundStyle(.white.opacity(0.9))
                 Spacer()
                 NaviaLockup(mark: T.roundupExportMark, color: story.inks(card, end).display)
             }

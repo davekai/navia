@@ -2,18 +2,31 @@ import Foundation
 import NaviaCoreFFI
 import Observation
 
+@MainActor protocol HiddenRelease: AnyObject { func releaseHidden() }
+
+/// every live row cache, so a hidden release reaches them all.
+@MainActor enum RowCaches {
+    static let live = NSHashTable<AnyObject>.weakObjects()
+    static func releaseHidden() { live.allObjects.compactMap { $0 as? HiddenRelease }.forEach { $0.releaseHidden() } }
+}
+
 /// rows loaded on demand off the main thread, so memory doesn't grow with the library.
-@MainActor final class RowCache<Row: Sendable> {
+@MainActor final class RowCache<Row: Sendable>: HiddenRelease {
     private var rows: [UInt32: (row: Row, used: UInt64)] = [:]
     private var inFlight = Set<UInt32>()
     private var wanted: [UInt32] = []
     private var loading = false
     private var tick: UInt64 = 0
-    private let limit = 4096
+    private let limit = 512
+    /// rows kept through a hidden release: the ones last read, about a screen's worth, so coming back draws at once.
+    private let keptHidden = 96
     private let fetch: @Sendable ([UInt32]) -> [(UInt32, Row)]
     var onLoaded: (([UInt32]) -> Void)?
 
-    init(fetch: @escaping @Sendable ([UInt32]) -> [(UInt32, Row)]) { self.fetch = fetch }
+    init(fetch: @escaping @Sendable ([UInt32]) -> [(UInt32, Row)]) {
+        self.fetch = fetch
+        RowCaches.live.add(self)
+    }
 
     func row(_ id: UInt32) -> Row? {
         guard let entry = rows[id] else { return nil }
@@ -61,9 +74,16 @@ import Observation
 
     private func trim() {
         guard rows.count > limit else { return }
-        let keepAfter = rows.values.map(\.used).sorted()[rows.count - limit * 3 / 4]
+        trim(to: limit * 3 / 4)
+    }
+
+    private func trim(to kept: Int) {
+        guard rows.count > kept else { return }
+        let keepAfter = kept > 0 ? rows.values.map(\.used).sorted()[rows.count - kept] : .max
         rows = rows.filter { $0.value.used >= keepAfter }
     }
+
+    func releaseHidden() { trim(to: keptHidden) }
 
     func invalidate() {
         rows.removeAll()
@@ -110,7 +130,6 @@ import Observation
     func canSort(_ sort: SongSort) -> Bool { sort != .genre }
     var filter: SongFilter = .all { didSet { if filter != oldValue { rebuild() } } }
     @ObservationIgnored var filterSettings: [SongFilterSetting] = [] { didSet { rebuild() } }
-    var isNarrowed: Bool { !query.isEmpty || filter != .all || !filterSettings.isEmpty }
 
     /// The current list's row ids, for handing a window of them to the player.
     var rowids: [UInt32] { order }
@@ -143,7 +162,7 @@ import Observation
         if filter == .favorites, !settings.contains(where: { $0.id == .favorite }) { settings.append(SongFilterSetting(id: .favorite, value: .on)) }
         if filter == .downloaded, !settings.contains(where: { $0.id == .downloaded }) { settings.append(SongFilterSetting(id: .downloaded, value: .on)) }
         let (core, sort, query, narrowed) = (core, sort, query, !query.isEmpty || !settings.isEmpty)
-        let reversed = descending != [.time, .dateAdded, .added, .playCount, .plays, .year, .order, .liked].contains(sort)
+        let reversed = descending != songOrderDescending(order: Self.orderBy(sort))
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let core else { return }
             var order = core.songOrderWithFilters(order: Self.orderBy(sort), query: query, filters: settings)
@@ -215,13 +234,18 @@ import Observation
     @ObservationIgnored private let versions = RowVersions()
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private weak var listSongs: LocalSongsModel?
+    /// the artist's albums by release type, asked once for the page.
+    @ObservationIgnored private var discography: DiscographyRow?
+    @ObservationIgnored private var appearances: Set<UInt32> = []
 
     private(set) var count = 0
     private(set) var totalSongs = 0
     private(set) var revision = 0
     private(set) var isLoading = true
+    private(set) var parts: [DiscographySection] = []
 
     var query = "" { didSet { if query != oldValue { rebuild() } } }
+    var part: DiscographySection? { didSet { if part != oldValue { rebuild() } } }
     var sort: AlbumSort { didSet { if sort != oldValue { if descending != sort.startsDescending { descending = sort.startsDescending } else { rebuild() } } } }
     var descending = AlbumSort.plays.startsDescending { didSet { if descending != oldValue { rebuild() } } }
     var filterSettings: [SongFilterSetting] = [] { didSet { rebuild() } }
@@ -239,17 +263,23 @@ import Observation
             guard let self else { return }
             self.versions.bump(ids.compactMap { self.position[$0] })
         }
+        library.collection.listen { [weak self] in
+            guard let self, self.filterSettings.contains(where: { $0.id == .favorite || $0.id == .downloaded }) else { return }
+            self.rebuild()
+        }
         isLoading = core != nil
         rebuild()
     }
 
     func reload() {
         cache.invalidate()
+        discography = nil
         rebuild()
     }
 
     func reset() {
         // only what differs: a set alone tells observers, and this runs while the page is built.
+        if part != nil { part = nil }
         if !query.isEmpty { query = "" }
         if !filterSettings.isEmpty { filterSettings = [] }
         if sort != .plays { sort = .plays }
@@ -259,15 +289,23 @@ import Observation
     private func rebuild() {
         generation &+= 1
         let generation = generation
-        let (core, sort, query, filters, scope) = (core, sort, query, filterSettings, scope)
+        let (core, sort, query, filters, scope, part, known) = (core, sort, query, filterSettings, scope, part, discography)
         let reversed = descending != sort.startsDescending
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let core else { return }
             var rowids: [UInt32]
             var totalSongs: Int
+            var discography = known
             if case .artist(let id, let section) = scope {
-                let wanted = Set((try? await core.artistDiscography(artistId: id))?.sections.first { DiscographySection($0.section) == section }?.rowids ?? [])
+                if discography == nil { discography = try? await core.artistDiscography(artistId: id) }
+                let shown = section ?? part
+                let wanted = Set((discography?.sections ?? []).filter { shown == nil || DiscographySection($0.section) == shown }.flatMap(\.rowids))
                 rowids = core.albumOrder(order: Self.orderBy(sort), query: query, filters: filters, artistId: nil).rowids.filter { wanted.contains($0) }
+                // the release day orders an artist's albums within a year too.
+                if sort == .year {
+                    let listed = Set(rowids)
+                    rowids = (discography?.newest ?? []).filter { listed.contains($0) }
+                }
                 if reversed { rowids.reverse() }
                 totalSongs = core.albumsByRowid(rowids: rowids).reduce(0) { $0 + Int($1.songCount ?? 0) }
             } else {
@@ -276,8 +314,14 @@ import Observation
                 totalSongs = Int(list.totalSongs)
             }
             let position = Dictionary(rowids.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+            let found = discography
             await MainActor.run {
                 guard let self, generation == self.generation else { return }
+                self.discography = found
+                let sections = found?.sections ?? []
+                self.appearances = Set(sections.filter { $0.section == .appearsOn }.flatMap(\.rowids))
+                let parts = sections.map { DiscographySection($0.section) }
+                if self.parts != parts { self.parts = parts }
                 self.order = rowids
                 self.position = position
                 self.count = rowids.count
@@ -317,6 +361,11 @@ import Observation
         case .name: .name
         case .year: .year
         }
+    }
+
+    func isAppearance(at index: Int) -> Bool {
+        _ = revision
+        return order.indices.contains(index) && appearances.contains(order[index])
     }
 
     func album(at index: Int) -> AlbumRow? {
@@ -373,6 +422,7 @@ import Observation
     func counts(of id: String) -> ArtistCountsRow? { countsByID[id] }
 }
 
+/// the Playlists page list, for the core and for sample data.
 @Observable final class CorePlaylistsModel: PlaylistsViewModel {
     private var all: [PlaylistRow] = []
     private var visible: [PlaylistRow] = []
@@ -391,12 +441,12 @@ import Observation
     var isEmpty: Bool { all.isEmpty }
 
     private func rebuild() {
-        let n = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = SearchNeedle(query)
         hasOthers = all.contains { $0.section != .mine }
-        var found = all.filter { scope.includes($0, downloaded: downloadedIDs) && (kind == .all || $0.isSmart == (kind == .smart)) && (n.isEmpty || $0.name.lowercased().contains(n)) }
+        var found = all.filter { scope.includes($0, downloaded: downloadedIDs) && (kind == .all || $0.isSmart == (kind == .smart)) && needle.matches($0.name) }
         switch sort {
         case .library: break
-        case .name: found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .name: found = foldedOrder(found, by: \.name)
         case .songs: found.sort { $0.songCount > $1.songCount }
         }
         if sort.hasDirection, descending != sort.startsDescending { found.reverse() }

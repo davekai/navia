@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 struct RootView: View {
@@ -32,9 +33,13 @@ struct RootView: View {
             .id("\(shell.interfaceSize)-\(shell.sessionEpoch)-\(shell.language)")
             .onChange(of: geo.size) { _, _ in shell.popups.close() }
             .onChange(of: covered, initial: true) { _, on in PointerGate.covered = on }
-            .onChange(of: shell.library.state == .ready && shell.connect == nil, initial: true) { _, _ in shell.considerSpotifyAsk() }
             .onChange(of: shell.library.favoritesOn, initial: true) { _, on in if !on { shell.favoritesTurnedOff() } }
             .onChange(of: geo.size.width >= T.sidebarMinWindow, initial: true) { _, fits in shell.sidebarFits = fits }
+            .onChange(of: shell.sessionEpoch, initial: true) { shell.tellImported() }
+            .onChange(of: shell.spotifyAskDue && !covered, initial: true) { _, now in if now { shell.openSpotifyAsk() } }
+            .onChange(of: shell.library.spotify?.isOn == true, initial: true) { _, on in if on { shell.noteSpotifyAsked() } }
+            // new system materials appear with a page, a panel or a sheet.
+            .onChange(of: BackdropChange(shell: shell, covered: covered), initial: true) { InAppBackdrops.soon() }
         }
         .ignoresSafeArea()
         .environment(\.marqueeMoves, shell.windowShown && !shell.liveResizing)
@@ -61,7 +66,7 @@ struct RootView: View {
             let dockUnder = dockIn ? (dockWidth + T.panelGap) * shown.dock : 0
             let settledUnder = docked ? settledDockWidth + T.panelGap : 0
             let _ = widths.set(page: width - dockUnder, layout: width - settledUnder)
-            let context = PageContext(dockUnder: dockUnder, dockShown: dockIn ? shown.dock : 0, hasBar: hasPlayer && mode == .bar,
+            let context = PageContext(dockUnder: dockUnder, dockShown: dockIn ? shown.dock : 0, dockTarget: docked ? 1 : 0, hasBar: hasPlayer && mode == .bar,
                                       controlsLead: lead, widths: widths, cssStep: PageContext.step(css: (width - dockUnder) / T.scale),
                                       windowHeight: window.height, pageSince: shell.pageEntry.since)
 
@@ -100,11 +105,13 @@ struct RootView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .padding(.leading, T.panelGap * 2)
                         .padding(.trailing, dockUnder + T.panelGap * 2)
-                        .padding(.bottom, (hasPlayer && mode == .bar ? T.barH + T.panelGap * 2 : T.panelGap) + T.toastGap)
+                        .padding(.bottom, (hasPlayer && mode == .bar ? T.barH + T.barInset + T.panelGap : T.panelGap) + T.toastGap)
                 }
             }
         }
         .animation(shell.windowShown ? T.ease(T.panelSlide) : nil, value: target)
+        .environment(\.pageCovered, shell.expanded || shell.roundupStory != nil)
+        .overlay { if !isSnapshot { HoverMenuCatcher() } }
         .onChange(of: canDock, initial: true) { _, fits in shell.dockFits = fits }
     }
 
@@ -133,7 +140,7 @@ struct RootView: View {
                 ActionButton(title: action.label, small: true) { shell.runToastAction() }
             }
         }
-        .font(.navia(T.textMD, .medium))
+        .font(.navia(T.textMD, T.emphasisWeight))
         .padding(.leading, T.toastPad)
         .padding(.trailing, shell.toastAction == nil ? T.toastPad : (T.toastH - T.buttonSmallH) / 2)
         .frame(height: T.toastH)
@@ -167,7 +174,7 @@ struct RootView: View {
             GetInfoLayer(target: info, shell: shell)
         }
         switch shell.about {
-        case let .artist(id): ArtistAboutLayer(id: id, shell: shell)
+        case let .artist(id): ArtistAboutLayer(id: id, shell: shell).id(id)
         case let .text(about): AboutTextLayer(about: about, shell: shell)
         case nil: EmptyView()
         }
@@ -180,13 +187,16 @@ struct RootView: View {
         if shell.notRecommendedOpen, let list = shell.library.notRecommended {
             NotRecommendedLayer(list: list, shell: shell)
         }
+        if shell.shortcutsOpen {
+            ShortcutsLayer(shell: shell)
+        }
         if let user = shell.listenAlongAsk {
             ListenAlongLayer(user: user, shell: shell)
         }
         if let id = shell.listenAlongFriendAsk {
             ListenAlongFriendLayer(id: id, shell: shell)
         }
-        if shell.spotifyAskOpen, let spotify = (shell.library as? CoreLibraryModel)?.spotify {
+        if shell.spotifyAskOpen, shell.connect == nil, let spotify = shell.library.spotify {
             SpotifyAskLayer(spotify: spotify, shell: shell)
         }
         if let request = shell.confirmation {
@@ -221,13 +231,32 @@ struct RootView: View {
 
 }
 
+private struct BackdropChange: Equatable {
+    let page: String
+    let mode: PlayerMode
+    let shown: Bool
+    let sheet: Bool
+    let covered: Bool
+    let toast: Bool
+
+    @MainActor init(shell: ShellModel, covered: Bool) {
+        page = shell.route.pageKey
+        mode = shell.playerMode
+        shown = shell.windowShown
+        sheet = shell.sheetShown
+        self.covered = covered
+        toast = shell.toast != nil
+    }
+}
+
 private struct PageTopBar: View {
     let shell: ShellModel
+    let bar: PageBar?
 
     var body: some View {
         ZStack(alignment: .top) {
             TopBand().frame(height: T.topbarH)
-            if let bar = shell.pageBar { TopBar(shell: shell, bar: bar) }
+            if let bar { TopBar(shell: shell, bar: bar) }
         }
     }
 }
@@ -283,10 +312,19 @@ final class WindowBlurView: NSVisualEffectView {
         watch()
     }
 
+    private var events: Any?
+
     private func watch() {
         if let observer { CFRunLoopObserverInvalidate(observer) }
         observer = nil
+        if let events { NSEvent.removeMonitor(events) }
+        events = nil
         guard window != nil, live, InAppBackdrops.available else { return }
+        // a click or a key can open a popup or a sheet with its own material.
+        events = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
+            MainActor.assumeIsolated { InAppBackdrops.soon() }
+            return event
+        }
         // before Core Animation's commit (order 2,000,000), after the turn's view updates.
         let o = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 1_999_000) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.keepInApp() }
@@ -296,14 +334,19 @@ final class WindowBlurView: NSVisualEffectView {
         keepInApp()
     }
 
-    isolated deinit { if let observer { CFRunLoopObserverInvalidate(observer) } }
+    isolated deinit {
+        if let observer { CFRunLoopObserverInvalidate(observer) }
+        if let events { NSEvent.removeMonitor(events) }
+    }
 
     private var lastSweep: CFTimeInterval = 0
     private var sweepQueued = false
 
-    /// Sweeps at most every 0.1 s, with one catch-up sweep queued so a still window is covered too. A full walk costs
-    /// up to about 2 ms in Debug, too much for every scroll frame.
+    /// sweeps at most every 0.1 s, and only for a moment after something that brings new materials
+    /// (`InAppBackdrops.soon`), with one catch-up sweep queued so a still window is covered too. a full walk costs up to
+    /// about 2 ms in Debug, too much for every scroll frame.
     private func keepInApp() {
+        guard InAppBackdrops.wanted else { return }
         let now = CACurrentMediaTime()
         let wait = lastSweep + 0.1 - now
         if wait > 0 {
@@ -352,6 +395,55 @@ enum InAppBackdrops {
     #endif
 
     static func isBackdrop(_ layer: CALayer) -> Bool { backdropClass.map { layer.isKind(of: $0) } ?? false }
+
+    @MainActor private static var sweepsUntil: CFTimeInterval = 0
+    @MainActor static var wanted: Bool { CACurrentMediaTime() < sweepsUntil }
+
+    /// the window's backdrops are swept for `T.backdropSweepFor` from now.
+    @MainActor static func soon() { sweepsUntil = CACurrentMediaTime() + T.backdropSweepFor }
+
+    @MainActor private static var paused: [CALayer] = []
+
+    /// while the window is put away the backdrops the app draws itself are hidden, so Core Animation can let their buffers
+    /// go. the window server's own blur behind the window stays, for the Dock's restore animation.
+    @MainActor static func pause(_ on: Bool, in window: NSWindow?) {
+        guard on else {
+            paused.forEach { $0.isHidden = false }
+            paused = []
+            return
+        }
+        guard paused.isEmpty, let root = window?.contentView?.superview?.layer else { return }
+        var stack: [CALayer] = [root]
+        while let layer = stack.popLast() {
+            if isBackdrop(layer), !layer.isHidden, (layer.value(forKey: key) as? Bool) == false {
+                layer.isHidden = true
+                paused.append(layer)
+            }
+            if let subs = layer.sublayers { stack.append(contentsOf: subs) }
+        }
+    }
+
+    /// a backdrop drawn by the app that shares one capture with the others named `group`. a `captureOnly` one takes
+    /// the capture where it sits in the layer order and draws nothing, the others draw that capture. a plain layer
+    /// where the class is missing.
+    @MainActor static func layer(group: String, captureOnly: Bool, scale: Double) -> CALayer {
+        guard available, let type = backdropClass as? CALayer.Type else { return CALayer() }
+        let layer = type.init()
+        layer.setValue(false, forKey: key)
+        layer.setValue(group, forKey: "groupName")
+        layer.setValue(captureOnly, forKey: "captureOnly")
+        layer.setValue(scale, forKey: "scale")
+        return layer
+    }
+
+    /// Core Animation's gaussian blur filter, its radius at `inputRadius`. nil where the class is missing.
+    static func blurFilter() -> NSObject? {
+        guard let type = NSClassFromString("CAFilter") as? NSObject.Type,
+              let filter = type.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else { return nil }
+        filter.setValue(false, forKey: "inputNormalizeEdges")
+        filter.setValue(false, forKey: "inputDither")
+        return filter
+    }
 
     /// true if the window server had it.
     @discardableResult @MainActor static func keepInApp(_ layer: CALayer) -> Bool {
@@ -405,9 +497,8 @@ struct PageGlow: View {
         ZStack(alignment: .top) {
             if let peak {
                 let legibility = tone?.legibility ?? .neutral
-                ArtworkView(url: url, kind: .artist, focusY: 0.3, blurred: true)
+                BlurredArtwork(url: url, radius: T.pageGlowBlur, focusY: 0.3, opaque: true)
                     .frame(height: windowHeight * 0.82 * T.scale)
-                    .blur(radius: T.pageGlowBlur, opaque: true)
                     .saturation(T.pageGlowSaturation)
                     .colorMultiply(Color(white: legibility.glowBrightness(peak: peak, over: tone?.lift ?? T.bg)))
                     .opacity(T.pageGlowOpacity)
@@ -419,15 +510,29 @@ struct PageGlow: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .allowsHitTesting(false)
         .task(id: url) {
-            var delay: Double = 2
-            while !Task.isCancelled {
-                if let found = await PlaylistTints.shared.readGlowPeak(url) {
-                    if read?.url != url || read?.peak != found { read = (url, found) }
-                    return
-                }
-                try? await Task.sleep(for: .seconds(delay))
-                delay = min(60, delay * 2)
-            }
+            if let found = await ArtRetry.until({ await PlaylistTints.shared.readGlowPeak(url) }), read?.url != url || read?.peak != found { read = (url, found) }
+        }
+    }
+}
+
+/// looks up the playing song's album and the next one's while their videos may play, so a player knows on its first frame
+/// whether there's one. a view of its own, so a changed queue draws nothing else again.
+private struct SongAlbums: View {
+    let shell: ShellModel
+
+    private struct Pair: Equatable {
+        let playing: String?
+        let next: String?
+    }
+
+    var body: some View {
+        let player = shell.player
+        let wanted = shell.albumArt && AppleArt.motionAllowed && player.station == nil
+        let playing = wanted ? player.current?.albumID : nil
+        let next = playing == nil ? nil : player.upcoming(at: 0)?.song.albumID
+        let pair = Pair(playing: playing, next: next == playing ? nil : next)
+        Color.clear.task(id: pair) {
+            if pair.playing != nil { AppleArt.shared.ready(playing: pair.playing, next: pair.next) }
         }
     }
 }
@@ -437,16 +542,30 @@ struct PageGlow: View {
 struct PageHost: View {
     let shell: ShellModel
 
+    @Environment(\.motionLive) private var live
+
     var body: some View {
+        let instance = "\(shell.pageMemory.serial)-\(shell.route.pageKey)"
+        let entry = shell.pageEntry
         ColumnPin {
+            // a switch from the sidebar draws the new page at once under the old one, which fades out over it.
             PageMemoryScope(memory: shell.pageMemory) { page }
-                .modifier(PageEntrance(entry: shell.pageEntry.count > 0 ? shell.pageEntry.direction : nil))
-                .id("\(shell.pageMemory.serial)-\(shell.route.pageKey)")
-            PageTopBar(shell: shell)
+                .modifier(PageEntrance(entry: entry.count > 0 && !entry.switched ? entry.direction : nil))
+                .environment(\.pageInstance, instance)
+                .zIndex(-Double(entry.count))
+                .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                .id(instance)
         }
-        .onPreferenceChange(PageBarKey.self) { next in
-            MainActor.assumeIsolated { if let next, next != shell.pageBar { shell.pageBar = next } }
+        .animation(entry.switched && live ? T.ease(T.pageSwap) : nil, value: instance)
+        // the bar comes from the page's own preference in the same pass, with no state written back and read again.
+        .overlayPreferenceValue(PageBarKey.self, alignment: .top) { bars in
+            PageTopBar(shell: shell, bar: bars.first { $0.page == instance } ?? bars.first)
         }
+        // the playing song's artists are likely next, so their pages are kept ready.
+        .task(id: shell.player.current?.id) {
+            for id in shell.player.featuredArtists.compactMap(\.artistID) { shell.prefetch(artist: id) }
+        }
+        .background { SongAlbums(shell: shell) }
     }
 
     @ViewBuilder private var page: some View {

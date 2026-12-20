@@ -43,13 +43,15 @@ struct PageInk: Equatable, Sendable {
 struct PageLegibility: Equatable, Sendable {
     let inks: [RGBA]
     let glass: RGBA?
+    /// the contrast the inks keep over glass.
+    var pill = T.pageToneContrast
 
     static let neutral = PageLegibility(inks: [T.t3], glass: nil)
 
     func holds(over backdrop: RGBA) -> Bool {
         let tinted = glass.map { $0.opacity(1).mixed(with: backdrop, amount: $0.a) } ?? backdrop
-        let pill = RGBA(1, 1, 1).mixed(with: tinted, amount: T.pageGlassLight)
-        return [backdrop, pill].allSatisfy { bg in inks.allSatisfy { $0.contrast(against: bg) >= T.pageToneContrast } }
+        let over = RGBA(1, 1, 1).mixed(with: tinted, amount: T.pageGlassLight)
+        return [(backdrop, T.pageToneContrast), (over, pill)].allSatisfy { bg, least in inks.allSatisfy { $0.contrast(against: bg) >= least } }
     }
 
     func glowBrightness(peak: RGBA, over page: RGBA) -> Double {
@@ -72,33 +74,46 @@ struct PageTone: Equatable, Sendable {
     let header: RGBA
     let legibility: PageLegibility
 
-    private init(hex: String) {
+    private init(hex: String, color: PageToneColor) {
         self.hex = hex
         let tint = Tint(hex: hex)
         let art = RGBA(hex: hex) ?? T.tintFallback
-        let (_, c, h) = OKLCH.from(art)
+        let base = OKLCH.from(art)
+        let (c, h) = (base.c, base.h)
         let cc = min(T.pageToneChromaMax, c * T.pageToneChromaGain)
-        let t3 = OKLCH.rgb(l: T.pageInkT3.l, c: min(T.pageInkT3.cap, cc * T.pageInkT3.share), h: h)
+        let own = color == .own
+        func ink(_ ink: (l: Double, share: Double, cap: Double), _ least: Double) -> RGBA {
+            OKLCH.rgb(l: max(ink.l, least), c: min(ink.cap, cc * ink.share), h: h)
+        }
         func lift(of page: RGBA) -> RGBA {
             let top = OKLCH.from(page)
-            return OKLCH.rgb(l: top.l + T.pageLiftL, c: top.c * T.pageLiftC, h: top.h)
+            return own ? page : OKLCH.rgb(l: top.l + T.pageLiftL, c: top.c * T.pageLiftC, h: top.h)
         }
         func glass(_ l: Double) -> RGBA { OKLCH.rgb(l: l + T.pageGlassL, c: cc, h: h).opacity(T.pageGlassTint) }
-        func reading(_ l: Double) -> PageLegibility { PageLegibility(inks: [t3, tint.fgDim, tint.fg], glass: glass(l)) }
-        var l = T.pageToneL
-        var page = OKLCH.rgb(l: l, c: cc, h: h)
-        while l > T.pageToneFloorL && !reading(l).holds(over: lift(of: page)) {
+        func reading(_ l: Double, _ least: Double) -> PageLegibility {
+            let t3 = ink(T.pageInkT3, least)
+            return own ? PageLegibility(inks: [t3], glass: glass(l), pill: T.pagePillContrast) : PageLegibility(inks: [t3, tint.fgDim, tint.fg], glass: glass(l))
+        }
+        var l = own ? base.l : T.pageToneL
+        var least = own ? T.pageInkT3.l : 0
+        var page = own ? art : OKLCH.rgb(l: l, c: cc, h: h)
+        while !reading(l, least).holds(over: lift(of: page)) {
+            if own, least < T.pageInkBrightest {
+                least += T.pageToneStep
+                continue
+            }
+            if l <= (own ? 0 : T.pageToneFloorL) { break }
             l -= T.pageToneStep
-            page = OKLCH.rgb(l: l, c: cc, h: h)
+            page = own ? OKLCH.fit(l: max(0, l), c: c, h: h) : OKLCH.rgb(l: l, c: cc, h: h)
         }
         self.page = page
         self.lift = lift(of: page)
-        legibility = reading(l)
-        ink = PageInk(t2: OKLCH.rgb(l: T.pageInkT2.l, c: min(T.pageInkT2.cap, cc * T.pageInkT2.share), h: h), t3: t3,
+        legibility = reading(l, least)
+        let t3 = ink(T.pageInkT3, least)
+        self.ink = PageInk(t2: ink(T.pageInkT2, least), t3: t3,
                       line: OKLCH.rgb(l: T.pageInkLine.l, c: cc * T.pageInkLine.share, h: h).opacity(T.pageInkLine.alpha),
                       row: OKLCH.rgb(l: T.pageInkRow.l, c: cc * T.pageInkRow.share, h: h).opacity(T.pageInkRow.alpha),
                       glass: glass(l))
-        let base = OKLCH.from(art)
         var hl = base.l
         var header = art
         while hl > 0 && !legibility.holds(over: header.mixed(with: self.lift, amount: T.pageTintTop)) {
@@ -110,13 +125,18 @@ struct PageTone: Equatable, Sendable {
 
     private static var known: [String: PageTone] = [:]
 
-    static func of(hex: String) -> PageTone {
-        if let hit = known[hex] { return hit }
-        let tone = PageTone(hex: hex)
-        known[hex] = tone
+    static func of(hex: String, color: PageToneColor = .hue) -> PageTone {
+        let key = color == .own ? hex + "/own" : hex
+        if let hit = known[key] { return hit }
+        let tone = PageTone(hex: hex, color: color)
+        known[key] = tone
         return tone
     }
 }
+
+/// how the page takes the art's color: `hue` is the art's hue at the page's own lightness, darkened until the inks
+/// read. `own` is the art's color itself, flat, its dim inks brightened until they read.
+enum PageToneColor: Sendable { case hue, own }
 
 enum OKLCH {
     private static func linear(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }

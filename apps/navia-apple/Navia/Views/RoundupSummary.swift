@@ -13,14 +13,7 @@ struct FitText: View {
     var compressed = false
     @Environment(\.multilineTextAlignment) private var alignment
 
-    private var nsWeight: NSFont.Weight {
-        switch weight {
-        case .heavy: .heavy
-        case .bold: .bold
-        case .semibold: .semibold
-        default: .regular
-        }
-    }
+    private var nsWeight: NSFont.Weight { weight.ns }
 
     var body: some View {
         let shown = text + "\u{200A}"
@@ -182,7 +175,7 @@ struct SummaryFace: View {
     }
 
     private func label(_ s: String) -> some View {
-        Text(s).font(.navia(T.roundupFaceLabel, .semibold)).opacity(light ? 0.6 : style == .color ? 0.85 : 0.72).lineLimit(1)
+        Text(s).font(.navia(T.roundupFaceLabel, T.labelWeight)).opacity(light ? 0.6 : style == .color ? 0.85 : 0.72).lineLimit(1)
     }
 
     private func list(_ title: String, _ names: [String]) -> some View {
@@ -190,8 +183,8 @@ struct SummaryFace: View {
             label(title).padding(.bottom, 4)
             ForEach(Array(names.enumerated()), id: \.offset) { i, name in
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(fmtInt(i + 1)).font(.navia(T.roundupFaceRow, .heavy).monospacedDigit()).foregroundStyle(rankInk).fixedSize()
-                    Text(name).font(.navia(T.roundupFaceRow, .bold)).lineLimit(1).truncationMode(.tail)
+                    Text(fmtInt(i + 1)).font(.navia(T.roundupFaceRow, T.displayWeight).monospacedDigit()).foregroundStyle(rankInk).fixedSize()
+                    Text(name).font(.navia(T.roundupFaceRow, T.titleWeight)).lineLimit(1).truncationMode(.tail)
                 }
             }
         }
@@ -201,7 +194,7 @@ struct SummaryFace: View {
     private func stat(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             label(title)
-            FitText(text: value, size: T.roundupFaceStat, weight: .heavy, tracking: 0, width: (size.width - T.roundupFaceEdge * 2 - 36) / 2)
+            FitText(text: value, size: T.roundupFaceStat, weight: T.displayWeight, tracking: 0, width: (size.width - T.roundupFaceEdge * 2 - 36) / 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -210,7 +203,7 @@ struct SummaryFace: View {
         HStack(spacing: 24) {
             NaviaLockup(mark: T.roundupFaceMark, color: light ? T.roundupFaceInk : RGBA(1, 1, 1))
             Spacer(minLength: 0)
-            Text(lines.title).font(.navia(T.roundupFaceFoot, .semibold)).foregroundStyle(ink.opacity(0.9)).lineLimit(1).truncationMode(.tail)
+            Text(lines.title).font(.navia(T.roundupFaceFoot, T.labelWeight)).foregroundStyle(ink.opacity(0.9)).lineLimit(1).truncationMode(.tail)
         }
     }
 
@@ -229,9 +222,9 @@ struct SummaryFace: View {
             VStack(alignment: .leading, spacing: -T.roundupPosterTitle * 0.2) {
                 ForEach(Array(set.enumerated()), id: \.offset) { i, line in
                     HStack(alignment: .lastTextBaseline, spacing: 14) {
-                        FitText(text: line, size: T.roundupPosterTitle, weight: .bold, tracking: 0, width: side, compressed: true)
+                        FitText(text: line, size: T.roundupPosterTitle, weight: T.titleWeight, tracking: 0, width: side, compressed: true)
                         if story.posterHead == .picture && i == set.count - 1 {
-                            Text(String(story.roundup.year)).font(.navia(T.roundupPosterSmall, .medium)).opacity(0.75).fixedSize()
+                            Text(String(story.roundup.year)).font(.navia(T.roundupPosterSmall, T.emphasisWeight)).opacity(0.75).fixedSize()
                         }
                     }
                 }
@@ -251,7 +244,7 @@ struct SummaryFace: View {
             HStack(spacing: 20) {
                 NaviaLockup(mark: T.roundupPosterMark, color: posterInk)
                 Spacer(minLength: 0)
-                if story.posterHead == .picture { Text(lines.title.uppercased()).font(tall(T.roundupPosterSmall, .semibold)).lineLimit(1).opacity(0.8) }
+                if story.posterHead == .picture { Text(lines.title.uppercased()).font(tall(T.roundupPosterSmall, T.labelWeight)).lineLimit(1).opacity(0.8) }
             }
         }
         .foregroundStyle(posterInk.color)
@@ -261,7 +254,7 @@ struct SummaryFace: View {
     }
 
     private static func posterLines(_ text: String, width: CGFloat) -> [String] {
-        let font = NSFont.systemFont(ofSize: T.roundupPosterTitle, weight: .bold, width: .compressed)
+        let font = NSFont.systemFont(ofSize: T.roundupPosterTitle, weight: T.titleWeight.ns, width: .compressed)
         let fits = { (t: String) in (t as NSString).size(withAttributes: [.font: font]).width <= width }
         var out: [String] = []
         var line = ""
@@ -275,9 +268,9 @@ struct SummaryFace: View {
 
     private func posterList(_ title: String, _ names: [String], _ tall: @escaping (CGFloat, Font.Weight) -> Font) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased()).font(tall(T.roundupPosterSmall, .semibold)).opacity(0.55).padding(.bottom, 4)
+            Text(title.uppercased()).font(tall(T.roundupPosterSmall, T.labelWeight)).opacity(0.55).padding(.bottom, 4)
             ForEach(Array(names.enumerated()), id: \.offset) { _, name in
-                Text(name.uppercased()).font(tall(T.roundupPosterRow, .semibold)).lineLimit(1).truncationMode(.tail)
+                Text(name.uppercased()).font(tall(T.roundupPosterRow, T.labelWeight)).lineLimit(1).truncationMode(.tail)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -285,8 +278,8 @@ struct SummaryFace: View {
 
     private func posterLine(_ title: String, _ value: String, _ tall: @escaping (CGFloat, Font.Weight) -> Font) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title.uppercased()).font(tall(T.roundupPosterSmall, .semibold)).opacity(0.55).fixedSize()
-            Text(value.uppercased()).font(tall(T.roundupPosterRow, .bold)).lineLimit(1).truncationMode(.tail)
+            Text(title.uppercased()).font(tall(T.roundupPosterSmall, T.labelWeight)).opacity(0.55).fixedSize()
+            Text(value.uppercased()).font(tall(T.roundupPosterRow, T.titleWeight)).lineLimit(1).truncationMode(.tail)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -429,8 +422,8 @@ private struct RoundupToolbar: View {
         Button { open = open == i ? nil : i } label: {
             HStack(spacing: T.roundupToolGap) {
                 Image(systemName: symbol)
-                Text(title).font(.navia(T.textSM, .medium)).lineLimit(1)
-                Image(systemName: "chevron.down").font(.system(size: T.roundupToolCaret, weight: .semibold)).opacity(0.6)
+                Text(title).font(.navia(T.textSM, T.buttonWeight)).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: T.roundupToolCaret, weight: T.inlineGlyphWeight)).opacity(0.6)
             }
             .padding(.horizontal, T.roundupToolPad)
             .frame(height: T.iconButtonH)

@@ -346,7 +346,7 @@ struct SongDragCard: View {
             .frame(width: T.thumb, height: T.thumb)
             .clipShape(thumb)
             VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1)
+                Text(title).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.t1.color).lineLimit(1)
                 Text(line).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

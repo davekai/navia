@@ -98,28 +98,31 @@ extension SpotifyAccountModel {
 }
 
 enum PublicPlaylistMenu {
-    static func entries(_ found: FoundPlaylistInfo, shell: ShellModel) -> [MenuEntry] {
-        SongMenu.several([], shell: shell, list: SongList(
-            source: PlaySource(name: found.name, link: .publicPlaylist(found.id)),
+    /// `songs` are the page's own, otherwise they're read when a row is picked.
+    static func entries(id: String, name: String, songs: [SongRow]? = nil, shell: ShellModel) -> [MenuEntry] {
+        var fetch: (@MainActor () async -> [SongRow]?)? = nil
+        if songs == nil { fetch = { await shell.publicPlaylistSongs(id) } }
+        return SongMenu.several(songs ?? [], shell: shell, list: SongList(
+            source: PlaySource(name: name, link: .publicPlaylist(id)),
             downloads: false,
-            fetch: { await shell.publicPlaylistSongs(found.id) },
-            playable: true,
+            fetch: fetch,
+            playable: songs.map { !$0.isEmpty } ?? true,
             shares: false,
-            tail: [.divider, save(found, shell: shell)]
-                + (spotify(found) ? [MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(found.id) }] : [])))
+            tail: [.divider, save(id: id, name: name, shell: shell)]
+                + (spotify(id) ? [MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(id) }] : [])))
     }
 
-    private static func spotify(_ found: FoundPlaylistInfo) -> Bool {
-        ImportServiceKind(pageKey: found.id) == .spotify
+    private static func spotify(_ id: String) -> Bool {
+        ImportServiceKind(pageKey: id) == .spotify
     }
 
-    private static func save(_ found: FoundPlaylistInfo, shell: ShellModel) -> MenuEntry {
-        if let saved = shell.library.spotify?.savedAs(found.id), shell.library.playlist(id: saved) != nil {
+    private static func save(id: String, name: String, shell: ShellModel) -> MenuEntry {
+        if let saved = shell.library.spotify?.savedAs(id), shell.library.playlist(id: saved) != nil {
             return MenuEntry(title: L("Go to Playlist"), symbol: "music.note.list") { shell.go(.playlist(saved)) }
         }
         let busy = shell.library.spotify?.sources.importing != false
-        let pick = { (mode: ImportMode) in MenuEntry(title: mode.label, symbol: mode.symbol, subtitle: mode == .once ? L("Makes a copy") : spotify(found) ? L("Adds what’s new on Spotify") : nil) {
-            Task { @MainActor in await shell.savePublicPlaylist(found.id, name: found.name, mode: mode) }
+        let pick = { (mode: ImportMode) in MenuEntry(title: mode.label, symbol: mode.symbol, subtitle: mode == .once ? L("Makes a copy") : spotify(id) ? L("Adds what’s new on Spotify") : nil) {
+            Task { @MainActor in await shell.savePublicPlaylist(id, name: name, mode: mode) }
         } }
         return MenuEntry(title: L("Save"), enabled: !busy, submenu: [pick(.once), pick(.sync)], symbol: "plus")
     }

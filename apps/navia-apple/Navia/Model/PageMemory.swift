@@ -109,38 +109,55 @@ struct KeepsScroll: ViewModifier {
     @State private var position = ScrollPosition(edge: .top)
     @State private var pending: CGFloat?
     @State private var since = Date.distantPast
+    @State private var seen = Seen()
     private var kept: PageMemory { memory ?? .discarding }
 
     private struct Place: Equatable {
         var y: CGFloat
         var reach: CGFloat
+        static let resting = Place(y: 0, reach: 0)
+    }
+
+    /// the latest offset, read by the page memory when the page is left, so scrolling writes no view state.
+    /// written from the geometry reader, which runs on the main thread during layout.
+    private nonisolated final class Seen: @unchecked Sendable {
+        var y: CGFloat = 0
+        var restoring = false
     }
 
     func body(content: Content) -> some View {
         content
             .scrollPosition($position)
-            .onScrollGeometryChange(for: Place.self) { g in
-                Place(y: g.contentOffset.y, reach: g.contentSize.height + g.contentInsets.bottom - g.containerSize.height)
+            .onScrollGeometryChange(for: Place.self) { [seen] g in
+                seen.y = g.contentOffset.y
+                // only a restore in progress needs each change.
+                return seen.restoring ? Place(y: g.contentOffset.y, reach: g.contentSize.height + g.contentInsets.bottom - g.containerSize.height) : .resting
             } action: { _, place in
-                guard let target = pending else {
-                    kept.set(key, place.y)
-                    return
-                }
-                if place.reach >= target || Date().timeIntervalSince(since) > T.scrollRestoreWait {
-                    pending = nil
-                    let settled = min(target, max(0, place.reach))
-                    if abs(place.y - settled) > 1 { position.scrollTo(y: settled) }
-                }
+                guard let target = pending, place != .resting else { return }
+                if place.reach >= target || Date().timeIntervalSince(since) > T.scrollRestoreWait { settle(at: target, place) }
             }
             .onScrollPhaseChange { _, phase in
-                if phase == .interacting { pending = nil }
+                if phase == .interacting { endRestore() }
             }
             .onAppear {
+                kept.keep(key) { [seen] in seen.y }
                 guard let target: CGFloat = kept.value(key), target > 1 else { return }
                 pending = target
+                seen.restoring = true
                 since = Date()
                 position.scrollTo(y: target)
             }
+    }
+
+    private func settle(at target: CGFloat, _ place: Place) {
+        endRestore()
+        let settled = min(target, max(0, place.reach))
+        if abs(place.y - settled) > 1 { position.scrollTo(y: settled) }
+    }
+
+    private func endRestore() {
+        pending = nil
+        seen.restoring = false
     }
 }
 

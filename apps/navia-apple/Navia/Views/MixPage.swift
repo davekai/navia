@@ -19,7 +19,7 @@ struct MixPage: View {
                 .padding(.top, PagePadding.top)
                 .padding(.bottom, T.sectionGap)
                 .background(alignment: .top) { PlaylistPageTint(id: mix.id, source: PlaylistCoverSource(collage: mix.covers)) }
-            PageFrame(shell: shell, nav: .icons, edgeFade: true) {
+            PageFrame(shell: shell, nav: .icons) {
                 if isSnapshot {
                     header.frame(maxHeight: .infinity, alignment: .top)
                 } else {
@@ -51,11 +51,11 @@ private struct MixHeader: View {
                     .frame(width: T.heroArt, height: T.heroArt)
                     .artShadow()
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(mix.title).font(.navia(T.textTitle, .bold)).foregroundStyle(T.tEm.color).tracking(-0.024 * T.textTitle).lineLimit(2).truncationMode(.tail).fullTextHelp(mix.title)
+                    Text(mix.title).font(.navia(T.textTitle, T.titleWeight)).foregroundStyle(T.tEm.color).lineLimit(2).truncationMode(.tail).fullTextHelp(mix.title)
                     Text("\(songsAndLength(mix.songs.count, seconds: mix.duration)) • \(L("Updated today"))")
                         .font(.navia(T.textMD))
                         .padding(.top, T.px(14))
-                    HeaderDescription(about: AboutText(title: mix.title, subtitle: L("Mix"), art: .cover(PlaylistCover(mix: mix)), text: mix.artistsLine), shell: shell)
+                    HeaderDescription(about: AboutText(title: mix.title, subtitle: L("Mix"), art: .cover(PlaylistCover(mix: mix)), text: mix.artistPieces.map(\.text).joined()), shell: shell)
                         .padding(.top, T.px(14))
                 }
             }

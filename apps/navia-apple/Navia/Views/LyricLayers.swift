@@ -709,13 +709,7 @@ final class LyricRowView: LyricLayerView {
         if current { sync() }
     }
 
-    private static func blurFilter() -> NSObject? {
-        guard let type = NSClassFromString("CAFilter") as? NSObject.Type,
-              let filter = type.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else { return nil }
-        filter.setValue(false, forKey: "inputNormalizeEdges")
-        filter.setValue(false, forKey: "inputDither")
-        return filter
-    }
+    private static func blurFilter() -> NSObject? { InAppBackdrops.blurFilter() }
 
     private static let radius = "filters.gaussianBlur.inputRadius"
 

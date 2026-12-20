@@ -93,24 +93,18 @@ struct SyncedBadge: View {
     var mode = ImportMode.sync
     var body: some View {
         HStack(spacing: T.syncBadgeGap) {
-            Image(systemName: mode.symbol).font(.system(size: T.syncBadgeGlyph, weight: .bold))
-            Text(L("Synced")).font(.navia(T.textXS, .medium))
+            Image(systemName: mode.symbol).font(.system(size: T.syncBadgeGlyph, weight: T.glyphWeight))
+            Text(L("Synced")).font(.navia(T.textXS, T.emphasisWeight))
         }
         .foregroundStyle(T.t1.color)
         .padding(.horizontal, T.syncBadgePadX)
         .padding(.vertical, T.syncBadgePadY)
         .background(Capsule().fill(T.glass.color))
-        .overlay(Capsule().strokeBorder(T.glassEdge.color, lineWidth: 1))
+        .glassEdge(Capsule())
     }
 }
 
 extension PlaylistMenu {
-    static func sourceItems(_ playlist: PlaylistRow, shell: ShellModel) -> [MenuEntry] {
-        guard playlist.isOwned else { return [] }
-        let items = syncItems(playlist.id, name: playlist.name, shell: shell)
-        return items.isEmpty ? [] : items + [.divider]
-    }
-
     static func syncItems(_ playlistID: String, name: String, shell: ShellModel) -> [MenuEntry] {
         guard let sources = shell.library.sources, let source = sources.source(of: playlistID) else { return [] }
         let open = MenuEntry(title: L("Open in Spotify")) { SpotifyAccountModel.openSource(source.sourceID) }
@@ -159,7 +153,7 @@ extension PlaylistMenu {
 
     static func likedSourceItems(shell: ShellModel) -> [MenuEntry] {
         guard let spotify = shell.library.spotify, spotify.offersLiked else { return [] }
-        return likedItems(shell: shell) + [.divider]
+        return likedItems(shell: shell)
     }
 
     static func likedItems(shell: ShellModel) -> [MenuEntry] {

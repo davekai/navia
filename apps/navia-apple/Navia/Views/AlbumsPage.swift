@@ -13,7 +13,7 @@ struct AlbumsPage: View {
     @Environment(\.isSnapshot) private var isSnapshot
 
     private var heading: String {
-        if case .artist(_, let section) = scope { return section.title }
+        if case .artist(_, let section) = scope { return section?.title ?? L("Discography") }
         return L("Albums")
     }
 
@@ -22,14 +22,11 @@ struct AlbumsPage: View {
         return nil
     }
 
-    /// Cards name the album's artist, except on an artist's own sections.
-    private var byArtist: Bool {
-        if case .artist(_, let section) = scope { return section != .appearsOn }
-        return false
-    }
+    private var ofArtist: Bool { scope != .all }
+    private var whole: Bool { if case .artist(_, nil) = scope { true } else { false } }
 
     var body: some View {
-        let albums = holder.get("albums", in: memory, read: { $0.query }, restore: { $0.query = $1 }) {
+        let albums = holder.get("albums", in: memory, read: { ($0.query, $0.part) }, restore: { ($0.query, $0.part) = $1 }) {
             let model = shell.library.albums(scope: scope)
             // A link can ask for a sort, such as Home's Recently Added opening Albums by date added.
             if let sort = shell.takeAlbumsSort() { model.sort = sort }
@@ -42,7 +39,7 @@ struct AlbumsPage: View {
         }
         let narrowed = !albums.query.isEmpty || filters.isFiltering
         let total = albums.count == 0 ? nil : Ln("{count} album", "{count} albums", albums.count)
-        PageFrame(shell: shell, nav: .none, title: heading, detail: ownerName ?? (narrowed ? Ln("{count} match", "{count} matches", albums.count) : total), edgeFade: layout == PageLayout.split.rawValue && albums.count > 0, refresh: .library) {
+        PageFrame(shell: shell, nav: .none, title: heading, detail: ownerName ?? (narrowed ? Ln("{count} match", "{count} matches", albums.count) : total), refresh: .library) {
             GlassGroup {
                 SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: sorts, title: \.label, current: albums.sort, descending: sortDirection(true, get: { albums.descending }, set: { albums.descending = $0 })) { albums.sort = $0 }
             }
@@ -51,7 +48,7 @@ struct AlbumsPage: View {
         } content: {
             Group {
                 if albums.count == 0 {
-                    PageScroll(row: { filterRow(filters) }) { emptyState(albums, filters: filters) }
+                    PageScroll(row: { filterRow(albums, filters) }) { emptyState(albums, filters: filters) }
                 } else if layout == PageLayout.split.rawValue {
                     split(albums, filters: filters)
                 } else {
@@ -62,8 +59,15 @@ struct AlbumsPage: View {
         }
     }
 
-    @ViewBuilder private func filterRow(_ filters: FiltersModel) -> some View {
-        if !filters.available.isEmpty {
+    /// the release types on an artist's whole discography, the filters elsewhere.
+    @ViewBuilder private func filterRow(_ albums: any AlbumsViewModel, _ filters: FiltersModel) -> some View {
+        if whole {
+            if albums.parts.count > 1 {
+                let choices = [ChoiceChipRow<DiscographySection?>.Choice(value: nil, label: L("All||releases"))] + albums.parts.map { .init(value: $0, label: $0.title) }
+                ChoiceChipRow(choices: choices, chosen: albums.part, label: L("Filters")) { albums.part = $0 }
+                    .padding(.horizontal, T.gutter)
+            }
+        } else if !filters.available.isEmpty {
             FilterRow(shell: shell, filters: filters)
                 .padding(.horizontal, T.gutter)
         }
@@ -76,7 +80,7 @@ struct AlbumsPage: View {
             PageLoadingView()
         } else if filters.isFiltering {
             EmptyStateView(symbol: "magnifyingglass", title: L("No albums match"),
-                           hint: albums.query.isEmpty ? filteredHint(filters) : L("Nothing matches “{query}” with these filters.", ["query": albums.query]),
+                           hint: albums.query.isEmpty ? L("No albums fit these filters.") : L("Nothing matches “{query}” with these filters.", ["query": albums.query]),
                            actionTitle: L("Clear All")) {
                 albums.query = ""
                 filters.clear()
@@ -89,16 +93,11 @@ struct AlbumsPage: View {
         }
     }
 
-    private func filteredHint(_ filters: FiltersModel) -> String {
-        if filters.value(.favorite) == nil { return L("No albums here are in this genre.") }
-        return filters.value(.genre) == nil ? L("No favorite albums here.") : L("No favorite albums here are in this genre.")
-    }
-
     private func grid(_ albums: any AlbumsViewModel, filters: FiltersModel) -> some View {
-        PageScroll(row: { filterRow(filters) }) {
+        PageScroll(row: { filterRow(albums, filters) }) {
             LazyCardGrid(count: albums.count) { index, width in
                 if let album = albums.album(at: index) {
-                    AlbumCard(album: album, width: width, byArtist: byArtist, shell: shell) { shell.go(.album(album.id)) }
+                    AlbumCard(album: album, width: width, byArtist: ofArtist && !albums.isAppearance(at: index), shell: shell) { shell.go(.album(album.id)) }
                 }
             }
         }
@@ -106,11 +105,11 @@ struct AlbumsPage: View {
 
     private func split(_ albums: any AlbumsViewModel, filters: FiltersModel) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            filterRow(filters)
+            filterRow(albums, filters)
                 .padding(.top, PagePadding.rowTop)
                 .padding(.bottom, T.filterRowGap)
                 .padding(.trailing, dockUnder)
-            splitView(albums, top: filters.available.isEmpty ? PagePadding.top : 0)
+            splitView(albums, top: (whole ? albums.parts.count < 2 : filters.available.isEmpty) ? PagePadding.top : 0)
         }
     }
 
@@ -156,7 +155,7 @@ private struct AlbumSplitRow: View {
             ArtworkView(url: album?.artworkURL)
                 .clipShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous))
         }
-        .rightClickMenu { album.map { AlbumMenu.entries($0, shell: shell) } ?? [] }
+        .hoverMenu { album.map { AlbumMenu.entries($0, shell: shell) } ?? [] }
         .collectionDrag({ album.map { .album($0, shell: shell) } }, shell: shell)
     }
 }

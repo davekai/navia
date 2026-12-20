@@ -55,6 +55,9 @@ struct CachedSongsPage: View {
                     row(entry, index: index, rows: rows, columns: columns)
                 }
             }
+            .rowClicks(selection, RowActions(play: { play(rows, at: $0) }, menu: { menu(rows, at: $0) }, onDelete: { remove(chosenOr($0, rows)) })) { point, size in
+                RowPlace.row(at: point, in: size, height: T.listRowH, count: rows.count)
+            }
         }
         .padding(.horizontal, T.gutter)
         .frame(maxWidth: T.listPageW)
@@ -69,11 +72,11 @@ struct CachedSongsPage: View {
             : L("{size} on this device", ["size": formatSize(total)])
         return HStack(spacing: T.px(16)) {
             if chosen.isEmpty {
-                (Text(Ln("{count} song", "{count} songs", rows.count)).foregroundStyle(T.t1.color).fontWeight(.medium)
+                (Text(Ln("{count} song", "{count} songs", rows.count)).foregroundStyle(T.t1.color).fontWeight(T.emphasisWeight)
                     + Text(" · " + used).foregroundStyle(T.t2.color))
                     .font(.navia(T.textMD)).lineLimit(1)
             } else {
-                Text(Ln("{count} song selected", "{count} songs selected", chosen.count)).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color)
+                Text(Ln("{count} song selected", "{count} songs selected", chosen.count)).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.t1.color)
             }
             Spacer(minLength: 0)
             HStack(spacing: T.buttonGap) {
@@ -97,12 +100,11 @@ struct CachedSongsPage: View {
         let playing = entry.song.id == shell.player.current?.id
         return SelectableRow(index: index, selection: selection, height: T.listRowH, radius: T.rRow, hoverFill: T.row.color,
                              selectedFill: shell.theme.rowSelected.color, leadWidth: T.thumb,
-                             onPlay: { play(rows, at: $0) }, menu: { menu(rows, at: $0) }, onReturn: { play(rows, at: index) },
-                             leadPad: T.listRowPadX, trailPad: T.listRowPadX, onDelete: { remove(chosenOr(index, rows)) }) {
+                             onPlay: { play(rows, at: $0) }, leadPad: T.listRowPadX, trailPad: T.listRowPadX) {
             ListSongArt(song: entry.song).allowsHitTesting(false)
         } text: {
             ListSongCells(song: entry.song, bytes: entry.bytes, compact: columns.compact, nameWidth: columns.name, albumWidth: columns.side,
-                          playing: playing ? shell.theme.accentSoft.color : nil, art: false)
+                          playing: playing ? shell.theme.accentSoft.color : nil)
         } trailing: {
             HStack(spacing: 0) {
                 if !entry.inLibrary || shell.library.isDownloaded(song: entry.song) {

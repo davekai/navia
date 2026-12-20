@@ -109,14 +109,14 @@ struct QualityBadge: View {
             let text = bar ? T.qualityBarText : T.qualityText
             HStack(spacing: T.px(4)) {
                 if quality.transcoded {
-                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: T.px(9), weight: .bold)).opacity(0.75)
+                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: T.qualitySyncGlyph, weight: T.glyphWeight)).opacity(0.75)
                 }
                 if quality.waves > 0 { LosslessGlyph(text: text, twin: quality.waves > 1) }
                 if !(glyphOnly && quality.waves > 0) { Text(quality.label(short: bar)) }
             }
-            .font(.navia(text, .medium).monospacedDigit())
+            .font(.navia(text, T.qualityWeight).monospacedDigit())
             // The dock and expanded player's badge takes the time row's own color.
-            .foregroundStyle(bar ? AnyShapeStyle(open || hovering ? T.t1.color : T.t2.color) : AnyShapeStyle(.foreground))
+            .foregroundStyle(bar ? AnyShapeStyle(open || hovering ? T.t1.color : T.t2.color) : AnyShapeStyle(.controlInk))
             .padding(.horizontal, T.px(bar ? 5 : 6))
             .frame(height: T.px(bar ? 17 : 18))
             .background {
@@ -175,7 +175,7 @@ private struct LosslessGlyph: View {
     }
 
     private func wave(_ size: CGFloat) -> some View {
-        Image(systemName: "alternatingcurrent").font(.system(size: size, weight: .medium))
+        Image(systemName: "alternatingcurrent").font(.system(size: size, weight: T.qualityWeight))
     }
 }
 

@@ -3,34 +3,49 @@ import NaviaCoreFFI
 import SwiftUI
 import Synchronization
 
-/// decoded once per display size; they loop forever with `delays`.
+/// an animated cover read from the core's cached file a frame at a time. only the first frame stays decoded.
 nonisolated final class AnimatedFrames: @unchecked Sendable {
-    let images: [CGImage]
+    let first: CGImage
     /// seconds per frame.
     let delays: [Double]
-    var duration: Double { delays.reduce(0, +) }
-    var aspect: CGFloat { images.first.map { CGFloat($0.width) / CGFloat(max(1, $0.height)) } ?? 1 }
+    let aspect: CGFloat
+    var count: Int { delays.count }
+    private let art: NaviaAnimatedArt
+    private let space: CGColorSpace?
+    private let width: Int
+    private let height: Int
+    private let info: CGBitmapInfo
 
     init?(_ art: NaviaAnimatedArt, space: CGColorSpace? = nil) {
-        let width = Int(art.width()), height = Int(art.height())
-        guard width > 0, height > 0, let raw = try? art.frames(), raw.count > 1 else { return nil }
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        width = Int(art.width())
+        height = Int(art.height())
+        delays = art.delaysMs().map { Double($0) / 1000 }
+        guard width > 0, height > 0, delays.count > 1, delays.reduce(0, +) > 0 else { return nil }
+        aspect = CGFloat(width) / CGFloat(height)
+        self.art = art
+        self.space = space
         // the core's frames are straight (not premultiplied) RGBA.
-        let info = CGBitmapInfo(rawValue: (art.opaque() ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.last).rawValue)
-        let images = raw.compactMap { data -> CGImage? in
-            guard data.count == width * height * 4, let provider = CGDataProvider(data: data as CFData) else { return nil }
-            guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: srgb,
-                                      bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-            else { return nil }
-            return space.map { ArtworkLoader.forDisplay(image, space: $0) } ?? image
-        }
-        let delays = art.delaysMs().map { Double($0) / 1000 }
-        guard images.count == raw.count, delays.count == images.count, delays.reduce(0, +) > 0 else { return nil }
-        self.images = images
-        self.delays = delays
+        info = CGBitmapInfo(rawValue: (art.opaque() ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.last).rawValue)
+        guard let data = try? art.frame(index: 0), let first = Self.image(data, width: width, height: height, info: info, space: space) else { return nil }
+        self.first = first
         #if DEBUG
         AnimatedArtProbe.live.add(1, ordering: .relaxed)
         #endif
+    }
+
+    /// decodes frame `index` from disk, off the main thread.
+    func image(_ index: Int) -> CGImage? {
+        guard index > 0 else { return first }
+        return (try? art.frame(index: UInt32(index))).flatMap { Self.image($0, width: width, height: height, info: info, space: space) }
+    }
+
+    private static func image(_ data: Data, width: Int, height: Int, info: CGBitmapInfo, space: CGColorSpace?) -> CGImage? {
+        guard data.count == width * height * 4, let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info, provider: provider, decode: nil,
+                                  shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        return space.map { ArtworkLoader.forDisplay(image, space: $0) } ?? image
     }
 
     #if DEBUG
@@ -50,7 +65,8 @@ enum AnimatedArtProbe {
 }
 #endif
 
-/// on Core Animation, so SwiftUI isn't redrawn per frame; rests on the first frame while unseen or under Reduce Motion.
+/// on its own layer, so SwiftUI isn't redrawn per frame. frames are decoded `ahead` of time, rests on the first frame
+/// while unseen or under Reduce Motion.
 struct AnimatedArtLayer: NSViewRepresentable {
     let frames: AnimatedFrames
     var alignment: Alignment = .center
@@ -69,7 +85,14 @@ final class AnimatedArtNSView: NSView {
     private let art = CALayer()
     private var observers: [NSObjectProtocol] = []
     private var playing = false
-    private static let key = "frames"
+    private var shown = 0
+    private var due: CFTimeInterval = 0
+    private var ready: [Int: CGImage] = [:]
+    private var asked = Set<Int>()
+    private var waiting = false
+    private var timer: Timer?
+    private static let ahead = 2
+    private static let decoder = DispatchQueue(label: "navia.animated-art", qos: .userInitiated)
 
     init(frames: AnimatedFrames, alignment: Alignment) {
         self.frames = frames
@@ -80,7 +103,7 @@ final class AnimatedArtNSView: NSView {
         art.contentsGravity = .resize
         art.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer?.addSublayer(art)
-        art.contents = frames.images.first
+        art.contents = frames.first
         setAccessibilityElement(false)
         #if DEBUG
         AnimatedArtProbe.views.add(self)
@@ -89,7 +112,7 @@ final class AnimatedArtNSView: NSView {
 
     #if DEBUG
     var probe: [String: Any] {
-        ["running": art.animation(forKey: Self.key) != nil, "speed": art.speed, "frames": frames.images.count,
+        ["running": playing, "speed": art.speed, "frames": frames.count, "decodedAhead": ready.count,
          "inWindow": window != nil, "occludedVisible": window?.occlusionState.contains(.visible) ?? false,
          "miniaturized": window?.isMiniaturized ?? false, "visibleRectEmpty": visibleRect.isEmpty,
          "size": [Int(bounds.width), Int(bounds.height)]]
@@ -155,7 +178,7 @@ final class AnimatedArtNSView: NSView {
 
     private func restart() {
         stop()
-        art.contents = frames.images.first
+        art.contents = frames.first
         needsLayout = true
         update()
     }
@@ -163,27 +186,67 @@ final class AnimatedArtNSView: NSView {
     private func play() {
         guard !playing else { return }
         playing = true
-        let total = frames.duration
-        var times: [NSNumber] = [0]
-        var at = 0.0
-        for delay in frames.delays.dropLast() {
-            at += delay
-            times.append(NSNumber(value: at / total))
+        shown = 0
+        art.contents = frames.first
+        due = CACurrentMediaTime() + frames.delays[0]
+        fetchAhead()
+        schedule()
+    }
+
+    private func fetchAhead() {
+        for step in 1...Self.ahead {
+            let index = (shown + step) % frames.count
+            guard index > 0, ready[index] == nil, asked.insert(index).inserted else { continue }
+            let frames = self.frames
+            Self.decoder.async {
+                let image = frames.image(index)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.playing, self.frames === frames else { return }
+                        self.asked.remove(index)
+                        guard let image else { return }
+                        self.ready[index] = image
+                        if self.waiting { self.advance() }
+                    }
+                }
+            }
         }
-        let animation = CAKeyframeAnimation(keyPath: "contents")
-        animation.values = frames.images
-        animation.keyTimes = times
-        animation.calculationMode = .discrete
-        animation.duration = total
-        animation.repeatCount = .infinity
-        animation.isRemovedOnCompletion = false
-        art.add(animation, forKey: Self.key)
+    }
+
+    private func schedule() {
+        let timer = Timer(fire: Date(timeIntervalSinceNow: max(0, due - CACurrentMediaTime())), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.advance() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func advance() {
+        guard playing else { return }
+        let next = (shown + 1) % frames.count
+        guard let image = next == 0 ? frames.first : ready.removeValue(forKey: next) else {
+            waiting = true
+            fetchAhead()
+            return
+        }
+        waiting = false
+        art.contents = image
+        shown = next
+        let now = CACurrentMediaTime()
+        // a late frame starts its own time from now, so the loop doesn't rush to catch up.
+        due = max(due, now - frames.delays[shown]) + frames.delays[shown]
+        fetchAhead()
+        schedule()
     }
 
     private func stop() {
         guard playing else { return }
         playing = false
-        art.removeAnimation(forKey: Self.key)
-        art.contents = frames.images.first
+        timer?.invalidate()
+        timer = nil
+        waiting = false
+        ready.removeAll()
+        asked.removeAll()
+        art.contents = frames.first
     }
 }

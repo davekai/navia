@@ -87,6 +87,9 @@ import NaviaCoreFFI
     @ObservationIgnored var downloader: (([SongRow], Bool) -> Void)?
     /// Set on the real core, where a favorite also goes to the server. Sample mode only toggles the flag.
     @ObservationIgnored var toggle: ((String) -> Void)?
+    /// set on the real core, which sorts a column the way the Songs page does: the places of the ids in order.
+    @ObservationIgnored var sorter: (([String], SongColumnBy, Bool) -> [Int])? { didSet { sorted = nil; rebuild() } }
+    @ObservationIgnored private var sorted: (sort: SongSort, descending: Bool, order: [Int])?
     @ObservationIgnored private var likedFetch: (@Sendable ([String]) -> [SongRow])?
     @ObservationIgnored private var likedShown: [String]?
     @ObservationIgnored private var likedGeneration = 0
@@ -111,7 +114,7 @@ import NaviaCoreFFI
         self.sortable = sortable
         sort = defaultSort
         descending = defaultSort.startsDescending
-        haystacks = rows.map { "\($0.title) \($0.artist) \($0.album)".lowercased() }
+        haystacks = normalizeTexts(texts: rows.map { "\($0.title) \($0.artist) \($0.album)" })
         rebuild()
         collection.listen { [weak self] in
             guard let self, self.filter != .all else { return }
@@ -176,35 +179,70 @@ import NaviaCoreFFI
     func setRows(_ rows: [SongRow]) {
         all = rows
         placeholders = Set(rows.lazy.map(\.id).filter(Self.isPlaceholder))
-        haystacks = rows.map { "\($0.title) \($0.artist) \($0.album)".lowercased() }
+        haystacks = normalizeTexts(texts: rows.map { "\($0.title) \($0.artist) \($0.album)" })
+        sorted = nil
         rebuild()
     }
 
+    /// every row in the current sort, worked out again only when the sort or the rows change.
+    private func order() -> [Int] {
+        if let sorted, sorted.sort == sort, sorted.descending == descending { return sorted.order }
+        var indices = Array(all.indices)
+        if let column = sort.tableColumn {
+            if let sorter {
+                indices = sorter(all.map(\.id), column, !descending)
+            } else {
+                indices = Self.sampleSort(all, column, ascending: !descending)
+            }
+        } else if sort.hasDirection, descending != sort.startsDescending {
+            // the list's own order: Recently Liked and Date Added read it newest first.
+            indices.reverse()
+        }
+        sorted = (sort, descending, indices)
+        return indices
+    }
+
+    /// rows without the library behind them: sample data and announced albums.
+    private static func sampleSort(_ rows: [SongRow], _ column: SongColumnBy, ascending: Bool) -> [Int] {
+        func text(_ row: SongRow) -> String? {
+            switch column {
+            case .title: row.title
+            case .artist: row.artist
+            case .album: row.album
+            case .genre: row.genre
+            default: nil
+            }
+        }
+        // text columns rank by the core's name order, so numbers sort by value here too.
+        var rank = [Int](repeating: 0, count: rows.count)
+        if [.title, .artist, .album, .genre].contains(column) {
+            for (place, index) in naturalOrder(texts: rows.map { text($0) ?? "" }).enumerated() { rank[Int(index)] = place }
+        }
+        func key(_ row: SongRow, _ at: Int) -> (Int, Double, String) {
+            switch column {
+            case .title, .artist, .album, .genre: (rank[at], 0, "")
+            case .year: (0, Double(row.year ?? 0), "")
+            case .duration: (0, Double(row.duration), "")
+            case .added: (0, 0, row.added ?? "")
+            case .plays: (0, Double(row.plays), "")
+            }
+        }
+        let keys = rows.indices.map { key(rows[$0], $0) }
+        return rows.indices.sorted { a, b in
+            let (x, y) = (keys[a], keys[b])
+            if x == y { return a < b }
+            return ascending ? x < y : x > y
+        }
+    }
+
     private func rebuild() {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var indices = needle.isEmpty ? Array(all.indices) : all.indices.filter { haystacks[$0].contains(needle) }
+        let needle = SearchNeedle(query)
+        var indices = order().filter { needle.matches(folded: haystacks[$0]) }
         if filter == .favorites {
             indices = indices.filter { collection.favoriteSongs.contains(all[$0].id) }
         } else if filter == .downloaded {
             indices = indices.filter { collection.downloadedSongs.contains(all[$0].id) }
         }
-        let rows = all
-        func text(_ a: String, _ b: String) -> Bool { a.localizedStandardCompare(b) == .orderedAscending }
-        switch sort {
-        // Local rows carry no date, so Date Added keeps their order.
-        case .order, .liked, .added: break
-        case .plays: indices.sort { rows[$0].plays > rows[$1].plays }
-        case .title: indices.sort { text(rows[$0].title, rows[$1].title) }
-        case .artist: indices.sort { text(rows[$0].artist, rows[$1].artist) }
-        case .album: indices.sort { text(rows[$0].album, rows[$1].album) }
-        case .year: indices.sort { (rows[$0].year ?? 0) > (rows[$1].year ?? 0) }
-        case .time: indices.sort { rows[$0].duration < rows[$1].duration }
-        case .genre: indices.sort { text(rows[$0].genre, rows[$1].genre) }
-        // Rows without a date keep their order among themselves.
-        case .dateAdded: indices.sort { (rows[$0].added ?? "") < (rows[$1].added ?? "") }
-        case .playCount: indices.sort { rows[$0].plays < rows[$1].plays }
-        }
-        if sort.hasDirection, descending != sort.startsDescending { indices.reverse() }
         visible = indices
         count = indices.count
         revision &+= 1

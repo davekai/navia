@@ -1,3 +1,4 @@
+import NaviaCoreFFI
 import SwiftUI
 
 /// The Genres page. The user's top genres show as tiles of their own covers, then every genre as a compact row in
@@ -8,8 +9,8 @@ struct GenresPage: View {
 
     var body: some View {
         let page = shell.library.genrePage
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let rows = needle.isEmpty ? page.all : page.all.filter { $0.name.lowercased().contains(needle) }
+        let needle = SearchNeedle(query)
+        let rows = needle.isEmpty ? page.all : page.all.filter { needle.matches($0.name) }
         let detail = page.all.isEmpty ? nil : needle.isEmpty ? Ln("{count} genre", "{count} genres", page.all.count) : Ln("{count} match", "{count} matches", rows.count)
         PageFrame(shell: shell, nav: .none, title: L("Genres"), detail: detail, hasRight: !page.all.isEmpty, refresh: .library) {
             SearchPill(placeholder: L("Search Genres"), text: $query, accent: shell.theme.accent)
@@ -68,7 +69,7 @@ struct GenreFanTile: View {
                     VividGradient(bottom: color)
                     fan(width: width, height: height)
                     VStack(alignment: .leading, spacing: T.px(2)) {
-                        Text(genre.name).font(.navia(T.textFeature, .semibold)).tracking(-0.012 * T.textFeature)
+                        Text(genre.name).font(.navia(T.textFeature, T.strongWeight)).tracking(-0.012 * T.textFeature)
                             .foregroundStyle(T.tEm.color).lineLimit(2).truncationMode(.tail).fullTextHelp(genre.name)
                         Text(albumCount(genre.albums)).font(.navia(T.textSM)).foregroundStyle(PictureColors.vividInk(color).color).lineLimit(1)
                     }
@@ -81,7 +82,7 @@ struct GenreFanTile: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .rightClickMenu { GenreMenu.entries(genre.name, shell: shell) }
+            .hoverMenu { GenreMenu.entries(genre.name, shell: shell) }
             #if DEBUG
             .onChange(of: color) { _, color in
                 if let color { GenresDebug.tinted.insert("\(genre.name):\(color)") }
@@ -138,7 +139,7 @@ private struct GenreRow: View {
                 ArtworkView(url: genre.covers.first, size: .square(T.thumb))
                     .clipShape(RoundedRectangle(cornerRadius: T.rXS, style: .continuous))
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(genre.name).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(2).truncationMode(.tail).fullTextHelp(genre.name)
+                    Text(genre.name).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(T.t1.color).lineLimit(2).truncationMode(.tail).fullTextHelp(genre.name)
                     Text(albumCount(genre.albums)).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -160,6 +161,6 @@ private struct GenreRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .rightClickMenu { GenreMenu.entries(genre.name, shell: shell) }
+        .hoverMenu { GenreMenu.entries(genre.name, shell: shell) }
     }
 }

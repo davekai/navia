@@ -21,16 +21,16 @@ private struct OfflineRow: View {
 
     var body: some View {
         HStack(spacing: T.px(8)) {
-            Image(systemName: "icloud.slash.fill").font(.system(size: T.px(20))).foregroundStyle(T.tNav.color)
+            Image(systemName: "icloud.slash.fill").font(.system(size: T.offlineGlyph)).foregroundStyle(T.tNav.color)
             VStack(alignment: .leading, spacing: 0) {
-                Text(L("Offline")).font(.navia(T.textMD, .medium))
+                Text(L("Offline")).font(.navia(T.textMD, T.emphasisWeight))
                 Text(L("Downloads only")).font(.navia(T.textXS)).foregroundStyle(T.tNav.color).lineLimit(1).minimumScaleFactor(0.85)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             // the switch is the way back, so no Retry while it's on
             if !shell.library.offlineSwitch {
                 Button(action: retry) {
-                    Text(L("Retry")).font(.navia(T.textXS, .medium))
+                    Text(L("Retry")).font(.navia(T.textXS, T.buttonWeight))
                         .padding(.horizontal, T.px(9))
                         .frame(height: T.px(30))
                         .contentShape(Capsule())
@@ -149,7 +149,7 @@ private struct SidebarList: View {
             if case .search = shell.route { return .browse() }
             return shell.route
         }, set: { route in
-            if let route, route != shell.route { shell.go(route) }
+            if let route, route != shell.route { shell.go(route, switching: true) }
         })
     }
 
@@ -288,7 +288,7 @@ private struct SidebarTitle: View {
     @Environment(\.chromeInactive) private var inactive
 
     var body: some View {
-        Text(text).fontWeight(on ? T.sidebarActiveWeight : .regular).foregroundStyle(T.chromeInk(on ? T.tEm : T.tNav, inactive: inactive).color)
+        Text(text).fontWeight(on ? T.sidebarActiveWeight : T.bodyWeight).foregroundStyle(T.chromeInk(on ? T.tEm : T.tNav, inactive: inactive).color)
     }
 }
 

@@ -22,7 +22,7 @@ struct LikedSongsPage: View {
             .padding(.top, PagePadding.top)
             .padding(.bottom, T.sectionGap)
             .background(alignment: .top) { PageBackdrop(top: .toneTint) }
-        PageFrame(shell: shell, nav: .icons, edgeFade: true) {
+        PageFrame(shell: shell, nav: .icons) {
             EmptyView()
         } content: {
             ZStack(alignment: .top) {
@@ -75,9 +75,7 @@ private struct LikedHeader: View {
             HStack(spacing: T.actionRowGap) {
                 PlayActions(songs: tracks, shell: shell, smartPage: .liked) {
                     DownloadToggle(kind: .liked, id: SyncedDownloads.likedID, name: L("Liked Songs"), hasSongs: !tracks.isEmpty, shell: shell)
-                    MenuIconButton(symbol: "ellipsis", label: L("More")) {
-                        PlaylistMenu.likedSourceItems(shell: shell) + [SongMenu.addToPlaylist(tracks, name: L("Liked Songs"), shell: shell)]
-                    }
+                    MenuIconButton(symbol: "ellipsis", label: L("More")) { PlaylistMenu.liked(tracks, shell: shell) }
                 }
                 Spacer(minLength: 0)
                 GlassGroup {

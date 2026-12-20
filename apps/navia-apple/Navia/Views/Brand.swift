@@ -5,14 +5,23 @@ import SwiftUI
 /// The brand lockup: the H5 mark and the "navia" wordmark in the bundled Mona Sans. Matches GPUI's
 /// `ui::brand_lockup`.
 enum Brand {
-    /// The bundled Mona Sans at the wordmark's weight and width.
-    static func wordFont(size: CGFloat) -> NSFont {
+    /// the bundled Mona Sans at the wordmark's weight and width, read from the bundle once.
+    @MainActor private static var wordDescriptor: CTFontDescriptor??
+    @MainActor private static var wordFonts: [CGFloat: NSFont] = [:]
+
+    @MainActor static func wordFont(size: CGFloat) -> NSFont {
+        if let hit = wordFonts[size] { return hit }
+        if wordDescriptor == nil { wordDescriptor = .some(readWordDescriptor()) }
+        let font = (wordDescriptor ?? nil).map { CTFontCreateWithFontDescriptor($0, size, nil) as NSFont } ?? .systemFont(ofSize: size, weight: T.displayWeight.ns)
+        wordFonts[size] = font
+        return font
+    }
+
+    @MainActor private static func readWordDescriptor() -> CTFontDescriptor? {
         guard let url = Bundle.main.url(forResource: "MonaSans", withExtension: "ttf"),
-              let base = (CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor])?.first
-        else { return .systemFont(ofSize: size, weight: .heavy) }
+              let base = (CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor])?.first else { return nil }
         let axes: [NSNumber: CGFloat] = [tag("wght"): T.brandWordWeight, tag("wdth"): T.brandWordWidth]
-        let descriptor = CTFontDescriptorCreateCopyWithAttributes(base, [kCTFontVariationAttribute: axes] as CFDictionary)
-        return CTFontCreateWithFontDescriptor(descriptor, size, nil) as NSFont
+        return CTFontDescriptorCreateCopyWithAttributes(base, [kCTFontVariationAttribute: axes] as CFDictionary)
     }
 
     /// A variation axis's four-letter tag as the number Core Text keys axes by.
@@ -30,9 +39,14 @@ nonisolated struct NaviaMarkShape: Shape {
     static var ink: CGFloat { 2 * radius + T.brandMarkStroke }
 
     func path(in rect: CGRect) -> Path {
-        let k = rect.width / Self.ink
-        let origin = 50 - Self.ink / 2
-        let place = { (x: CGFloat, y: CGFloat) in CGPoint(x: rect.minX + (x - origin) * k, y: rect.minY + (y - origin) * k) }
+        Self.unit.applying(CGAffineTransform(a: rect.width, b: 0, c: 0, d: rect.width, tx: rect.minX, ty: rect.minY))
+    }
+
+    /// the mark in a 1-point box, worked out once.
+    private static let unit: Path = {
+        let k = 1 / ink
+        let origin = 50 - ink / 2
+        let place = { (x: CGFloat, y: CGFloat) in CGPoint(x: (x - origin) * k, y: (y - origin) * k) }
         let point = { (t: CGFloat) in (50 + Self.radius * sin(Self.fx * t + Self.phase), 50 + Self.radius * sin(Self.fy * t)) }
         let slope = { (t: CGFloat) in (Self.radius * Self.fx * cos(Self.fx * t + Self.phase), Self.radius * Self.fy * cos(Self.fy * t)) }
         let h = 2 * .pi / CGFloat(Self.steps)
@@ -46,7 +60,7 @@ nonisolated struct NaviaMarkShape: Shape {
         }
         path.closeSubpath()
         return path
-    }
+    }()
 }
 
 /// The lockup, `mark` tall. The wordmark and gap follow from it, and the mark centers on the x-height.

@@ -59,7 +59,7 @@ struct FilterRow: View {
             }
             return chips + rest + ends
         }) {
-            Image(systemName: "plus").font(.system(size: T.chipGlyph, weight: .bold))
+            Image(systemName: "plus").font(.system(size: T.chipGlyph, weight: T.glyphWeight))
             Text(L("More Filters"))
         }
     }
@@ -237,20 +237,15 @@ private struct FilterListEditor: View {
         let info = filters.info(id)
         let options = filters.options(id)
         let picked: [String] = { if case .list(let values) = filters.value(id) { return values }; return [] }()
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let shown = options.filter { picked.contains($0.value) } + options.filter { !picked.contains($0.value) && (needle.isEmpty || filters.label($0).lowercased().contains(needle)) }
+        let needle = SearchNeedle(query)
+        let shown = options.filter { picked.contains($0.value) } + options.filter { !picked.contains($0.value) && needle.matches(filters.label($0)) }
         VStack(spacing: T.px(4)) {
-            HStack(spacing: T.px(8)) {
-                Image(systemName: "magnifyingglass").font(.system(size: T.px(13))).foregroundStyle(T.t2.color)
+            PopupFindField(text: $query) {
                 TextField("", text: $query, prompt: Text(L(info.find ?? N_("Find"))).foregroundStyle(T.t3.color))
                     .textFieldStyle(.plain)
                     .font(.navia(T.textSM))
                     .accessibilityLabel(L(info.find ?? N_("Find")))
-                SearchClearButton(text: $query, size: T.searchClearSM)
             }
-            .padding(.horizontal, T.px(11))
-            .frame(height: T.px(34))
-            .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(T.row.color))
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if shown.isEmpty {
@@ -318,5 +313,22 @@ private struct FilterRangeEditor: View {
             let clean = songFilterCleanInput(id: id, text: typed)
             filters.set(id, .range(from: isFrom ? clean : from, to: isFrom ? to : clean))
         })
+    }
+}
+
+/// the find field at the top of a popup list, around its own text field.
+struct PopupFindField<Field: View>: View {
+    @Binding var text: String
+    @ViewBuilder let field: Field
+
+    var body: some View {
+        HStack(spacing: T.px(8)) {
+            Image(systemName: "magnifyingglass").font(.system(size: T.filterSearchGlyph)).foregroundStyle(T.t2.color)
+            field
+            SearchClearButton(text: $text, size: T.searchClearSM)
+        }
+        .padding(.horizontal, T.popupFindPadX)
+        .frame(height: T.popupFindH)
+        .background(RoundedRectangle(cornerRadius: T.menuRowR, style: .continuous).fill(T.row.color))
     }
 }

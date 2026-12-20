@@ -50,14 +50,14 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     private static let rowsKept = 2000
     @ObservationIgnored private var pageUse = RecentUse<String>(limit: 400)
     private static let pageKeys = ["notes:", "info:", "top:", "albums:", "discography:", "artistSongs:", "artistSongs2:", "similar:",
-                                   "similarArtists:", "moreBy:", "albumHeat:", "upcoming:", "upcomingPage:", "rules:"]
+                                   "similarArtists:", "moreBy:", "albumHeat:", "albumFooter:", "upcoming:", "upcomingPage:", "rules:"]
     @ObservationIgnored private var openedAt = (page: 0, album: 0, artist: 0)
-    @ObservationIgnored private var filterRelease: Task<Void, Never>?
-    private static let filterIndexKeep: Duration = .seconds(300)
+    @ObservationIgnored private var indexRelease: Task<Void, Never>?
+    private static let indexKeep: Duration = .seconds(300)
     @ObservationIgnored private let isTestRun = CoreMode.isTestRun
     /// Test runs skip artist biographies and top songs unless `NAVIA_TEST_EXTERNAL=1` is set. The core checks the
     /// same variable.
-    @ObservationIgnored private let skipsArtistLookups = CoreMode.isTestRun && ProcessInfo.processInfo.environment["NAVIA_TEST_EXTERNAL"] != "1"
+    @ObservationIgnored private let skipsInfoLookups = CoreMode.isTestRun && ProcessInfo.processInfo.environment["NAVIA_TEST_EXTERNAL"] != "1"
 
     /// Bumped when background results land, so pages reading through it rebuild.
     private(set) var dataRevision = 0
@@ -68,7 +68,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     private(set) var synced: SyncedDownloads?
     /// the server lets this user favorite. its hearts, Liked Songs and the Favorites filters hide when it doesn't.
     private(set) var favoritesOn = true
-    /// the server keeps what its players play. sharing hides when it doesn't.
+    /// the server keeps what its players play, and shows this Navia's own session. sharing hides when it doesn't.
     private(set) var nowPlayingOn = true
     private var syncFailed = false
     /// refreshed on each `syncMeter` event.
@@ -135,6 +135,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         made.onCleared = { [weak self] in
             // Images on screen stay. Anything asked for again comes from the server.
             CoreArt.shared.forgetFiles()
+            AppleArt.shared.forgetAll()
             self?.cachedSongs = []
         }
         made.onSongsChanged = { [weak self] in self?.refreshCachedSongs() }
@@ -174,22 +175,21 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
                 DownloadEntry(song: known[id] ?? SongRow(id: id, title: L("Unknown song"), artist: L("No longer on the server"), album: "", albumID: "", duration: 0, genre: "", year: nil, plays: 0, isFavorite: false, isDownloaded: true, artworkURL: nil, tintHex: nil), bytes: Int64(bytes))
             }
         }.value
-        return rows.filter { wanted.contains($0.song.id) }
-            .sorted { $0.song.title.localizedStandardCompare($1.song.title) == .orderedAscending }
+        return foldedOrder(rows.filter { wanted.contains($0.song.id) }, by: \.song.title)
             .map { DownloadEntry(song: collection.apply($0.song), bytes: $0.bytes) }
     }
 
     var allSongs: any SongsViewModel { songsModel }
     var collectionRevision: Int { collection.revision }
 
-    init(login: CoreLogin?, reportPlays: Bool) {
+    init(login: CoreLogin?, reportPlays: Bool, signedIn: NaviaSignIn? = nil) {
         self.login = login
         var opened: NaviaCore?
         var failure: String?
         if let login {
             do {
                 opened = try openCore(serverUrl: login.url, username: login.user, password: login.password,
-                                      options: CoreOptions(reportPlays: reportPlays, dataDir: UserDefaults.standard.string(forKey: "naviaDataDir"), testRun: CoreMode.isTestRun))
+                                      options: CoreOptions(reportPlays: reportPlays, dataDir: CoreMode.dataDir, testRun: CoreMode.isTestRun), signedIn: signedIn)
             } catch {
                 failure = "\(error)"
             }
@@ -198,6 +198,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }
         if let failure, login != nil { Log.library.error("couldn't open the library: \(String(describing: failure), privacy: .public)") }
         core = opened
+        AppleArt.shared.attach(opened)
         shareLinks = ShareLinks(core: opened)
         let collection = LocalCollection(favorites: [], downloaded: [], favoriteAlbums: [], favoriteArtists: [])
         self.collection = collection
@@ -212,6 +213,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         // Clears a setting older builds left behind.
         UserDefaults.standard.removeObject(forKey: AccountPrefs.key("generatedCovers"))
         collection.listen { [weak self] in self?.scheduleBump() }
+        if let opened { followNewIds(opened) }
         loadFavorites()
         guard let opened else { return }
         synced = SyncedDownloads(core: opened)
@@ -261,6 +263,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     @ObservationIgnored var onNotice: ((String) -> Void)?
     /// The server refused the saved login, once per launch, so the shell asks to sign in again.
     @ObservationIgnored var onLoginRejected: (() -> Void)?
+    /// the library changed. true when the server gave this account's playlists or songs new ids.
+    @ObservationIgnored var onSynced: ((Bool) -> Void)?
     @ObservationIgnored private var probing = false
     /// a refused login found by a check already asked to sign in again, so later checks don't reopen it.
     @ObservationIgnored private var refusalShown = false
@@ -392,6 +396,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             artistCache.removeAll()
             albumUse.removeAll()
             artistUse.removeAll()
+            if let core { followNewIds(core) }
             loadFavorites()
             reloadLists()
             scheduleBump()
@@ -406,7 +411,22 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     /// Stars changed while reporting is off, as `kind:id` to a Bool. They stay on this device and are applied over
     /// the server's stars, so a refresh doesn't undo them.
-    @ObservationIgnored private var localStars = UserDefaults.standard.dictionary(forKey: AccountPrefs.key("localStars")) as? [String: Bool] ?? [:]
+    @ObservationIgnored private var localStars = CoreLibraryModel.storedStars()
+
+    /// listen-along found this Navia's own session hidden or back.
+    func refreshNowPlayingOn() {
+        guard let core else { return }
+        let on = !core.nowPlayingOff()
+        if on != nowPlayingOn { nowPlayingOn = on }
+    }
+
+    private func followNewIds(_ core: NaviaCore) {
+        let moved = AccountPrefs.followNewIds(core)
+        if moved { localStars = Self.storedStars() }
+        onSynced?(moved)
+    }
+
+    private static func storedStars() -> [String: Bool] { UserDefaults.standard.dictionary(forKey: AccountPrefs.key("localStars")) as? [String: Bool] ?? [:] }
 
     private func loadFavorites() {
         guard let core else { return }
@@ -441,8 +461,21 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         UserDefaults.standard.set(localStars, forKey: AccountPrefs.key("localStars"))
     }
 
-    private(set) var tintRevision = 0
+    @Observable final class TintBox {
+        var hex: String?
+        init(_ hex: String?) { self.hex = hex }
+    }
+
+    /// one per tint a view shows as it changes, so a cover's tint landing redraws only the views showing that tint.
+    @ObservationIgnored private var tintBoxes: [String: TintBox] = [:]
     @ObservationIgnored private var tintBumpPending = false
+
+    func liveTint(_ key: String) -> String? {
+        if let box = tintBoxes[key] { return box.hex }
+        let box = TintBox(CoreArt.shared.tints[key])
+        tintBoxes[key] = box
+        return box.hex
+    }
 
     private func scheduleTintBump() {
         guard !tintBumpPending else { return }
@@ -451,7 +484,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             try? await Task.sleep(for: .milliseconds(24))
             guard let self else { return }
             self.tintBumpPending = false
-            self.tintRevision &+= 1
+            for (key, box) in self.tintBoxes {
+                let hex = CoreArt.shared.tints[key]
+                if box.hex != hex { box.hex = hex }
+            }
         }
     }
 
@@ -562,18 +598,19 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     func pageOpened(_ route: Route) {
         openedAt = (pageUse.now, albumUse.now, artistUse.now)
-        let filterPage: Bool = switch route {
-        case .songs, .artists: true
+        let usesIndexes: Bool = switch route {
+        case .songs, .artists, .search, .browse: true
         default: false
         }
-        filterRelease?.cancel()
-        filterRelease = nil
-        guard !filterPage, let core else { return }
-        filterRelease = Task { [weak self] in
-            try? await Task.sleep(for: Self.filterIndexKeep)
+        indexRelease?.cancel()
+        indexRelease = nil
+        guard !usesIndexes, let core else { return }
+        indexRelease = Task { [weak self] in
+            try? await Task.sleep(for: Self.indexKeep)
             guard !Task.isCancelled else { return }
-            self?.filterRelease = nil
-            Task.detached(priority: .utility) { core.releaseFilterIndexes() }
+            self?.indexRelease = nil
+            // the filter and search indexes, and the database's page caches.
+            Task.detached(priority: .utility) { core.releaseHidden() }
         }
     }
 
@@ -581,24 +618,23 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         dropPages(pageUse.unused(since: openedAt.page))
         albumUse.unused(since: openedAt.album).forEach { albumCache[$0] = nil }
         artistUse.unused(since: openedAt.artist).forEach { artistCache[$0] = nil }
-        if filterRelease != nil, let core {
-            filterRelease?.cancel()
-            filterRelease = nil
-            Task.detached(priority: .utility) { core.releaseFilterIndexes() }
-        }
+        indexRelease?.cancel()
+        indexRelease = nil
+        guard let core else { return }
+        Task.detached(priority: .utility) { core.releaseHidden() }
+    }
+
+    /// the search index is built when first needed, so Search starts it as it opens.
+    func warmSearch() {
+        guard let core else { return }
+        Task.detached(priority: .userInitiated) { core.warmSearch() }
     }
 
     // MARK: Rows
 
-    func applied(_ album: AlbumRow) -> AlbumRow {
-        _ = tintRevision
-        return inList(album)
-    }
+    func applied(_ album: AlbumRow) -> AlbumRow { inList(album) }
 
-    func applied(_ artist: ArtistRow) -> ArtistRow {
-        _ = tintRevision
-        return inList(artist)
-    }
+    func applied(_ artist: ArtistRow) -> ArtistRow { inList(artist) }
 
     func inList(_ album: AlbumRow) -> AlbumRow {
         var out = album
@@ -626,8 +662,32 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return row
     }
 
+    @ObservationIgnored private var albumsReading = Set<String>()
+    private var albumsRead = 0
+
+    /// `album(id:)` for a page: a row not held yet is read off the main thread, nil meanwhile (`readingAlbum`).
+    func albumSoon(id: String) -> AlbumRow? {
+        _ = albumsRead
+        if albumCache[id] != nil { return album(id: id) }
+        guard let core else { return nil }
+        if albumsReading.insert(id).inserted {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let row = core.album(id: id).map { AlbumRow(core: $0) }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.albumsReading.remove(id)
+                    if let row { self.keepRow(id, row, in: &self.albumCache, use: &self.albumUse) }
+                    self.albumsRead &+= 1
+                }
+            }
+        }
+        return nil
+    }
+
+    func readingAlbum(_ id: String) -> Bool { albumsReading.contains(id) }
+
     private func albumNotes(_ id: String) -> String {
-        guard let core, !isTestRun else { return "" }
+        guard let core, !skipsInfoLookups else { return "" }
         return memoizedRemote("notes:\(id)", fallback: "") { (try? await core.albumNotes(albumId: id)) ?? "" }
     }
 
@@ -650,7 +710,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     }
 
     private func withBio(_ artist: ArtistRow) -> ArtistRow {
-        guard let core, !skipsArtistLookups else { return artist }
+        guard let core, !skipsInfoLookups else { return artist }
         let info = memoizedRemote("info:\(artist.id)", fallback: CoreArtistInfo(biography: "", similar: [])) {
             let row = try? await core.artistInfo(artistId: artist.id)
             return CoreArtistInfo(biography: row?.biography ?? "", similar: row?.similar ?? [])
@@ -687,21 +747,17 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     private func playlistRows() -> [PlaylistRow] {
         guard let core else { return [] }
-        let me = core.username()
-        let admin = core.isAdmin() == true
         return memoized("playlists", fallback: [PlaylistRow]()) {
             core.playlists().map { p in
-                // Only the owner or an admin can edit. Smart playlists' songs stay read-only either way.
-                let isSmart = p.smart || p.readonly == true && p.owner.map { $0.lowercased() == me.lowercased() } == true
                 // The server's cover, or a grid of the songs' albums when it has none. This never calls `getPlaylist`, which
                 // would re-evaluate a smart playlist on the server. So an unopened smart playlist without a cover stays a
                 // placeholder.
                 let cover = p.coverArt.flatMap { $0.isEmpty ? nil : CoreArt.url(for: $0) }
                 let collage = core.playlistCoverAlbums(id: p.id).compactMap { CoreArt.url(for: $0) }
                 return PlaylistRow(id: p.id, name: p.name, songCount: Int(p.songCount ?? 0), duration: Int(p.durationSeconds ?? 0),
-                                   summary: p.comment ?? "", isSmart: isSmart,
-                                   isPublic: p.public ?? false, rules: nil, isOwned: p.owner.map { $0.lowercased() == me.lowercased() } == true || admin, ownerName: p.owner ?? "", isMine: PlaylistSection.owns(p.owner, me: me),
-                                   coverURL: cover, collage: collage, canReorder: !isSmart && p.readonly == false)
+                                   summary: p.comment ?? "", isSmart: p.smart,
+                                   isPublic: p.public ?? false, rules: nil, isOwned: p.owned, ownerName: p.owner ?? "", isMine: p.mine,
+                                   coverURL: cover, collage: collage, canReorder: !p.smart && p.readonly == false)
             }
         }
     }
@@ -723,7 +779,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         playlistRows().map { PlaylistRef(id: $0.id, name: $0.name, isMine: $0.isMine, isPublic: $0.isPublic, coverURL: $0.coverURL, isSmart: $0.isSmart, collage: playlistCollage[$0.id] ?? $0.collage) }
     }
 
-    var accountKey: String { login.map { NaviaCoreFFI.accountKey(serverUrl: $0.url, username: $0.user) } ?? "local" }
+    var accountKey: String { AccountPrefs.current.isEmpty ? "local" : AccountPrefs.current }
 
     var genres: [String] { genreRows().map(\.name) }
     private func genreRows() -> [CoreGenre] {
@@ -739,10 +795,11 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }
     }
 
-    func localSongs(defaultSort: SongSort = .order) -> LocalSongsModel {
-        let model = LocalSongsModel(rows: [], collection: collection, defaultSort: defaultSort)
+    func localSongs(rows: [SongRow] = [], defaultSort: SongSort = .order, sortable: Bool = true, librarySort: Bool = true) -> LocalSongsModel {
+        let model = LocalSongsModel(rows: rows, collection: collection, defaultSort: defaultSort, sortable: sortable)
         model.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
         model.toggle = { [weak self] id in self?.toggleStar(song: id) }
+        if let core, librarySort { model.sorter = { ids, column, ascending in core.sortSongIds(ids: ids, column: column, ascending: ascending).map { Int($0) } } }
         return model
     }
 
@@ -820,13 +877,22 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     func topArtists(limit: Int) -> [ArtistRow] { playedArtists(limit: 200).prefix(limit).map { applied($0.artist) } }
 
-    private func topSongRows(_ artist: ArtistRow) -> [SongRow] {
-        guard let core, !skipsArtistLookups else { return [] }
-        return memoizedRemote("top:\(artist.id)", fallback: [SongRow]()) {
-            let rows = (try? await core.topSongs(artistId: artist.id, artistName: artist.name)) ?? []
-            var seen = Set<String>()
-            return rows.map { SongRow(core: $0) }.filter { seen.insert($0.title.lowercased().trimmingCharacters(in: .whitespaces)).inserted }
+    /// nil while they're asked. a prefetched answer shows at once, and an empty one shows as none while it's asked again.
+    private func topSongRows(_ artist: ArtistRow) -> [SongRow]? {
+        guard let core, !skipsInfoLookups else { return [] }
+        let key = "top:\(artist.id)"
+        let known = memo[key] != nil || stale[key] != nil
+        let kept = known ? nil : core.topSongsKept(artistId: artist.id)
+        if let kept, !kept.isEmpty { memo[key] = kept.map { SongRow(core: $0) } }
+        let rows = memoizedRemote(key, fallback: [SongRow]()) {
+            ((try? await core.topSongs(artistId: artist.id, artistName: artist.name)) ?? []).map { SongRow(core: $0) }
         }
+        return known || kept != nil ? rows : nil
+    }
+
+    func prefetchTopSongs(artistID: String) {
+        guard let core, !skipsInfoLookups else { return }
+        core.topSongsPrefetch(artistId: artistID)
     }
 
     /// Essentials from the core (`library::essentials`): it asks the server about the top artists a few at once and
@@ -843,7 +909,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         guard let core else { return [] }
         return memoized("essential:\(artist.id)", fallback: [SongRow]()) { core.essentialSongs(artistId: artist.id).map { SongRow(core: $0) } }.map { collection.apply($0) }
     }
-    func topSongs(for artist: ArtistRow) -> [SongRow] { topSongRows(artist).map { collection.apply($0) } }
+    func topSongs(for artist: ArtistRow) -> [SongRow] { topSongsKnown(for: artist) ?? [] }
+    func topSongsKnown(for artist: ArtistRow) -> [SongRow]? { topSongRows(artist)?.map { collection.apply($0) } }
 
     /// Rotates daily among the top five recent artists with four or more albums. The core picks by local date.
     func worldOf() -> (artist: ArtistRow, albums: [AlbumRow])? {
@@ -903,19 +970,21 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }.map(applied)
     }
 
-    func discography(for artist: ArtistRow) -> [DiscographyPart]? {
-        guard let core else { return [] }
+    func discography(for artist: ArtistRow) -> ArtistDiscography? {
+        guard let core else { return ArtistDiscography() }
         let id = artist.id
         let key = "discography:\(id)"
-        let parts = memoizedRemote(key, fallback: [DiscographyPart]()) {
-            guard let found = try? await core.artistDiscography(artistId: id) else { return [DiscographyPart]() }
-            return found.sections.map { part in
+        let found = memoizedRemote(key, fallback: ArtistDiscography()) {
+            guard let found = try? await core.artistDiscography(artistId: id) else { return ArtistDiscography() }
+            let parts = found.sections.map { part in
                 DiscographyPart(section: DiscographySection(part.section), albums: core.albumsByRowid(rowids: part.rowids).map { AlbumRow(core: $0) })
             }
+            let latest = found.latest.flatMap { core.albumsByRowid(rowids: [$0]).first }.map { AlbumRow(core: $0) }
+            return ArtistDiscography(parts: parts, latest: latest)
         }
         // Nil until the answer lands. An Optional `T` can't mark that, since a missing entry casts to `.some(nil)`.
         guard memo[key] != nil else { return nil }
-        return parts.map { DiscographyPart(section: $0.section, albums: $0.albums.map(applied)) }
+        return ArtistDiscography(parts: found.parts.map { DiscographyPart(section: $0.section, albums: $0.albums.map(applied)) }, latest: found.latest.map(applied))
     }
 
     func playableSongs(for artist: ArtistRow) -> [SongRow] {
@@ -973,12 +1042,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     func mix(id: String) -> MixInfo? { forYou()?.mixes.first { $0.id == id } }
 
-    func songs(forMix mix: MixInfo) -> any SongsViewModel {
-        let model = LocalSongsModel(rows: mix.songs, collection: collection, defaultSort: .order)
-        model.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
-        model.toggle = { [weak self] id in self?.toggleStar(song: id) }
-        return model
-    }
+    func songs(forMix mix: MixInfo) -> any SongsViewModel { localSongs(rows: mix.songs) }
 
     func songRows(ids: [String]) async -> [SongRow] {
         guard let core, !ids.isEmpty else { return [] }
@@ -987,12 +1051,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return ids.compactMap { byID[$0].map { collection.apply($0) } }
     }
 
-    func songs(forArtistTop rows: [SongRow]) -> any SongsViewModel {
-        let model = LocalSongsModel(rows: rows, collection: collection, defaultSort: .order, sortable: false)
-        model.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
-        model.toggle = { [weak self] id in self?.toggleStar(song: id) }
-        return model
-    }
+    func songs(forArtistTop rows: [SongRow]) -> any SongsViewModel { localSongs(rows: rows, sortable: false) }
 
     /// day-keyed rows are worked out again when the day changes; the core's clock decides, so they turn over together.
     private func watchDay() {
@@ -1020,7 +1079,9 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     var stations: [RadioStation] {
         guard let core else { return [] }
         return memoizedRemote("stations", fallback: [RadioStation]()) {
-            ((try? await core.stations()) ?? []).map { RadioStation(name: $0.name, url: $0.url) }
+            ((try? await core.stations()) ?? []).map {
+                RadioStation(name: $0.name, url: $0.url, homePageURL: $0.homePageUrl, homeHost: $0.homeHost, artURL: $0.artKey.flatMap(CoreArt.url(for:)))
+            }
         }
     }
 
@@ -1047,10 +1108,10 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         let id = album.id
         // Not optional, because a missing memo entry would cast to nil and count as found.
         let found = memoized("moreBy:\(id)", fallback: [MoreBy]()) {
-            core.moreBy(albumId: id).map { [MoreBy(artist: ArtistRow(core: $0.artist), albums: $0.albums.map { AlbumRow(core: $0) }, section: DiscographySection($0.section))] } ?? []
+            core.moreBy(albumId: id).map { [MoreBy(artist: ArtistRow(core: $0.artist), albums: $0.albums.map { AlbumRow(core: $0) })] } ?? []
         }
         guard let more = found.first else { return nil }
-        return MoreBy(artist: applied(more.artist), albums: more.albums.map(applied), section: more.section)
+        return MoreBy(artist: applied(more.artist), albums: more.albums.map(applied))
     }
 
     func albumHeat(album: AlbumRow) -> [String: UInt64] {
@@ -1060,6 +1121,13 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return memoizedRemote(key, fallback: kept) {
             Self.ranks(await core.albumHeat(albumId: id))
         }
+    }
+
+    func albumFooter(album: AlbumRow) -> [String] {
+        guard let core else { return [] }
+        let id = album.id
+        // offline has its own entry, so the labels shown then don't stand in for the copyright lines later.
+        return memoizedRemote("albumFooter:\(id):\(isOffline)", fallback: []) { await core.albumFooter(albumId: id) }
     }
 
     func reaskMissingHeat(album: AlbumRow) {
@@ -1117,13 +1185,31 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
     private static var picksKey: String { "artistPicksOffered:\(localDay())" }
 
     private var historyRevision = 0
+    private var historyLanded = 0
     @ObservationIgnored private var historyKept: (revision: Int, data: Int, history: SearchHistory)?
+    @ObservationIgnored private var historyAsked: (revision: Int, data: Int)?
 
+    /// read off the main thread. the last one stands in until the new one lands.
     var searchHistory: SearchHistory {
         let (revision, data) = (historyRevision, dataRevision)
+        _ = historyLanded
         guard let core else { return SearchHistory() }
         if let kept = historyKept, kept.revision == revision, kept.data == data { return kept.history }
-        let row = core.searchHistory()
+        if historyAsked.map({ $0 != (revision, data) }) ?? true {
+            historyAsked = (revision, data)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let row = core.searchHistory()
+                await MainActor.run {
+                    guard let self, self.historyAsked.map({ $0 == (revision, data) }) == true else { return }
+                    self.historyKept = (revision, data, self.history(row))
+                    self.historyLanded &+= 1
+                }
+            }
+        }
+        return historyKept?.history ?? SearchHistory()
+    }
+
+    private func history(_ row: SearchHistoryRow) -> SearchHistory {
         let genres = genrePage.all
         let opened: [RecentItem] = row.opened.compactMap { item -> RecentItem? in
             switch item {
@@ -1134,9 +1220,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
             case .genre(let name): .genre(genres.first { $0.name == name } ?? GenreEntry(name: name, albums: 0, covers: []))
             }
         }
-        let history = SearchHistory(queries: row.queries, opened: opened)
-        historyKept = (revision, data, history)
-        return history
+        return SearchHistory(queries: row.queries, opened: opened)
     }
 
     private func historyChanged(_ change: (NaviaCore) -> Void) {
@@ -1191,7 +1275,7 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
 
     func upcomingMatching(_ query: String) -> [UpcomingAlbum] {
         guard let core, deezerOn else { return [] }
-        return core.upcomingMatching(query: query).map(UpcomingAlbum.init(core:))
+        return memoized("upcomingMatching:\(query)", fallback: [UpcomingAlbum]()) { core.upcomingMatching(query: query).map(UpcomingAlbum.init(core:)) }
     }
 
     func upcomingPage(_ id: UInt64) -> UpcomingPageState {
@@ -1208,12 +1292,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         return .upcoming(album)
     }
 
-    func songs(forUpcoming album: UpcomingAlbum) -> any SongsViewModel {
-        let model = LocalSongsModel(rows: album.tracks, collection: collection, defaultSort: .order)
-        model.downloader = { [weak self] songs, on in self?.setDownloaded(songs: songs, on) }
-        model.toggle = { [weak self] id in self?.toggleStar(song: id) }
-        return model
-    }
+    /// an announced album's tracks aren't all in the library, so they sort by their own fields.
+    func songs(forUpcoming album: UpcomingAlbum) -> any SongsViewModel { localSongs(rows: album.tracks, librarySort: false) }
 
     func songs(by artist: ArtistRow, matching query: String) -> [SongRow] {
         guard let core else { return [] }
@@ -1221,8 +1301,8 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         let rows = memoized("artistSongs2:\(id)", fallback: [SongRow]()) {
             core.artistAlbumSongs(artistId: id, limit: 2000).map { SongRow(core: $0) }
         }
-        let needle = query.lowercased()
-        return Array(rows.lazy.filter { "\($0.title) \($0.album)".lowercased().contains(needle) }.prefix(12)).map { collection.apply($0) }
+        let needle = SearchNeedle(query)
+        return Array(rows.lazy.filter { needle.matches(any: [$0.title, $0.album]) }.prefix(12)).map { collection.apply($0) }
     }
 
     func radioQueue(for song: SongRow) -> [SongRow]? {
@@ -1271,12 +1351,12 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         }
         switch sort {
         case .name:
-            albums.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            playlists.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            albums = foldedOrder(albums, by: \.name)
+            playlists = foldedOrder(playlists, by: \.name)
         case .year: albums.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .relevance: break
         }
-        return SearchResults(top: shownTop, topSongs: topSongs, artists: artists, albums: albums, songs: limit == nil ? Array(songs.prefix(12)) : songs, playlists: playlists, full: full)
+        return SearchResults(top: shownTop, topSongs: topSongs, artists: artists, albums: limit == nil ? Array(albums.prefix(Int(shelfCount.searchAlbums))) : albums, songs: songs, playlists: playlists, full: full)
     }
 
 
@@ -1529,6 +1609,15 @@ private nonisolated final class DownloadEvents: DownloadListener, @unchecked Sen
         refreshMemo("playlists")
         scheduleBump()
         return problem.map(Self.detailsProblem)
+    }
+
+    func retitlePlaylistCover(id: String) async -> String? {
+        guard let core else { return nil }
+        let problem: String?
+        do { problem = try await core.retitlePlaylistCover(id: id) } catch { problem = "\(error)" }
+        refreshMemo("playlists")
+        scheduleBump()
+        return problem
     }
 
     func playlistSongsNow(id: String) -> [SongRow] { core?.playlistSongs(id: id).map { SongRow(core: $0) } ?? [] }

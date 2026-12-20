@@ -9,11 +9,19 @@ struct NaviaApp: App {
 
     init() {
         BundleMove.carrySettings() // Before anything reads a setting.
+        SettingsStore.applyStaged()
+        // images are kept by Navia's own caches, so the system's URL cache keeps none in memory.
+        URLCache.shared.memoryCapacity = 0
         startLogging(subsystem: Log.subsystem) // before the shell starts the core.
+        #if DEBUG
+        let unsorted = SettingsStore.unclassified()
+        if !unsorted.isEmpty { Log.app.error("name these defaults in settings_transfer/registry.rs: \(unsorted.joined(separator: ", "), privacy: .public)") }
+        #endif
         _shell = State(initialValue: ShellModel())
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
         _ = Motion.shared // before anything animates.
         _ = LowPower.shared
+        _ = Heat.shared
     }
 
     static let mainWindowID = "main"
@@ -58,9 +66,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Handles a double-click on the top bar's empty space or the sidebar header the way the system's title bar
 /// setting asks, since the content covers the title bar.
-/// Two paths catch it, so it acts exactly once. Where the view under the click lets the window move, an event
-/// monitor acts before the window sees it, since AppKit ignores real double-clicks there. Elsewhere this
-/// responder sits between the content view and the window frame and only gets clicks no view took.
+/// two paths catch it, so it acts exactly once. on the bar itself an event monitor acts before the window sees it,
+/// since AppKit ignores real double-clicks there. elsewhere this responder sits between the content view and the
+/// window frame and only gets clicks no view took.
 @MainActor final class TitlebarDoubleClick: NSResponder {
     private weak var window: NSWindow?
     private static var installed: [ObjectIdentifier: TitlebarDoubleClick] = [:]
@@ -73,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
                 let handled = MainActor.assumeIsolated { () -> Bool in
                     guard event.clickCount == 2, let window = event.window, installed[ObjectIdentifier(window)] != nil,
-                          inTopBar(event, window), appKitZooms(event, window) else { return false }
+                          inTopBar(event, window), onBar(event, window) else { return false }
                     perform(on: window)
                     return true
                 }
@@ -91,19 +99,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2, let window, Self.inTopBar(event, window), !Self.appKitZooms(event, window) {
+        // over a band, a click no view took was on a control: a pill's padding, its glyph, a dimmed button.
+        if event.clickCount == 2, let window, Self.inTopBar(event, window), !Self.onBar(event, window), !TopBandView.lies(under: event, in: window) {
             Self.perform(on: window)
             return
         }
         nextResponder?.mouseDown(with: event)
     }
 
-    /// where the view under the click lets the window move (`TopBand`, the sidebar's scroll view). not the window's own
-    /// SwiftUI view, which answers yes for every pill drawn in it.
-    private static func appKitZooms(_ event: NSEvent, _ window: NSWindow) -> Bool {
-        guard let content = window.contentView, let root = content.superview,
-              let hit = root.hitTest(root.convert(event.locationInWindow, from: nil)), hit !== content else { return false }
-        return hit.mouseDownCanMoveWindow
+    /// the click is on the bar itself: a `TopBand`, or the title bar's own empty space, as over the sidebar. never
+    /// asked of other views, since SwiftUI's and a text editor both answer that they let the window move.
+    private static func onBar(_ event: NSEvent, _ window: NSWindow) -> Bool {
+        guard let root = window.contentView?.superview, let hit = root.hitTest(root.convert(event.locationInWindow, from: nil)) else { return false }
+        if hit is TopBandView { return true }
+        guard let bar = window.standardWindowButton(.closeButton)?.superview else { return false }
+        return hit.isDescendant(of: bar) && hit.mouseDownCanMoveWindow
     }
 
     /// also holds the sidebar header.

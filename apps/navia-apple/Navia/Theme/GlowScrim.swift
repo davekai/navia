@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 /// The expanded player's text scrim. The blurred artwork can light the backdrop under the controls, so a soft black
@@ -27,12 +28,11 @@ enum GlowScrim {
 
     static func loadPixels(_ url: URL?) async -> [UInt8]? {
         guard let url else { return nil }
-        var delay = 1.0
+        var retry = ArtRetry()
         while !Task.isCancelled {
-            if let image = await ArtworkLoader.shared.load(url, pixels: 240) { return pixels(image) }
+            if let image = await ArtworkLoader.shared.load(url, pixels: 240, remember: false) { return pixels(image) }
             guard url.scheme == CoreArt.scheme else { return nil }
-            try? await Task.sleep(for: .seconds(delay))
-            delay = min(delay * 2, 30)
+            await retry.wait()
         }
         return nil
     }

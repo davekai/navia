@@ -3,7 +3,8 @@ import NaviaCoreFFI
 import Observation
 
 /// Listening Now and following on the same server. The rules live in the core (`listeningNow`, `followStep`). This
-/// keeps the list fresh: every 15 s while it shows, every 5 s while following, and when the followed song ends.
+/// keeps the list fresh: when the server rings, every 15 s, and without rings every 5 s while following or hosting
+/// (each second at a session song's end), and when the followed song ends.
 ///
 /// Spotify friends come from Lanyard through the core. They show in Private mode too, since following them reveals
 /// nothing.
@@ -20,6 +21,12 @@ import Observation
     @ObservationIgnored private var nextCheck: CFAbsoluteTime = 0
     @ObservationIgnored private var checking = false
     @ObservationIgnored private var loop: Task<Void, Never>?
+    /// when the last check was asked, so rings keep their gap.
+    @ObservationIgnored private var checkedAt: CFAbsoluteTime?
+    /// the server rang during a check, so another follows it.
+    @ObservationIgnored private var ringPending = false
+    /// the followed session's rate at the last check, which carries its flags.
+    @ObservationIgnored private(set) var alongRate: Double?
     @ObservationIgnored private var endedGeneration = 0
     @ObservationIgnored let timing = listenAlongTiming()
 
@@ -49,9 +56,46 @@ import Observation
                 self?.tick()
             }
         }
+        // the core's wait blocks, so it gets its own thread, which ends once the model is gone
+        let ringThread = Thread { [weak self, core] in
+            var seen = core.listenRingGeneration()
+            while self != nil {
+                let now = core.waitListenRing(seen: seen, timeoutMs: 1000)
+                if now != seen { Task { @MainActor [weak self] in self?.onRing() } }
+                seen = now
+            }
+        }
+        ringThread.name = "listen rings"
+        ringThread.start()
     }
 
     deinit { loop?.cancel() }
+
+    /// following or hosting with control on: changes matter within a second.
+    private var close: Bool { player?.along != nil || controlOn }
+
+    /// seconds until the server is asked again without a ring.
+    private var pace: CFAbsoluteTime {
+        let ms = listenPollEveryMs(ringOk: core.listenRingOk(), close: close, session: sessionOn, leftMs: player?.sessionLeftMs,
+                                   waiting: player?.session.waiting() ?? false, sending: player?.along?.sending ?? false)
+        return Double(ms) / 1000
+    }
+
+    /// someone's session changed: check now, or once the gap since the last check is over.
+    private func onRing() {
+        guard active, player?.followingFriend == nil else { return }
+        if checking { ringPending = true; return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let due = checkedAt.map { $0 + Double(core.listenRingGapMs(close: close)) / 1000 } ?? now
+        if due <= now { checkNow(); return }
+        nextCheck = min(nextCheck, due)
+        // the 1 s tick is too slow for the gap
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int((due - now) * 1000) + 1))
+            guard let self, active, CFAbsoluteTimeGetCurrent() >= nextCheck else { return }
+            checkNow()
+        }
+    }
 
     /// Others are listed only while this listener shares too: sharing on, Private mode off, connected.
     var active: Bool {
@@ -72,14 +116,16 @@ import Observation
 
     private func tick() {
         friendsTick()
-        applyMarks()
+        applyFlags()
         guard active else {
             player?.sessionCheck()
             if !listing.isEmpty { listing = [] }
             return
         }
         if !listing.isEmpty, listingAt.map({ CFAbsoluteTimeGetCurrent() - $0 > Double(timing.listingKeepMs) / 1000 }) ?? true { listing = [] }
-        if CFAbsoluteTimeGetCurrent() >= nextCheck { checkNow() }
+        // the pace changes between checks too: the stream drops, or a session song nears its end
+        let now = CFAbsoluteTimeGetCurrent()
+        if now >= nextCheck || checkedAt.map({ now - $0 >= pace }) ?? false { checkNow() }
     }
 
     /// Checks the server now, or the friends while following a Spotify friend.
@@ -87,15 +133,16 @@ import Observation
         if player?.followingFriend != nil { refreshFriends(); return }
         guard !checking, active else { return }
         checking = true
+        checkedAt = CFAbsoluteTimeGetCurrent()
         Task { [weak self] in
             guard let self else { return }
             let entries = try? await core.nowPlaying()
             checking = false
-            // while listeners may control playback here, often enough to notice them join and act; faster at a session song's end
-            let session = listenCheckEveryMs(session: sessionOn, leftMs: player?.sessionLeftMs, waiting: player?.handover.waiting() ?? false)
-            let every = player?.along != nil || controlOn ? session : timing.listPollMs
-            nextCheck = CFAbsoluteTimeGetCurrent() + Double(every) / 1000
+            defer { if ringPending { ringPending = false; onRing() } }
+            nextCheck = CFAbsoluteTimeGetCurrent() + pace
+            player?.library.refreshNowPlayingOn()
             guard let entries else { return }
+            if let along = player?.along { alongRate = followedRate(user: along.user, player: along.player, entries: entries) }
             listing = core.listeningNow(entries: entries, active: active)
             listingAt = CFAbsoluteTimeGetCurrent()
             if let player, let along = player.along, player.followingFriend == nil, let local = player.followLocal() {
@@ -107,7 +154,7 @@ import Observation
             }
             hostCheck(entries)
             player?.sessionCheck()
-            applyMarks()
+            applyFlags()
         }
     }
 
@@ -115,8 +162,12 @@ import Observation
     func listenAlong(user: String) {
         guard let entry = listing.first(where: { $0.user == user }) else { return }
         ended = nil
-        player?.follow(entry)
-        nextCheck = CFAbsoluteTimeGetCurrent() + Double(timing.followPollMs) / 1000
+        alongRate = entry.playbackRate
+        // Listening Now was read a while ago, up to a list check earlier
+        let age = listingAt.map { max(0, CFAbsoluteTimeGetCurrent() - $0) } ?? 0
+        player?.follow(listenJoined(entry: entry, ageMs: UInt64(age * 1000)))
+        let now = CFAbsoluteTimeGetCurrent()
+        (checkedAt, nextCheck) = (now, now + Double(timing.followPollMs) / 1000)
     }
 
     /// the player says so for a few seconds.
@@ -139,25 +190,25 @@ import Observation
     var listenersControl: Bool {
         didSet {
             UserDefaults.standard.set(listenersControl, forKey: Self.controlKey)
-            applyMarks()
+            applyFlags()
         }
     }
     private static let controlKey = "listenersControl"
     /// at the last look, while the setting applies.
     private(set) var listeners: [ListenerRow] = []
-    @ObservationIgnored private var marks: (control: Bool, following: Bool, queued: Bool)?
+    @ObservationIgnored private var flags: (control: Bool, following: Bool, queued: Bool)?
 
     /// Sharing on, Private mode off, and the setting on.
     var controlOn: Bool { active && listenersControl }
 
-    /// The reports' marks follow the setting and whether this Navia follows someone.
-    private func applyMarks() {
+    /// The reports' flags follow the setting and whether this Navia follows someone.
+    private func applyFlags() {
         let control = controlOn
         let following = player.map { $0.along != nil && $0.followingFriend == nil } ?? false
         let queued = sessionOn && (player?.sessionMine ?? false)
-        guard marks.map({ $0.control != control || $0.following != following || $0.queued != queued }) ?? true else { return }
-        marks = (control, following, queued)
-        core.setListenMarks(control: control, following: following, queued: queued)
+        guard flags.map({ $0.control != control || $0.following != following || $0.queued != queued }) ?? true else { return }
+        flags = (control, following, queued)
+        core.setListenFlags(control: control, following: following, queued: queued)
     }
 
     /// The host side, when not following anyone: who listens along, with their changes mirrored here.
@@ -175,20 +226,20 @@ import Observation
     /// a listening session: following someone whose Navia lets listeners control it, or hosting listeners with it on.
     var sessionOn: Bool {
         guard active, let player else { return false }
-        if let along = player.along { return player.followingFriend == nil && allowsControl(player: along.player) }
+        if let along = player.along { return player.followingFriend == nil && allowsControl(rate: alongRate) }
         return controlOn && !listeners.isEmpty
     }
 
     /// who on the other side has songs queued for the session (their titles can't be sent).
     var sessionTheirs: [String] {
         guard let player else { return [] }
-        if let along = player.along { return hasSessionQueue(player: along.player) ? [along.user] : [] }
+        if let along = player.along { return hasSessionQueue(rate: alongRate) ? [along.user] : [] }
         return listeners.filter(\.queued).map(\.user)
     }
 
     /// following them too would make two people follow each other.
     func listensAlongWithMe(_ user: String) -> Bool {
-        listeners.contains { $0.user.lowercased() == user.lowercased() }
+        listeners.contains { sameUser(a: $0.user, b: user) }
     }
 
     // MARK: Spotify friends

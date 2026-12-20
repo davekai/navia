@@ -78,7 +78,7 @@ struct PromptCard<Answers: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.promptCardGap) {
-            Text(title).font(.navia(T.textMD, .semibold)).foregroundStyle(T.tEm.color).fixedSize(horizontal: false, vertical: true)
+            Text(title).font(.navia(T.textMD, T.headingWeight)).foregroundStyle(T.tEm.color).fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .firstTextBaseline, spacing: T.promptCardGap) {
                 Image(systemName: symbol).font(.system(size: T.textSM)).foregroundStyle(T.t2.color)
                 Text(fact).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true)
@@ -172,6 +172,7 @@ struct GlassGroup<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         HStack(spacing: 0) { content }
+            .foregroundStyle(.controlInk)
             .padding(.horizontal, T.px(3))
             .frame(height: T.controlH)
             .glassPill()
@@ -223,8 +224,8 @@ struct PlayActions<Extra: View>: View {
                 .help(none ? L("No songs to play") : L("Play"))
             GlassDivider()
             IconButton(symbol: "shuffle", label: none ? L("No songs to play") : mode.title, active: lit, disabled: none,
-                       glyph: AnyView(ShuffleGlyph(smart: mode == .smart, size: T.px(17))
-                           .foregroundStyle(lit ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.foreground)))) {
+                       glyph: AnyView(ShuffleGlyph(smart: mode == .smart, size: T.iconButtonGlyph)
+                           .foregroundStyle(lit ? AnyShapeStyle(shell.theme.accentSoft.color) : AnyShapeStyle(.controlInk)))) {
                 if playing { player.cycleShuffle() } else { shell.playAll(songs, shuffle: true) }
             }
         }
@@ -258,8 +259,8 @@ struct TextPillLabel: View {
 
     var body: some View {
         HStack(spacing: T.px(9)) {
-            if let glyph { glyph } else if let symbol { Image(systemName: symbol).font(.system(size: T.px(16))) }
-            Text(title).font(.navia(T.textMD, .medium))
+            if let glyph { glyph } else if let symbol { Image(systemName: symbol).font(.system(size: T.pillGlyph)) }
+            Text(title).font(.navia(T.textMD, T.buttonWeight))
         }
         .padding(.leading, T.px(13))
         .padding(.trailing, T.px(12))
@@ -302,7 +303,7 @@ struct ActionButton: View {
                     if let symbol { Image(systemName: symbol).font(.system(size: T.chipGlyph)) }
                     Text(title).lineLimit(1)
                 }
-                    .font(.navia(small ? T.textXS : T.textMD, isPrimary ? .semibold : .medium))
+                    .font(.navia(small ? T.textXS : T.textMD, isPrimary ? T.primaryButtonWeight : T.buttonWeight))
                     .fixedSize()
                     .padding(.horizontal, small ? T.buttonSmallPad : T.buttonPad)
                     .frame(maxWidth: fill ? .infinity : nil)
@@ -328,7 +329,7 @@ struct ActionButton: View {
                 if let symbol { Image(systemName: symbol) }
                 Text(title).lineLimit(1)
             }
-            .font(.navia(compact ? T.textSM : T.textMD, .medium))
+            .font(.navia(compact ? T.textSM : T.textMD, T.buttonWeight))
             .fixedSize()
             .frame(maxWidth: fill ? .infinity : nil)
         }
@@ -352,7 +353,7 @@ private struct DrawnButtonFill: ViewModifier {
             content
                 .foregroundStyle((enabled ? ink : T.t2).color)
                 .background(Capsule().fill(fill.opacity(enabled ? 1 : T.disabledOpacity).color))
-                .overlay(Capsule().strokeBorder(T.glassEdge.color, lineWidth: 1).allowsHitTesting(false))
+                .glassEdge(Capsule())
         }
     }
 }
@@ -363,11 +364,22 @@ struct GlassDivider: View {
     }
 }
 
+/// a container's size for the plain icon buttons inside it, such as the bottom bar's. it replaces their own.
+struct IconButtonSize {
+    let glyph: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+}
+
+extension EnvironmentValues {
+    @Entry var iconButtonSize: IconButtonSize? = nil
+}
+
 struct IconButton: View {
     let symbol: String
     let label: String
-    var size: CGFloat = T.px(17)
-    var weight: Font.Weight = .regular
+    var size: CGFloat = T.iconButtonGlyph
+    var weight: Font.Weight = T.symbolWeight
     var active = false
     var inGlass = false
     var width: CGFloat = T.iconW
@@ -388,8 +400,10 @@ struct IconButton: View {
     @State private var hovering = false
     @State private var pops = 0
     @Environment(\.springPress) private var spring
+    @Environment(\.iconButtonSize) private var sized
 
     var body: some View {
+        let size = sized?.glyph ?? self.size, width = sized?.width ?? self.width, height = sized?.height ?? self.height
         Button {
             if pop && !active && !Motion.isReduced { pops += 1 }
             action()
@@ -405,8 +419,8 @@ struct IconButton: View {
                         .contentTransition(.symbolEffect(.automatic))
                         .animation(level == nil ? nil : T.toggle, value: symbol)
                         .animation(level == nil ? nil : T.toggle, value: level)
-                        .symbolVariant(active && weight != .semibold && weight != .bold ? .fill : .none)
-                        .foregroundStyle(active && activeTint != nil ? AnyShapeStyle(activeTint!) : AnyShapeStyle(.foreground))
+                        .symbolVariant(active && weight == T.symbolWeight ? .fill : .none)
+                        .foregroundStyle(active && activeTint != nil ? AnyShapeStyle(activeTint!) : AnyShapeStyle(.controlInk))
                         .modifier(LikePopEffect(trigger: pops))
                 }
             }
@@ -417,7 +431,7 @@ struct IconButton: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(HoverBrightenStyle(selected: active && inGlass, key: label, glyph: size))
-        .opacity(disabled ? 0.3 : (active || hovering || spring || HoverDebug.forced(label) ? 1 : T.iconRest))
+        .opacity(disabled ? T.iconDisabled : (active || hovering || spring || HoverDebug.forced(label) ? 1 : T.iconRest))
         .disabled(disabled)
         .onHover { hovering = $0 }
         .help(help ?? label)
@@ -591,7 +605,7 @@ struct Checkbox: View {
                 shape.fill((on ? theme.accent : T.glass).color)
                 shape.strokeBorder(T.glassEdge.color, lineWidth: 1)
                 if on {
-                    Image(systemName: mixed ? "minus" : "checkmark").font(.system(size: T.checkboxGlyph * 0.8, weight: .bold))
+                    Image(systemName: mixed ? "minus" : "checkmark").font(.system(size: T.checkboxGlyph * 0.8, weight: T.glyphWeight))
                         .foregroundStyle(theme.onAccent.color)
                 }
             }
@@ -611,7 +625,7 @@ struct CountBadge: View {
     let onAccent: RGBA
     var body: some View {
         Text(text)
-            .font(.navia(T.badgeText, .semibold))
+            .font(.navia(T.badgeText, T.labelWeight))
             .foregroundStyle(onAccent.color)
             .padding(.horizontal, T.px(8))
             .frame(height: T.px(20))
@@ -747,7 +761,7 @@ struct FilterChip<Label: View>: View {
                     Button(action: action) {
                         HStack(spacing: T.chipGap) {
                             label
-                            if menu && remove == nil { Image(systemName: "chevron.down").font(.system(size: T.chipGlyph * 0.8, weight: .bold)).opacity(0.7) }
+                            if menu && remove == nil { Image(systemName: "chevron.down").font(.system(size: T.chipGlyph * 0.8, weight: T.glyphWeight)).opacity(0.7) }
                         }
                         .padding(.leading, T.chipPad)
                         .padding(.trailing, remove == nil ? T.chipPad : T.chipGap)
@@ -760,7 +774,7 @@ struct FilterChip<Label: View>: View {
                 }
             }
         }
-        .font(.navia(T.textSM, .medium))
+        .font(.navia(T.textSM, T.buttonWeight))
         .lineLimit(1)
         .fixedSize()
         .foregroundStyle((on ? T.onChip : T.t1).color)
@@ -769,7 +783,7 @@ struct FilterChip<Label: View>: View {
                 Capsule().fill(T.chipOn.color)
             } else {
                 Capsule().fill((hovering ? T.glassHover : T.glass).color)
-                    .overlay(Capsule().strokeBorder(T.glassEdge.color, lineWidth: 1))
+                    .glassEdge(Capsule())
                     .animation(T.hover(hovering), value: hovering)
             }
         }
@@ -778,7 +792,7 @@ struct FilterChip<Label: View>: View {
 
     private func removeButton(_ remove: @escaping () -> Void) -> some View {
         Button(action: remove) {
-            Image(systemName: "xmark").font(.system(size: T.chipGlyph * 0.8, weight: .bold))
+            Image(systemName: "xmark").font(.system(size: T.chipGlyph * 0.8, weight: T.glyphWeight))
                 .padding(.leading, T.chipGap)
                 .padding(.trailing, T.chipPad - T.chipGap)
                 .frame(height: T.chipH)
@@ -884,17 +898,21 @@ private struct FullTextHelp: ViewModifier {
     @State private var hovering = false
     @State private var shown: CGSize = .zero
     @State private var ideal: CGSize = .zero
+    @Environment(\.rowHover) private var rowHover
 
     func body(content: Content) -> some View {
+        if let rowHover { measured(content, on: rowHover) } else { measured(content, on: hovering).onHover { hovering = $0 } }
+    }
+
+    private func measured(_ content: Content, on: Bool) -> some View {
         content
-            .onHover { hovering = $0 }
             .background {
-                if hovering {
+                if on {
                     Color.clear.onGeometryChange(for: CGSize.self, of: { $0.size }) { shown = $0 }
                     content.fixedSize().hidden().onGeometryChange(for: CGSize.self, of: { $0.size }) { ideal = $0 }
                 }
             }
-            .help(hovering && cut ? text : "")
+            .help(on && cut ? text : "")
     }
 
     /// one line's full width past the room of the lines shown. A clamp wraps at words, so a few cut clamps read as fitting, never the reverse.
@@ -908,7 +926,17 @@ private struct FullTextHelp: ViewModifier {
 extension NSTextField {
     /// AppKit's `fullTextHelp`: the full string as the tooltip while the field's line is cut.
     func showFullTextWhenCut() {
-        toolTip = !isHidden && (cell?.cellSize.width ?? 0) > bounds.width + 0.5 ? stringValue : nil
+        let tip = !isHidden && (cell?.cellSize.width ?? 0) > bounds.width + 0.5 ? stringValue : nil
+        if toolTip != tip { toolTip = tip }
+    }
+}
+
+extension NSView {
+    /// for frames set in `layout()`: on whole device pixels and only on a real change. a text field given a frame
+    /// between pixels moves its label onto one, which marks the field dirty again, and the window's layout never ends.
+    func settle(_ frame: NSRect) {
+        let frame = superview?.backingAlignedRect(frame, options: .alignAllEdgesNearest) ?? frame
+        if self.frame != frame { self.frame = frame }
     }
 }
 
@@ -917,7 +945,7 @@ struct ChromeActivity: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .foregroundStyle(active ? AnyShapeStyle(.foreground) : AnyShapeStyle(T.tInactive.color))
+            .foregroundStyle(active ? AnyShapeStyle(.controlInk) : AnyShapeStyle(T.tInactive.color))
             .environment(\.chromeInactive, !active)
     }
 }
@@ -1043,16 +1071,17 @@ final class MarqueeRollView: NSView {
         move.values = [0, 0, -distance, -distance]
         move.keyTimes = [0, begin, end, 1]
 
-        let edge = NSNumber(value: Double(T.marqueeFade / bounds.width))
-        fade.locations = [0, edge, NSNumber(value: 1 - edge.doubleValue), 1]
+        // the leading fade grows as the title sets off and shrinks as the next copy comes to rest, which so never fades.
+        let lead = min(T.marqueeRollFade, bounds.width / 3)
+        let grow = Double(lead / T.marqueeSpeed) / total
         let black = NSColor.black.cgColor, clear = NSColor.clear.cgColor
-        let resting = [black, black, black, clear], rolling = [clear, black, black, clear]
-        fade.colors = resting
-        let edges = CAKeyframeAnimation(keyPath: "colors")
-        let fadeIn = T.marqueeFadeIn / total
+        let tail = 1 - T.marqueeFade / bounds.width
+        let resting = [0, 0, tail, 1], rolling = [0, lead / bounds.width, tail, 1]
+        fade.colors = [clear, black, black, clear]
+        fade.locations = resting.map { NSNumber(value: Double($0)) }
+        let edges = CAKeyframeAnimation(keyPath: "locations")
         edges.values = [resting, resting, rolling, rolling, resting, resting]
-        edges.keyTimes = [0, begin, NSNumber(value: min(end.doubleValue, begin.doubleValue + fadeIn)), end,
-                          NSNumber(value: min(1, end.doubleValue + fadeIn)), 1]
+        edges.keyTimes = [0, begin, NSNumber(value: begin.doubleValue + grow), NSNumber(value: end.doubleValue - grow), end, 1]
 
         for (animation, target) in [(move, host.layer), (edges, fade)] {
             guard let target else { continue }
@@ -1085,21 +1114,29 @@ struct ArtOverlay<Glyph: View>: View {
 struct SearchClearButton: View {
     @Binding var text: String
     var size: CGFloat = T.searchClear
+
+    var body: some View {
+        if !text.isEmpty { ClearMark(label: L("Clear Search"), size: size) { text = "" } }
+    }
+}
+
+struct ClearMark: View {
+    let label: String
+    var size: CGFloat = T.searchClear
+    let action: () -> Void
     @State private var hovering = false
     @Environment(\.pageInk) private var ink
 
     var body: some View {
-        if !text.isEmpty {
-            Button { text = "" } label: {
-                Image(systemName: "xmark.circle.fill").font(.system(size: size)).foregroundStyle((hovering ? T.t1 : ink.t3).color)
-                    .animation(T.hover(hovering), value: hovering)
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .onHover { hovering = $0 }
-            .help(L("Clear Search"))
-            .accessibilityLabel(L("Clear Search"))
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill").font(.system(size: size)).foregroundStyle((hovering ? T.t1 : ink.t3).color)
+                .animation(T.hover(hovering), value: hovering)
         }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { hovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
@@ -1192,6 +1229,17 @@ struct TopBand: NSViewRepresentable {
 }
 
 final class TopBandView: NSView {
+    private static let shown = NSHashTable<TopBandView>.weakObjects()
+
+    /// whether a band is where the click is, under whatever is drawn there.
+    static func lies(under event: NSEvent, in window: NSWindow) -> Bool {
+        shown.allObjects.contains { $0.window === window && !$0.isHiddenOrHasHiddenAncestor && $0.visibleRect.contains($0.convert(event.locationInWindow, from: nil)) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        Self.shown.add(self)
+    }
     override var mouseDownCanMoveWindow: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     // the wheel still scrolls what is under the band.
@@ -1238,15 +1286,15 @@ struct CardPlaceholder: View {
         let block = RoundedRectangle(cornerRadius: T.rXS, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             RoundedRectangle(cornerRadius: T.rMD, style: .continuous).fill(T.onArtPlaceholder.color).frame(width: width, height: width)
-            line(.medium, share: T.rowPlaceholderTitleW, block: block).padding(.top, T.cardTextGap)
-            line(.regular, share: T.rowPlaceholderArtistW, block: block)
+            line(T.cardTitleWeight, share: T.rowPlaceholderTitleW, block: block).padding(.top, T.cardTextGap)
+            line(T.bodyWeight, share: T.rowPlaceholderArtistW, block: block)
         }
         .frame(width: width, alignment: .leading)
         .accessibilityHidden(true)
     }
 
     private func line(_ weight: Font.Weight, share: CGFloat, block: RoundedRectangle) -> some View {
-        Text(verbatim: " ").font(.navia(T.textMD, weight)).frame(maxWidth: .infinity, alignment: .leading)
+        Text(verbatim: " ").font(.navia(T.cardText, weight)).frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) { block.fill(T.onArtPlaceholder.color).frame(width: width * share, height: T.rowPlaceholderLine) }
     }
 }

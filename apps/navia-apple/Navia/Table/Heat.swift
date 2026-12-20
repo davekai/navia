@@ -1,51 +1,34 @@
 import AppKit
 import QuartzCore
+import NaviaCoreFFI
 
 /// the album table's Heat column: Deezer's `rank` as five thin bars against the
 /// table's own range, the hottest song full and tinted, with a light passing across it while hovered or playing.
 struct HeatScale {
-    static let bars = 5
-    /// Deezer's `rank` tops out near a million.
-    private static let rankMax = 1_000_000.0
-    /// the table's least popular song keeps a bar, so it doesn't read as unknown.
-    private static let floor = 0.15
+    nonisolated static let bars = Int(heatBars())
 
-    private let ranks: [String: UInt64]
-    private let low: UInt64
-    private let top: UInt64
+    private let places: [String: HeatPlace]
 
     init(ranks: [String: UInt64] = [:]) {
-        self.ranks = ranks
-        low = ranks.values.min() ?? 0
-        top = ranks.values.max() ?? 0
+        places = ranks.isEmpty ? [:] : heatPlaces(ranks: ranks)
     }
 
-    var isEmpty: Bool { ranks.isEmpty }
+    var isEmpty: Bool { places.isEmpty }
 
-    /// bars lit for a song. all five are kept for the table's most popular songs, so a full meter always means the hottest.
-    func lit(_ song: String) -> Int? {
-        guard let rank = ranks[song] else { return nil }
-        if rank >= top { return Self.bars }
-        // Deezer's ranks bunch near the top on a popular album, so the table's own range is stretched over the meter.
-        let share = top > low ? Self.floor + (1 - Self.floor) * Double(rank - low) / Double(top - low) : 1
-        return min(Self.bars - 1, max(1, Int((share * Double(Self.bars)).rounded(.up))))
-    }
+    /// bars lit for a song.
+    func lit(_ song: String) -> Int? { places[song].map { Int($0.lit) } }
 
     /// "#2 of 10 on this album · Very popular on Deezer".
     func tip(_ song: String) -> String? {
-        guard let rank = ranks[song] else { return nil }
-        let place = 1 + ranks.values.filter { $0 > rank }.count
-        return L("#{place} of {count} on this album · {level}", ["place": "\(place)", "count": "\(ranks.count)", "level": Self.level(rank)])
-    }
-
-    private static func level(_ rank: UInt64) -> String {
-        switch Int((Double(rank) / rankMax * Double(bars)).rounded(.up)) {
-        case 5...: L("Very popular on Deezer")
-        case 4: L("Popular on Deezer")
-        case 3: L("Fairly popular on Deezer")
-        case 2: L("Less popular on Deezer")
-        default: L("Little known on Deezer")
+        guard let p = places[song] else { return nil }
+        let level = switch p.level {
+        case .veryPopular: L("Very popular on Deezer")
+        case .popular: L("Popular on Deezer")
+        case .fairlyPopular: L("Fairly popular on Deezer")
+        case .lessPopular: L("Less popular on Deezer")
+        case .littleKnown: L("Little known on Deezer")
         }
+        return L("#{place} of {count} on this album · {level}", ["place": "\(p.place)", "count": "\(p.count)", "level": level])
     }
 }
 

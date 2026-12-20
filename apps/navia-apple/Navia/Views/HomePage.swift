@@ -1,3 +1,4 @@
+import NaviaCoreFFI
 import SwiftUI
 
 struct HomePage: View {
@@ -7,8 +8,8 @@ struct HomePage: View {
         let library = shell.library
         let essentials = library.essentialsArtists(limit: 12)
         let world = library.worldOf()
-        let recent = library.recentAlbums(limit: 16)
-        let top = library.topAlbums(limit: 16)
+        let recent = library.recentAlbums(limit: Int(shelfCount.homeAlbums))
+        let top = library.topAlbums(limit: Int(shelfCount.homeAlbums))
         let repeating = library.onRepeat()
         let because = library.becauseYouPlayed()
         let rotation = library.backInRotation()
@@ -69,6 +70,13 @@ struct HomePage: View {
                         }
                     }
                 }
+            }
+            // the artists Home leads to most, kept ready so their pages open whole.
+            .task(id: (stations.map(\.seed.id) + [world?.artist.id].compactMap { $0 }).joined(separator: " ")) {
+                // after Home has settled, so opening and scrolling it don't share the time.
+                try? await Task.sleep(for: .seconds(T.homePrefetchWait))
+                guard !Task.isCancelled else { return }
+                for id in (stations.map(\.seed.id) + [world?.artist.id].compactMap { $0 }).prefix(T.artistPrefetchHome) { shell.prefetch(artist: id) }
             }
         }
     }

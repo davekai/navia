@@ -1,4 +1,5 @@
 import QuartzCore
+import NaviaCoreFFI
 import SwiftUI
 
 /// lines blur and fade with distance from the current one; clicking a line seeks to it.
@@ -94,7 +95,7 @@ struct LyricsView: View {
         } else {
             let paceOn = shell.lyricPaceOn
             let lines = lines.withGaps(paced: paceOn)
-            let directions = LyricDirection.lines(lines.map(\.text))
+            let directions = lyricLineDirections(texts: lines.map(\.text))
             let layer = shell.shownLyricLayer(in: lines.layers)
             let playing = playingNow
             let duet = duetShown && lines.isDuet
@@ -109,11 +110,11 @@ struct LyricsView: View {
                         let coLit = lines.coLit(focus: active, shown: shown, atMs: ms)
                         let activeStart = lines[active].start ?? 0
                         let end = lines.endMs(active)
-                        let gapMs = active + 1 < lines.count ? (lines[active + 1].start ?? activeStart) - activeStart : 0
-                        let inGap = lines[active].text.trimmingCharacters(in: .whitespaces).isEmpty && Double(gapMs) >= T.lyricGapMin * 1000
-                        let markerMs = max(1, gapMs - Int(T.lyricMoveLead * 1000))
+                        let pause = lines.pauseSpan(active)
+                        let inGap = pause != nil
+                        let markerMs = pause.map { $0.to - $0.from } ?? 1
                         let paced = lines.paced(active, on: paceOn)
-                        let span = paced ? max(1, lines[active].fillMs(until: end, paced: true)) : 1
+                        let span = paced ? max(1, lines.fillMs(active, until: end, paced: true)) : 1
                         let lineSpan = inGap ? markerMs : span
                         let sweeps = lines.sweeps(active, on: shell.lyricSweepOn)
                         let whole = !sweeps && !paced && !inGap
@@ -291,7 +292,7 @@ extension LyricsView {
     /// smaller and dimmer after the last line.
     @ViewBuilder var writtenBy: some View {
         if let writers {
-            Text("\(Text(L("Written By:")).fontWeight(.bold)) \(writers)")
+            Text("\(Text(L("Written By:")).fontWeight(T.lyricWeight)) \(writers)")
                 .font(.navia(fontSize() * T.lyricsCreditScale))
                 .foregroundStyle(T.tOnArt.color)
                 .opacity(T.lyricsCreditOpacity)
@@ -408,14 +409,14 @@ private extension LyricsView {
         GeometryReader { geo in
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: large ? T.px(T.lyricPlainGap) : T.px(10)) {
-                    let directions = LyricDirection.lines(lines.map(\.text))
+                    let directions = lyricLineDirections(texts: lines.map(\.text))
                     let layer = shell.shownLyricLayer(in: lines.layers)
                     let size = large ? fontSize() * T.lyricPlainScale : fontSize()
                     ForEach(lines.indices, id: \.self) { index in
                         VStack(alignment: directions[index] ? .trailing : .leading, spacing: 0) {
-                            Text(lines[index].text).font(.navia(size, .semibold)).foregroundStyle(T.tOnArt.color).opacity(T.lyricPlain)
+                            Text(lines[index].text).font(.navia(size, T.lyricPlainWeight)).foregroundStyle(T.tOnArt.color).opacity(T.lyricPlain)
                             if let second = lines[index].text(in: layer) {
-                                Text(verbatim: second).font(.navia(size * T.lyricSecondScale, .semibold)).foregroundStyle(T.tOnArt.color)
+                                Text(verbatim: second).font(.navia(size * T.lyricSecondScale, T.lyricSecondWeight)).foregroundStyle(T.tOnArt.color)
                                     .opacity(T.lyricPlain * T.lyricSecondInk)
                                     .padding(.top, T.lyricSecondGap)
                                     .transition(.opacity)
@@ -702,7 +703,7 @@ struct LyricSweepRenderer: TextRenderer, Animatable {
 
     /// shared by the renderer and the layer-drawn fill, so both lay it out the same.
     static func text(_ text: String, size: CGFloat) -> Text {
-        Text(verbatim: text).font(.navia(size, .bold)).tracking(-0.01 * size).foregroundStyle(T.tOnArt.color)
+        Text(verbatim: text).font(.navia(size, T.lyricWeight)).tracking(-0.01 * size).foregroundStyle(T.tOnArt.color)
     }
 
     /// a hair added to pixel edges, so rounding error can't leave a glyph one pixel short.
@@ -876,96 +877,38 @@ extension LyricLine {
     func parts(split: Bool) -> LyricParts { split ? parts : LyricParts(main: self, backing: nil) }
 
     var parts: LyricParts {
-        let unsplit = LyricParts(main: self, backing: nil)
-        guard text.contains("(") else { return unsplit }
-        var place = [(backing: Bool, at: Int, width: Int)?](repeating: nil, count: text.utf8.count + 1)
-        var main: [UInt8] = [], backing: [UInt8] = []
-        var mainGap = false, backingGap = false, depth = 0, at = 0
-        for scalar in text.unicodeScalars {
-            let width = UTF8.width(scalar)
-            defer { at += width }
-            if scalar == "(" {
-                depth += 1
-                if depth == 1 { backingGap = true; continue }
-            } else if scalar == ")" {
-                guard depth > 0 else { return unsplit }
-                depth -= 1
-                if depth == 0 { continue }
-            }
-            let inside = depth > 0
-            if scalar.properties.isWhitespace {
-                if inside { backingGap = true } else { mainGap = true }
-                continue
-            }
-            if inside {
-                if backingGap, !backing.isEmpty { backing.append(0x20) }
-                backingGap = false
-                place[at] = (true, backing.count, width)
-                backing.append(contentsOf: String(scalar).utf8)
-            } else {
-                if mainGap, !main.isEmpty { main.append(0x20) }
-                mainGap = false
-                place[at] = (false, main.count, width)
-                main.append(contentsOf: String(scalar).utf8)
-            }
-        }
-        guard depth == 0, !backing.isEmpty else { return unsplit }
-        func part(_ bytes: [UInt8], backing side: Bool) -> LyricLine {
-            var moved: [LyricWord] = []
-            for word in words {
-                var low: Int?, high = 0
-                for byte in Int(word.start)..<min(Int(word.end), place.count) {
-                    guard let p = place[byte], p.backing == side else { continue }
-                    low = min(low ?? p.at, p.at)
-                    high = max(high, p.at + p.width)
-                }
-                guard let low, moved.last.map({ Int($0.end) <= low }) ?? true else { continue }
-                moved.append(LyricWord(start: UInt32(low), end: UInt32(high), startMs: word.startMs, endMs: word.endMs, voice: word.voice))
-            }
-            return LyricLine(start: start, text: String(decoding: bytes, as: UTF8.self), endMs: endMs, words: moved, voice: voice)
-        }
-        return LyricParts(main: part(main, backing: false), backing: part(backing, backing: true),
-                          backingFirst: text.trimmingCharacters(in: .whitespaces).hasPrefix("("))
+        guard text.contains("("), let p = lyricParts(line: row) else { return LyricParts(main: self, backing: nil) }
+        return LyricParts(main: LyricLine(row: p.main), backing: LyricLine(row: p.backing), backingFirst: p.backingFirst)
     }
 }
 
 extension LyricLine {
     /// the same line with its word timing cut to end by `ms` (song ms), so its fill is complete then.
     func filled(by ms: Int) -> LyricLine {
-        let cap = UInt32(max(0, ms))
-        var line = self
-        line.words = words.indices.map { i in
-            let word = words[i]
-            let end = word.endMs ?? (i + 1 < words.count ? words[i + 1].startMs : endMs.map { UInt32(max(0, $0)) } ?? word.startMs)
-            return LyricWord(start: word.start, end: word.end, startMs: min(word.startMs, cap), endMs: min(end, cap), voice: word.voice)
-        }
-        line.endMs = endMs.map { min($0, ms) }
+        var line = LyricLine(row: lyricFilledBy(line: row, ms: UInt32(max(0, ms))))
+        line.layers = layers
+        line.seconds = seconds
         return line
     }
+}
 
-    func fillMs(until next: Int, paced: Bool) -> Int {
-        let start = start ?? 0
-        guard let last = words.last else {
-            guard paced else { return 0 }
-            let shown = parts.main.text.isEmpty ? parts.backing?.text ?? "" : parts.main.text
-            let pace = Int(Double(shown.count) / T.lyricFillPace * 1000)
-            return Swift.min(pace, next - start, Int(T.lyricLineMax * 1000), (endMs ?? Int.max) - start)
-        }
-        return Swift.max(0, Swift.min(Int(last.startMs) - start, next - start))
-    }
+/// the core's timing rules for one set of lines, made again only when the lines change.
+@MainActor private enum LyricTimelines {
+    static var last: (lines: [LyricLine], timeline: LyricTimeline)?
+    static let pace = LyricPaceRow(fillCharsPerS: Float(T.lyricFillPace), lineMaxS: Float(T.lyricLineMax), moveLeadS: Float(T.lyricMoveLead),
+                                   overlapMinS: Float(T.lyricOverlapMin), gapMinS: Float(T.lyricGapMin))
 
-    var lastWordEndMs: Int? { words.map { Int(Swift.max($0.endMs ?? $0.startMs, $0.startMs)) }.max() }
-
-    var sungEndMs: Int? {
-        let wordEnd = words.last.flatMap { $0.endMs }.map { Int($0) }
-        guard let end = endMs else { return wordEnd }
-        if let wordEnd { return Swift.max(end, wordEnd) }
-        if let last = words.last, Int(last.startMs) >= end { return nil }
-        return end
+    static func of(_ lines: [LyricLine]) -> LyricTimeline {
+        if let last, last.lines == lines { return last.timeline }
+        let timeline = LyricTimeline(lines: lines.map(\.row), pace: pace)
+        last = (lines, timeline)
+        return timeline
     }
 }
 
 extension [LyricLine] {
+    private var timeline: LyricTimeline { LyricTimelines.of(self) }
+
     func sweeps(_ index: Int, on: Bool) -> Bool { on && indices.contains(index) && !self[index].words.isEmpty }
 
     /// Where line `index` gives way: the next line's start, or a few seconds on for the last.
@@ -976,6 +919,10 @@ extension [LyricLine] {
 
     private static var lastLineMs: Int { 4000 }
 
+    func fillMs(_ index: Int, until next: Int, paced: Bool) -> Int {
+        Int(timeline.fillMs(index: UInt32(index), nextMs: UInt32(Swift.max(0, next)), paced: paced))
+    }
+
     /// The line the lyrics light at `ms` and its fill as the player times it: by word, paced, or lit whole. One line
     /// shown alone (the island) takes it whole, backing words included.
     func lit(atMs ms: Int, sweep: Bool, pace: Bool, clock: LyricClock, playing: Bool) -> (index: Int, timing: LyricTiming)? {
@@ -984,7 +931,7 @@ extension [LyricLine] {
         let line = self[index], start = line.start ?? 0
         let paced = paced(index, on: pace)
         let timed = sweeps(index, on: sweep) ? line : nil
-        let span = paced ? Swift.max(1, line.fillMs(until: endMs(index), paced: true)) : 1
+        let span = paced ? Swift.max(1, fillMs(index, until: endMs(index), paced: true)) : 1
         let whole = timed == nil && !paced
         if playing { return (index, LyricTiming(clock: clock, start: start, span: span, playing: true, line: timed, whole: whole)) }
         var still = LyricTiming(start: start, span: span, line: timed, fixedMs: ms, whole: whole)
@@ -996,94 +943,41 @@ extension [LyricLine] {
         on && indices.contains(index) && self[index].words.isEmpty && !self[index].text.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    /// the next line takes over `lyricMoveLead` before it starts, so the move lands as its fill begins, but never before
-    /// the line before it has finished filling. `paced`: line-only lyrics fill at a pace.
-    func shownIndex(atMs ms: Int, paced: Bool) -> Int {
-        let now = activeIndex(atMs: ms)
-        guard let leave = leaveMs(now, paced: paced) else { return now }
-        return ms >= leave ? now + 1 : now
-    }
+    func shownIndex(atMs ms: Int, paced: Bool) -> Int { Int(timeline.shownLine(ms: UInt32(Swift.max(0, ms)), paced: paced)) }
 
     /// when the list moves on from line `index` to the next; nil for the last line.
-    func leaveMs(_ index: Int, paced: Bool) -> Int? {
-        guard index + 1 < count, let next = self[index + 1].start else { return nil }
-        let line = self[index]
-        let lead = next - Int(T.lyricMoveLead * 1000)
-        let filled = line.text.trimmingCharacters(in: .whitespaces).isEmpty ? lead : (line.start ?? 0) + line.fillMs(until: next, paced: paced)
-        return Swift.max(lead, filled)
-    }
+    func leaveMs(_ index: Int, paced: Bool) -> Int? { timeline.leaveMs(index: UInt32(index), paced: paced).map(Int.init) }
 
-    func heldUntilMs(_ index: Int) -> Int? {
-        guard indices.contains(index), index + 1 < count, let next = self[index + 1].start, let end = self[index].lastWordEndMs else { return nil }
-        return end - next >= Int(T.lyricOverlapMin * 1000) ? end : nil
-    }
+    func heldUntilMs(_ index: Int) -> Int? { timeline.heldUntilMs(index: UInt32(index)).map(Int.init) }
 
-    func focusIndex(shown: Int, atMs ms: Int) -> Int {
-        (0..<shown).first { (heldUntilMs($0) ?? 0) > ms } ?? shown
-    }
+    func focusIndex(shown: Int, atMs ms: Int) -> Int { Int(timeline.focusLine(shown: UInt32(shown), ms: UInt32(Swift.max(0, ms)))) }
 
     func coLit(focus: Int, shown: Int, atMs ms: Int) -> [Int] {
-        guard shown > focus else { return [] }
-        return (focus + 1...shown).filter { self[$0].lastWordEndMs.map { ms < $0 } ?? ($0 == shown) }
+        timeline.coLitLines(focus: UInt32(focus), shown: UInt32(shown), ms: UInt32(Swift.max(0, ms))).map(Int.init)
     }
 
     /// their rows only take room while their gap is on.
-    func gapRows() -> Set<Int> {
-        Set(indices.filter { index in
-            guard self[index].text.trimmingCharacters(in: .whitespaces).isEmpty, index + 1 < count,
-                  let start = self[index].start, let next = self[index + 1].start else { return false }
-            return Double(next - start) >= T.lyricGapMin * 1000
-        })
-    }
+    func gapRows() -> Set<Int> { Set(indices.filter { pauseSpan($0) != nil }) }
+
+    /// a pause long enough for its own row: its start, and when the list moves on.
+    func pauseSpan(_ index: Int) -> (from: Int, to: Int)? { timeline.pauseSpan(index: UInt32(index)).map { (Int($0.fromMs), Int($0.toMs)) } }
 
     func withGaps(paced: Bool) -> [LyricLine] {
-        let gapMs = Int(T.lyricGapMin * 1000)
+        let pauses = timeline.pauses(paced: paced)
         var out: [LyricLine] = []
-        if let first = first?.start, first >= gapMs { out.append(LyricLine(start: 0, text: "")) }
-        for (index, line) in enumerated() {
+        if pauses.leading { out.append(LyricLine(start: 0, text: "")) }
+        for (line, pause) in zip(self, pauses.after) {
             out.append(line)
-            guard index + 1 < count, let start = line.start, let next = self[index + 1].start,
-                  !line.text.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-            let filled = paced && line.words.isEmpty ? start + line.fillMs(until: next, paced: true) : nil
-            guard let end = filled ?? line.sungEndMs, end > start else { continue }
-            if next - end >= gapMs { out.append(LyricLine(start: end, text: "")) }
+            if let pause { out.append(LyricLine(start: Int(pause), text: "")) }
         }
         return out
     }
 }
 
-enum LyricDirection {
-    nonisolated static let rtlScripts: [ClosedRange<UInt32>] = [0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF]
-
-    nonisolated static func rtl(_ text: String) -> Bool? {
-        guard let letter = text.unicodeScalars.first(where: { $0.properties.isAlphabetic }) else { return nil }
-        return rtlScripts.contains { $0.contains(letter.value) }
-    }
-
-    nonisolated static func lines(_ texts: [String]) -> [Bool] {
-        let own = texts.map(rtl)
-        return own.indices.map { i in own[i...].lazy.compactMap { $0 }.first ?? own[..<i].reversed().lazy.compactMap { $0 }.first ?? false }
-    }
-}
-
 /// the held last word's rolling letters.
 enum LyricWave {
-    /// scripts whose letters join, stack or reorder when shaped (Arabic, Syriac, N'Ko, Indic, Southeast Asian, Tibetan,
-    /// Mongolian and the joiners), so their letters can't be moved one by one.
-    nonisolated static let joinedScripts: [ClosedRange<UInt32>] = [
-        0x0600...0x08FF, 0x0900...0x0DFF, 0x0E00...0x0FFF, 0x1000...0x109F, 0x1780...0x18AF, 0x1A00...0x1AAF, 0x1B00...0x1BFF,
-        0x200C...0x200D, 0xA840...0xA87F, 0xA980...0xA9DF, 0xFB50...0xFDFF, 0xFE70...0xFEFF, 0x10D00...0x11FFF,
-    ]
-
-    /// the last word's letters (characters, so grapheme clusters) when each can move by itself: one Unicode scalar, not
-    /// from a joined script; else 0 and the word stays whole.
-    nonisolated static func letters(in text: String) -> Int {
-        let word = text.reversed().drop { $0.isWhitespace }.prefix { !$0.isWhitespace }
-        let loose = word.allSatisfy { letter in
-            letter.unicodeScalars.count == 1 && !joinedScripts.contains { $0.contains(letter.unicodeScalars.first!.value) }
-        }
-        return loose ? word.count : 0
-    }
+    /// the last word's letters when each can move by itself, else 0 and the word stays whole.
+    nonisolated static func letters(in text: String) -> Int { Int(lyricLooseLetters(text: text)) }
 
     /// letter `letter` raised as a share of the type size, `since` seconds after the word started in a hold of `held`
     /// seconds; at rest at both ends.
@@ -1306,7 +1200,7 @@ private struct LyricLineView: View, Equatable {
             }
             if gapRow == nil, let second {
                 Text(verbatim: second)
-                    .font(.navia(fontSize * T.lyricSecondScale, .semibold))
+                    .font(.navia(fontSize * T.lyricSecondScale, T.lyricSecondWeight))
                     .foregroundStyle(T.tOnArt.color)
                     .opacity(T.lyricSecondInk)
                     .padding(.top, T.lyricSecondGap)
@@ -1505,7 +1399,7 @@ struct QueueListView: View {
                 }
                 rows
                 if player.autoplayShown == .repeating {
-                    autoHeading(L("Off while Repeat is on, because the list never ends."), dimmed: true)
+                    autoHeading(L("Off while Repeat is on."), dimmed: true)
                 }
             }
         }
@@ -1566,19 +1460,17 @@ struct QueueListView: View {
                     Text(L("Up Next"))
                 }
             }
-            .font(.navia(T.textLG, .semibold))
+            .font(.navia(T.textLG, T.headingWeight))
             .padding(.horizontal, T.px(8))
             .padding(.top, T.px(6))
             .padding(.bottom, T.px(10))
             Spacer(minLength: 0)
-            if player.station == nil {
-                HStack(spacing: T.queueHeadGap) {
-                    headButton(Self.clearSymbol, player.queueSource.map { L("Clear {name}", ["name": $0.title]) } ?? L("Clear Up Next")) {
-                        shell.clearList()
-                        selection.clear()
-                    }
-                    ShuffleButton(shell: shell, size: T.queueHeadIcon)
+            HStack(spacing: T.queueHeadGap) {
+                headButton(Self.clearSymbol, player.queueSource.map { L("Clear {name}", ["name": $0.title]) } ?? L("Clear Up Next")) {
+                    shell.clearList()
+                    selection.clear()
                 }
+                ShuffleButton(shell: shell, size: T.queueHeadIcon, list: true)
             }
         }
     }
@@ -1592,7 +1484,7 @@ struct QueueListView: View {
 
     private func heading(_ text: String) -> some View {
         Text(text)
-            .font(.navia(T.textLG, .semibold))
+            .font(.navia(T.textLG, T.headingWeight))
             .padding(.horizontal, T.px(8))
             .padding(.top, T.px(6))
             .padding(.bottom, T.px(10))
@@ -1601,7 +1493,7 @@ struct QueueListView: View {
     private func autoHeading(_ note: String?, dimmed: Bool, refresh: Bool = false) -> some View {
         HStack(spacing: T.queueHeadGap) {
             VStack(alignment: .leading, spacing: T.px(2)) {
-                Text(L("Autoplay")).font(.navia(T.textLG, .semibold)).opacity(dimmed ? 0.6 : 1)
+                Text(L("Autoplay")).font(.navia(T.textLG, T.headingWeight)).opacity(dimmed ? 0.6 : 1)
                 if let note { Text(note).font(.navia(T.textSM)).opacity(0.6).lineLimit(dimmed ? 2 : 1).truncationMode(.tail) }
             }
             .padding(.horizontal, T.px(8))
@@ -1644,6 +1536,9 @@ struct QueueListView: View {
             }
         }
         stack
+            .rowClicks(selection, RowActions(play: { play(at: $0) }, menu: menuEntries, hold: { canHold ? hold($0) : nil }, onDelete: { _ in removeSelected() })) { [drag] point, _ in
+                drag.row(at: point.y)
+            }
             .background(RowDragTracker(drag: drag))
             .background(RowDragSlot(drag: drag))
             .overlay(RowDragOverlay(drag: drag, accent: shell.theme.accent, onAccent: shell.theme.onAccent))
@@ -1682,7 +1577,7 @@ struct QueueListView: View {
 
     /// The Deezer question at the top of Autoplay. Either answer is saved, so it never returns.
     private var deezerCard: some View {
-        PromptCard(title: L("Better Autoplay with Deezer and ListenBrainz?"), symbol: "paperplane", fact: L("Sends artist and song names to Deezer and ListenBrainz from this computer.")) {
+        PromptCard(title: L("Better Autoplay with Spotify and Deezer?"), symbol: "paperplane", fact: L("Sends artist and song names to Spotify and Deezer from this computer.")) {
             ActionButton(title: L("Not Now"), small: true, fill: true) { shell.setDeezerChoice(false) }
             ActionButton(title: L("Turn On"), kind: .primary(fill: shell.theme.accent, ink: shell.theme.onAccent), small: true, fill: true) { shell.setDeezerChoice(true) }
         }
@@ -1727,8 +1622,7 @@ struct QueueListView: View {
         if let entry = player.upcoming(at: offset) {
             let lifted = drag.pressed == offset
             QueueRow(entry: entry, offset: offset, shell: shell, selection: selection, movable: canMove && player.upcomingCount > 1, lifted: lifted, dragging: drag.isActive,
-                     hold: canHold ? hold(offset) : nil, menu: { menuEntries(at: $0) },
-                     play: { shell.player.jump(toUpcoming: offset) }, remove: removal([offset]), onDelete: { removeSelected() })
+                     play: { play(at: offset) }, remove: removal([offset]))
                 .background { if lifted && drag.rows.count > 1 { StackedCard(tint: shell.player.current?.tintHex) } }
                 .opacity(drag.isCarried(offset) ? 0 : 1)
                 .offset(y: lifted ? drag.liftedOffset : drag.shift(offset))
@@ -1741,14 +1635,18 @@ struct QueueListView: View {
             let offset = upNext + k
             let lifted = drag.pressed == offset
             QueueRow(entry: entry, offset: offset, shell: shell, selection: selection, movable: canMove, lifted: lifted, dragging: drag.isActive,
-                     hold: canHold ? hold(offset) : nil, menu: { menuEntries(at: $0) },
-                     play: { shell.player.playAutoplay(k) }, auto: true, remove: removal([offset]),
-                     onDelete: { removeSelected() })
+                     play: { play(at: offset) }, auto: true, remove: removal([offset]))
                 .background { if lifted && drag.rows.count > 1 { StackedCard(tint: shell.player.current?.tintHex) } }
                 .opacity(drag.isCarried(offset) ? 0 : 1)
                 .offset(y: lifted ? drag.liftedOffset : drag.shift(offset))
                 .zIndex(lifted ? 5 : 0)
         }
+    }
+
+    /// rows count through Up Next, then Autoplay.
+    private func play(at row: Int) {
+        let upNext = player.upcomingCount
+        if row < upNext { player.jump(toUpcoming: row) } else { player.playAutoplay(row - upNext) }
     }
 
     /// Removes rows given as offsets in Up Next followed by Autoplay. The playing song is never among them.
@@ -1852,7 +1750,7 @@ private struct QueueSongText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TitledText(title: song.title, explicit: song.isExplicit, size: T.textMD, weight: .medium).allowsHitTesting(select == nil)
+            TitledText(title: song.title, explicit: song.isExplicit, size: T.textMD, weight: T.rowTitleWeight).allowsHitTesting(select == nil)
             HStack(spacing: 0) {
                 if recommended { RecommendedMark(accent: shell.theme.accentSoft).allowsHitTesting(select == nil) }
                 LinkedText(pieces: LinkPiece.artist(song), shell: shell, modifiedClick: select ?? { _ in })
@@ -1890,26 +1788,23 @@ private struct QueueRow: View {
     let movable: Bool
     let lifted: Bool
     let dragging: Bool
-    let hold: RowHold?
-    let menu: (Int) -> [MenuEntry]
     let play: () -> Void
     /// Dimmed until hovered or selected.
     var auto = false
     /// Shows a remove button in place of the time on hover.
     var remove: (() -> Void)? = nil
-    var onDelete: (() -> Void)? = nil
-    @State private var hovering = false
 
     var body: some View {
         // `-naviaForceHover QueueRow:<offset>` draws a row hovered, for checks.
-        let hovered = hovering || HoverDebug.forced("QueueRow:\(offset)")
+        let forced = HoverDebug.forced("QueueRow:\(offset)")
+        let hovered = selection.isHovered(offset) || forced
+        let controls = selection.showsControls(offset) || forced
         // On hover, a grip takes the time's place where rows can move. It stays on the lifted row.
-        let grip = lifted || (movable && hovered && !dragging)
+        let grip = lifted || (movable && controls && !dragging)
         let bright = !auto || hovered || lifted || selection.selected.contains(offset)
         SelectableRow(index: offset, selection: selection, height: T.px(58), radius: T.rMD,
                       hoverFill: dragging ? .clear : T.onArtHover.color, selectedFill: T.onArtSelected.color, leadWidth: T.thumb,
-                      onPlay: { _ in play() }, menu: menu, onReturn: play,
-                      leadPad: T.px(8), trailPad: T.px(8), hold: hold, onDelete: onDelete, flashID: entry.song.id) {
+                      onPlay: { _ in play() }, leadPad: T.px(8), trailPad: T.px(8), flashID: entry.song.id) {
             ArtworkView(url: entry.song.artworkURL, size: .square(T.thumb))
                 .clipShape(RoundedRectangle(cornerRadius: T.px(6), style: .continuous))
                 .opacity(bright ? 1 : T.queueAutoDim)
@@ -1921,15 +1816,15 @@ private struct QueueRow: View {
             if entry.recommended, !dragging, !lifted, let home = shell.recommendationHome {
                 QueueRowButton(symbol: "plus", label: L("Add to {name}", ["name": home])) { shell.keepRecommended(entry) }
             }
-            if let remove, hovered, !dragging, !lifted {
+            if let remove, controls, !dragging, !lifted {
                 QueueRowButton(symbol: "xmark", label: auto ? L("Remove {name} from Autoplay", ["name": entry.song.title]) : L("Remove {name} from Queue", ["name": entry.song.title]),
                                help: auto ? L("Remove from Autoplay") : L("Remove from Queue")) { remove() }
             }
             ZStack(alignment: .trailing) {
-                Text(clock(Double(entry.song.duration))).font(.navia(T.textSM).monospacedDigit()).opacity(grip || (remove != nil && hovered && !dragging) ? 0 : bright ? T.queueTimeInk : T.queueTimeInk * T.queueAutoDim)
+                Text(clock(Double(entry.song.duration))).font(.navia(T.textSM).monospacedDigit()).opacity(grip || (remove != nil && controls && !dragging) ? 0 : bright ? T.queueTimeInk : T.queueTimeInk * T.queueAutoDim)
                 if grip {
                     Image(systemName: "line.3.horizontal")
-                        .font(.system(size: T.px(15), weight: .semibold))
+                        .font(.system(size: T.queueGripGlyph, weight: T.inlineGlyphWeight))
                         .opacity(lifted ? 0.9 : 0.6)
                         .frame(width: T.px(36))
                 }
@@ -1942,11 +1837,10 @@ private struct QueueRow: View {
             if lifted {
                 RoundedRectangle(cornerRadius: T.rMD, style: .continuous)
                     .fill(Tint(hex: shell.player.current?.tintHex).vivid.mixed(with: RGBA(1, 1, 1), amount: 0.93).color)
-                    .overlay(RoundedRectangle(cornerRadius: T.rMD, style: .continuous).strokeBorder(T.glassEdge.color, lineWidth: 1))
+                    .glassEdge(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
                     .shadow(T.shadowLift)
             }
         }
-        .onHover { hovering = $0 }
     }
 }
 
@@ -1956,7 +1850,7 @@ private struct QueueRowButton: View {
     var help: String? = nil
     let action: () -> Void
     var body: some View {
-        IconButton(symbol: symbol, label: label, size: T.queueRowGlyph, weight: .semibold, width: T.queueRemoveW, help: help, action: action)
+        IconButton(symbol: symbol, label: label, size: T.queueRowGlyph, weight: T.inlineGlyphWeight, width: T.queueRemoveW, help: help, action: action)
     }
 }
 
@@ -2033,6 +1927,11 @@ struct PlayerExpanded: View {
     @State private var scrim = ScrimCache()
     /// settled moves only (not during a live resize), so the scrim is worked out again for them.
     @State private var controlsMoved = 0
+    /// the cover is grown for the tall version.
+    @State private var grown = false
+    /// the loop whose picture is up is the tall one, nil while none is.
+    @State private var front: Bool?
+    @State private var opened = false
     private static let space = "expandedPlayer"
 
     var body: some View {
@@ -2041,9 +1940,7 @@ struct PlayerExpanded: View {
             LinearGradient(stops: GlowScrim.backdropStops(tint).map { .init(color: $0.color.color, location: $0.location) },
                            startPoint: .topLeading, endPoint: .bottomTrailing)
 
-            ArtworkView(url: player.current?.artworkURL, kind: kind, blurred: true)
-                .frame(width: windowSize.width * 1.4, height: windowSize.height * 1.4)
-                .blur(radius: T.playerGlowBlur)
+            BlurredArtwork(url: player.current?.artworkURL, radius: T.playerGlowBlur, oversize: T.glowOversize)
                 .saturation(T.playerGlowSaturation)
                 .colorMultiply(Color(white: T.playerGlowBrightness))
                 .opacity(T.playerGlowOpacity)
@@ -2057,11 +1954,13 @@ struct PlayerExpanded: View {
 
             HeadShade(extra: headExtra(tint))
 
+            TopBand().frame(height: shell.chromeRowH)
             ZStack {
                 if !narrow { ViewSwitcher(shell: shell, layerButton: !solo) }
-                HStack {
+                HStack(spacing: T.px(12)) {
                     Spacer()
-                    FullScreenButton(shell: shell, size: T.px(20))
+                    if video.shows { CoverVideoButton(shell: shell, size: T.fullScreenButtonGlyph) }
+                    FullScreenButton(shell: shell, size: T.fullScreenButtonGlyph)
                 }
                 .padding(.trailing, T.px(32))
             }
@@ -2078,6 +1977,11 @@ struct PlayerExpanded: View {
         .coordinateSpace(.named(Self.space))
         .frame(width: windowSize.width, height: windowSize.height)
         .contentShape(Rectangle())
+        .onChange(of: videoAlbum) { front = nil }
+        .onChange(of: grows, initial: true) { _, now in
+            withAnimation(opened ? T.ease(T.motionReveal) : nil) { grown = now }
+        }
+        .task { opened = true }
         .task(id: player.current?.artworkURL) {
             coverPixels = nil
             let pixels = await GlowScrim.loadPixels(player.current?.artworkURL)
@@ -2108,59 +2012,126 @@ struct PlayerExpanded: View {
         return min(T.px(solo ? 420 : 412), max(T.px(260), room))
     }
 
-    @ViewBuilder private var layout: some View {
+    private var layout: some View {
+        arranged.animation(opened ? T.ease(T.panelSlide) : nil, value: solo)
+    }
+
+    /// one layout for every tab, so the player slides between the middle and the left and the panel comes in beside it.
+    @ViewBuilder private var arranged: some View {
         if narrow {
             VStack(alignment: .leading, spacing: T.px(18)) {
                 playerColumn(artFraction: solo ? 1 : 0.4)
                 ViewSwitcher(shell: shell, layerButton: true).frame(maxWidth: .infinity).padding(.bottom, T.px(14))
-                if !solo { panel.frame(maxHeight: .infinity) }
+                if !solo { panel.frame(maxHeight: .infinity).transition(.opacity) }
             }
             .padding(.horizontal, T.px(26))
             .padding(.top, T.px(60))
             .padding(.bottom, T.px(20))
             .frame(maxHeight: .infinity, alignment: .top)
-        } else if solo {
-            ZStack(alignment: .top) {
+        } else {
+            let alone = (windowSize.width - artColumnWidth) / 2
+            let beside = pad + artColumnWidth + gap
+            ZStack(alignment: .leading) {
                 playerColumn(artFraction: 1)
                     .frame(width: artColumnWidth)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        } else {
-            HStack(spacing: gap) {
-                playerColumn(artFraction: 1).frame(width: artColumnWidth).frame(maxHeight: .infinity)
-                ZStack(alignment: .top) {
-                    panel
-                        .padding(.top, T.expandedPanelTop)
-                        .padding(.bottom, T.expandedEdge)
+                    .frame(maxHeight: .infinity)
+                    .padding(.leading, solo ? alone : pad)
+                if !solo {
+                    ZStack(alignment: .top) {
+                        panel
+                            .padding(.top, T.expandedPanelTop)
+                            .padding(.bottom, T.expandedEdge)
+                    }
+                    .frame(width: max(0, windowSize.width - beside - pad))
+                    .frame(maxHeight: .infinity)
+                    .padding(.leading, beside)
+                    // with the player, keeping its gap.
+                    .transition(.offset(x: alone - pad).combined(with: .opacity))
                 }
             }
-            .padding(.horizontal, pad)
+            .frame(width: windowSize.width, height: windowSize.height, alignment: .leading)
         }
     }
 
     private var panel: some View {
-        Swap(key: shell.shownPlayerView, kind: .view) {
-            if shell.shownPlayerView == .lyrics {
+        // its own copy, so a panel on its way out keeps what it showed.
+        let view = shell.shownPlayerView
+        return Swap(key: view, kind: .view) {
+            if view == .lyrics {
                 LyricsView(shell: shell, large: true, cssWidth: css)
-            } else if shell.shownPlayerView == .queue {
+            } else if view == .queue {
                 QueueListView(shell: shell)
             }
         }
     }
 
+    /// the height the tall version gets: 3:4, or what the window has between the top bar and the bottom edge.
+    private var tallHeight: CGFloat {
+        _ = controlsMoved
+        let room = windowSize.height - shell.chromeRowH - T.expandedEdge - scrim.controls.height
+        return max(artColumnWidth, min(artColumnWidth * T.coverTallRatio, room))
+    }
+
+    /// how far the grown column moves down to stay clear of the top bar.
+    private var drop: CGFloat {
+        grown ? max(0, shell.chromeRowH - (windowSize.height - tallHeight - scrim.controls.height) / 2) : 0
+    }
+
+    private var canGrow: Bool { !narrow && shell.expandedVideo && video.shows && video.tall && tallHeight > artColumnWidth }
+
+    /// what's known of the playing album's video before it's here. read straight, so the button and the cover's height are
+    /// right on the first frame.
+    private var video: AppleArt.AlbumVideo { videoAlbum.map { AppleArt.shared.video(album: $0) } ?? .init() }
+
+    /// grown for the tall loop once its picture is up, and back once the square one's is, so it never opens over nothing.
+    /// before any picture is up it stays as it is, or opens in the chosen shape.
+    private var grows: Bool { canGrow && (front ?? (opened ? grown : shell.expandedVideoTall)) }
+
+    /// the playing album, while its video may play.
+    private var videoAlbum: String? { shell.albumArt && AppleArt.motionAllowed && player.station == nil ? player.current?.albumID : nil }
+
+    /// the album's video in the cover's place, over it, so the cover shows until its first picture.
+    private func coverVideo(_ morph: CoverMorph) -> some View {
+        let album = videoAlbum
+        let tall = !narrow && shell.expandedVideoTall
+        let box = CGSize(width: T.px(420), height: T.px(420) * (tall ? T.coverTallRatio : 1))
+        return AppleArtRead(shell: shell, kind: .album, id: album, tall: tall, box: { _ in box }) { shown in
+            let video = shown?.art?.video
+            let loop = shell.expandedVideo ? video.flatMap { video in
+                album.map { CoverLoops.Loop(album: $0, tall: video.height > video.width, video: video, still: shown?.art?.picture?.url) }
+            } : nil
+            CoverLoops(loop: loop, core: (shell.library as? CoreLibraryModel)?.core, playing: player.isPlaying, morph: morph, front: $front)
+        }
+    }
+
+    private func toggleTall() { shell.expandedVideoTall.toggle() }
+
     private func playerColumn(artFraction: CGFloat) -> some View {
         VStack(spacing: 0) {
-            GeometryReader { geo in
-                let side = geo.size.width * artFraction
-                ArtworkView(url: player.current?.artworkURL, kind: kind, animates: true)
-                    .frame(width: side, height: side)
+            CoverFrame(grown: grown ? 1 : 0, square: artFraction, tall: tallHeight / artColumnWidth) { size, grown in
+                let width = size.width * artFraction
+                ZStack {
+                    // it keeps its size while the frame moves, under the loop the frame moves for.
+                    ArtworkView(url: player.current?.artworkURL, kind: kind, animates: true)
+                        .frame(width: width, height: grown < 1 ? width : size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 0 < grown && grown < 1 ? T.rLG : 0, style: .continuous))
+                    coverVideo(CoverMorph(width: width, height: size.height, grown: grown, fit: video.fit))
+                }
+                    .frame(width: width, height: size.height)
                     .clipShape(RoundedRectangle(cornerRadius: T.rLG, style: .continuous))
                     .shadow(T.shadowPlayerArt)
                     .scaleEffect(player.isPlaying ? 1 : T.coverPausedScale)
                     .animation(T.coverScale, value: player.isPlaying)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggleTall)
+                    .allowsHitTesting(canGrow)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityHidden(!canGrow)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(shell.expandedVideoTall ? L("Show square video") : L("Show tall video"))
+                    .accessibilityAction { toggleTall() }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .aspectRatio(1 / artFraction, contentMode: .fit)
             PlayerControls(shell: shell, skipSize: T.px(30), playSize: T.px(44))
                 .padding(.top, T.px(22))
                 // The text scrim, black and blurred, reaching `glowScrimReach` past the sides and bottom.
@@ -2179,6 +2150,170 @@ struct PlayerExpanded: View {
                     scrim.controls = rect
                     if !shell.liveResizing { controlsMoved += 1 }
                 }
+        }
+        .offset(y: drop)
+    }
+}
+
+/// the cover's frame, its height easing between the square and the tall loop's. laid out again on every step, so what's in it
+/// moves with it.
+private struct CoverFrame<Content: View>: View, Animatable {
+    /// 0 for the square, 1 for the tall one.
+    var grown: CGFloat
+    /// heights as shares of the width.
+    let square: CGFloat
+    let tall: CGFloat
+    @ViewBuilder let content: (CGSize, CGFloat) -> Content
+
+    var animatableData: CGFloat { get { grown } set { grown = newValue } }
+
+    var body: some View {
+        GeometryReader { geo in content(geo.size, grown) }
+            .aspectRatio(1 / (square + (tall - square) * grown), contentMode: .fit)
+    }
+}
+
+/// where an album's two loops are drawn while the cover grows from one to the other. the same picture stays in place: both
+/// follow the spot where they match, and the frame only shows more of it. two different pictures keep their own sizes and
+/// cross-fade.
+private struct CoverMorph {
+    let width: CGFloat
+    let height: CGFloat
+    let grown: CGFloat
+    let fit: AppleTallFit?
+
+    struct Place {
+        var scale: CGFloat = 1
+        var offset = CGSize.zero
+        var opacity = 1.0
+    }
+
+    private var matched: CGFloat { fit.map { CGFloat($0.scale) } ?? 1 }
+    /// the tall one is cut from the square one, so the square one fills the frame and the tall one fades in over it. else
+    /// the tall one fills it and the square one fades away.
+    private var squareFills: Bool { matched < T.coverFitWhole }
+
+    func above(tall: Bool) -> Bool { tall == squareFills }
+
+    func place(tall: Bool) -> Place {
+        let fade = Double(min(1, grown / T.coverFadeShare))
+        let scale = matched + (1 - matched) * grown
+        let shift = CGSize(width: (fit?.x ?? 0) * width, height: (fit?.y ?? 0) * width)
+        let left = 1 - grown
+        let offset = CGSize(width: shift.width * left, height: shift.height * left)
+        // the one underneath is drawn large enough to reach every edge of the frame from where it's moved to.
+        if tall {
+            func reach(_ frame: CGFloat, _ own: CGFloat, _ by: CGFloat) -> CGFloat { (frame + 2 * abs(by)) / max(1, own) }
+            let least = max(reach(width, width, offset.width), reach(height, width * T.coverTallRatio, offset.height))
+            return Place(scale: squareFills ? scale : max(scale, least), offset: offset, opacity: squareFills ? fade : 1)
+        }
+        func reach(_ frame: CGFloat, _ shift: CGFloat) -> CGFloat { (frame - 2 * abs(shift) * left) / max(1, width - 2 * abs(shift)) }
+        let least = max(reach(width, shift.width), reach(height, shift.height))
+        let drawn = squareFills ? max(scale / matched, least) : scale / matched
+        return Place(scale: drawn, offset: CGSize(width: offset.width - shift.width * drawn, height: offset.height - shift.height * drawn), opacity: squareFills ? 1 : 1 - fade)
+    }
+}
+
+/// an album's loop video over its cover in the full screen player, square or tall. one shape takes the other's place as
+/// `CoverMorph` says, once its picture is up and at the same moment of the loop. another album's fades in, and one with
+/// nothing after it fades out over the cover.
+private struct CoverLoops: View {
+    struct Loop: Equatable {
+        let album: String
+        let tall: Bool
+        var video: AppleMotionVideo
+        var still: URL?
+        /// fades in, unlike one already there when the player opens.
+        var fades = false
+        /// the other shape's key, whose place in the loop it takes over.
+        var joins: String?
+        /// its player's place, one for each shape, so one fades in over the other.
+        var key: String { "\(tall ? "full-tall" : "full"):\(album)" }
+    }
+
+    let loop: Loop?
+    let core: NaviaCore?
+    let playing: Bool
+    let morph: CoverMorph
+    /// the loop whose picture is up is the tall one, nil while none is.
+    @Binding var front: Bool?
+    /// the one wanted last, after the other shape until that's replaced.
+    @State private var shown: [Loop] = []
+    /// the keys of those with a picture.
+    @State private var up: Set<String> = []
+    /// counts the changes, so an older one's end is dropped.
+    @State private var turn = 0
+    @State private var opened = false
+
+    var body: some View {
+        ZStack {
+            if let core {
+                ForEach(shown, id: \.key) { loop in
+                    let changing = shown.count > 1 && front == shown.last?.tall
+                    let waiting = shown.count > 1 && !changing && loop == shown.last
+                    let place = changing ? morph.place(tall: loop.tall) : .init(opacity: waiting ? 0 : 1)
+                    let own = morph.width * (loop.tall ? T.coverTallRatio : 1)
+                    MotionVideo(key: loop.key, video: loop.video, core: core, still: loop.still, fade: loop.joins == nil ? T.motionReveal : 0, reveal: loop.fades || loop.joins != nil,
+                                playing: playing, joins: loop.joins) { pictureUp(loop.key) }
+                        .frame(width: morph.width, height: changing ? own : max(own, morph.height))
+                        .scaleEffect(place.scale)
+                        .offset(place.offset)
+                        .opacity(place.opacity)
+                        .zIndex(morph.above(tall: loop.tall) ? 1 : 0)
+                        .transition(.asymmetric(insertion: .identity, removal: shown.count > 1 ? .identity : .opacity))
+                }
+            }
+        }
+        .onChange(of: loop, initial: true) { _, next in take(next) }
+        .task { opened = true }
+    }
+
+    private func take(_ next: Loop?) {
+        guard var next else {
+            withAnimation(T.ease(T.motionReveal)) { shown = [] }
+            up = []
+            front = nil
+            return
+        }
+        // what plays stays, unless another shape or a sharper variant comes.
+        if let last = shown.last, last.album == next.album, last.tall == next.tall, last.video.width > next.video.width { return }
+        if let at = shown.firstIndex(where: { $0.key == next.key }) {
+            shown[at].video = next.video
+            shown[at].still = next.still
+            // turned around before the other shape had gone.
+            if at < shown.count - 1 {
+                shown.append(shown.remove(at: at))
+                // one already there when the player opened never said it's up.
+                if front == nil || up.contains(next.key) { pictureUp(next.key) }
+            }
+            return
+        }
+        if let last = shown.last, last.album == next.album {
+            next.joins = last.key
+            shown = [last, next]
+        } else {
+            next.fades = opened
+            up = []
+            withAnimation(T.ease(T.motionReveal)) { shown = [next] }
+        }
+    }
+
+    /// the cover changes over to the loop wanted last once its picture is up, and the other shape goes after that. one
+    /// fading in over the cover covers it first.
+    private func pictureUp(_ key: String) {
+        up.insert(key)
+        guard let last = shown.last, last.key == key else { return }
+        turn += 1
+        let mine = turn
+        let alone = shown.count == 1
+        if !alone || !last.fades { front = last.tall }
+        guard !alone || last.fades else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(T.motionReveal))
+            guard turn == mine, shown.last?.key == key else { return }
+            front = last.tall
+            shown.removeFirst(shown.count - 1)
+            up = [key]
         }
     }
 }

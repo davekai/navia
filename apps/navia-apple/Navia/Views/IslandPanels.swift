@@ -55,6 +55,8 @@ final class IslandPanel: NSPanel {
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
+        // moves over its empty area come here while it takes clicks, so they can let go at once.
+        panel.acceptsMouseMovedEvents = true
         self.panel = panel
         menuRoom = shell.islandCoversMenus ? openRoom : nil
         refold()
@@ -106,7 +108,7 @@ final class IslandPanel: NSPanel {
         away = out
         if out {
             panel.orderOut(nil)
-            panel.ignoresMouseEvents = true
+            takeClicks(false)
         } else {
             panel.orderFrontRegardless()
         }
@@ -163,7 +165,7 @@ final class IslandPanel: NSPanel {
             guard !concealed else { return }
             concealed = true
             hovering = false
-            panel.ignoresMouseEvents = true
+            takeClicks(false)
             fade(to: 0)
         } else if concealed {
             desktopReadings += 1
@@ -253,9 +255,21 @@ final class IslandPanel: NSPanel {
     }
 
     /// outside the body, and on a status item under the resting island, clicks pass through to what's below.
+    func owns(_ pointer: CGPoint, mode: IslandMode) -> Bool {
+        seen && place.hitRect(mode).contains(pointer) && !(mode == .rest && itemOwns(pointer))
+    }
+
+    /// a panel taking clicks takes them across its whole frame, empty area and all, so it does only while the
+    /// pointer is on the body.
+    var takesClicks: Bool { !panel.ignoresMouseEvents }
+
+    func takeClicks(_ on: Bool) {
+        if panel.ignoresMouseEvents == on { panel.ignoresMouseEvents = !on }
+    }
+
     func track(_ pointer: CGPoint, mode: IslandMode, now: CFTimeInterval) {
-        let inside = seen && place.hitRect(mode).contains(pointer) && !(mode == .rest && itemOwns(pointer))
-        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        let inside = owns(pointer, mode: mode)
+        takeClicks(inside)
         if inside {
             leftAt = nil
             let since = hoverSince ?? now
@@ -296,6 +310,8 @@ private struct IslandHost: View {
     @ObservationIgnored private weak var shell: ShellModel?
     @ObservationIgnored private var screens: [String: IslandScreen] = [:]
     @ObservationIgnored private var timer: Timer?
+    /// pointer moves, watched only while a panel takes clicks.
+    @ObservationIgnored private var pointerWatch: [Any] = []
     /// An app can enter or leave its own full screen while it stays in front, with no Space or app change to tell.
     @ObservationIgnored private var fullScreenTimer: Timer?
     @ObservationIgnored private var fullScreenDisplays: Set<CGDirectDisplayID> = []
@@ -385,7 +401,7 @@ private struct IslandHost: View {
     private func observe() {
         guard let shell else { return }
         withObservationTracking {
-            _ = (shell.islandShown, shell.islandDisplay, shell.islandFullScreen, shell.islandCoversMenus, AccessibilityAccess.shared.granted, shell.player.current?.id)
+            _ = (shell.islandShown, shell.islandLyrics, shell.islandDisplay, shell.islandFullScreen, shell.islandCoversMenus, AccessibilityAccess.shared.granted, shell.player.current?.id)
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.update()
@@ -412,9 +428,9 @@ private struct IslandHost: View {
             let key = Self.key(screen)
             let display = Self.displayID(screen)
             if let island = screens[key] {
-                island.move(to: IslandPlace(screen), display: display)
+                island.move(to: IslandPlace(screen, lyrics: shell.islandLyrics), display: display)
             } else {
-                screens[key] = IslandScreen(place: IslandPlace(screen), display: display, shell: shell, panels: self)
+                screens[key] = IslandScreen(place: IslandPlace(screen, lyrics: shell.islandLyrics), display: display, shell: shell, panels: self)
             }
         }
         readFullScreen(force: true)
@@ -442,6 +458,8 @@ private struct IslandHost: View {
     private func retime() {
         syncMenuBar()
         let every = pollEvery
+        if every == nil { for screen in screens.values { screen.takeClicks(false) } }
+        watchPointer()
         guard every != timer?.timeInterval else { return }
         timer?.invalidate()
         timer = every.map { every in
@@ -460,6 +478,27 @@ private struct IslandHost: View {
         if entered { readStatus(now: true) }
         updateOpen()
         retime()
+    }
+
+    /// the timer can lag a move off the body (a busy or throttled main thread, another run loop mode), and until it
+    /// runs, the panel would take clicks meant for the window under its empty area. moves let go at once.
+    private func watchPointer() {
+        let wanted = screens.values.contains(where: \.takesClicks)
+        guard wanted == pointerWatch.isEmpty else { return }
+        if wanted {
+            let moved: (NSEvent) -> Void = { _ in MainActor.assumeIsolated { IslandPanels.shared.pointerMoved() } }
+            pointerWatch = [NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: moved) as Any?,
+                            NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { moved($0); return $0 } as Any?].compactMap { $0 }
+        } else {
+            pointerWatch.forEach(NSEvent.removeMonitor)
+            pointerWatch = []
+        }
+    }
+
+    private func pointerMoved() {
+        let pointer = NSEvent.mouseLocation
+        for screen in screens.values where screen.takesClicks && !screen.owns(pointer, mode: mode(screen)) { screen.takeClicks(false) }
+        watchPointer()
     }
 
     // MARK: Full screen

@@ -11,7 +11,7 @@ import NaviaCoreFFI
     var downloadedCount: Int { collection.downloadedSongs.count }
     /// Sizes are estimates from the length, because the sample has no files.
     func downloadEntries() async -> [DownloadEntry] {
-        allRows.filter { collection.downloadedSongs.contains($0.id) }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        foldedOrder(allRows.filter { collection.downloadedSongs.contains($0.id) }, by: \.title)
             .map { DownloadEntry(song: collection.apply($0), bytes: Int64($0.duration) * 40_000) }
     }
 
@@ -197,9 +197,9 @@ import NaviaCoreFFI
             for t in tracks { if let url = t.artworkURL, seen.insert(url).inserted { collage.append(url) }; if collage.count == 4 { break } }
             lists[p.id] = Playlist(row: PlaylistRow(id: p.id, name: p.name, songCount: p.songCount, duration: p.duration, summary: p.summary, isSmart: p.isSmart, isPublic: p.isPublic,
                                                     rules: p.rules.map { RuleSummary(match: $0.match, rules: $0.rules, order: $0.order) },
-                                                    isOwned: p.owner.lowercased() == file.user.lowercased(), ownerName: p.owner,
-                                                    isMine: PlaylistSection.owns(p.owner, me: file.user), collage: collage,
-                                                    canReorder: !p.isSmart && p.owner.lowercased() == file.user.lowercased()),
+                                                    isOwned: sameUser(a: p.owner, b: file.user), ownerName: p.owner,
+                                                    isMine: p.owner.isEmpty || sameUser(a: p.owner, b: file.user), collage: collage,
+                                                    canReorder: !p.isSmart && sameUser(a: p.owner, b: file.user)),
                                    tracks: tracks)
         }
         playlistsByID = lists
@@ -298,7 +298,7 @@ import NaviaCoreFFI
             let ordered = albumOrder.compactMap { albumsByID[$0]?.row }
             return scale == 1 ? ordered : (0..<scale).flatMap { n in ordered.map { Self.rename($0, suffix: n) } }
         // The sample has no release types, so an artist's own albums are all Albums.
-        case .artist(let id, let section): return section == .albums ? albumRows(artistsByID[base(id)]?.albums ?? []) : []
+        case .artist(let id, let section): return section == nil || section == .albums ? albumRows(artistsByID[base(id)]?.albums ?? []) : []
         }
     }
 
@@ -324,7 +324,7 @@ import NaviaCoreFFI
         let scaled = scale == 1 ? rows : (0..<scale).flatMap { n in rows.map { p in
             n == 0 ? p : PlaylistRow(id: "\(p.id)-\(n)", name: p.name, songCount: p.songCount, duration: p.duration, summary: p.summary, isSmart: p.isSmart, isPublic: p.isPublic, rules: p.rules, isOwned: p.isOwned, ownerName: p.ownerName, isMine: p.isMine, coverURL: p.coverURL, collage: p.collage)
         } }
-        return SamplePlaylistsModel(rows: scaled, collection: collection)
+        return CorePlaylistsModel(rows: scaled)
     }
 
     func songs(forAlbum id: String) -> any SongsViewModel {
@@ -432,16 +432,16 @@ import NaviaCoreFFI
         }
     }
     func albums(for artist: ArtistRow) -> [AlbumRow] { albumRows(artistsByID[base(artist.id)]?.albums ?? []) }
-    func discography(for artist: ArtistRow) -> [DiscographyPart]? {
+    func discography(for artist: ArtistRow) -> ArtistDiscography? {
         let own = albums(for: artist)
-        return own.isEmpty ? [] : [DiscographyPart(section: .albums, albums: own)]
+        return ArtistDiscography(parts: own.isEmpty ? [] : [DiscographyPart(section: .albums, albums: own)], latest: own.first)
     }
     func similarSongs(for artist: ArtistRow) -> [SongRow] { artistsByID[base(artist.id)].map { similar($0).map { collection.apply($0) } } ?? [] }
 
     func songs(by artist: ArtistRow, matching query: String) -> [SongRow] {
-        let needle = query.lowercased()
+        let needle = SearchNeedle(query)
         let collection = self.collection
-        return allRows.lazy.filter { !$0.id.contains("-") && Self.credited($0.artist).contains(artist.name) && "\($0.title) \($0.album)".lowercased().contains(needle) }
+        return allRows.lazy.filter { !$0.id.contains("-") && Self.credited($0.artist).contains(artist.name) && needle.matches(any: [$0.title, $0.album]) }
             .prefix(12).map { collection.apply($0) }
     }
 
@@ -466,22 +466,22 @@ import NaviaCoreFFI
     func search(_ query: String, sort: SearchSort, favoritesOnly: Bool) -> SearchResults {
         let key = "\(query)\u{1}\(sort.rawValue)\u{1}\(favoritesOnly)"
         if let last = lastSearch, last.key == key, last.revision == collection.revision { return last.results }
-        let needle = query.lowercased()
-        let artists = artistList.filter { $0.row.name.lowercased().contains(needle) }.map { applied($0.row) }.filter { !favoritesOnly || $0.isFavorite }
-        var albums = albumsByID.values.map { applied($0.row) }.filter { ($0.name.lowercased().contains(needle) || $0.artist.lowercased().contains(needle)) && (!favoritesOnly || $0.isFavorite) }
+        let needle = SearchNeedle(query)
+        let artists = artistList.filter { needle.matches($0.row.name) }.map { applied($0.row) }.filter { !favoritesOnly || $0.isFavorite }
+        var albums = albumsByID.values.map { applied($0.row) }.filter { needle.matches(any: [$0.name, $0.artist]) && (!favoritesOnly || $0.isFavorite) }
         switch sort {
-        case .name: albums.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .name: albums = foldedOrder(albums, by: \.name)
         case .year: albums.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .relevance: albums.sort { $0.name.count < $1.name.count } // A stable stand-in for FTS rank.
         }
         let collection = self.collection
-        let songs = allRows.lazy.filter { !$0.id.contains("-") }.filter { $0.title.lowercased().contains(needle) || $0.artist.lowercased().contains(needle) }
-            .map { collection.apply($0) }.filter { !favoritesOnly || $0.isFavorite }.prefix(12)
+        let songs = allRows.lazy.filter { !$0.id.contains("-") }.filter { needle.matches(any: [$0.title, $0.artist]) }
+            .map { collection.apply($0) }.filter { !favoritesOnly || $0.isFavorite }
         let top = artists.first
         let topRows = top.map { self.topSongs(for: $0) } ?? []
-        let lists = favoritesOnly ? [] : playlists.filter { $0.name.lowercased().contains(needle) }.compactMap { playlist(id: $0.id) }
-        let results = SearchResults(top: top.map(RecentItem.artist), topSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(20)), songs: Array(songs),
-                                    playlists: sort == .name ? lists.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : lists)
+        let lists = favoritesOnly ? [] : playlists.filter { needle.matches($0.name) }.compactMap { playlist(id: $0.id) }
+        let results = SearchResults(top: top.map(RecentItem.artist), topSongs: topRows.filter { !favoritesOnly || $0.isFavorite }, artists: artists, albums: Array(albums.prefix(Int(shelfCount.searchAlbums))), songs: Array(songs),
+                                    playlists: sort == .name ? foldedOrder(lists, by: \.name) : lists)
         lastSearch = (key, results, collection.revision)
         return results
     }
@@ -501,6 +501,7 @@ import NaviaCoreFFI
     func setPlaylistImage(id: String, path: String) async -> String? { "Changing a cover needs the server." }
     func removePlaylistImage(id: String) async -> String? { "Changing a cover needs the server." }
     func updatePlaylistDetails(id: String, name: String?, comment: String?, isPublic: Bool?) async -> String? { L("Editing a playlist needs the server.") }
+    func retitlePlaylistCover(id: String) async -> String? { nil }
 }
 
 @Observable final class SampleAlbumsModel: AlbumsViewModel {
@@ -533,12 +534,12 @@ import NaviaCoreFFI
     }
 
     private func rebuild() {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = SearchNeedle(query)
         let genres: [String]? = filterSettings.lazy.compactMap { s -> [String]? in if s.id == .genre, case .list(let values) = s.value { return values }; return nil }.first
         let favoritesOnly = filterSettings.contains { $0.id == .favorite }
-        var found = all.filter { album in (genres?.contains(album.genre) ?? true) && (!favoritesOnly || collection.favoriteAlbums.contains(album.id)) && (needle.isEmpty || album.name.lowercased().contains(needle) || album.artist.lowercased().contains(needle)) }
+        var found = all.filter { album in (genres?.contains(album.genre) ?? true) && (!favoritesOnly || collection.favoriteAlbums.contains(album.id)) && needle.matches(any: [album.name, album.artist]) }
         switch sort {
-        case .name: found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .name: found = foldedOrder(found, by: \.name)
         case .year: found.sort { ($0.year ?? 0) > ($1.year ?? 0) }
         case .recent: found.sort { (added[baseID($0.id)] ?? "") > (added[baseID($1.id)] ?? "") }
         case .plays: found.sort { (plays[baseID($0.id)] ?? 0) > (plays[baseID($1.id)] ?? 0) }
@@ -550,6 +551,11 @@ import NaviaCoreFFI
         revision &+= 1
         listSongs?.setRows(listedTracks)
     }
+
+    /// the sample has no release types, so there's nothing to pick from.
+    var part: DiscographySection?
+    var parts: [DiscographySection] { [] }
+    func isAppearance(at index: Int) -> Bool { false }
 
     private var listedTracks: [SongRow] { visible.flatMap { library.tracks(forAlbum: $0.id) } }
 
@@ -574,8 +580,8 @@ import NaviaCoreFFI
     var count: Int { rows.count }
     var query = "" {
         didSet {
-            let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-            rows = needle.isEmpty ? all : all.filter { $0.name.lowercased().contains(needle) }
+            let needle = SearchNeedle(query)
+            rows = needle.isEmpty ? all : all.filter { needle.matches($0.name) }
         }
     }
     /// Sample mode has no filter index, so nothing sets these.
@@ -583,40 +589,6 @@ import NaviaCoreFFI
     init(rows: [ArtistRow]) { all = rows; self.rows = rows }
     func artist(at index: Int) -> ArtistRow? { rows.indices.contains(index) ? rows[index] : nil }
     func counts(of id: String) -> ArtistCountsRow? { nil }
-}
-
-@Observable final class SamplePlaylistsModel: PlaylistsViewModel {
-    @ObservationIgnored private let all: [PlaylistRow]
-    private var visible: [PlaylistRow] = []
-    private(set) var count = 0
-    var query = "" { didSet { if query != oldValue { rebuild() } } }
-    var sort: PlaylistSort = .library { didSet { if sort != oldValue { if descending != sort.startsDescending { descending = sort.startsDescending } else { rebuild() } } } }
-    var descending = false { didSet { if descending != oldValue { rebuild() } } }
-    var kind: PlaylistKind = .all { didSet { if kind != oldValue { rebuild() } } }
-    var scope: PlaylistScope = .all { didSet { if scope != oldValue { rebuild() } } }
-    var downloadedIDs: Set<String> = [] { didSet { if downloadedIDs != oldValue && scope == .downloaded { rebuild() } } }
-    var hasOthers: Bool { all.contains { $0.section != .mine } }
-
-    init(rows: [PlaylistRow], collection: LocalCollection) {
-        all = rows
-        rebuild()
-        collection.listen { [weak self] in self?.rebuild() }
-    }
-
-    private func rebuild() {
-        let n = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var found = all.filter { scope.includes($0, downloaded: downloadedIDs) && (kind == .all || $0.isSmart == (kind == .smart)) && (n.isEmpty || $0.name.lowercased().contains(n)) }
-        switch sort {
-        case .library: break
-        case .name: found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .songs: found.sort { $0.songCount > $1.songCount }
-        }
-        if sort.hasDirection, descending != sort.startsDescending { found.reverse() }
-        visible = found
-        count = visible.count
-    }
-
-    func playlist(at index: Int) -> PlaylistRow? { visible.indices.contains(index) ? visible[index] : nil }
 }
 
 /// Keeps the state a real player would have, but makes no sound. The position just counts up.
@@ -628,6 +600,9 @@ import NaviaCoreFFI
     private(set) var position: Double = 0 { didSet { playhead.report(position) } }
     @ObservationIgnored let playhead = Playhead()
     private(set) var station: RadioStation?
+    var stationNow: StationNow? { station.map { _ in StationNow() } }
+    private(set) var lastStationURL: String?
+    var stationFacts: [String: StationNow] { [:] }
     var shuffle = false
     var repeatMode = PlayerRepeat.off
     var privateMode = false
@@ -760,19 +735,20 @@ import NaviaCoreFFI
         play(songs, at: shuffle ? Int.random(in: 0..<songs.count) : 0, shuffle: shuffle)
     }
 
-    func playNext(_ song: SongRow) {
-        let entry = QueueEntry(id: nextUID, song: song)
-        nextUID += 1
-        entries.insert(entry, at: min(index + 1, entries.count))
+    func playNext(_ songs: [SongRow]) {
+        let added = songs.enumerated().map { QueueEntry(id: nextUID + $0.offset, song: $0.element) }
+        nextUID += songs.count
+        entries.insert(contentsOf: added, at: min(index + 1, entries.count))
     }
 
-    func addToQueue(_ song: SongRow) {
-        entries.append(QueueEntry(id: nextUID, song: song))
-        nextUID += 1
+    func addToQueue(_ songs: [SongRow]) {
+        entries += songs.enumerated().map { QueueEntry(id: nextUID + $0.offset, song: $0.element) }
+        nextUID += songs.count
     }
 
     func playStation(_ s: RadioStation) {
         station = s
+        lastStationURL = s.url
         position = 0
         startIfStopped()
     }

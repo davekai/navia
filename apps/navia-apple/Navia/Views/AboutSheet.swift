@@ -10,12 +10,18 @@ enum AboutSubject {
 enum AboutArt {
     case artwork(URL, ArtworkKind)
     case cover(PlaylistCover)
+    case portrait(SheetPortrait)
 
     @ViewBuilder var view: some View {
         switch self {
         case let .artwork(url, kind): ArtworkView(url: url, kind: kind, focusY: T.sheetCoverFocusY)
         case let .cover(cover): cover.asBand()
+        case let .portrait(picture): picture
         }
+    }
+
+    var band: CoverBand {
+        if case .portrait = self { .portrait } else { .photo }
     }
 }
 
@@ -32,26 +38,28 @@ struct AboutSheet<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     let art: AboutArt?
+    /// the tone of Apple's picture of the artist: the sheet's color and its inks.
+    var tone: PageTone? = nil
     let shell: ShellModel
     @ViewBuilder var content: Content
 
     var body: some View {
-        DialogCoverSheet(art: art.map { AnyView($0.view) }, dismiss: { shell.closeAbout() }) {
+        DialogCoverSheet(art: art.map { AnyView($0.view) }, band: art?.band ?? .photo, fill: tone?.page ?? T.dialogFill, dismiss: { shell.closeAbout() }) {
             VStack(alignment: .leading, spacing: T.sheetSectionGap) {
                 VStack(alignment: .leading, spacing: T.sheetLabelGap) {
                     Text(title)
-                        .font(.navia(T.textTitle, .bold)).tracking(-0.026 * T.textTitle)
+                        .font(.navia(T.textTitle, T.titleWeight))
                         .foregroundStyle(T.tEm.color)
-                        .shadow(T.heroTitleShadow)
                         .frame(minHeight: art == nil ? T.controlH : nil)
                         .padding(.leading, art == nil ? CoverSheet.headInset : 0)
                     if let subtitle {
-                        Text(subtitle).font(.navia(T.textMD, .semibold)).foregroundStyle(T.t2.color)
+                        Text(subtitle).font(.navia(T.textMD, T.strongWeight)).foregroundStyle((tone?.ink ?? .neutral).t2.color)
                     }
                 }
                 content
             }
         }
+        .transformEnvironment(\.pageTone) { if let tone { $0 = tone } }
     }
 }
 
@@ -109,43 +117,6 @@ struct AboutBody: View {
     private func joined(_ a: Text, _ b: Text) -> Text { Text("\(a)\(b)") }
 }
 
-/// marks the glyphs of the `index`th link for the renderer.
-private struct LinkRun: TextAttribute {
-    let index: Int
-}
-
-/// where each link was last drawn, in the text's own space, for hover and clicks.
-final class LinkRects: @unchecked Sendable {
-    fileprivate var rects: [(index: Int, rect: CGRect)] = []
-
-    func link(at point: CGPoint) -> Int? {
-        rects.first { $0.rect.contains(point) }?.index
-    }
-}
-
-private struct LinkUnderlineRenderer: TextRenderer {
-    let hovered: Int?
-    let ink: Color
-    let rects: LinkRects
-
-    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-        var found: [(index: Int, rect: CGRect)] = []
-        for line in layout {
-            for run in line {
-                context.draw(run)
-                guard let link = run[LinkRun.self] else { continue }
-                let bounds = run.typographicBounds
-                found.append((link.index, bounds.rect))
-                if link.index == hovered {
-                    let y = bounds.origin.y + T.linkUnderlineGap
-                    context.fill(Path(CGRect(x: bounds.rect.minX, y: y, width: bounds.width, height: T.linkUnderline)), with: .color(ink))
-                }
-            }
-        }
-        rects.rects = found
-    }
-}
-
 /// web addresses in running text; trailing punctuation usually ends the sentence, not the address.
 enum WebLinks {
     private static let stop: Set<Character> = ["<", ">", "\""]
@@ -201,7 +172,7 @@ struct HeaderDescription: View {
             .overlay(alignment: .bottomTrailing) {
                 if clipped {
                     Button { shell.openAbout(about) } label: {
-                        Text(L("MORE")).font(.navia(T.textMD, .semibold)).foregroundStyle(T.t1.color)
+                        Text(L("MORE")).font(.navia(T.textMD, T.labelWeight)).foregroundStyle(T.t1.color)
                             .frame(height: T.px(22)).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

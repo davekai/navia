@@ -27,7 +27,7 @@ struct SongsPage: View {
             .padding(.trailing, T.gutter + dockUnder)
             .padding(.top, PagePadding.rowTop)
             .padding(.bottom, T.filterRowGap)
-        PageFrame(shell: shell, nav: .none, title: L("Songs"), detail: narrowed ? Ln("{count} match", "{count} matches", songs.count) : Ln("{count} song", "{count} songs", songs.totalCount), edgeFade: true, refresh: .library) {
+        PageFrame(shell: shell, nav: .none, title: L("Songs"), detail: narrowed ? Ln("{count} match", "{count} matches", songs.count) : Ln("{count} song", "{count} songs", songs.totalCount), refresh: .library) {
             GlassGroup {
                 SortButton(symbol: "arrow.up.arrow.down", label: L("Sort"), options: SongSort.librarySorts, title: \.label, current: songs.sort, descending: sortDirection(songs.sort.hasDirection, get: { songs.descending }, set: { songs.descending = $0 })) { songs.sort = $0 }
             }

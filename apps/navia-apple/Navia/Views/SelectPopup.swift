@@ -97,7 +97,7 @@ struct GlassSelect: View {
             if isOpen { shell.popups.close(); return }
             shell.popups.open(.init(label: label, value: value, options: options, anchor: frame, choose: onChange))
         } label: {
-            HStack(spacing: T.px(6)) {
+            HStack(spacing: T.selectPillGap) {
                 Text(current?.label ?? (value.isEmpty ? placeholder : value))
                     .font(.navia(T.textMD))
                     .foregroundStyle((current == nil && value.isEmpty ? T.t3 : T.t1).color)
@@ -105,11 +105,11 @@ struct GlassSelect: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: T.px(11), weight: .medium))
+                    .font(.system(size: T.popupGlyph, weight: T.softGlyphWeight))
                     .foregroundStyle(T.t2.color)
             }
-            .padding(.leading, T.px(16))
-            .padding(.trailing, T.px(12))
+            .padding(.leading, T.selectPadLead)
+            .padding(.trailing, T.selectPadTrail)
             .frame(height: T.controlH)
             .frame(width: width)
             .frame(maxWidth: width == nil ? .infinity : nil)
@@ -117,7 +117,7 @@ struct GlassSelect: View {
         }
         .buttonStyle(.plain)
         .glassPill()
-        .overlay(Capsule().fill(hovering && disabledReason == nil ? T.hover.color : .clear).allowsHitTesting(false))
+        .overlay(HoverFillBackground(on: hovering && disabledReason == nil))
         .focusRing(isOpen, shell.theme.accent)
         .opacity(disabledReason == nil ? 1 : T.disabledOpacity)
         .disabled(disabledReason != nil)
@@ -137,7 +137,6 @@ struct SelectPopupLayer: View {
     let accent: RGBA
     let windowSize: CGSize
 
-    private static var rowH: CGFloat { T.px(34) }
     private static let filterFrom = 9
     @State private var query = ""
     @State private var active = 0
@@ -147,26 +146,26 @@ struct SelectPopupLayer: View {
     private var filtering: Bool { request.options.count >= Self.filterFrom }
 
     private var shown: [SelectOption] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return request.options }
-        return request.options.filter { $0.label.lowercased().contains(q) || ($0.group?.lowercased().contains(q) ?? false) }
+        let needle = SearchNeedle(query)
+        guard !needle.isEmpty else { return request.options }
+        return request.options.filter { needle.matches(any: [$0.label] + ($0.group.map { [$0] } ?? [])) }
     }
 
     /// The list's height, so it can flip above the pill when it wouldn't fit.
     private var contentHeight: CGFloat {
         var headings = 0, last: String? = nil
         for o in shown where o.group != nil && o.group != last { headings += 1; last = o.group }
-        return CGFloat(shown.count) * Self.rowH + CGFloat(headings) * T.px(30) + T.px(12) + (filtering ? T.px(38) : 0)
+        return CGFloat(shown.count) * T.selectRowH + CGFloat(headings) * T.px(30) + T.px(12) + (filtering ? T.px(38) : 0)
     }
 
-    private var width: CGFloat { max(request.anchor.width, T.px(240)) }
+    private var width: CGFloat { max(request.anchor.width, T.selectMinW) }
 
     var body: some View {
-        let edge = T.px(10), gap = T.px(6)
+        let edge = T.px(10), gap = T.selectGap
         let below = windowSize.height - request.anchor.maxY - gap - edge
         let above = request.anchor.minY - gap - edge
         let flip = contentHeight > below && above > below
-        let maxHeight = max(T.px(160), flip ? above : below)
+        let maxHeight = max(T.selectMinH, flip ? above : below)
         let height = min(contentHeight, maxHeight)
         let x = max(edge, min(request.anchor.minX, windowSize.width - width - edge))
         let y = flip ? max(edge, request.anchor.minY - gap - height) : request.anchor.maxY + gap
@@ -190,8 +189,7 @@ struct SelectPopupLayer: View {
     private var list: some View {
         VStack(spacing: T.px(4)) {
             if filtering {
-                HStack(spacing: T.px(8)) {
-                    Image(systemName: "magnifyingglass").font(.system(size: T.px(13))).foregroundStyle(T.t2.color)
+                PopupFindField(text: $query) {
                     TextField("", text: $query, prompt: Text(L("Filter")).foregroundStyle(T.t3.color))
                         .textFieldStyle(.plain)
                         .font(.navia(T.textSM))
@@ -201,11 +199,7 @@ struct SelectPopupLayer: View {
                         .onKeyPress(.downArrow) { step(1) }
                         .onKeyPress(.return) { commit() }
                         .onKeyPress(.escape) { center.close(); return .handled }
-                    SearchClearButton(text: $query, size: T.searchClearSM)
                 }
-                .padding(.horizontal, T.px(11))
-                .frame(height: T.px(34))
-                .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(T.row.color))
             }
             rows
                 .focusable(!filtering)
@@ -230,8 +224,8 @@ struct SelectPopupLayer: View {
                     }
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, option in
                         if let heading = option.group, heading != (index > 0 ? items[index - 1].group : nil) {
-                            Text(heading).font(.navia(T.textXS, .semibold)).foregroundStyle(T.t2.color)
-                                .padding(.top, T.px(10)).padding(.bottom, T.px(4)).padding(.horizontal, T.px(11))
+                            Text(heading).font(.navia(T.textXS, T.labelWeight)).foregroundStyle(T.t2.color)
+                                .padding(.top, T.px(10)).padding(.bottom, T.px(4)).padding(.horizontal, T.selectRowPadX)
                         }
                         row(option, index: index).id(option.id)
                     }
@@ -250,15 +244,15 @@ struct SelectPopupLayer: View {
 
     private func row(_ option: SelectOption, index: Int) -> some View {
         Button { choose(option) } label: {
-            HStack(spacing: T.px(10)) {
+            HStack(spacing: T.selectCheckGap) {
                 Text(option.label).font(.navia(T.textMD)).foregroundStyle(T.t1.color).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
                 if option.value == request.value {
-                    Image(systemName: "checkmark").font(.system(size: T.px(13), weight: .bold)).foregroundStyle(accent.color)
+                    Image(systemName: "checkmark").font(.system(size: T.selectCheckGlyph, weight: T.glyphWeight)).foregroundStyle(accent.color)
                 }
             }
-            .padding(.horizontal, T.px(11))
-            .frame(height: Self.rowH)
-            .background(RoundedRectangle(cornerRadius: T.px(10), style: .continuous).fill(index == active ? T.hover.color : .clear))
+            .padding(.horizontal, T.selectRowPadX)
+            .frame(height: T.selectRowH)
+            .background(RoundedRectangle(cornerRadius: T.menuRowR, style: .continuous).fill(index == active ? T.hover.color : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

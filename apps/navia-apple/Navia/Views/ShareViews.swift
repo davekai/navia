@@ -37,8 +37,25 @@ extension ShellModel {
         shareEntry(target: ShareTargetRow(kind: "artist", ids: [artist.id])) { ShareSubject(title: artist.name, kind: L("Artist"), detail: "", art: artist.photoURL, round: true) }
     }
 
+    /// a playlist's share items, grouped under Share once there are several.
     func shareEntry(playlist: PlaylistRow) -> MenuEntry {
-        shareEntry(target: ShareTargetRow(kind: "playlist", ids: [playlist.id])) { ShareSubject(title: playlist.name, kind: L("Playlist"), detail: "", playlist: playlist) }
+        let entries = shareEntries(playlist: playlist)
+        guard entries.count > 1 else { return entries[0] }
+        return MenuEntry(title: L("Share"), submenu: entries, symbol: "square.and.arrow.up")
+    }
+
+    /// the server's link copied at once, the link of the playlist it was imported from, then Share….
+    func shareEntries(playlist: PlaylistRow) -> [MenuEntry] {
+        let target = ShareTargetRow(kind: "playlist", ids: [playlist.id])
+        var entries: [MenuEntry] = []
+        if library.shareLinks?.sharingOn == true {
+            entries.append(MenuEntry(title: L("Copy Share Link"), symbol: "link") { [weak self] in self?.copyShareLink(for: target) })
+        }
+        if let source = library.sources?.source(of: playlist.id), source.sourceID != SpotifyAccountModel.likedID {
+            let link = playlistSourceLink(service: source.service.core, sourceId: source.sourceID)
+            entries.append(MenuEntry(title: L("Copy {service} Link", ["service": source.service.name]), symbol: "link") { [weak self] in self?.copyLink(link) })
+        }
+        return entries + [shareEntry(target: target) { ShareSubject(title: playlist.name, kind: L("Playlist"), detail: "", playlist: playlist) }]
     }
 
     static func songsSubject(_ songs: [SongRow]) -> ShareSubject {
@@ -77,9 +94,18 @@ extension ShellModel {
         }
     }
 
-    func copyShareLink(_ link: ShareLinkRow) {
+    func copyShareLink(_ link: ShareLinkRow) { copyLink(link.url) }
+
+    func copyShareLink(for target: ShareTargetRow) {
+        guard let links = library.shareLinks else { return }
+        Task { @MainActor in
+            do { copyLink(try await links.link(for: target).url) } catch { showToast(error.localizedDescription) }
+        }
+    }
+
+    func copyLink(_ url: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(link.url, forType: .string)
+        NSPasteboard.general.setString(url, forType: .string)
         showToast(L("Link copied"))
     }
 
@@ -111,7 +137,7 @@ struct ShareSubjectLine: View {
             .frame(width: T.thumb, height: T.thumb)
             .clipShape(subject.round ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: T.rSM, style: .continuous)))
             VStack(alignment: .leading, spacing: 1) {
-                Text(subject.title).font(.navia(T.textMD, .medium)).foregroundStyle(T.t1.color).lineLimit(1)
+                Text(subject.title).font(.navia(T.textMD, T.rowTitleWeight)).foregroundStyle(T.t1.color).lineLimit(1)
                 Text([subject.kind, subject.detail].filter { !$0.isEmpty }.joined(separator: " • ")).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1)
                 if !note.isEmpty {
                     Text(L("“{text}”", ["text": note])).font(.navia(T.textSM)).foregroundStyle(T.t2.color).lineLimit(1)
@@ -188,7 +214,7 @@ struct ShareDialogLayer: View {
                     Text(L("Link")).font(.navia(T.textSM)).foregroundStyle(T.t2.color)
                     Text(made.url).font(.navia(T.textMD)).foregroundStyle(T.t1.color).lineLimit(1).textSelection(.enabled)
                         .padding(.horizontal, T.fieldPad).frame(maxWidth: .infinity, minHeight: T.controlH, alignment: .leading)
-                        .background(Capsule().fill(T.glass.color)).overlay(Capsule().strokeBorder(T.glassEdge.color, lineWidth: 1))
+                        .background(Capsule().fill(T.glass.color)).glassEdge(Capsule())
                 }
                 DialogNote(text: note(made))
                 DialogActions {

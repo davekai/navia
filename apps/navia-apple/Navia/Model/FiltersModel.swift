@@ -57,6 +57,8 @@ enum FilterPage { case songs, artists, albums }
         quickCache = [:]
         if found != available { available = found }
         if let lastKey { Self.lastAvailable[lastKey] = found }
+        // an album's qualities take reading every song, so they're read before the menu asks for them.
+        if page == .albums { optionsCache[.quality] = await Task.detached(priority: .utility) { core.albumFilterOptions(id: .quality) }.value }
     }
 
     func info(_ id: SongFilterId) -> SongFilterInfo { catalog.first { $0.id == id }! }
@@ -132,7 +134,12 @@ enum FilterPage { case songs, artists, albums }
 
     func quick(_ id: SongFilterId) -> [SongFilterQuickRow] {
         if let cached = quickCache[id] { return cached }
-        let found = page == .songs ? core?.songFilterQuick(id: id) ?? [] : []
+        let found: [SongFilterQuickRow]
+        switch page {
+        case .songs: found = core?.songFilterQuick(id: id) ?? []
+        case .artists: found = core?.artistFilterQuick(id: id) ?? []
+        case .albums: found = core?.albumFilterQuick(id: id) ?? []
+        }
         quickCache[id] = found
         return found
     }

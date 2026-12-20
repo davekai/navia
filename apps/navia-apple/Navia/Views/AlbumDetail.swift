@@ -7,14 +7,17 @@ struct AlbumPage: View {
     let id: String
 
     var body: some View {
-        PageFrame(shell: shell, nav: .icons, edgeFade: true) {
-            if let album = shell.library.album(id: id) {
+        PageFrame(shell: shell, nav: .icons) {
+            if let album = shell.library.albumSoon(id: id) {
                 AlbumDetail(shell: shell, album: album)
+            } else if shell.library.readingAlbum(id) {
+                // read off the main thread, under the page's entrance.
+                Color.clear
             } else {
                 PageScroll { EmptyStateView(symbol: "square.stack", title: L("This album isn't in the library")) }
             }
         }
-        .pageTone(hex: shell.library.album(id: id)?.tintHex)
+        .pageTone(hex: shell.library.liveTint(id))
     }
 }
 
@@ -29,6 +32,7 @@ struct AlbumDetail: View {
     @Environment(\.pageContext.end) private var end
     @Environment(\.pageContext.dockUnder) private var dockUnder
     @Environment(\.pageContext.hasBar) private var hasBar
+    @Environment(\.pageInk) private var ink
     @Environment(\.isSnapshot) private var isSnapshot
 
     var body: some View {
@@ -53,7 +57,7 @@ struct AlbumDetail: View {
                 SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision,
                            nowPlayingID: shell.player.current?.id, variant: .album, pageHeader: AnyView(hosted),
                            bottomInset: PagePadding.bottom(hasBar: hasBar), discs: discs(songs),
-                           trailing: shell.library.moreBy(album: album).map { .section(AnyView(moreBy($0)), key: ([$0.artist.id] + $0.albums.map(\.id)).joined(separator: " ")) },
+                           trailing: trailing(footer: shell.library.albumFooter(album: album), more: shell.library.moreBy(album: album)),
                            heat: shell.deezerChoice == true ? AlbumHeat(ranks: shell.library.albumHeat(album: album), tint: Tint(hex: album.tintHex).fg) : nil,
                            keep: "table-\(album.id)")
             }
@@ -69,12 +73,36 @@ struct AlbumDetail: View {
 }
 
 extension AlbumDetail {
+    /// the key changes with everything that can change the height, because the table only measures on a new key.
+    fileprivate func trailing(footer: [String], more: MoreBy?) -> TrailingSongs? {
+        guard !footer.isEmpty || more != nil else { return nil }
+        let width = footer.isEmpty ? "" : "\(Int((end + dockUnder).rounded()))"
+        let ids = more.map { [$0.artist.id] + $0.albums.map(\.id) } ?? []
+        let section = VStack(alignment: .leading, spacing: 0) {
+            if !footer.isEmpty { footerLines(footer) }
+            if let more { moreBy(more) }
+        }
+        return .section(AnyView(section), key: (footer + [width] + ids).joined(separator: " "))
+    }
+
+    private func footerLines(_ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: T.albumFooterLineGap) {
+            ForEach(lines, id: \.self) { Text(verbatim: $0).fixedSize(horizontal: false, vertical: true) }
+        }
+        .font(.navia(T.textXS))
+        .foregroundStyle(ink.t3.color)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, gutter)
+        .padding(.trailing, end + gutter + dockUnder)
+        .padding(.top, T.albumFooterTop)
+    }
+
     /// "More by <album artist>" after the songs. It's hosted in the table, so it takes the page context and side
     /// room itself.
     fileprivate func moreBy(_ more: MoreBy) -> some View {
         let shared = more.albums.sharedNames
         return Shelf(title: L("More by {name}", ["name": more.artist.name]),
-                     more: ShelfMore(title: L("See Discography")) { shell.openAlbums(.artist(more.artist.id, more.section), sort: .year) }) {
+                     more: ShelfMore(title: L("See Discography")) { shell.openAlbums(.artist(more.artist.id, nil), sort: .year) }) {
             ForEach(more.albums) { other in
                 AlbumCard(album: other, byArtist: true, shell: shell, showEdition: shared.contains(other.name.lowercased())) { shell.go(.album(other.id)) }
             }
@@ -104,7 +132,7 @@ private struct AlbumHeader: View {
         let current = library.album(id: album.id) ?? album
         let tracks = songs.entireList()
         VStack(alignment: .leading, spacing: T.albumSectionGap) {
-            AlbumHead(artworkURL: album.artworkURL, stacked: stacked) {
+            AlbumHead(artworkURL: album.artworkURL, stacked: stacked, motion: embedded ? nil : AlbumMotion(shell: shell, albumID: album.id)) {
                 AlbumTitle(name: album.name, explicit: album.isExplicit)
                 artistLine.padding(.top, T.albumArtistGap)
                 metaLine.padding(.top, T.albumMetaGap)
@@ -119,16 +147,14 @@ private struct AlbumHeader: View {
                         IconButton(symbol: "heart", label: L("Favorite"), active: current.isFavorite, inGlass: true, pop: true) { library.toggleFavorite(album: album.id) }
                     }
                     DownloadToggle(kind: .album, id: album.id, name: album.name, hasSongs: !tracks.isEmpty, shell: shell)
-                    MenuIconButton(symbol: "ellipsis", label: L("More")) {
-                        [MenuEntry(title: L("Add to Queue"), enabled: !tracks.isEmpty) { tracks.forEach { shell.player.addToQueue($0) }; RowFlash.shared.flash(tracks.map(\.id)) },
-                         SongMenu.addToPlaylist(tracks, name: album.name, shell: shell),
-                         shell.shareEntry(album: current),
-                         SongMenu.info(.album(album.id), shell: shell)]
+                    if embedded {
+                        IconButton(symbol: "arrow.up.right", label: L("Go to Album"), inGlass: true) { shell.go(.album(album.id)) }
                     }
+                    MenuIconButton(symbol: "ellipsis", label: L("More")) { AlbumMenu.entries(current, shell: shell) }
                 }
             } trailing: {
                 GlassGroup {
-                    MenuIconButton(symbol: "rectangle.split.2x1", label: L("Columns"), size: T.px(16)) { AlbumColumn.menu(deezer: shell.deezerChoice == true) }
+                    MenuIconButton(symbol: "rectangle.split.2x1", label: L("Columns"), size: T.menuButtonGlyph) { AlbumColumn.menu(deezer: shell.deezerChoice == true) }
                 }
                 GlassGroup {
                     SortButton(symbol: "line.3.horizontal.decrease", label: L("Filter songs"), options: SongFilter.offered(favorites: shell.library.favoritesOn), title: \.label, current: songs.filter) { songs.filter = $0 }
@@ -143,7 +169,7 @@ private struct AlbumHeader: View {
         if album.credits.filter({ $0.artistID != nil }).count > 1 {
             // Several album artists, each its own link.
             LinkedText(pieces: LinkPiece.artist(album), shell: shell)
-                .font(.navia(T.textSubtitle, .semibold))
+                .font(.navia(T.textSubtitle, T.albumArtistWeight))
                 .foregroundStyle(tint.fg.color)
         } else {
             AlbumArtistLine(name: album.artist, artistID: album.artistID, color: tint.fg, shell: shell)
@@ -155,7 +181,7 @@ private struct AlbumHeader: View {
         return HStack(spacing: 0) {
             if !album.genre.isEmpty {
                 LinkedText(pieces: [LinkPiece(id: 0, text: album.genre, route: .songs(genre: album.genre))], shell: shell)
-                    .fontWeight(.semibold).foregroundStyle(tint.fg.color)
+                    .fontWeight(T.albumMetaWeight).foregroundStyle(tint.fg.color)
                 Text(" • ")
             }
             if let year = album.year { Text("\(String(year)) • ") }
@@ -165,29 +191,47 @@ private struct AlbumHeader: View {
             if let status = shell.library.synced?.status(.album, album.id) { Text(" • " + SyncedDownloads.statusText(status)) }
             if hiRes {
                 Text(" • ")
-                Image(systemName: "waveform").font(.system(size: T.px(14))).padding(.trailing, T.px(5))
+                Image(systemName: "waveform").font(.system(size: T.hiResGlyph)).padding(.trailing, T.px(5))
                 Text(L("Hi-res Lossless"))
             }
         }
-        .font(.navia(T.textMD, .medium))
+        .font(.navia(T.albumMetaText, T.albumMetaWeight))
         .foregroundStyle(tint.fgDim.color)
     }
+}
+
+/// the album whose motion cover takes the place of its art.
+struct AlbumMotion {
+    let shell: ShellModel
+    let albumID: String
 }
 
 struct AlbumHead<Info: View>: View {
     let artworkURL: URL?
     let stacked: Bool
+    var motion: AlbumMotion? = nil
     @ViewBuilder var info: Info
+    @Environment(\.pageCovered) private var covered
 
     var body: some View {
         (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: T.albumHeadGap)) : AnyLayout(HStackLayout(alignment: .top, spacing: T.albumHeadGap))) {
             ArtworkView(url: artworkURL, animates: true)
+                .overlay { if let motion { motionCover(motion) } }
                 .frame(width: T.heroArt, height: T.heroArt)
                 .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
                 .artShadow()
             VStack(alignment: .leading, spacing: 0) { info }
                 .padding(.top, T.albumInfoPadTop)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func motionCover(_ motion: AlbumMotion) -> some View {
+        let side = T.heroArt
+        return AppleArtRead(shell: motion.shell, kind: .album, id: AppleArt.motionAllowed ? motion.albumID : nil, box: { _ in CGSize(width: side, height: side) }) { shown in
+            if let video = shown?.art?.video, let core = (motion.shell.library as? CoreLibraryModel)?.core {
+                MotionVideo(key: "album:\(motion.albumID)", video: video, core: core, playing: !covered)
+            }
         }
     }
 }
@@ -197,7 +241,7 @@ struct AlbumTitle: View {
     let explicit: Bool
 
     var body: some View {
-        Text(title: name, explicit: explicit, size: T.textTitle, weight: .bold).font(.navia(T.textTitle, .bold)).foregroundStyle(T.tEm.color).tracking(-0.024 * T.textTitle).lineSpacing(T.px(2)).lineLimit(2).truncationMode(.tail).fullTextHelp(name)
+        Text(title: name, explicit: explicit, size: T.textTitle, weight: T.titleWeight.ns).font(.navia(T.textTitle, T.titleWeight)).foregroundStyle(T.tEm.color).lineSpacing(T.px(2)).lineLimit(2).truncationMode(.tail).fullTextHelp(name)
     }
 }
 
@@ -212,15 +256,15 @@ struct AlbumArtistLine: View {
             Button { shell.go(.artist(artistID)) } label: {
                 HStack(spacing: T.px(5)) {
                     Text(name).lineLimit(1).truncationMode(.tail).fullTextHelp(name)
-                    Image(systemName: "chevron.right").font(.system(size: T.px(16), weight: .bold))
+                    Image(systemName: "chevron.right").font(.system(size: T.albumArtistChevronGlyph, weight: T.glyphWeight))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .font(.navia(T.textSubtitle, .semibold))
+            .font(.navia(T.textSubtitle, T.albumArtistWeight))
             .foregroundStyle(color.color)
         } else {
-            Text(name).font(.navia(T.textSubtitle, .semibold)).foregroundStyle(color.color)
+            Text(name).font(.navia(T.textSubtitle, T.albumArtistWeight)).foregroundStyle(color.color)
         }
     }
 }

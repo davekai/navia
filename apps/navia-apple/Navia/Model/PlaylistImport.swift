@@ -15,12 +15,9 @@ nonisolated enum ImportLinkGuess: Equatable {
     case profile(ImportServiceKind)
 
     static func read(_ text: String) -> ImportLinkGuess? {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !t.isEmpty, !t.contains(" ") else { return nil }
-        if t.hasPrefix("spotify:user:") || (t.contains("open.spotify.com/") && t.contains("/user/")) { return .profile(.spotify) }
-        if t.hasPrefix("spotify:playlist:") || t.contains("open.spotify.com/") || t.contains("spotify.link/") { return .playlist(.spotify) }
-        if t.contains("deezer.com/") || t.contains("deezer.page.link/") || t.hasPrefix("deezer:") { return .playlist(.deezer) }
-        return nil
+        guard let guess = importLinkGuess(text: text) else { return nil }
+        let service = ImportServiceKind(guess.service)
+        return guess.profile ? .profile(service) : .playlist(service)
     }
 
     var service: ImportServiceKind {

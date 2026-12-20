@@ -156,7 +156,9 @@ struct HoverBrighten: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .foregroundStyle(on ? AnyShapeStyle(hoverInk ?? T.hoverInk.color) : AnyShapeStyle(.foreground))
+            .foregroundStyle(on ? AnyShapeStyle(hoverInk ?? T.hoverInk.color) : AnyShapeStyle(.controlInk))
+            // glyphs take only the plain white brighten, a tinted player's hover ink stays off them.
+            .environment(\.controlHoverInk, on && hoverInk == nil ? T.hoverInk.color : nil)
             .opacity(on && pressed ? T.pressDim : 1)
             .animation(T.hover(on), value: on)
             .animation(T.press(pressed), value: pressed)

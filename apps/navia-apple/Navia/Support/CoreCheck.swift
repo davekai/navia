@@ -8,6 +8,23 @@ import NaviaCoreFFI
 /// own. Reports are appended to the JSON file as they happen.
 /// For CPU and wakeup measurements use a fixed step list with `wait=`, since `driver=` polls its file every 50 ms.
 @MainActor enum CoreCheck {
+    /// a page's "…" menu: `playlist:ID`, `album:ID`, `liked:` or `public:KEY`.
+    static func pageMenu(_ kind: String, _ id: String, shell: ShellModel) async -> [MenuEntry]? {
+        let library = shell.library
+        switch kind {
+        case "playlist": return library.playlist(id: id).map { PlaylistMenu.entries($0, shell: shell) }
+        case "album": return library.album(id: id).map { AlbumMenu.entries($0, shell: shell) }
+        case "liked":
+            let songs = library.likedSongs()
+            for _ in 0..<50 where songs.isLoading { try? await Task.sleep(for: .milliseconds(100)) }
+            return PlaylistMenu.liked(songs.entireList(), shell: shell)
+        case "public":
+            guard let found = library.spotify?.foundPlaylists[id] else { return nil }
+            return PublicPlaylistMenu.entries(id: id, name: found.name, shell: shell)
+        default: return nil
+        }
+    }
+
     static func describe(_ q: AudioQuality?) -> String {
         guard let q else { return "none" }
         return "\(q.label(short: false)) | \(q.detailLine) | source=\(q.source.map { "\($0)" } ?? "unknown") transcode=\(q.transcodeFormat ?? "-") \(q.transcodeKbps.map(String.init) ?? "")"
@@ -376,7 +393,7 @@ import NaviaCoreFFI
                     "upCount": player.upcomingCount, "coreAfterCurrent": core, "status": player.isPlaying, "repeat": player.repeatMode.rawValue, "shuffle": player.shuffle,
                 ] as [String: Any]])
             case "autoAdd", "autoNext":
-                if let song = player.autoplay(at: Int(value) ?? 0)?.song { name == "autoAdd" ? player.addToQueue(song) : player.playNext(song) }
+                if let song = player.autoplay(at: Int(value) ?? 0)?.song { name == "autoAdd" ? player.addToQueue([song]) : player.playNext([song]) }
             // `qualityReport` gives the quality badge's facts.
             case "qualityReport":
                 results.append(["quality": describe(player.quality)])
@@ -391,14 +408,15 @@ import NaviaCoreFFI
                 let all = shown()
                 find.debugType(parts.count > 1 ? parts[1] : "")
                 results.append(["addMenu": ["row": item.title, "items": all.count, "first": Array(all.prefix(4)), "filtered": shown()]])
-            // `menuShow=song:ID[+ID…]:SECONDS[:HOVER[:remove[:picker[:light|dark]]]]`, `menuShow=playlist:ID:SECONDS`, `quickPress=ID[+ID…]:INDEX`.
+            // `menuShow=song:ID[+ID…]:SECONDS[:HOVER[:remove[:picker[:light|dark]]]]`, `menuShow=playlist|album|liked|public:ID:SECONDS[:SUBMENU]`, `quickPress=ID[+ID…]:INDEX`.
             case "menuShow", "quickPress":
                 let p = value.split(separator: ":").map(String.init)
                 guard p.count >= 2, let window, let content = window.contentView else { break }
-                let entries: [MenuEntry]
-                if p[0] == "playlist" {
-                    guard let row = library.playlist(id: p[1]) else { results.append([name: "no playlist"]); break }
-                    entries = PlaylistMenu.entries(row, shell: shell)
+                var entries: [MenuEntry]
+                let page = await Self.pageMenu(p[0], p[1], shell: shell)
+                if let page {
+                    entries = page
+                    if p.count > 3, let sub = entries.first(where: { $0.title == p[3] && $0.submenu != nil })?.submenu { entries = sub }
                 } else {
                     let ids = name == "quickPress" ? p[0] : p[1]
                     let songs = ids.split(separator: "+").compactMap { library.core?.songById(id: String($0)).map { SongRow(core: $0) } }
@@ -418,7 +436,7 @@ import NaviaCoreFFI
                     results.append(["quickPress": value, "favorites": entries.first.map { $0.checked } ?? false, "toast": shell.toast ?? ""])
                     break
                 }
-                if p.count > 3, let index = Int(p[3]) { quick?.debugHover(index) }
+                if p.count > 3, let index = Int(p[3]), page == nil { quick?.debugHover(index) }
                 nonisolated(unsafe) let open = menu
                 let timer = Timer(timeInterval: Double(p[2]) ?? 3, repeats: false) { _ in MainActor.assumeIsolated { open.cancelTracking() } }
                 RunLoop.main.add(timer, forMode: .common)
@@ -478,6 +496,22 @@ import NaviaCoreFFI
             // `favoriteOf=ID`: whether that song is a favorite here.
             case "favoriteOf":
                 if let row = library.core?.songById(id: value) { results.append(["favoriteOf": value, "on": library.isFavorite(song: SongRow(core: row))]) }
+            // `settingsExport=FILE`, `settingsImport=FILE` up to the question, `settingsConfirm` to restart into it.
+            case "settingsExport":
+                shell.exportSettings(to: URL(fileURLWithPath: value))
+                try? await Task.sleep(for: .seconds(2))
+                results.append(["settingsExport": FileManager.default.fileExists(atPath: value), "toast": shell.toast ?? ""])
+            case "settingsImport":
+                shell.askToImport(URL(fileURLWithPath: value))
+                try? await Task.sleep(for: .seconds(1))
+                results.append(["settingsImport": shell.confirmation?.message ?? "", "toast": shell.toast ?? ""])
+            case "settingsConfirm":
+                shell.confirmation?.onConfirm()
+                try? await Task.sleep(for: .seconds(10))
+                results.append(["settingsConfirm": "still running", "toast": shell.toast ?? ""])
+            // defaults nobody sorted into the settings file or out of it, and the toast showing.
+            case "settingsNames":
+                results.append(["settingsNames": SettingsStore.unclassified(), "canImport": shell.canImportSettings, "toast": shell.toast ?? ""])
             // `deleteAsk=PLAYLIST_ID`, `deleteConfirm`.
             case "deleteAsk":
                 if let row = library.playlist(id: value) { shell.askDeletePlaylist(row) }
@@ -535,7 +569,7 @@ import NaviaCoreFFI
                     shell.playAlone(found.songs[n])
                 }
             case "addSong":
-                if let row = library.core?.songById(id: value) { player.addToQueue(SongRow(core: row)) }
+                if let row = library.core?.songById(id: value) { player.addToQueue([SongRow(core: row)]) }
             case "autoRemove": player.removeAutoplay(value.split(separator: "+").compactMap { Int($0) })
             case "autoMove":
                 let parts = value.split(separator: ":")
@@ -622,8 +656,9 @@ import NaviaCoreFFI
                 let p = value.split(separator: ":", maxSplits: 2).map(String.init)
                 guard p.count >= 2 else { break }
                 let index = Int(p[1]) ?? -1
-                var entries: [MenuEntry] = []
+                var entries: [MenuEntry] = await Self.pageMenu(p[0], p[1], shell: shell) ?? []
                 switch p[0] {
+                case "playlist", "album", "liked", "public": break
                 case "artist":
                     if let artist = library.artist(id: p[1]) { entries = ArtistMenu.radio(artist, shell: shell) }
                 case "songs":
@@ -650,11 +685,13 @@ import NaviaCoreFFI
                         entries = ArtistMenu.radio(station.seed, shell: shell)
                     }
                 }
-                if p.count == 3, let pick = entries.first(where: { $0.title == p[2] }) {
+                let path = p.count == 3 ? p[2].split(separator: ">").map(String.init) : []
+                let top = path.first.flatMap { name in entries.first(where: { $0.title == name && !$0.quick }) ?? entries.first(where: { $0.title == name }) }
+                if let pick = path.count > 1 ? top?.submenu?.first(where: { $0.title == path[1] }) : top {
                     pick.action()
                     try? await Task.sleep(for: .seconds(4))
                 }
-                results.append(["tileMenu": value, "rows": entries.map { $0.isDivider ? "—" : ($0.quick ? "[quick] " : "") + $0.title }, "toast": shell.toast ?? "",
+                results.append(["tileMenu": value, "rows": entries.map { $0.isDivider ? "—" : ($0.quick ? "[quick] " : "") + $0.title + ($0.enabled ? "" : " (off)") + ($0.submenu.map { " > [" + $0.map(\.title).joined(separator: ", ") + "]" } ?? "") }, "toast": shell.toast ?? "",
                                 "upcoming": (0..<player.upcomingCount).compactMap { player.upcoming(at: $0)?.song.title }.prefix(5).map { $0 },
                                 "current": player.current?.title ?? "", "source": player.queueSource?.title ?? ""])
             case "toastUndo":
@@ -672,7 +709,7 @@ import NaviaCoreFFI
                     case "song": shell.openInfo(.song(parts[1]))
                     case "album": shell.openInfo(.album(parts[1]))
                     case "playlist": shell.openInfo(.playlist(parts[1]))
-                    default: shell.openInfo(.artist(parts[1]))
+                    default: shell.openAbout(parts[1])
                     }
                 }
             case "infoKey": shell.infoShortcut()
@@ -682,7 +719,7 @@ import NaviaCoreFFI
             case "discographyReport":
                 var parts: [DiscographyPart]?
                 for _ in 0..<100 {
-                    if let artist = library.artist(id: value), let found = library.discography(for: artist) { parts = found; break }
+                    if let artist = library.artist(id: value), let found = library.discography(for: artist) { parts = found.parts; break }
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 results.append(["discography": value, "sections": (parts ?? []).map { ["section": $0.section.title, "albums": $0.albums.map { "\($0.name) [\($0.artist)]" }] }, "loaded": parts != nil])
@@ -725,10 +762,10 @@ import NaviaCoreFFI
                 results.append(["columns": SongColumn.allCases.filter(SongColumn.shown.contains).map(\.rawValue)])
             case "queueVisible": player.setQueueVisible(value != "0")
             case "scroll": scrollMain(to: Double(value) ?? 0)
-            // `edgeLog` reports the scroll fade's opacity changes since the last call, as [ms since first, value].
+            // `edgeLog` reports when the scroll edge showed (1) or hid (0) since the last call, as [ms since first, value].
             case "edgeLog":
-                let entries = EdgeFadeLog.entries
-                EdgeFadeLog.entries.removeAll()
+                let entries = ScrollEdgeLog.entries
+                ScrollEdgeLog.entries.removeAll()
                 let start = entries.first?.0 ?? 0
                 results.append(["edgeLog": entries.map { [Int(($0.0 - start) * 1000), $0.1] }])
             // `scrollBy=DY:STEPS:MS` scrolls the main view by DY in STEPS, MS apart. `shelfScroll=Y:DX` scrolls the
@@ -982,6 +1019,7 @@ import NaviaCoreFFI
             case "playlistSort": PlaylistOrderDebug.songs?.sort = SongSort(rawValue: value) ?? .order
             case "playlistQuery": PlaylistOrderDebug.songs?.query = value
             case "genreQuery": GenresDebug.setQuery?(value)
+            case "stationQuery": StationsDebug.setQuery?(value)
             case "filter": FiltersDebug.apply(value)
             case "filterClear": FiltersDebug.clear(value)
             case "genreReport":
@@ -1205,7 +1243,7 @@ import NaviaCoreFFI
                 if v.count == 4 { await sendDrag(from: CGPoint(x: v[0], y: v[1]), to: CGPoint(x: v[2], y: v[3])) }
             case "snap": snap(value, path: path)
             case "station":
-                if let station = library.stations.first {
+                if let station = library.stations.dropFirst(Int(value) ?? 0).first {
                     player.playStation(station)
                     results.append(["station": station.name])
                 } else { results.append(["station": "none"]) }
@@ -1262,12 +1300,30 @@ import NaviaCoreFFI
                 if v.count == 2 { CoreArt.alias[v[0]] = v[1] } else { CoreArt.alias.removeAll() }
                 ArtworkLoader.shared.clear()
             case "animReport": results.append(["animReport": AnimatedArtProbe.report()])
+            // `videoReport` lists the motion videos with their state. `videoKey=1|0|system` stands in for the window's key
+            // state, and for being uncovered, so a check copy never takes the focus.
+            case "videoReport": results.append(["videoReport": MotionVideoProbe.report()])
+            case "playerReport": results.append(["playerReport": MotionVideoProbe.players()])
+            case "videoKey":
+                MotionVideoProbe.key = value == "system" ? nil : value == "1"
+                MotionVideoProbe.views.allObjects.forEach { $0.recheck() }
+            case "islandLyrics": shell.islandLyrics = value == "1"
+            case "artistArt": shell.artistArt = value == "1"
+            case "albumArt": shell.albumArt = value == "1"
+            case "expandedVideo": shell.expandedVideo = value == "1"
+            case "expandedVideoTall": shell.expandedVideoTall = value == "1"
+            case "bannerReport": results.append(["bannerReport": BannerProbe.report()])
             case "reduceMotion":
                 Motion.shared.force(value == "system" ? nil : value == "on")
                 results.append(["reduceMotion": Motion.isReduced])
             case "lowPower":
                 LowPower.shared.force(value == "system" ? nil : value == "1")
                 results.append(["lowPower": LowPower.shared.on])
+            // `thermal=0|1|2|system` stands in for the thermal pressure level. `heat` reports it and the system's own.
+            case "thermal":
+                Heat.shared.force(value == "system" ? nil : UInt64(value))
+                results.append(["thermal": value, "hot": Heat.shared.hot])
+            case "heat": results.append(["heat": ["hot": Heat.shared.hot, "systemLevel": Heat.shared.level.map { Int($0) } ?? -1, "motionAllowed": AppleArt.motionAllowed]])
             case "motionSample": if let window { MotionCheck.start(value, window: window) }
             case "lyricTap": results.append(await FrameCheck.tap(value, shell: shell, player: player, window: window))
             case "lyricLayers": results.append(FrameCheck.layers(value))

@@ -141,7 +141,7 @@ struct CoverPicker: View {
             .foregroundStyle(T.t2.color)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(T.glass.color)
-            .overlay(shape.strokeBorder(T.glassEdge.color, lineWidth: 1))
+            .glassEdge(shape)
         }
     }
 

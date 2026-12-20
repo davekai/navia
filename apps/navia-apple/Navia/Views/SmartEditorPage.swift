@@ -241,16 +241,14 @@ private struct SmartEditorForm: View {
     @ViewBuilder private var nameField: some View {
         if let others {
             Text(others.name)
-                .font(.navia(T.textTitle, .bold))
-                .tracking(-0.024 * T.textTitle)
+                .font(.navia(T.textTitle, T.titleWeight))
                 .padding(.bottom, T.px(8))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .bottom) { Rectangle().fill(T.line.color).frame(height: 1) }
         } else {
             TextField("", text: Binding(get: { model.name }, set: { model.name = $0 }), prompt: Text(L("Playlist Name")).foregroundStyle(T.t3.color))
                 .textFieldStyle(.plain)
-                .font(.navia(T.textTitle, .bold))
-                .tracking(-0.024 * T.textTitle)
+                .font(.navia(T.textTitle, T.titleWeight))
                 .focused($nameFocused)
                 .padding(.bottom, T.px(8))
                 .overlay(alignment: .bottom) { Rectangle().fill((nameFocused ? theme.accent : T.line).color).frame(height: 1) }
@@ -261,7 +259,7 @@ private struct SmartEditorForm: View {
     private var summary: some View {
         let empty = model.sentence.isEmpty
         return HStack(alignment: .firstTextBaseline, spacing: T.px(8)) {
-            Image(systemName: "bolt.fill").font(.system(size: T.px(14))).foregroundStyle(theme.accent.color)
+            Image(systemName: "bolt.fill").font(.system(size: T.smartHeadGlyph)).foregroundStyle(theme.accent.color)
             Text(empty ? L("Add rules and they are summed up here.") : model.sentence)
                 .font(.navia(T.textLG))
                 .foregroundStyle((empty ? T.t3 : T.t1).color)
@@ -299,7 +297,7 @@ private struct SmartEditorForm: View {
             }
             if let dropped = model.dropped {
                 HStack(spacing: T.px(6)) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: T.px(15)))
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: T.smartWarningGlyph))
                     Text(L("Not carried over: {what}. The server has no field for it.", ["what": dropped]))
                 }
                 .font(.navia(T.textSM))
@@ -329,7 +327,7 @@ private struct SmartEditorForm: View {
     }
 
     private func heading(_ title: String) -> some View {
-        Text(title).font(.navia(T.textSection, .bold)).tracking(-0.01 * T.textSection)
+        Text(title).font(.navia(T.textSection, T.editorSectionWeight)).tracking(-0.01 * T.textSection)
     }
 
     // MARK: Order
@@ -361,13 +359,13 @@ private struct SmartEditorForm: View {
                                             accent: theme.accent, label: L("Sort direction")) { desc in model.edit { $0.setSortDesc(index: UInt32(index), desc: desc) } }
                         }
                         if model.sorts.count > 1 {
-                            IconButton(symbol: "xmark", label: L("Remove sort field"), size: T.px(14), width: T.controlH, height: T.controlH) { model.edit { $0.removeSort(index: UInt32(index)) } }.glassPill()
+                            IconButton(symbol: "xmark", label: L("Remove sort field"), size: T.editorButtonGlyph, width: T.controlH, height: T.controlH) { model.edit { $0.removeSort(index: UInt32(index)) } }.glassPill()
                         }
                     }
                 }
                 if let at = model.albumHintAt {
                     HStack(spacing: T.smartRowGap) {
-                        Image(systemName: "lightbulb.fill").font(.system(size: T.px(13)))
+                        Image(systemName: "lightbulb.fill").font(.system(size: T.smartHintGlyph))
                         Text(L("Songs added together share a date. Add Album next to keep albums together."))
                         ActionButton(title: L("Add Album"), small: true) { model.edit { $0.addSort(index: at + 1, field: "album") } }
                     }
@@ -432,7 +430,7 @@ private struct SmartEditorForm: View {
             }
             ForEach(caveats, id: \.self) { text in
                 HStack(alignment: .top, spacing: T.px(8)) {
-                    Image(systemName: "bolt.fill").font(.system(size: T.px(12))).foregroundStyle(T.t2.color).padding(.top, T.px(2))
+                    Image(systemName: "bolt.fill").font(.system(size: T.smartNoteGlyph)).foregroundStyle(T.t2.color).padding(.top, T.px(2))
                     Text(text).font(.navia(T.textSM)).foregroundStyle(T.t2.color).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -474,13 +472,13 @@ private struct SmartGroupHead: View {
             .fixedSize()
             Spacer(minLength: 0)
             HStack(spacing: T.smartRowGap) {
-                MenuIconButton(symbol: "plus", label: L("Add to group"), size: T.px(14), width: T.controlH, height: T.controlH) {
+                MenuIconButton(symbol: "plus", label: L("Add to group"), size: T.editorButtonGlyph, width: T.controlH, height: T.controlH) {
                     var items = [MenuEntry(title: L("Add Rule")) { model.edit { _ = $0.addRule(group: row.key) } }]
                     if row.canNest { items.append(MenuEntry(title: L("Add Group")) { model.edit { _ = $0.addGroup(group: row.key) } }) }
                     return items
                 }
                 .glassPill()
-                IconButton(symbol: "xmark", label: L("Remove group"), size: T.px(14), width: T.controlH, height: T.controlH) { model.edit { $0.remove(key: row.key) } }.glassPill()
+                IconButton(symbol: "xmark", label: L("Remove group"), size: T.editorButtonGlyph, width: T.controlH, height: T.controlH) { model.edit { $0.remove(key: row.key) } }.glassPill()
             }
             .opacity(hovering || HoverDebug.forced("SmartGroup") ? 1 : 0)
         }
@@ -503,7 +501,7 @@ private struct SmartRuleRowView: View {
         if row.kind == .kept {
             HStack(spacing: T.smartRowGap) {
                 HStack(alignment: .firstTextBaseline, spacing: T.px(10)) {
-                    Text(L(row.reason)).font(.navia(T.textXS, .semibold)).foregroundStyle(T.t2.color)
+                    Text(L(row.reason)).font(.navia(T.textXS, T.labelWeight)).foregroundStyle(T.t2.color)
                     Text(row.text).font(.navia(T.textSM)).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, T.px(9))
@@ -519,7 +517,7 @@ private struct SmartRuleRowView: View {
     }
 
     private var removeButton: some View {
-        IconButton(symbol: "xmark", label: L("Remove rule"), size: T.px(14), width: T.controlH, height: T.controlH) { model.edit { $0.remove(key: row.key) } }.glassPill()
+        IconButton(symbol: "xmark", label: L("Remove rule"), size: T.editorButtonGlyph, width: T.controlH, height: T.controlH) { model.edit { $0.remove(key: row.key) } }.glassPill()
     }
 
     private var field: SmartFieldRow? { smartFieldList.first { $0.id == row.field } }

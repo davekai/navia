@@ -63,7 +63,7 @@ private struct PlayerChip: View {
     var body: some View {
         HStack(spacing: T.px(2)) {
             let content = HStack(spacing: T.px(6)) {
-                Image(systemName: symbol).font(.system(size: T.px(12)))
+                Image(systemName: symbol).font(.system(size: T.queueOfferGlyph))
                 Text(label).lineLimit(1).truncationMode(.tail)
             }
             .padding(.vertical, T.px(4))
@@ -82,7 +82,7 @@ private struct PlayerChip: View {
                 endWord(second, action: onEnd)
             case .close(let title):
                 Button(action: onEnd) {
-                    Image(systemName: "xmark").font(.system(size: T.px(10), weight: .bold))
+                    Image(systemName: "xmark").font(.system(size: T.queueOfferCloseGlyph, weight: T.glyphWeight))
                         .frame(width: T.px(24), height: T.px(24))
                         .contentShape(Rectangle())
                 }
@@ -108,7 +108,7 @@ private extension PlayerChip {
     /// A word at the chip's end, such as Stop. It brightens on hover like the other small controls.
     func endWord(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.navia(T.textSM, .medium)).padding(.horizontal, T.px(10)).frame(height: T.px(24)).contentShape(Capsule())
+            Text(title).font(.navia(T.textSM, T.buttonWeight)).padding(.horizontal, T.px(10)).frame(height: T.px(24)).contentShape(Capsule())
         }
         .buttonStyle(HoverBrightenStyle(key: "chip-end-\(symbol)-\(title)"))
     }

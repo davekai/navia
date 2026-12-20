@@ -70,7 +70,7 @@ enum MenuIcons {
     /// `nil` gives an empty cell, for rows without an icon in a menu that has some.
     @MainActor static func image(_ symbol: String?, dimmed: Bool = false) -> NSImage {
         let color: NSColor = dimmed ? .disabledControlTextColor : .labelColor
-        let config = NSImage.SymbolConfiguration(pointSize: T.menuIcon, weight: .regular).applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        let config = NSImage.SymbolConfiguration(pointSize: T.menuIcon, weight: T.symbolWeight.ns).applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         let glyph = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil)?.withSymbolConfiguration(config) }
         let image = NSImage(size: T.menuIconCell, flipped: false) { rect in
             guard let glyph else { return true }
@@ -132,6 +132,76 @@ final class RightClickMenuView: NSView {
 
 extension View {
     func rightClickMenu(_ entries: @escaping () -> [MenuEntry]) -> some View { overlay(RightClickMenu(entries: entries)) }
+}
+
+/// the card under the pointer offers its menu here, and the window's one `HoverMenuCatcher` opens it, so a card holds
+/// no AppKit view of its own.
+@MainActor final class HoverMenus {
+    static let shared = HoverMenus()
+    private var owner = 0
+    private var entries: (() -> [MenuEntry])?
+    private var last = 0
+
+    func newID() -> Int {
+        last &+= 1
+        return last
+    }
+
+    func offer(_ id: Int, _ entries: @escaping () -> [MenuEntry]) {
+        owner = id
+        self.entries = entries
+    }
+
+    func withdraw(_ id: Int) {
+        guard owner == id else { return }
+        owner = 0
+        entries = nil
+    }
+
+    /// keeps the offer current while its card is drawn again under the pointer.
+    func refresh(_ id: Int, _ entries: @escaping () -> [MenuEntry]) { if owner == id { self.entries = entries } }
+
+    var current: (() -> [MenuEntry])? { PointerGate.covered ? nil : entries }
+}
+
+/// a page item's right-click menu through `HoverMenus`: in pages and the side player, under the window's one catcher.
+private struct HoverMenu: ViewModifier {
+    let entries: () -> [MenuEntry]
+    @State private var id = HoverMenus.shared.newID()
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        if hovering { HoverMenus.shared.refresh(id, entries) }
+        return content
+            .onHover { on in
+                hovering = on
+                if on { HoverMenus.shared.offer(id, entries) } else { HoverMenus.shared.withdraw(id) }
+            }
+            .onDisappear { HoverMenus.shared.withdraw(id) }
+    }
+}
+
+extension View {
+    func hoverMenu(_ entries: @escaping () -> [MenuEntry]) -> some View { modifier(HoverMenu(entries: entries)) }
+}
+
+struct HoverMenuCatcher: NSViewRepresentable {
+    func makeNSView(context: Context) -> HoverMenuCatcherView { HoverMenuCatcherView() }
+    func updateNSView(_ view: HoverMenuCatcherView, context: Context) {}
+}
+
+/// takes right-clicks and Control-clicks only while a card offers a menu. every other click passes through.
+final class HoverMenuCatcherView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent, HoverMenus.shared.current != nil else { return nil }
+        let menuClick = event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return menuClick ? super.hitTest(point) : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let items = HoverMenus.shared.current?(), !items.isEmpty else { return nil }
+        return makeMenu(items)
+    }
 }
 
 func makeMenu(_ entries: [MenuEntry], find: String? = nil, empty: String? = nil) -> NSMenu {
@@ -322,7 +392,7 @@ final class MenuQuickButton: NSView {
         super.setFrameSize(newSize)
         let base = entry.symbol ?? MenuIcons.symbol(for: entry.title) ?? "circle"
         icon.image = NSImage(systemSymbolName: entry.checked ? base + ".fill" : base, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: newSize.width * T.menuQuickIconRatio, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: newSize.width * T.menuQuickIconRatio, weight: T.symbolWeight.ns))
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -456,7 +526,7 @@ final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
         box.layer?.cornerRadius = T.menuFindRadius
         box.layer?.cornerCurve = .continuous
         let glyph = NSImageView(image: NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: T.menuFindGlyph, weight: .regular)) ?? NSImage())
+            .withSymbolConfiguration(.init(pointSize: T.menuFindGlyph, weight: T.symbolWeight.ns)) ?? NSImage())
         glyph.contentTintColor = .secondaryLabelColor
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .foregroundColor: NSColor.tertiaryLabelColor, .font: NSFont.menuFont(ofSize: 0)])
@@ -471,7 +541,7 @@ final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
         field.cell?.isScrollable = true
         field.delegate = self
         clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L("Clear Search"))?
-            .withSymbolConfiguration(.init(pointSize: T.searchClearSM, weight: .regular))
+            .withSymbolConfiguration(.init(pointSize: T.searchClearSM, weight: T.symbolWeight.ns))
         clear.isBordered = false
         clear.contentTintColor = .tertiaryLabelColor
         clear.toolTip = L("Clear Search")
@@ -540,11 +610,11 @@ final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
     }
 
     private func apply() {
-        let needle = field.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = SearchNeedle(field.stringValue)
         var any = false
         for item in filterable {
             let title = item.attributedTitle?.string ?? item.title
-            item.isHidden = !needle.isEmpty && !title.lowercased().contains(needle)
+            item.isHidden = !needle.matches(title)
             any = any || !item.isHidden
         }
         emptyItem?.isHidden = any || filterable.isEmpty && needle.isEmpty
@@ -561,6 +631,10 @@ final class MenuFindField: NSView, NSMenuDelegate, NSTextFieldDelegate {
 enum SongMenu {
     static func info(_ target: InfoTarget, shell: ShellModel) -> MenuEntry {
         MenuEntry(title: L("Get Info"), symbol: "info.circle", shortcut: "i") { shell.openInfo(target) }
+    }
+
+    static func info(artist id: String, shell: ShellModel) -> MenuEntry {
+        MenuEntry(title: L("Get Info"), symbol: "info.circle", shortcut: "i") { shell.openAbout(id) }
     }
 
     /// Add to Playlist: a submenu with a filter, New Playlist (named `name` to start), then the user's own playlists,
@@ -615,7 +689,7 @@ enum SongMenu {
         let download = list.map { list in list.download.map(asQuick) ?? (list.downloads ? songsDownload : nil) } ?? songsDownload
         return [heart, download].compactMap { $0 } + [
             MenuEntry(title: one ? L("Play Next") : L("Play {n} Next", ["n": fmtInt(songs.count)]), enabled: can, symbol: "arrow.turn.up.right", quick: true,
-                      action: run { found in found.reversed().forEach { shell.player.playNext($0) }; RowFlash.shared.flash(found.map(\.id)) }),
+                      action: run { found in shell.player.playNext(found); RowFlash.shared.flash(found.map(\.id)) }),
             add,
         ]
     }
@@ -629,7 +703,7 @@ enum SongMenu {
         let run = acting(songs, list: list)
         let counted = list == nil && songs.count > 1
         return MenuEntry(title: counted ? L("Add {n} to Queue", ["n": fmtInt(songs.count)]) : L("Add to Queue"), enabled: list?.playable ?? !songs.isEmpty,
-                         symbol: "text.line.first.and.arrowtriangle.forward", action: run { found in found.forEach { shell.player.addToQueue($0) }; RowFlash.shared.flash(found.map(\.id)) })
+                         symbol: "text.line.first.and.arrowtriangle.forward", action: run { found in shell.player.addToQueue(found); RowFlash.shared.flash(found.map(\.id)) })
     }
 
     private static func acting(_ songs: [SongRow], list: SongList?) -> (@escaping @MainActor ([SongRow]) -> Void) -> () -> Void {
@@ -723,9 +797,12 @@ enum SongMenu {
         return quick(songs, shell: shell, list: list) + playing + (middle.isEmpty ? [] : [MenuEntry.divider] + middle) + [
             .divider,
             adding(songs, list: list, title: counted ? L("Add {n} to Playlist", ["n": fmtInt(songs.count)]) : L("Add to Playlist"), shell: shell),
-        ] + save + (remove.map { [$0] } ?? []) + [
-            .divider,
-        ] + [list?.artist, list?.shares == false ? nil : list?.share ?? shell.shareEntry(songs: songs), list?.info].compactMap { $0 } + (list?.tail ?? [])
+        ] + save + (remove.map { [$0] } ?? []) + ending(songs, shell: shell, list: list)
+    }
+
+    private static func ending(_ songs: [SongRow], shell: ShellModel, list: SongList?) -> [MenuEntry] {
+        let rows = [list?.artist, list?.shares == false ? nil : list?.share ?? shell.shareEntry(songs: songs), list?.info].compactMap { $0 } + (list?.tail ?? [])
+        return rows.isEmpty ? [] : [.divider] + rows
     }
 }
 
@@ -768,7 +845,7 @@ enum ArtistMenu {
             saves: true,
             artist: MenuEntry(title: L("Go to Artist")) { shell.go(.artist(artist.id)) },
             share: shell.shareEntry(artist: current),
-            info: SongMenu.info(.artist(artist.id), shell: shell)))
+            info: SongMenu.info(artist: artist.id, shell: shell)))
     }
 
     static func entries(_ artist: ArtistRow, shell: ShellModel) -> [MenuEntry] {
@@ -782,7 +859,7 @@ enum ArtistMenu {
             playable: true,
             radio: [MenuEntry(title: L("Artist Radio"), symbol: "radio") { shell.startArtistRadio(current) }] + [shell.notRecommendedEntry(artist: current)].compactMap { $0 },
             share: shell.shareEntry(artist: current),
-            info: SongMenu.info(.artist(artist.id), shell: shell)))
+            info: SongMenu.info(artist: artist.id, shell: shell)))
     }
 
     private static func favorite(_ artist: ArtistRow, shell: ShellModel) -> MenuEntry {
@@ -823,6 +900,7 @@ enum PlaylistMenu {
     }
 
     static func entries(_ playlist: PlaylistRow, shell: ShellModel) -> [MenuEntry] {
+        let sync = playlist.isOwned ? syncItems(playlist.id, name: playlist.name, shell: shell) : []
         let owned: [MenuEntry] = playlist.isOwned ? [.divider, editDetails(playlist, shell: shell), delete(playlist, shell: shell)] : []
         return SongMenu.several([], shell: shell, list: SongList(
             source: PlaySource(name: playlist.name, link: .playlist(playlist.id)),
@@ -832,7 +910,16 @@ enum PlaylistMenu {
             playable: playlist.songCount > 0,
             share: shell.shareEntry(playlist: playlist),
             info: SongMenu.info(.playlist(playlist.id), shell: shell),
-            tail: [shell.pinEntry(playlist.id)].compactMap { $0 } + owned))
+            tail: [shell.pinEntry(playlist.id)].compactMap { $0 } + (sync.isEmpty ? [] : [.divider] + sync) + owned))
+    }
+
+    static func liked(_ songs: [SongRow], shell: ShellModel) -> [MenuEntry] {
+        let sync = likedSourceItems(shell: shell)
+        return SongMenu.several(songs, shell: shell, list: SongList(
+            source: PlaySource(name: L("Liked Songs"), link: .liked),
+            download: SongList.collectionDownload(.liked, id: SyncedDownloads.likedID, name: L("Liked Songs"), hasSongs: !songs.isEmpty, shell: shell),
+            shares: false,
+            tail: sync.isEmpty ? [] : [.divider] + sync))
     }
 
     static func editDetails(_ playlist: PlaylistRow, shell: ShellModel) -> MenuEntry {
@@ -1004,7 +1091,7 @@ final class MenuOpeningView: NSView {
 
     /// where the menu opens: its top-left corner in this view's coordinates, and whether that's above the button.
     func placement(for size: NSSize) -> (point: NSPoint, above: Bool) {
-        let gap: CGFloat = 4
+        let gap = T.menuButtonGap
         var left = trailing ? bounds.maxX - size.width : 0
         var above = false
         if let window, let visible = window.screen?.visibleFrame {
@@ -1038,12 +1125,14 @@ struct MenuIconButton: View {
     @Environment(\.isSnapshot) private var isSnapshot
     @Environment(\.springPress) private var spring
     @Environment(\.activeFills) private var activeFills
+    @Environment(\.iconButtonSize) private var sized
 
     var body: some View {
+        let size = sized?.glyph ?? self.size, width = sized?.width ?? self.width, height = sized?.height ?? self.height
         let disabled = disabledReason != nil
         let glyph = Image(systemName: symbol)
             .font(.system(size: size))
-            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.foreground))
+            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.controlInk))
             .frame(width: width, height: height)
             .modifier(HoverBrighten(on: !disabled && (hovering || HoverDebug.forced(label))))
         Group {
@@ -1057,7 +1146,7 @@ struct MenuIconButton: View {
                 glyph.overlay { MenuHitArea(live: live, opened: opened, entries: entries) }
             }
         }
-        .opacity(disabled ? 0.3 : (hovering || spring ? 1 : T.iconRest))
+        .opacity(disabled ? T.iconDisabled : (hovering || spring ? 1 : T.iconRest))
         .contentShape(Capsule())
         .onHover { hovering = $0 }
         .help(disabledReason.map { "\(label): \($0)" } ?? label)

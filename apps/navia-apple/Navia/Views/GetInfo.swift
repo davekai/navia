@@ -6,15 +6,13 @@ enum InfoTarget: Equatable {
     case song(String)
     case album(String)
     case playlist(String)
-    case artist(String)
 }
 
-/// Get Info, showing everything the server says about a song, album, playlist or artist. A row shows only when the
-/// server sent its field, and empty sections are left out.
+/// Get Info, showing everything the server says about a song, album or playlist. A row shows only when the server sent
+/// its field, and empty sections are left out. an artist's opens the About sheet.
 struct GetInfoLayer: View {
     let target: InfoTarget
     let shell: ShellModel
-    @State private var copied: String?
 
     private var core: NaviaCore? { (shell.library as? CoreLibraryModel)?.core }
 
@@ -26,6 +24,9 @@ struct GetInfoLayer: View {
                 VStack(alignment: .leading, spacing: T.infoSectionGap) { sections(core) }
             } actions: {
                 ActionButton(title: L("Done"), kind: .prominent(tint: shell.theme.accent)) { shell.closeInfo() }
+            }
+            .task(id: target) {
+                if case .playlist(let id) = target { await shell.library.spotify?.readPublicOnSpotify(id, again: true) }
             }
         }
     }
@@ -55,10 +56,6 @@ struct GetInfoLayer: View {
                     if let owner = p.owner { Text(L("By {name}", ["name": owner])) }
                 }
             }
-        case .artist(let id):
-            if let a = core.artistDetails(id: id) {
-                headView(kind: L("Artist"), title: a.name, art: ArtworkView(url: shell.library.artist(id: id)?.photoURL, kind: .artist).clipShape(Circle())) { EmptyView() }
-            }
         }
     }
 
@@ -73,7 +70,6 @@ struct GetInfoLayer: View {
         case .song(let id): if let s = core.songDetails(id: id) { songSections(s, core: core) }
         case .album(let id): if let a = core.albumDetails(id: id) { albumSections(a) }
         case .playlist(let id): if let p = core.playlistDetails(id: id) { playlistSections(p) }
-        case .artist(let id): if let a = core.artistDetails(id: id) { artistSections(a) }
         }
     }
 
@@ -109,7 +105,7 @@ struct GetInfoLayer: View {
             if let depth = s.bitDepth, depth > 0 { file.append(.text(L("Bit Depth"), L("{n}-bit", ["n": String(depth)]))) }
             if let rate = s.samplingRate, rate > 0 { file.append(.text(L("Sample Rate"), AudioQuality.khz(Int(rate)))) }
             if let channels = s.channelCount, channels > 0 { file.append(.text(L("Channels"), AudioQuality.channelsLabel(Int(channels)))) }
-            if let size = s.size { file.append(.text(L("Size"), Self.fileSize(size))) }
+            if let size = s.size { file.append(.text(L("Size"), formatSize(Int64(size), fine: true))) }
             if let length = s.durationSeconds { file.append(.text(L("Length"), clock(Double(length)))) }
             if let path = s.path { file.append(.code(L("Path"), path)) }
         }
@@ -122,6 +118,7 @@ struct GetInfoLayer: View {
         if !s.isrc.isEmpty { details.append(.code("ISRC", s.isrc.joined(separator: ", "))) }
         if let comment = s.comment, !comment.isEmpty { details.append(.text(L("Comment"), comment)) }
         if let mb = s.musicBrainzId { details.append(.code(L("MusicBrainz Recording"), mb)) }
+        details.append(.code(L("ID"), s.id))
 
         // Playing Now shows only for the song playing, from the quality badge's data.
         var now: [InfoField] = []
@@ -161,14 +158,14 @@ struct GetInfoLayer: View {
         if let n = a.songCount { contents.append(.text(L("Songs"), fmtInt(Int(n)))) }
         if let d = a.discCount, d > 1 { contents.append(.text(L("Discs"), fmtInt(Int(d)))) }
         if let length = a.durationSeconds, length > 0 { contents.append(.text(L("Length"), longDuration(Int(length)))) }
-        if let size = a.size { contents.append(.text(L("Size"), Self.fileSize(size))) }
+        if let size = a.size { contents.append(.text(L("Size"), formatSize(Int64(size), fine: true))) }
         let about = shell.library.album(id: a.id)?.blurb ?? ""
         return VStack(alignment: .leading, spacing: T.infoSectionGap) {
             section(L("Album"), album)
             section(L("Contents"), contents)
             section(L("Your Listening"), listening(plays: a.playCount, played: a.played, added: a.created, favorite: a.starred != nil))
             if !about.isEmpty { section(L("About"), [], block: AnyView(InfoParagraph(text: about))) }
-            section(L("Identifiers"), a.musicBrainzId.map { [InfoField.code(L("MusicBrainz Release"), $0)] } ?? [])
+            section(L("Identifiers"), (a.musicBrainzId.map { [InfoField.code(L("MusicBrainz Release"), $0)] } ?? []) + [.code(L("ID"), a.id)])
         }
     }
 
@@ -176,46 +173,33 @@ struct GetInfoLayer: View {
         var fields: [InfoField] = []
         if let owner = p.owner { fields.append(.text(L("Owner"), owner)) }
         if let on = p.public { fields.append(.text(L("Visibility"), on ? L("Public") : L("Private"))) }
+        if let on = shell.library.spotify?.publicOnSpotify[p.id] { fields.append(.text(L("Spotify"), on ? L("Public") : L("Private"))) }
         if let created = p.created, !fmtDateTime(created).isEmpty { fields.append(.text(L("Created"), fmtDateTime(created))) }
         if let changed = p.changed, !fmtDateTime(changed).isEmpty { fields.append(.text(L("Changed"), fmtDateTime(changed))) }
         if let n = p.songCount { fields.append(.text(L("Songs"), fmtInt(Int(n)))) }
         if let length = p.durationSeconds, length > 0 { fields.append(.text(L("Length"), longDuration(Int(length)))) }
-        if let size = p.size { fields.append(.text(L("Size"), Self.fileSize(size))) }
+        if let size = p.size { fields.append(.text(L("Size"), formatSize(Int64(size), fine: true))) }
         if let comment = p.comment, !comment.isEmpty { fields.append(.text(L("Comment"), comment)) }
+        fields.append(.code(L("ID"), p.id))
         let rules = shell.library.playlist(id: p.id)?.rules
         return VStack(alignment: .leading, spacing: T.infoSectionGap) {
             section(L("Playlist"), fields)
             if p.smart {
                 // The songs stand until `validUntil`. The server runs the rules again the next time the playlist is read after it.
                 section(L("Smart Playlist"), p.validUntil.map { until -> [InfoField] in
-                    let past = (ISO8601DateFormatter().date(from: until) ?? .distantFuture) < Date()
+                    let past = timestampMs(text: until).map { Double($0) / 1000 < Date().timeIntervalSince1970 } ?? false
                     return [past ? .noted(L("Songs Up to Date Until"), fmtDateTime(until), L("The server updates them the next time the playlist is opened.")) : .text(L("Songs Up to Date Until"), fmtDateTime(until))]
                 } ?? [], block: AnyView(Group {
                     if let rules, !rules.rules.isEmpty {
                         RuleListView(summary: rules)
                     } else {
                         HStack(spacing: T.px(5)) {
-                            Image(systemName: "bolt.fill").font(.system(size: T.px(12))).foregroundStyle(shell.theme.accent.color)
+                            Image(systemName: "bolt.fill").font(.system(size: T.infoSmartGlyph)).foregroundStyle(shell.theme.accent.color)
                             Text(L("The rules come from the server and aren’t available here.")).foregroundStyle(T.t2.color)
                         }
                     }
                 }))
             }
-        }
-    }
-
-    private func artistSections(_ a: ArtistDetailsRow) -> some View {
-        let roles = a.roles.filter { $0 != "maincredit" }.sorted { Self.roleRank($0) < Self.roleRank($1) }.map { Self.roleName($0, count: 1) }
-        var fields: [InfoField] = []
-        if let n = a.albumCount { fields.append(.text(L("Albums"), fmtInt(Int(n)))) }
-        if a.songCount > 0 { fields.append(.text(L("Songs"), fmtInt(Int(a.songCount)))) }
-        if !roles.isEmpty { fields.append(.text(roles.count > 1 ? L("Roles") : L("Role"), roles.joined(separator: ", "))) }
-        if a.playCount > 0 { fields.append(.text(L("Plays"), fmtInt(Int(a.playCount)))) }
-        if shell.library.favoritesOn { fields.append(.text(L("Favorite"), a.starred != nil ? L("Yes") : L("No"))) }
-        if let mb = a.musicBrainzId { fields.append(.code(L("MusicBrainz Artist"), mb)) }
-        // The biography is only in the About sheet, so Get Info stays technical.
-        return VStack(alignment: .leading, spacing: T.infoSectionGap) {
-            section(L("Artist"), fields)
         }
     }
 
@@ -236,7 +220,7 @@ struct GetInfoLayer: View {
     @ViewBuilder private func section(_ title: String, _ fields: [InfoField], block: AnyView? = nil) -> some View {
         if !fields.isEmpty || block != nil {
             VStack(alignment: .leading, spacing: T.px(7)) {
-                Text(title).font(.navia(T.textSM, .semibold)).foregroundStyle(T.tSection.color).padding(.leading, T.infoRowPadX)
+                Text(title).font(.navia(T.textSM, T.labelWeight)).foregroundStyle(T.tSection.color).padding(.leading, T.infoRowPadX)
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
                         if index > 0 { Rectangle().fill(T.line.color).frame(height: 1) }
@@ -258,7 +242,7 @@ struct GetInfoLayer: View {
             Text(field.label).foregroundStyle(T.t2.color).frame(width: T.infoLabelW, alignment: .leading)
             HStack(alignment: .top, spacing: T.px(8)) {
                 value(field).frame(maxWidth: .infinity, alignment: .leading)
-                if let copy = field.copy { copyButton(copy, label: field.label) }
+                if let copy = field.copy { CopyButton(text: copy, label: field.label, shell: shell) }
             }
         }
         .font(.navia(T.textMD).monospacedDigit())
@@ -283,30 +267,6 @@ struct GetInfoLayer: View {
         }
     }
 
-    /// A quiet copy button at a value's end. It shows a check briefly once copied.
-    private func copyButton(_ text: String, label: String) -> some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            copied = label
-            shell.showToast(L("Copied {name}", ["name": label]))
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(1500))
-                if copied == label { copied = nil }
-            }
-        } label: {
-            Image(systemName: copied == label ? "checkmark" : "doc.on.doc")
-                .font(.system(size: T.px(13)))
-                .foregroundStyle(T.t2.color)
-                .frame(width: T.px(26), height: T.px(26))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HoverFillStyle(key: "copy-\(label)"))
-        .help(L("Copy {name}", ["name": label]))
-        .padding(.vertical, -T.px(3))
-        .padding(.trailing, -T.px(6))
-    }
-
     // MARK: Values
 
     private static func release(_ d: ItemDateRow) -> String? {
@@ -320,14 +280,6 @@ struct GetInfoLayer: View {
         guard let g else { return nil }
         if let peak { return L("{gain} dB · peak {peak}", ["gain": signed(g), "peak": fmtDec(peak, 3)]) }
         return L("{gain} dB", ["gain": signed(g)])
-    }
-
-    /// A file's size as file browsers show it, such as "34.2 MB".
-    static func fileSize(_ bytes: UInt64) -> String {
-        let b = Double(bytes)
-        if b >= 1e9 { return L("{n} GB", ["n": fmtDec(b / 1e9, 2)]) }
-        if b >= 1e6 { return L("{n} MB", ["n": fmtDec(b / 1e6, 1)]) }
-        return L("{n} KB", ["n": fmtInt(max(1, Int((b / 1e3).rounded())))])
     }
 
     // The usual credit order. Other roles the server sends follow in its order.
@@ -402,7 +354,37 @@ struct InfoParagraph: View {
                 .lineLimit(open ? nil : 3).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(open ? L("LESS") : L("MORE")) { open.toggle() }
-                .buttonStyle(.plain).font(.navia(T.textMD, .semibold)).foregroundStyle(T.t1.color)
+                .buttonStyle(.plain).font(.navia(T.textMD, T.labelWeight)).foregroundStyle(T.t1.color)
         }
+    }
+}
+
+struct CopyButton: View {
+    let text: String
+    let label: String
+    let shell: ShellModel
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copied = true
+            shell.showToast(L("Copied {name}", ["name": label]))
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: T.copyGlyph))
+                .foregroundStyle(T.t2.color)
+                .frame(width: T.px(26), height: T.px(26))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverFillStyle(key: "copy-\(label)"))
+        .help(L("Copy {name}", ["name": label]))
+        .padding(.vertical, -T.px(3))
+        .padding(.trailing, -T.px(6))
     }
 }

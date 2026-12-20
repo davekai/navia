@@ -63,6 +63,8 @@ struct SplitItem<Art: View>: View {
     var last = false
     let title: String
     let subtitle: String
+    /// quiet text at the row's end, such as a station's genre.
+    var detail: String? = nil
     let action: () -> Void
     @ViewBuilder let art: Art
 
@@ -71,10 +73,11 @@ struct SplitItem<Art: View>: View {
             HStack(spacing: T.splitRowGap) {
                 art.frame(width: T.splitArt, height: T.splitArt)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.navia(T.textMD, .medium)).lineLimit(1).fullTextHelp(title)
+                    Text(title).font(.navia(T.textMD, T.rowTitleWeight)).lineLimit(1).fullTextHelp(title)
                     Text(subtitle).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(1).fullTextHelp(subtitle)
                 }
                 Spacer(minLength: 0)
+                if let detail { Text(detail).font(.navia(T.textMD)).foregroundStyle(T.t3.color).lineLimit(1).fullTextHelp(detail) }
             }
             .padding(.horizontal, T.splitRowPad)
             .frame(height: T.splitRowH)

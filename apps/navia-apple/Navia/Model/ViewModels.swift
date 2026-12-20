@@ -178,12 +178,6 @@ nonisolated enum PlaylistSection: Sendable {
     case other
 
     init(isMine: Bool, isPublic: Bool) { self = isMine ? .mine : isPublic ? .shared : .other }
-
-    /// Navidrome compares usernames case-insensitively. An unknown owner counts as yours.
-    static func owns(_ owner: String?, me: String) -> Bool {
-        guard let owner, !owner.isEmpty else { return true }
-        return owner.lowercased() == me.lowercased()
-    }
 }
 
 nonisolated struct PlaylistRef: Identifiable, Equatable, Sendable {
@@ -284,6 +278,19 @@ nonisolated struct RadioStation: Identifiable, Equatable, Sendable {
     var id: String { url }
     let name: String
     let url: String
+    var homePageURL: String? = nil
+    /// the homepage's host without `www.`.
+    var homeHost: String? = nil
+    /// the server's cover for it, else its homepage's icon.
+    var artURL: URL? = nil
+}
+
+/// what a playing station's stream says: the song now (ICY `StreamTitle`) and its headers.
+nonisolated struct StationNow: Equatable, Sendable {
+    var title: String?
+    var genre: String?
+    var format: String?
+    var bitrateKbps: UInt32?
 }
 
 nonisolated enum SongSort: String, CaseIterable, Identifiable, Sendable {
@@ -335,6 +342,20 @@ nonisolated enum SongSort: String, CaseIterable, Identifiable, Sendable {
         }
     }
     var startsDescending: Bool { [.liked, .plays, .added, .year].contains(self) }
+    /// the core's column for a sort, nil for the list's own order.
+    var tableColumn: SongColumnBy? {
+        switch self {
+        case .order, .liked, .added: nil
+        case .plays, .playCount: .plays
+        case .title: .title
+        case .artist: .artist
+        case .album: .album
+        case .year: .year
+        case .time: .duration
+        case .genre: .genre
+        case .dateAdded: .added
+        }
+    }
     var hasDirection: Bool { self != .order }
 
     static let librarySorts: [SongSort] = [.added, .title, .time, .artist, .album, .plays, .year]
@@ -399,8 +420,8 @@ extension SongsViewModel {
 
 nonisolated enum AlbumScope: Hashable, Sendable {
     case all
-    /// One section of an artist's discography.
-    case artist(String, DiscographySection)
+    /// one section of an artist's discography, or all of it without one.
+    case artist(String, DiscographySection?)
 }
 
 /// The artist page's album sections, in page order.
@@ -424,11 +445,15 @@ nonisolated struct DiscographyPart: Sendable, Identifiable {
     var id: DiscographySection { section }
 }
 
+nonisolated struct ArtistDiscography: Sendable {
+    var parts: [DiscographyPart] = []
+    var latest: AlbumRow? = nil
+}
+
 /// "More by <album artist>" under an album.
 nonisolated struct MoreBy: Sendable {
     let artist: ArtistRow
     let albums: [AlbumRow]
-    let section: DiscographySection
 }
 
 nonisolated enum AlbumSort: String, CaseIterable, Identifiable, Sendable {
@@ -454,7 +479,13 @@ protocol AlbumsViewModel: AnyObject, Observable {
     var sort: AlbumSort { get set }
     var descending: Bool { get set }
     var filterSettings: [SongFilterSetting] { get set }
+    /// the release type picked on an artist's whole discography, nil for all.
+    var part: DiscographySection? { get set }
+    /// the release types the artist has, in page order. empty off an artist's pages and until they're known.
+    var parts: [DiscographySection] { get }
     func album(at index: Int) -> AlbumRow?
+    /// the album is another artist's that this page's artist only appears on.
+    func isAppearance(at index: Int) -> Bool
     func listedAlbumsSongs() -> any SongsViewModel
     var isLoading: Bool { get }
 }
@@ -538,6 +569,11 @@ nonisolated struct SearchResults: Sendable {
     let songs: [SongRow]
     var playlists: [PlaylistRow] = []
     var full: SearchFull = []
+
+    /// the Songs list by the core's rule: All Results leaves out the songs its top card shows, then keeps its count.
+    func songsListed(inCard: Set<String>, allResults: Bool) -> [SongRow] {
+        searchSongsShown(matches: songs.map(\.id), inCard: Array(inCard), allResults: allResults).map { songs[Int($0)] }
+    }
 }
 
 nonisolated struct SearchFull: OptionSet, Sendable {
@@ -572,6 +608,10 @@ nonisolated enum LibraryState: Equatable, Sendable {
 }
 
 extension LibraryViewModel {
+    func liveTint(_ key: String) -> String? { nil }
+    func albumSoon(id: String) -> AlbumRow? { album(id: id) }
+    func readingAlbum(_ id: String) -> Bool { false }
+    func warmSearch() {}
     func setHomeOnScreen(_ on: Bool) {}
     func pageOpened(_ route: Route) {}
     func releaseHidden() {}
@@ -582,9 +622,12 @@ extension LibraryViewModel {
     func artistStations() -> [ArtistStation] { [] }
     func mixesInspired() -> [SongRow] { [] }
     func similarArtists(for artist: ArtistRow) -> [ArtistRow] { [] }
+    func topSongsKnown(for artist: ArtistRow) -> [SongRow]? { topSongs(for: artist) }
+    func prefetchTopSongs(artistID: String) {}
     func moreBy(album: AlbumRow) -> MoreBy? { nil }
     func albumHeat(album: AlbumRow) -> [String: UInt64] { [:] }
     func reaskMissingHeat(album: AlbumRow) {}
+    func albumFooter(album: AlbumRow) -> [String] { [] }
     func upcoming(for artist: ArtistRow) -> [UpcomingAlbum] { [] }
     func upcomingHome() -> [UpcomingAlbum] { [] }
     func newReleases() -> NewReleases { NewReleases() }
@@ -644,6 +687,8 @@ protocol LibraryViewModel: AnyObject, Observable {
     var genrePage: GenrePage { get }
 
     func album(id: String) -> AlbumRow?
+    func albumSoon(id: String) -> AlbumRow?
+    func readingAlbum(_ id: String) -> Bool
     func artist(id: String) -> ArtistRow?
     func artist(named name: String) -> ArtistRow?
     func playlist(id: String) -> PlaylistRow?
@@ -672,6 +717,9 @@ protocol LibraryViewModel: AnyObject, Observable {
     func songRows(ids: [String]) async -> [SongRow]
     func latestSongs(limit: Int) -> [SongRow]
     func topArtists(limit: Int) -> [ArtistRow]
+    /// a row's tint as it arrives. reading it redraws only the reader when that tint changes.
+    func liveTint(_ key: String) -> String?
+    func warmSearch()
     func setHomeOnScreen(_ on: Bool)
     func pageOpened(_ route: Route)
     func releaseHidden()
@@ -697,12 +745,16 @@ protocol LibraryViewModel: AnyObject, Observable {
     var synced: SyncedDownloads? { get }
 
     func topSongs(for artist: ArtistRow) -> [SongRow]
+    /// nil while they're asked.
+    func topSongsKnown(for artist: ArtistRow) -> [SongRow]?
+    /// asks for an artist's top songs ahead and keeps them for the day, for an artist about to be opened.
+    func prefetchTopSongs(artistID: String)
     /// Top songs, or the artist's own album songs when the server has no top songs for them.
     func playableSongs(for artist: ArtistRow) -> [SongRow]
     func playableSongsNow(for artist: ArtistRow) async -> [SongRow]
     func albums(for artist: ArtistRow) -> [AlbumRow]
     /// The artist's albums by release type, empty sections left out. Nil while it's being worked out.
-    func discography(for artist: ArtistRow) -> [DiscographyPart]?
+    func discography(for artist: ArtistRow) -> ArtistDiscography?
     func similarSongs(for artist: ArtistRow) -> [SongRow]
     /// The artist page's Similar Artists, in order. Empty until the answer lands, and when there's none.
     func similarArtists(for artist: ArtistRow) -> [ArtistRow]
@@ -713,6 +765,8 @@ protocol LibraryViewModel: AnyObject, Observable {
     func albumHeat(album: AlbumRow) -> [String: UInt64]
     /// an empty answer (offline, or no match) is asked again each time the album opens, not kept for the session
     func reaskMissingHeat(album: AlbumRow)
+    /// copyright lines or record labels, empty until the answer lands.
+    func albumFooter(album: AlbumRow) -> [String]
     /// empty until the answer lands.
     func upcoming(for artist: ArtistRow) -> [UpcomingAlbum]
     func upcomingHome() -> [UpcomingAlbum]
@@ -811,6 +865,9 @@ protocol LibraryViewModel: AnyObject, Observable {
     /// Changes a playlist's name, description or Public setting. Nil leaves a field as it is, and an empty
     /// description clears it. Returns an error message, or nil.
     func updatePlaylistDetails(id: String, name: String?, comment: String?, isPublic: Bool?) async -> String?
+    /// after a rename, draws the playlist's ready-made cover again with the new name, when its image is one. returns an
+    /// error message, or nil.
+    func retitlePlaylistCover(id: String) async -> String?
     /// A playlist's songs as stored on this device, read now (a playlist's menu). empty until the playlist was fetched.
     func playlistSongsNow(id: String) -> [SongRow]
     func albumSongsNow(id: String) -> [SongRow]
@@ -852,6 +909,7 @@ enum AutoplayShown: Sendable {
 }
 
 protocol PlayerViewModel: AnyObject, Observable {
+    func releaseHidden()
     var sleepTimer: SleepTimerChoice? { get }
     func setSleepTimer(_ timer: SleepTimerChoice?)
     func sleepRemainingMs() -> UInt64?
@@ -884,6 +942,12 @@ protocol PlayerViewModel: AnyObject, Observable {
     var privateMode: Bool { get set }
     /// The internet radio station playing instead of the queue.
     var station: RadioStation? { get }
+    /// what the station playing says about itself, once its stream answers.
+    var stationNow: StationNow? { get }
+    /// the last station played, kept across launches, by its stream address.
+    var lastStationURL: String? { get }
+    /// each station's stream facts heard this run, by stream address.
+    var stationFacts: [String: StationNow] { get }
     /// Playback ran out of audio and is waiting for the server to come back.
     var isWaitingForServer: Bool { get }
     /// The device that saved a newer queue on the server, while that queue is offered.
@@ -905,8 +969,8 @@ protocol PlayerViewModel: AnyObject, Observable {
     /// Plays a song picked from Search alone, and Autoplay follows from it only.
     func playAlone(_ song: SongRow)
     func play(genre: String, shuffle: Bool)
-    func playNext(_ song: SongRow)
-    func addToQueue(_ song: SongRow)
+    func playNext(_ songs: [SongRow])
+    func addToQueue(_ songs: [SongRow])
     func playStation(_ station: RadioStation)
     func stopStation()
 
@@ -916,7 +980,7 @@ protocol PlayerViewModel: AnyObject, Observable {
     func setOutputDevice(_ id: String?)
     var takeover: PlaybackTakeover? { get set }
     func makeRoundupSound(device: String?) -> RoundupSound?
-    func applyEqualizer(_ plan: EqPlan?)
+    func applyEqualizer(_ plan: EqSettingsRow?)
     func setDiscordStatus(_ on: Bool)
     /// The public server address Discord should use for covers.
     func setDiscordPublicAddress(_ text: String)
@@ -1103,7 +1167,7 @@ extension PlayerViewModel {
         if !up.isEmpty { moveUpcoming(up, before: before) }
     }
     var queuedCount: Int { 0 }
-    func queueSongs(_ songs: [SongRow], at: Int, queued: Bool) { songs.forEach(addToQueue) }
+    func queueSongs(_ songs: [SongRow], at: Int, queued: Bool) { addToQueue(songs) }
     func clearQueued() -> [SongRow] { [] }
     func shuffleQueued() {}
     func clearList() -> (@MainActor () -> Void)? { nil }
@@ -1119,7 +1183,7 @@ extension PlayerViewModel {
     func setCrossfade(ms: Int, smart: Bool, mix: Bool) {}
     func setOutputDevice(_ id: String?) {}
     func makeRoundupSound(device: String?) -> RoundupSound? { nil }
-    func applyEqualizer(_ plan: EqPlan?) {}
+    func applyEqualizer(_ plan: EqSettingsRow?) {}
     func setDiscordStatus(_ on: Bool) {}
     func setDiscordPublicAddress(_ text: String) {}
     func setDiscordCoversFrom(_ value: String) {}
@@ -1127,9 +1191,10 @@ extension PlayerViewModel {
 }
 
 /// `0:00` style durations.
+/// "3:07", or "1:15:12" from an hour on.
 func clock(_ seconds: Double) -> String {
     let s = max(0, Int(seconds))
-    return "\(s / 60):\(String(format: "%02d", s % 60))"
+    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
 }
 
 
@@ -1167,6 +1232,7 @@ extension LibraryViewModel {
 
 
 extension PlayerViewModel {
+    func releaseHidden() {}
     var sleepTimer: SleepTimerChoice? { nil }
     func setSleepTimer(_ timer: SleepTimerChoice?) {}
     func sleepRemainingMs() -> UInt64? { nil }

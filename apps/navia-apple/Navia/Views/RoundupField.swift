@@ -154,8 +154,14 @@ final class RoundupFieldPipeline {
         self.dots = dots
     }
 
-    nonisolated static func make() async -> RoundupFieldPipeline? {
-        await Task.detached(priority: .userInitiated) { RoundupFieldPipeline() }.value
+    @MainActor private static var made: RoundupFieldPipeline?
+
+    /// compiled once a run and shared by the banner and the story.
+    @MainActor static func make() async -> RoundupFieldPipeline? {
+        if let made { return made }
+        let pipeline = await Task.detached(priority: .userInitiated) { RoundupFieldPipeline() }.value
+        made = made ?? pipeline
+        return made
     }
 
     struct Frame: Equatable {

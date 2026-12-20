@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -51,7 +52,8 @@ struct EqualizerPage: View {
                                     onChange: { v in edit { $0.preamp = v } }, onEnd: saveAndApply)
                     }
                     SettingsRow(label: L("Soft limiter"), hint: limiterHint) {
-                        ToggleSwitch(isOn: Binding(get: { profile.limiter }, set: { v in editAndSave { $0.limiter = v } }), accent: theme.accent, label: L("Soft limiter"))
+                        ToggleSwitch(isOn: Binding(get: { profile.limiter || effectsOn }, set: { v in editAndSave { $0.limiter = v } }), accent: theme.accent, label: L("Soft limiter"))
+                            .disabled(effectsOn)
                     }
                 }
                 section(L("Headphone Correction")) {
@@ -75,8 +77,32 @@ struct EqualizerPage: View {
                         }
                     }
                 }
+                section(L("Effects")) {
+                    SettingsRow(label: L("Compressor"), hint: L("Evens out loud and quiet parts.")) {
+                        ToggleSwitch(isOn: Binding(get: { profile.compressor }, set: { v in editAndSave { $0.compressor = v } }), accent: theme.accent, label: L("Compressor"))
+                    }
+                    if profile.compressor {
+                        SettingsRow(label: L("Compressor strength"), hint: L(eqCompressorChoices.first { $0.preset == profile.compressorPreset }?.hint ?? "")) {
+                            SegmentedChoice(look: .settings, value: profile.compressorPreset, options: eqCompressorChoices.map { .init(value: $0.preset, label: L($0.name)) },
+                                            accent: theme.accent, label: L("Compressor strength")) { p in editAndSave { $0.compressorPreset = p } }
+                        }
+                    }
+                    SettingsRow(label: L("Reverb"), hint: L("Adds the sound of a space around the music.")) {
+                        ToggleSwitch(isOn: Binding(get: { profile.reverb }, set: { v in editAndSave { $0.reverb = v } }), accent: theme.accent, label: L("Reverb"))
+                    }
+                    if profile.reverb {
+                        SettingsRow(label: L("Reverb space"), hint: L(eqReverbChoices.first { $0.preset == profile.reverbPreset }?.hint ?? "")) {
+                            SegmentedChoice(look: .settings, value: profile.reverbPreset, options: eqReverbChoices.map { .init(value: $0.preset, label: L($0.name)) },
+                                            accent: theme.accent, label: L("Reverb space")) { p in editAndSave { $0.reverbPreset = p } }
+                        }
+                        SettingsRow(label: L("Reverb mix"), hint: "\(Int(profile.reverbMix.rounded()))%") {
+                            PlainSlider(label: L("Reverb mix"), value: profile.reverbMix, min: 0, max: 100, look: fillLook(origin: nil),
+                                        onChange: { v in edit { $0.reverbMix = v } }, onEnd: saveAndApply)
+                        }
+                    }
+                }
             }
-            .opacity(state.enabled ? 1 : 0.45)
+            .opacity(state.enabled ? 1 : T.sectionOffOpacity)
             .disabled(!state.enabled)
             .allowsHitTesting(state.enabled)
         }
@@ -90,8 +116,11 @@ struct EqualizerPage: View {
     }
 
     private var masterHint: String {
-        state.enabled ? L("On. Your settings shape everything Navia plays.") : L("Off. Audio plays unprocessed: no EQ, correction or stereo changes. Your settings are kept.")
+        state.enabled ? L("On. Your settings shape everything Navia plays.") : L("Off. Audio plays unprocessed: no EQ, correction, stereo changes or effects. Your settings are kept.")
     }
+
+    // the player keeps the limiter on under either effect, so their gain can't clip.
+    private var effectsOn: Bool { profile.compressor || profile.reverb }
 
     private var outputOptions: [SelectOption] {
         var list = [SelectOption(value: eqOutputDefault, label: L("System default"))]
@@ -102,6 +131,7 @@ struct EqualizerPage: View {
     }
 
     private var limiterHint: String {
+        if effectsOn { return L("Stays on while the compressor or reverb is on.") }
         let peak = eqPeakLevel(profile, correction: state.correction(for: profile, sampleMode: sampleMode))
         return peak > 0.05 ? L("Catches peaks that would clip. These settings reach {gain}.", ["gain": db((peak * 10).rounded() / 10)]) : L("Catches peaks that would clip. These settings stay below 0 dB.")
     }
@@ -217,7 +247,7 @@ struct EqualizerPage: View {
     }
 
     private func roundButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        IconButton(symbol: symbol, label: label, size: T.px(16), width: T.controlH, height: T.controlH, action: action).glassPill()
+        IconButton(symbol: symbol, label: label, size: T.roundButtonGlyph, width: T.controlH, height: T.controlH, action: action).glassPill()
     }
 
     private var savingControls: some View {
@@ -310,14 +340,14 @@ struct EqualizerPage: View {
                             onChange: { v in activeFilter = filter.id; setFilter(index, freq: nil, gain: v, q: nil) }, onEnd: saveAndApply)
             }
             param("Q", fmtDec(filter.q, 1)) {
-                PlainSlider(label: L("Filter {index} Q", ["index": String(index + 1)]), value: filter.q, min: 0.2, max: 8, step: 0.1, look: fillLook(origin: nil), width: nil, valueText: fmtDec(filter.q, 1),
+                PlainSlider(label: L("Filter {index} Q", ["index": String(index + 1)]), value: filter.q, min: eqQMin, max: eqQMax, step: 0.1, look: fillLook(origin: nil), width: nil, valueText: fmtDec(filter.q, 1),
                             onChange: { v in activeFilter = filter.id; setFilter(index, freq: nil, gain: nil, q: v) }, onEnd: saveAndApply)
             }
         }
         let canRemove = profile.filters.count > 1
         return HStack(alignment: narrow ? .top : .center, spacing: T.px(18)) {
             Text("\(index + 1)")
-                .font(.navia(T.textXS, .semibold))
+                .font(.navia(T.textXS, T.labelWeight))
                 .foregroundStyle((active ? theme.onAccent : T.t2).color)
                 .frame(width: T.px(24), height: T.px(24))
                 .background(Circle().fill((active ? theme.accent : T.panel2).color))
@@ -531,7 +561,7 @@ struct EqGraphView: View {
     private func filterHandle(index: Int, filter f: EqFilter, in size: CGSize) -> some View {
         let active = f.id == activeFilter || held == index
         return Text("\(index + 1)")
-            .font(.navia(T.textXS, .semibold))
+            .font(.navia(T.textXS, T.labelWeight))
             .foregroundStyle((active ? onAccent : T.bg).color)
             .frame(width: T.px(24), height: T.px(24))
             .background(Circle().fill((active ? accent : T.t1).color))

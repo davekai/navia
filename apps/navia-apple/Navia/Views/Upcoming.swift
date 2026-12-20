@@ -32,7 +32,7 @@ nonisolated struct TimeLeft {
 func releaseLine(_ album: UpcomingAlbum, left: TimeLeft, short: Bool) -> String {
     let date: String
     if short {
-        date = fmtDate(ISO8601DateFormatter().string(from: album.releaseMoment))
+        date = fmtDate(album.releaseMoment)
     } else {
         let parts = album.releaseDate.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return "" }
@@ -79,15 +79,15 @@ struct Countdown: View {
         .fixedSize()
         .padding(.vertical, T.countdownPadY)
         .background(RoundedRectangle(cornerRadius: T.countdownR, style: .continuous).fill(T.countdownFill.color))
-        .overlay(RoundedRectangle(cornerRadius: T.countdownR, style: .continuous).strokeBorder(T.glassEdge.color, lineWidth: 1))
+        .glassEdge(RoundedRectangle(cornerRadius: T.countdownR, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(left.out ? L("Out now") : L("Time until release"))
     }
 
     private func cell(_ number: String, _ label: String) -> some View {
         VStack(spacing: T.countdownLabelGap) {
-            Text(number).font(.navia(T.countdownNumber, .semibold)).monospacedDigit().tracking(-0.02 * T.countdownNumber).foregroundStyle(T.tEm.color).lineLimit(1)
-            Text(label).font(.navia(T.countdownLabel, .medium)).foregroundStyle(labelColor.color)
+            Text(number).font(.navia(T.countdownNumber, T.strongWeight)).monospacedDigit().tracking(-0.02 * T.countdownNumber).foregroundStyle(T.tEm.color).lineLimit(1)
+            Text(label).font(.navia(T.countdownLabel, T.emphasisWeight)).foregroundStyle(labelColor.color)
         }
     }
 }
@@ -98,7 +98,7 @@ struct UpcomingPage: View {
 
     var body: some View {
         let state = shell.library.upcomingPage(id)
-        PageFrame(shell: shell, nav: .icons, edgeFade: true) {
+        PageFrame(shell: shell, nav: .icons) {
             switch state {
             case .upcoming(let album): UpcomingDetail(shell: shell, album: album).id(album.id)
             case .loading, .onServer: Color.clear
@@ -131,13 +131,13 @@ private struct UpcomingDetail: View {
                     owned > 0 ? L("{count} in the library", ["count": String(owned)]) : ""].filter { !$0.isEmpty }.joined(separator: " • ")
         let header = VStack(alignment: .leading, spacing: T.albumSectionGap) {
             AlbumHead(artworkURL: album.coverURL, stacked: stacked) {
-                Text(L("Album")).font(.navia(T.textMD, .semibold)).foregroundStyle(tint.fgDim.color).padding(.bottom, T.countdownLabelGap)
+                Text(L("Album")).font(.navia(T.textMD, T.labelWeight)).foregroundStyle(tint.fgDim.color).padding(.bottom, T.countdownLabelGap)
                 AlbumTitle(name: album.title, explicit: album.isExplicit)
                 AlbumArtistLine(name: album.artist, artistID: shell.upcomingArtist(album), color: tint.fg, shell: shell).padding(.top, T.albumArtistGap)
                 TimelineView(.seconds(live: live)) { context in
                     let left = TimeLeft(album, now: context.date)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(releaseLine(album, left: left, short: false)).font(.navia(T.textMD, .medium)).foregroundStyle(tint.fgDim.color).padding(.top, T.albumMetaGap)
+                        Text(releaseLine(album, left: left, short: false)).font(.navia(T.textMD, T.emphasisWeight)).foregroundStyle(tint.fgDim.color).padding(.top, T.albumMetaGap)
                         Countdown(left: left, labelColor: tint.fgDim).padding(.top, T.countdownGap)
                     }
                 }
@@ -149,7 +149,7 @@ private struct UpcomingDetail: View {
         .padding(.trailing, end + gutter + dockUnder)
         .padding(.top, PagePadding.top)
         .padding(.bottom, T.shelfHeadGap)
-        .background(alignment: .top) { PageTint(hex: tintHex ?? "2a2b33") }
+        .background(alignment: .top) { PageTint(color: tintHex.flatMap(RGBA.init(hex:)) ?? T.tintFallback) }
         SongsTable(songs: songs, shell: shell, revision: songs.revision, editRevision: songs.editRevision,
                    nowPlayingID: shell.player.current?.id, variant: .album, pageHeader: AnyView(header),
                    bottomInset: PagePadding.bottom(hasBar: hasBar), unavailable: album.unavailable)

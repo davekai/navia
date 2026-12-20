@@ -18,13 +18,13 @@ private struct CardBody<Art: View>: View {
     var body: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 0) {
             art
-            TitledText(title: title, explicit: explicit, size: T.textMD, weight: .medium).padding(.top, T.cardTextGap)
+            TitledText(title: title, explicit: explicit, size: T.cardText, weight: T.cardTitleWeight).padding(.top, T.cardTextGap)
             HStack(spacing: T.downloadMarkGap) {
                 if let download, let shell { DownloadMark(kind: download.kind, id: download.id, shell: shell) }
                 if let subLinks, let shell, !subLinks.isEmpty {
-                    LinkedText(pieces: subLinks, shell: shell).font(.navia(T.textMD)).foregroundStyle(ink.t2.color)
+                    LinkedText(pieces: subLinks, shell: shell).font(.navia(T.cardText)).foregroundStyle(ink.t2.color)
                 } else if let sub, !sub.isEmpty {
-                    Text(sub).font(.navia(T.textMD)).foregroundStyle(ink.t2.color).lineLimit(3).multilineTextAlignment(centered ? .center : .leading).fullTextHelp(sub)
+                    Text(sub).font(.navia(T.cardText)).foregroundStyle(ink.t2.color).lineLimit(3).multilineTextAlignment(centered ? .center : .leading).fullTextHelp(sub)
                 }
             }
         }
@@ -44,7 +44,7 @@ struct HoverCard<Label: View>: View {
         let card = Button(action: action) { label(hovering || HoverDebug.forced(hoverKey)) }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-        if let menu { card.rightClickMenu(menu) } else { card }
+        if let menu { card.hoverMenu(menu) } else { card }
     }
 }
 
@@ -58,19 +58,27 @@ struct AlbumCard: View {
     let open: () -> Void
 
     var body: some View {
-        HoverCard(action: open, menu: { AlbumMenu.entries(album, shell: shell) }) { hovering in
-            let edition = showEdition ? album.edition : nil
-            let when = released ? album.releaseDay.map(fmtDay) ?? album.year.map(String.init) : album.year.map(String.init)
-            let parts: [String] = byArtist
-                ? [when, edition, songCount(album.songCount)].compactMap { $0 }
-                : [album.artist, when, edition].compactMap { $0 }
-            let links: [LinkPiece]? = byArtist ? nil
-                : LinkPiece.joined([LinkPiece.artist(album), LinkPiece.plain(when ?? ""), LinkPiece.plain(edition ?? "")], separator: " • ")
-            CardBody(width: width, title: album.name, sub: parts.joined(separator: " • "), explicit: album.isExplicit, subLinks: links, shell: shell, download: (.album, album.id)) {
-                CoverArt(url: album.artworkURL, width: width, label: album.isNewRelease ? L("New||release") : nil, lifted: hovering)
-            }
+        let hover = HoverCard(action: open, menu: { AlbumMenu.entries(album, shell: shell) }) { hovering in
+            card { CoverArt(url: album.artworkURL, width: width, label: album.isNewRelease ? L("New||release") : nil, lifted: hovering) }
+        }
+        Group {
+            if let links { hover.linkedLabel(LinkPiece.spoken(album.name, links)) { card { Color.clear.frame(width: width, height: width) } } } else { hover }
         }
         .collectionDrag({ .album(album, shell: shell) }, shell: shell)
+    }
+
+    private var when: String? { released ? album.releaseDay.map(fmtDay) ?? album.year.map(String.init) : album.year.map(String.init) }
+    private var edition: String? { showEdition ? album.edition : nil }
+
+    private var links: [LinkPiece]? {
+        byArtist ? nil : LinkPiece.joined([LinkPiece.artist(album), LinkPiece.plain(when ?? ""), LinkPiece.plain(edition ?? "")], separator: " • ")
+    }
+
+    private func card(@ViewBuilder art: () -> some View) -> some View {
+        let parts: [String] = byArtist
+            ? [when, edition, songCount(album.songCount)].compactMap { $0 }
+            : [album.artist, when, edition].compactMap { $0 }
+        return CardBody(width: width, title: album.name, sub: parts.joined(separator: " • "), explicit: album.isExplicit, subLinks: links, shell: shell, download: (.album, album.id), art: art)
     }
 }
 
@@ -81,16 +89,22 @@ struct UpcomingCard: View {
     var width: CGFloat = T.cardW
     let shell: ShellModel
     let open: () -> Void
-    @Environment(\.motionLive) private var live
+    /// turns over at the release, the one moment the card itself changes.
+    @State private var releases = 0
 
     var body: some View {
         HoverCard(action: open, menu: { UpcomingMenu.entries(album, shell: shell) }) { hovering in
-            TimelineView(.seconds(live: live)) { context in
-                let left = TimeLeft(album, now: context.date)
-                CardBody(width: width, title: album.title, sub: releaseLine(album, left: left, short: true), explicit: album.isExplicit) {
-                    CoverArt(url: album.coverURL, width: width, label: tag ? left.tag : left.short, lifted: hovering)
-                }
+            let _ = releases
+            let left = TimeLeft(album, now: Date())
+            CardBody(width: width, title: album.title, sub: releaseLine(album, left: left, short: true), explicit: album.isExplicit) {
+                CoverArt(url: album.coverURL, width: width, label: tag || left.out ? left.tag : nil, countdown: tag || left.out ? nil : album, lifted: hovering)
             }
+        }
+        .task(id: album.releaseMoment) {
+            let wait = album.releaseMoment.timeIntervalSinceNow
+            guard wait > 0 else { return }
+            try? await Task.sleep(for: .seconds(wait))
+            if !Task.isCancelled { releases += 1 }
         }
     }
 }
@@ -99,12 +113,25 @@ private struct CoverArt: View {
     let url: URL?
     let width: CGFloat
     let label: String?
+    /// ticks only the label, once a second, while it counts down.
+    var countdown: UpcomingAlbum? = nil
     let lifted: Bool
 
     var body: some View {
         ArtworkView(url: url, size: .square(width))
             .clipShape(RoundedRectangle(cornerRadius: T.rMD, style: .continuous))
-            .overlay(alignment: .bottomLeading) { if let label { CoverLabel(text: label).monospacedDigit() } }
+            .overlay(alignment: .bottomLeading) {
+                if let countdown { CoverCountdown(album: countdown) } else if let label { CoverLabel(text: label).monospacedDigit() }
+            }
+    }
+}
+
+private struct CoverCountdown: View {
+    let album: UpcomingAlbum
+    @Environment(\.motionLive) private var live
+
+    var body: some View {
+        TimelineView(.seconds(live: live)) { context in CoverLabel(text: TimeLeft(album, now: context.date).short).monospacedDigit() }
     }
 }
 
@@ -121,6 +148,8 @@ struct ArtistCard: View {
                     .clipShape(Circle())
             }
         }
+        // a pointer resting on the card is the best sign the page opens next.
+        .onHover { shell.prefetch(hovering: $0 ? artist.id : nil) }
     }
 }
 
@@ -142,6 +171,34 @@ struct PlaylistCard: View {
     }
 }
 
+extension MixInfo {
+    /// "A, B, C and more", each artist a link when a song of the mix credits it with a page.
+    var artistPieces: [LinkPiece] {
+        LinkPiece.names(artists, few: "{names}", many: L("{names} and more")) { name in
+            (name, songs.lazy.compactMap(\.credits.first).first { $0.name == name }?.artistID.map(Route.artist))
+        }
+    }
+}
+
+/// a mix or station tile over its line of artists, two lines at most, each artist a link.
+private struct TileCard<Tile: View>: View {
+    let width: CGFloat
+    let line: [LinkPiece]
+    let shell: ShellModel
+    @ViewBuilder let tile: Tile
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            tile
+            if !line.isEmpty {
+                LinkedText(pieces: line, shell: shell, lines: T.tileLines).font(.navia(T.cardText)).foregroundStyle(T.t2.color).padding(.top, T.cardTextGap)
+            }
+        }
+        .frame(width: width, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
 struct MixCard: View {
     let mix: MixInfo
     var width: CGFloat = T.cardW
@@ -150,16 +207,14 @@ struct MixCard: View {
 
     var body: some View {
         let photo = mix.seed?.photoURL
+        let line = mix.artistPieces
         VividRead(picture: photo ?? mix.covers.first) { bottom in
             HoverCard(action: open, hoverKey: "mixTile", menu: { SongMenu.several(mix.songs, shell: shell, list: SongList(source: PlaySource(name: mix.title, link: .mix(mix.id)), saves: true)) }) { hovering in
-                VStack(alignment: .leading, spacing: 0) {
-                    tile(photo: photo, bottom: bottom, hovering: hovering && !LowPower.shared.on)
-                    Text(mix.artistsLine).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.top, T.cardTextGap)
-                }
-                .frame(width: width, alignment: .leading)
-                .contentShape(Rectangle())
+                TileCard(width: width, line: line, shell: shell) { tile(photo: photo, bottom: bottom, hovering: hovering && !LowPower.shared.on) }
             }
-            .accessibilityLabel(mix.title)
+            .linkedLabel(LinkPiece.spoken(mix.title, line)) {
+                TileCard(width: width, line: line, shell: shell) { Color.clear.frame(width: width, height: width) }
+            }
         }
         .collectionDrag({ .mix(mix) }, shell: shell)
     }
@@ -169,7 +224,7 @@ struct MixCard: View {
         return ZStack(alignment: .bottomLeading) {
             VividGradient(bottom: bottom)
             if let photo { wash(photo, bottom: bottom, hovering: hovering) } else { fan(hovering: hovering && !Motion.isReduced) }
-            Text(mix.name).font(.navia(width * T.stationName, .bold)).tracking(-0.01 * width * T.stationName)
+            Text(mix.name).font(.navia(width * T.stationName, T.titleWeight)).tracking(-0.01 * width * T.stationName)
                 .foregroundStyle(T.tEm.color).lineLimit(1).truncationMode(.tail).fullTextHelp(mix.title)
                 .frame(width: width - pad * 2, alignment: .leading)
                 .padding(.leading, pad).padding(.bottom, width * T.stationNameBottom)
@@ -251,15 +306,7 @@ struct VividRead<Content: View>: View {
         content(picture.flatMap { PlaylistTints.shared.cachedVivid($0) ?? (read?.picture == $0 ? read?.color : nil) })
             .task(id: picture) {
                 guard let picture else { return }
-                var delay: Double = 2
-                while !Task.isCancelled {
-                    if let found = await PlaylistTints.shared.readVivid(picture) {
-                        read = (picture, found)
-                        return
-                    }
-                    try? await Task.sleep(for: .seconds(delay))
-                    delay = min(60, delay * 2)
-                }
+                if let found = await ArtRetry.until({ await PlaylistTints.shared.readVivid(picture) }) { read = (picture, found) }
             }
     }
 }
@@ -291,18 +338,18 @@ struct CoverLabel: View {
         switch style {
         case .chip:
             Text(text)
-                .font(.navia(T.textXS, .semibold))
+                .font(.navia(T.textXS, T.labelWeight))
                 .foregroundStyle(T.tOnArt.color)
                 .padding(.horizontal, T.coverLabelPadX)
                 .padding(.vertical, T.coverLabelPadY)
                 .background(Capsule().fill(T.scrim.color))
-                .overlay(Capsule().strokeBorder(T.glassEdge.color, lineWidth: 1))
+                .glassEdge(Capsule())
                 .padding(T.coverLabelInset)
         case let .mark(symbol, width):
             let size = width * T.coverMarkText, glyph = width * T.coverMarkGlyph
             HStack(spacing: width * T.coverMarkGap) {
                 Image(systemName: symbol).resizable().scaledToFit().frame(width: glyph, height: glyph)
-                Text(text).font(.navia(size, .semibold)).tracking(T.coverMarkTracking * size).textCase(.uppercase)
+                Text(text).font(.navia(size, T.labelWeight)).tracking(T.coverMarkTracking * size).textCase(.uppercase)
             }
             .foregroundStyle(T.coverMarkInk.color)
             .padding(width * T.coverMarkInset)
@@ -344,13 +391,6 @@ struct ArtistStation: Identifiable, Equatable, Sendable {
     let seed: ArtistRow
     let neighbors: [ArtistRow]
     var id: String { seed.id }
-
-    /// "With A, B, C and more", naming up to three neighbors. Empty when there are none.
-    var line: String {
-        guard !neighbors.isEmpty else { return "" }
-        let names = neighbors.prefix(3).map(\.name).joined(separator: ", ")
-        return neighbors.count > 3 ? L("With {names} and more", ["names": names]) : L("With {names}", ["names": names])
-    }
 }
 
 /// An Artist Radio tile on Home, on the tint of the seed's photo. The seed's round photo sits in front of up to two
@@ -363,17 +403,13 @@ struct ArtistStationCard: View {
     @State private var hex: String?
 
     var body: some View {
+        let line = LinkPiece.names(station.neighbors, few: L("With {names}"), many: L("With {names} and more")) { ($0.name, .artist($0.id)) }
         HoverCard(action: play, hoverKey: "stationTile", menu: { ArtistMenu.radio(station.seed, shell: shell) }) { hovering in
-            VStack(alignment: .leading, spacing: 0) {
-                tile(hovering: hovering && !LowPower.shared.on)
-                if !station.line.isEmpty {
-                    Text(station.line).font(.navia(T.textMD)).foregroundStyle(T.t2.color).lineLimit(2).fixedSize(horizontal: false, vertical: true).padding(.top, T.cardTextGap)
-                }
-            }
-            .frame(width: width, alignment: .leading)
-            .contentShape(Rectangle())
+            TileCard(width: width, line: line, shell: shell) { tile(hovering: hovering && !LowPower.shared.on) }
         }
-        .accessibilityLabel(L("Play {name}", ["name": L("{name} Radio", ["name": station.seed.name])]))
+        .linkedLabel(LinkPiece.spoken(L("Play {name}", ["name": L("{name} Radio", ["name": station.seed.name])]), line)) {
+            TileCard(width: width, line: line, shell: shell) { Color.clear.frame(width: width, height: width) }
+        }
         .task(id: station.seed.photoURL) {
             guard let url = station.seed.photoURL else { return }
             let source = PlaylistCoverSource.image(url)
@@ -400,7 +436,7 @@ struct ArtistStationCard: View {
             .clipShape(RoundedRectangle(cornerRadius: hovering ? inset : T.rMD, style: .continuous))
             .frame(width: width, height: width)
             if !station.neighbors.isEmpty { faces(hovering: hovering).padding(.leading, pad).padding(.bottom, width * T.stationFacesBottom) }
-            Text(station.seed.name).font(.navia(width * T.stationName, .bold)).tracking(-0.01 * width * T.stationName)
+            Text(station.seed.name).font(.navia(width * T.stationName, T.titleWeight)).tracking(-0.01 * width * T.stationName)
                 .foregroundStyle(T.tEm.color).lineLimit(1).truncationMode(.tail).fullTextHelp(station.seed.name)
                 .frame(width: width - pad * 2, alignment: .leading)
                 .padding(.leading, pad).padding(.bottom, width * T.stationNameBottom)
@@ -439,7 +475,7 @@ struct PlayTile: View {
         HoverCard(action: { shell.player.play(songs(), at: 0, shuffle: false) },
                   menu: { SongMenu.several(songs(), shell: shell, list: SongList(source: PlaySource(name: title), saves: true,
                                                                                  artist: MenuEntry(title: L("Go to Artist")) { shell.go(.artist(artist.id)) })) }) { hovering in
-            let tint = artist.tintHex.flatMap(RGBA.init(hex:)) ?? RGBA(0.33, 0.33, 0.33)
+            let tint = (shell.library.liveTint("ar-\(artist.id)") ?? artist.tintHex).flatMap(RGBA.init(hex:)) ?? T.tintFallback
             let bandH = width * 0.31
             CardBody(width: width, title: title, sub: subtitle) {
                 ZStack(alignment: .top) {
@@ -447,7 +483,7 @@ struct PlayTile: View {
                     VStack(spacing: 0) {
                         ZStack(alignment: .bottomLeading) {
                             tint.mixed(with: T.essentialsPaper, amount: 0.32).color
-                            Text(band).font(.system(size: width * 0.136, weight: .semibold)).tracking(-0.025 * width * 0.136)
+                            Text(band).font(.system(size: width * 0.136, weight: T.labelWeight)).tracking(-0.025 * width * 0.136)
                                 .foregroundStyle(T.essentialsInk.color)
                                 .padding(.horizontal, width * 0.036)
                                 .padding(.bottom, width * 0.03)

@@ -1,4 +1,5 @@
 import AppKit
+import NaviaCoreFFI
 import SwiftUI
 
 /// The mini player's sizes. It resizes freely between `T.miniMinW` x `T.miniMinH` and `T.miniMax` square, and
@@ -353,7 +354,7 @@ private struct MiniCard: View {
         .playerInks(tint)
         .background(LinearGradient(colors: [tint.playerVivid.opacity(T.miniGlass).color, shade.opacity(T.miniGlass).color], startPoint: .top, endPoint: .bottom))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(T.glassEdge.color, lineWidth: 1).allowsHitTesting(false))
+        .glassEdge(shape)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("Mini Player"))
     }
@@ -370,7 +371,7 @@ private struct MiniCard: View {
         let lines = player.lyrics
         guard shell.miniLine == .lyrics, player.lyricsAreSynced(lines) else { return song.album.isEmpty ? nil : ThirdLine(text: song.album, rtl: false) }
         let index = lines.activeIndex(atMs: Int(seconds * 1000))
-        return lines[index].text.isEmpty ? nil : ThirdLine(text: lines[index].text, rtl: LyricDirection.lines(lines.map(\.text))[index])
+        return lines[index].text.isEmpty ? nil : ThirdLine(text: lines[index].text, rtl: lyricLineDirections(texts: lines.map(\.text))[index])
     }
 
     private func info(center: Bool) -> some View {
@@ -380,7 +381,7 @@ private struct MiniCard: View {
                 MarqueeText {
                     HStack(spacing: titleSize * ExplicitMark.gap) {
                         LinkedText(pieces: player.station == nil ? [LinkPiece.title(song)] : LinkPiece.plain(song.title), shell: shell)
-                            .font(.navia(titleSize, .medium)).foregroundStyle(T.tOnArt.color)
+                            .font(.navia(titleSize, T.playerTitleWeight)).foregroundStyle(T.tOnArt.color)
                         if song.isExplicit { ExplicitMark(size: titleSize) }
                     }
                 }
@@ -413,7 +414,7 @@ private struct MiniCard: View {
 
     @ViewBuilder private var seek: some View {
         if player.station != nil {
-            Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.scrubThin).frame(height: T.px(14))
+            Capsule().fill(.foreground).opacity(T.liveLine).frame(height: T.scrubThin).frame(height: T.scrubSlot)
         } else {
             let total = Double(player.current?.duration ?? 0)
             TrackSlider(playhead: player.playhead, total: total, rest: T.playerTrack, thin: true,
@@ -450,7 +451,7 @@ private struct MiniCard: View {
         HStack(spacing: large ? T.miniGap / 2 : T.px(2)) {
             let button = large ? T.controlH : T.miniChromeButton
             IconButton(symbol: large ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right",
-                       label: large ? L("Smaller") : L("Larger"), size: T.px(large ? 17 : 15), weight: .bold,
+                       label: large ? L("Smaller") : L("Larger"), size: T.px(large ? 17 : 15), weight: T.glyphWeight,
                        width: button, height: button, onArt: large) { mini.switchSize() }
             IconButton(symbol: "macwindow", label: L("Back to Full Window"), size: T.px(large ? 19 : 17),
                        width: button, height: button, onArt: large) { mini.close() }

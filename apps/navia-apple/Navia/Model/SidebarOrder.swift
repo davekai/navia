@@ -21,6 +21,13 @@ nonisolated enum SidebarOrder {
         return true
     }
 
+    /// lists that name each playlist once between them, with the new ids in the old ones' places. one named by its new id
+    /// too was placed there later, and that counts.
+    static func follow(_ new: [String: String], in lists: [[String]]) -> [[String]] {
+        let here = Set(lists.joined())
+        return lists.map { $0.filter { id in new[id].map { !here.contains($0) } ?? true }.map { new[$0] ?? $0 } }
+    }
+
     private static func key(_ account: String) -> String { "sidebarPlaylistOrder.\(account)" }
 
     static func load(account: String) -> [String] { UserDefaults.standard.stringArray(forKey: key(account)) ?? [] }

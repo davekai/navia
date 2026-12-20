@@ -28,8 +28,15 @@ struct StorageSection: View {
         }
         .onAppear { storage.refresh() }
         SettingsLinkRow(label: L("Cached songs"), hint: cachedHint(storage, usage) ?? "", value: cachedValue(storage, usage)) { shell.go(.cachedSongs) }
-        SettingsRow(label: L("Artwork"), hint: nil) { value(usage.map { StorageSettings.sizeLabel($0.artworkBytes) } ?? "") }
-        SettingsRow(label: L("Lyrics"), hint: nil) { value(usage.map { StorageSettings.sizeLabel($0.lyricsBytes) } ?? "") }
+        SettingsRow(label: L("Artwork"), hint: nil) { value(usage.map { formatSize(Int64($0.artworkBytes)) } ?? "") }
+        SettingsRow(label: L("Lyrics"), hint: nil) { value(usage.map { formatSize(Int64($0.lyricsBytes)) } ?? "") }
+        SettingsRow(label: L("Motion art"), hint: nil) {
+            HStack(spacing: T.barToolGap) {
+                value(usage.map { formatSize(Int64($0.motionBytes)) } ?? "")
+                ActionButton(title: L("Clear"), compact: true, enabled: (usage?.motionBytes ?? 0) > 0) { storage.clearMotion() }
+                    .fixedSize()
+            }
+        }
         downloads(bytes: usage?.downloadsBytes)
         SettingsRow(label: L("Clear cache"), hint: L("Removes cached songs, artwork and lyrics. Downloads and the library stay.")) {
             ActionButton(title: L("Clear Cache"), compact: true) {
@@ -47,7 +54,7 @@ struct StorageSection: View {
     private func cachedValue(_ storage: StorageSettings, _ usage: StorageUsage?) -> String {
         guard storage.limit > 0 else { return L("Off") }
         guard let usage else { return "" }
-        return L("{used} of {limit}", ["used": StorageSettings.sizeLabel(usage.songCacheBytes), "limit": StorageSettings.limitLabel(storage.limit)])
+        return L("{used} of {limit}", ["used": formatSize(Int64(usage.songCacheBytes)), "limit": StorageSettings.limitLabel(storage.limit)])
     }
 
     private func cachedHint(_ storage: StorageSettings, _ usage: StorageUsage?) -> String? {
@@ -58,7 +65,7 @@ struct StorageSection: View {
     }
 
     private func downloads(bytes: UInt64?) -> some View {
-        SettingsLinkRow(label: L("Downloads"), hint: Ln("{count} song on this device", "{count} songs on this device", shell.library.downloadedCount), value: bytes.map(StorageSettings.sizeLabel)) {
+        SettingsLinkRow(label: L("Downloads"), hint: Ln("{count} song on this device", "{count} songs on this device", shell.library.downloadedCount), value: bytes.map { formatSize(Int64($0)) }) {
             shell.go(.downloads)
         }
     }

@@ -12,14 +12,15 @@ struct PageBar: Equatable, @unchecked Sendable {
     var detail: String?
     var hasRight: Bool
     var refresh: PageRefresh?
-    var edgeFade: Bool
     var right: AnyView
     var tone: PageTone? = nil
     var revision: Int
+    /// the page instance it came from (`PageHost`), so a page fading out never holds the bar.
+    var page: String
 
     static func == (a: PageBar, b: PageBar) -> Bool {
-        a.revision == b.revision && a.nav == b.nav && a.title == b.title && a.detail == b.detail && a.hasRight == b.hasRight
-            && a.refresh == b.refresh && a.edgeFade == b.edgeFade && a.tone == b.tone
+        a.revision == b.revision && a.page == b.page && a.nav == b.nav && a.title == b.title && a.detail == b.detail && a.hasRight == b.hasRight
+            && a.refresh == b.refresh && a.tone == b.tone
     }
 
     @MainActor private static var drawn = 0
@@ -30,8 +31,12 @@ struct PageBar: Equatable, @unchecked Sendable {
 }
 
 struct PageBarKey: PreferenceKey {
-    static var defaultValue: PageBar? { nil }
-    static func reduce(value: inout PageBar?, nextValue: () -> PageBar?) { value = value ?? nextValue() }
+    static var defaultValue: [PageBar] { [] }
+    static func reduce(value: inout [PageBar], nextValue: () -> [PageBar]) { value += nextValue() }
+}
+
+extension EnvironmentValues {
+    @Entry var pageInstance = ""
 }
 
 /// The frame every page sits in, with the top bar floating over the content.
@@ -40,24 +45,24 @@ struct PageFrame<Right: View, Content: View>: View {
     var nav: PageNav = .icons
     var title: String? = nil
     var detail: String? = nil
-    var edgeFade = false
     /// Whether the right side has anything in it, when the page decides that by state.
     var hasRight: Bool? = nil
     var refresh: PageRefresh? = nil
     @ViewBuilder var right: Right
     @ViewBuilder var content: Content
+    @Environment(\.pageInstance) private var page
 
     var body: some View {
         content
             .frame(maxWidth: .infinity, alignment: .top)
-            .preference(key: PageBarKey.self, value: PageBar(nav: nav, title: title, detail: detail, hasRight: hasRight ?? (Right.self != EmptyView.self),
-                                                             refresh: refresh, edgeFade: edgeFade, right: AnyView(right), revision: PageBar.nextRevision()))
+            .preference(key: PageBarKey.self, value: [PageBar(nav: nav, title: title, detail: detail, hasRight: hasRight ?? (Right.self != EmptyView.self),
+                                                              refresh: refresh, right: AnyView(right), revision: PageBar.nextRevision(), page: page)])
     }
 }
 
 extension PageFrame where Right == EmptyView {
-    init(shell: ShellModel, nav: PageNav = .icons, title: String? = nil, detail: String? = nil, edgeFade: Bool = false, refresh: PageRefresh? = nil, @ViewBuilder content: () -> Content) {
-        self.init(shell: shell, nav: nav, title: title, detail: detail, edgeFade: edgeFade, refresh: refresh, right: { EmptyView() }, content: content)
+    init(shell: ShellModel, nav: PageNav = .icons, title: String? = nil, detail: String? = nil, refresh: PageRefresh? = nil, @ViewBuilder content: () -> Content) {
+        self.init(shell: shell, nav: nav, title: title, detail: detail, refresh: refresh, right: { EmptyView() }, content: content)
     }
 }
 
@@ -76,12 +81,11 @@ struct TopBar: View {
     private var shifted: Bool { nav == .icons && ctx[atMost: 780] }
     private var page: String { shell.route.pageKey }
     private var ink: PageInk { bar.tone?.ink ?? .neutral }
-    private var entrance: PageEntrance { PageEntrance(entry: shell.pageEntry.count > 0 ? 0 : nil) }
+    private var entrance: PageEntrance { PageEntrance(entry: shell.pageEntry.count > 0 && !shell.pageEntry.switched ? 0 : nil) }
     private var spacing: CGFloat { narrow ? T.px(8) : T.px(12) }
 
     var body: some View {
         ZStack(alignment: .top) {
-            if bar.edgeFade { TopEdgeFade().modifier(entrance) }
             row
                 .padding(.horizontal, T.gutter)
                 .frame(height: shell.chromeRowH)
@@ -132,15 +136,15 @@ struct TopBar: View {
     private func left(fill: Bool) -> some View {
         HStack(spacing: T.barToolGap) {
             GlassGroup {
-                IconButton(symbol: "chevron.left", label: L("Back"), weight: .semibold, disabled: !shell.canGoBack) { shell.goBack() }
+                IconButton(symbol: "chevron.left", label: L("Back"), weight: T.inlineGlyphWeight, disabled: !shell.canGoBack) { shell.goBack() }
                 GlassDivider()
-                IconButton(symbol: "chevron.right", label: L("Forward"), weight: .semibold, disabled: !shell.canGoForward) { shell.goForward() }
+                IconButton(symbol: "chevron.right", label: L("Forward"), weight: T.inlineGlyphWeight, disabled: !shell.canGoForward) { shell.goForward() }
             }
             if let title = bar.title, !narrow {
                 // whole or not at all: a cut title says nothing.
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: T.barToolGap) {
-                        Text(title).font(.navia(T.textMD, .semibold)).foregroundStyle(T.chromeInk(T.tEm, inactive: !active).color)
+                        Text(title).font(.navia(T.textMD, T.headingWeight)).foregroundStyle(T.chromeInk(T.tEm, inactive: !active).color)
                         if let detail = bar.detail, !tight {
                             Text(detail).font(.navia(T.textMD)).foregroundStyle(T.chromeInk(ink.t2, inactive: !active).color)
                         }
@@ -149,6 +153,8 @@ struct TopBar: View {
                     .fixedSize()
                     Color.clear.frame(width: 0, height: 0)
                 }
+                // clicks go to the bar, which moves and zooms the window by its title too.
+                .allowsHitTesting(false)
                 .modifier(entrance)
                 .id(page)
             }
@@ -253,7 +259,7 @@ struct CenterPill: View {
         let pressing: ((Bool) -> Void)? = on ? { pressed = $0 } : nil
         return PillTab(symbol: item.symbol, label: item.label, on: on, width: tabWidth, pressing: pressing) {
             if !on { lead.go(to: index) }
-            shell.go(item.route)
+            shell.go(item.route, switching: true)
         }
     }
 
@@ -283,7 +289,7 @@ private struct PillTab: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: T.px(20), weight: .regular))
+                .font(.system(size: T.topNavGlyph, weight: T.symbolWeight))
                 .symbolVariant(on ? .fill : .none)
                 .foregroundStyle(T.chromeInk(on ? T.tEm : hovering ? T.t1 : ink.t2, inactive: inactive).color)
                 .frame(width: width, height: T.px(48))
@@ -321,7 +327,7 @@ struct SearchField: View {
 
     var body: some View {
         HStack(spacing: T.px(11)) {
-            Image(systemName: "magnifyingglass").font(.system(size: T.px(19)))
+            Image(systemName: "magnifyingglass").font(.system(size: T.searchPillGlyph))
             if isSnapshot {
                 Text(query.isEmpty ? L("Search...") : query).font(.navia(T.textLG)).foregroundStyle((query.isEmpty ? T.t2 : T.t1).color)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -440,7 +446,7 @@ struct SearchPill: View {
     private static func measure(_ placeholder: String) -> CGFloat {
         let text = (placeholder as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: T.textMD)]).width
         let mark = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: glyph, weight: .regular))?.size.width ?? glyph
+            .withSymbolConfiguration(.init(pointSize: glyph, weight: T.symbolWeight.ns))?.size.width ?? glyph
         return (text + mark + T.searchPillGap + 2 * (T.searchPillPad + T.fieldTextInset)).rounded(.up)
     }
 }
@@ -459,7 +465,7 @@ struct SortButton<Option: Identifiable & Equatable>: View {
     let choose: (Option) -> Void
 
     var body: some View {
-        MenuIconButton(symbol: symbol, label: label, size: T.px(16)) {
+        MenuIconButton(symbol: symbol, label: label, size: T.menuButtonGlyph) {
             let choices = options.map { option in
                 MenuEntry(title: title(option), checked: option == current) { choose(option) }
             }

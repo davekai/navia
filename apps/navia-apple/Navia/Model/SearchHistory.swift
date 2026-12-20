@@ -40,15 +40,16 @@ nonisolated enum RecentItem: Identifiable, Equatable, Sendable {
         }
     }
 
-    var line: String {
-        let (kind, detail): (String, String) = switch self {
-        case .artist: (L("Artist"), "")
-        case .album(let a): (L("Album"), a.artist)
-        case .song(let s): (L("Song"), s.artist)
-        case .playlist(let p): (L("Playlist"), Ln("{count} song", "{count} songs", p.songCount))
-        case .genre: (L("Genre"), "")
+    /// "Song • A, B", the kind plain and each artist a link.
+    @MainActor var line: [LinkPiece] {
+        let (kind, detail): (String, [LinkPiece]) = switch self {
+        case .artist: (L("Artist"), [])
+        case .album(let a): (L("Album"), LinkPiece.artist(a))
+        case .song(let s): (L("Song"), LinkPiece.artist(s))
+        case .playlist(let p): (L("Playlist"), LinkPiece.plain(Ln("{count} song", "{count} songs", p.songCount)))
+        case .genre: (L("Genre"), [])
         }
-        return detail.isEmpty ? kind : "\(kind) • \(detail)"
+        return LinkPiece.joined([LinkPiece.plain(kind), detail], separator: " • ")
     }
 
     var artworkURL: URL? {

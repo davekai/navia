@@ -44,6 +44,15 @@ enum MemoryRelief {
     @discardableResult static func now() async -> Int {
         await Task.detached(priority: .utility) { malloc_zone_pressure_relief(nil, 0) }.value
     }
+
+    /// now, and again once SwiftUI and AVFoundation have let go of what the release dropped.
+    static func afterRelease() {
+        Task {
+            await now()
+            try? await Task.sleep(for: .seconds(T.releaseSettle))
+            await now()
+        }
+    }
 }
 
 @Observable final class HiddenMemory {

@@ -31,7 +31,7 @@ private struct UpdatePopover: View {
             HStack(spacing: T.updatePopHeadGap) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: T.updatePopIcon, height: T.updatePopIcon)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(L("Navia {version} is available", ["version": updates.newer ?? ""])).font(.navia(T.textLG, .semibold))
+                    Text(L("Navia {version} is available", ["version": updates.newer ?? ""])).font(.navia(T.textLG, T.headingWeight))
                     Text(L("You have {version}", ["version": updates.installedVersion])).font(.navia(T.textSM)).foregroundStyle(.secondary)
                 }
             }
